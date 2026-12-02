@@ -1,0 +1,6 @@
+# Stable only (ADR-002). Bump deliberately; static musl release targets are added in Stage 1 CI.
+[toolchain]
+channel = "1.96.0"
+components = ["rustfmt", "clippy", "rust-src"]
+targets = ["x86_64-unknown-linux-gnu"]
+profile = "minimal"
