@@ -1,0 +1,16 @@
+# Architecture decision records
+
+Each record states one set of related decisions, the reasons for them, their
+consequences, and any open questions awaiting architect sign-off. Start here for
+why `xtoolbox` is shaped the way it is.
+
+- [0001](0001-product-scope-hard-boundary-and-simctl-parity.md): product scope,
+  Hard Boundary with `xsim`, joint v1.0 release, and Apple `simctl` interface
+  parity.
+- [0002](0002-static-binary-layout-manifests-and-stores.md): single static Rust
+  binary, XDG/`XTOOLBOX_HOME` layout, minisign-signed manifests, atomic swaps
+  and rollback, `xtool` and Swift management, and the content-addressed Apple
+  Artifact Store.
+- [0003](0003-native-app-store-connect-uploader.md): native Rust App Store
+  Connect uploader (`xtoolbox upload`), Transporter.app UX, three-tier auth, and
+  the Stage 2.2 `ASSET`-only validation spike.

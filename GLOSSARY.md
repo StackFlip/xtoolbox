@@ -1,0 +1,78 @@
+# xtoolbox
+
+A single-binary iOS development toolbox manager for Linux (with macOS passthrough),
+built in Rust by StackFlip (`xtoolbox.dev`). This glossary fixes the words used in
+code, docs, and discussion.
+
+## Language
+
+**Toolbox**:
+The `xtoolbox` CLI executable and core library as a whole.
+_Avoid_: launcher, wrapper, installer (when the ongoing manager is meant)
+
+**Component**:
+A versioned unit managed by the Toolbox: `xtoolbox` itself, `xtool`, `swift`, and
+(once Stage 3 unlocks) `xsim`.
+_Avoid_: plugin, module, package (when a managed toolchain unit is meant)
+
+**Manifest**:
+The minisign-signed JSON document (`manifest.json`) published per Channel that pins
+a tested set of Component versions, asset URLs, byte sizes, SHA-256 hashes, and
+compatibility rules.
+_Avoid_: lockfile, index (for component releases), release catalog
+
+**Channel**:
+A release stream for Manifests: `stable` or `nightly`.
+_Avoid_: track, branch, tier
+
+**Pin**:
+A user-configured override in `config.toml` that holds one Component at a specific
+version instead of following the Channel's Manifest.
+_Avoid_: lock, freeze, override
+
+**Shim**:
+A symlink inside `DATA/bin` pointing to the active `xtoolbox` binary that dispatches
+behavior by inspecting `argv[0]` (`xtool`, `swift`, `simctl`).
+_Avoid_: proxy, alias, stub (when the active dispatcher is meant)
+
+**Activation**:
+Making a verified, staged Component version active via a single atomic filesystem
+rename (`active.json.tmp` over `active.json`, or `current.new` over `current`).
+_Avoid_: switch, apply, promote (for local installs)
+
+**Rollback**:
+An offline Activation that restores the version recorded in `previous.json` without
+downloading anything.
+_Avoid_: downgrade, revert, undo
+
+**Apple Artifact**:
+A user-supplied Apple archive—specifically `Xcode.xip` or an iOS simulator runtime
+DMG—imported into `xtoolbox`. Never downloaded by `xtoolbox`, never modified.
+_Avoid_: SDK bundle, Apple download, image (when ambiguous with OCI images)
+
+**Apple Artifact Store**:
+The content-addressed directory tree (`DATA/apple/blobs/sha256/<hash>` plus
+`DATA/apple/index.json`) holding imported Apple Artifacts and tracking references.
+_Avoid_: Apple cache, blob cache (blobs are user data, never silently evicted)
+
+**Simctl Interface**:
+Apple's `xcrun simctl` command-line specification (subcommands, flags, exit codes,
+and JSON/text outputs). `xtoolbox simctl` and the `simctl` Shim implement this
+specification rather than inventing a custom CLI.
+_Avoid_: xsim CLI (for simulator commands), custom simulator commands
+
+**Build Upload**:
+The native Rust `.ipa` submission workflow (`xtoolbox upload`) targeting App Store
+Connect's Build Uploads API v1 or `iris` web endpoints.
+_Avoid_: Transporter wrapper, altool shim
+
+**ASC Key**:
+An App Store Connect API key (`AuthKey_<KEYID>.p8`: Key ID, Issuer ID, and PKCS#8
+EC P-256 private key PEM) used to sign short-lived ES256 JWTs, compatible with
+`xtool`'s `ASCKey`.
+_Avoid_: Apple token, API secret
+
+**Hard Boundary**:
+The architectural rule prohibiting any code, container, Darling prefix, or
+`/mnt/DATA` SMR disk coupling between `xtoolbox` and `xsim-linux` prior to Stage 3.
+_Avoid_: soft separation, temporary split
