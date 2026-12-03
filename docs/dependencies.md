@@ -37,11 +37,16 @@ zero external crates and zero `unsafe`.
 
 These are expected in Stage 2.3 and will be evaluated and pinned individually before adding to the workspace:
 
-- **Stage 2.3 (`xtoolbox upload`):** ZIP inspection (`zip`), ECDSA P-256 JWT signing (`p256`, `pkcs8`, `base64`), MD5 (`md-5` if
-  required by Apple's `sourceFileChecksums`), OS
-  keyring integration (`keyring` or direct D-Bus Secret Service).
+- **Stage 2.3 (`xtoolbox upload`):** ZIP inspection (`zip`), ECDSA P-256 JWT signing (`p256`, `pkcs8`, `base64`), and MD5 (`md-5` if required by Apple's `sourceFileChecksums`).
 
 > **Note (`spikes/asc-upload-spike/`):** The Stage 2.2 `ASSET`-only upload spike
 > is excluded from root workspace `members` and pins its own pure-Rust evaluation
 > dependencies (`zip`, `plist`, `p256`, `base64`, `md-5`, `ureq`, `sha2`, `zeroize`)
 > inside [spikes/asc-upload-spike/Cargo.toml](../spikes/asc-upload-spike/Cargo.toml).
+
+> **Note (`tools/xtoolbox-release/`):** The standalone Stage 1.4 release &
+> minisign signing CLI (`xtoolbox-release`) is excluded from root workspace
+> `members` and pins its dependencies (reusing cached workspace crates including
+> `xtoolbox-core`, `minisign`, `flate2`, `tar`, `sha2`, `serde`, `serde_json`,
+> `zeroize`, and `tempfile`) inside
+> [tools/xtoolbox-release/Cargo.toml](../tools/xtoolbox-release/Cargo.toml).

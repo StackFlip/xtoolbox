@@ -66,6 +66,7 @@ xtoolbox/
   install.sh              POSIX installer bootstrap (SHA256SUMS + setup handoff)
   docs/
     STYLE.md              TigerStyle engineering guide for xtoolbox
+    roadmap.md            Detailed stage status, gates, and verification baseline
     dependencies.md       Crate dependency allowlist
     releasing.md          Release keygen, pinning, and promotion runbook
     adr/                  Architecture Decision Records (start here)
@@ -84,14 +85,18 @@ xtoolbox/
 
 ## Roadmap
 
-| Stage | Scope | Gate |
-| --- | --- | --- |
-| **Stage 0** | Repo bootstrap, `docs/STYLE.md`, ADR-001..003, minimal Rust workspace | Architect review of ADRs |
-| **Stage 1** | Static core, XDG/`XTOOLBOX_HOME` layout, atomic swaps/rollback, signed manifests, `xtool` + Swift management | Independent parallel track |
-| **Stage 2** | Apple Artifact Store, non-`xsim` `doctor`/`setup`, ASC `ASSET`-only upload spike (2.2), native `xtoolbox upload` (2.3) | Independent parallel track |
-| **Stage 3** | Refreshed `xsim` release contract, GPU/container `doctor`, Linux `simctl` shim wiring, runtime extraction | Gated on `xsim` Metal Step 2+ & clean self-boot |
-| **Stage 4** | StackFlip Joint v1.0 release (`xtoolbox` + `xsim` together) | Converges with `xsim` Stage 5 |
-| **Post-v1** | Tauri GUI over `xtoolbox serve` RPC socket, `.xtool-version` pins, nightly promotion, `xtoolbox run`, store signing | After Joint v1.0 stabilizes |
+See [docs/roadmap.md](docs/roadmap.md) for per-substage details, operator checklists, and verification scope.
+
+| Stage | Status | Scope | Gate |
+| --- | --- | --- | --- |
+| **Stage 0** | **Done** | Repo bootstrap, `docs/STYLE.md`, ADR-001..003, minimal Rust workspace | Complete |
+| **Stage 1 (1.1–1.4)** | **Done (code & CI)** | Static core, XDG/`XTOOLBOX_HOME` layout, atomic swaps/rollback, signed manifests, `xtool` + isolated `swiftly`, `tools/xtoolbox-release`, CI/release workflows | Operator keygen & upstream hash pins before first tag |
+| **Stage 2.1** | **Done (offline verified)** | Apple Artifact Store, OS keyring, shared IDMSA auth, parallel downloader, catalogs/SDK install, non-`xsim` `doctor`/`setup` | Live Apple Account smoke checks optional |
+| **Stage 2.2** | **Spike ready** | Standalone ASC `ASSET`-only upload spike (`spikes/asc-upload-spike/`) | Apple Developer account + throwaway `.ipa` |
+| **Stage 2.3** | **Pending** | Native `xtoolbox upload` (`Transporter.app` UX, IPA preflight, 3-tier auth, chunked upload, TestFlight polling) | Gated on Stage 2.2 empirical findings |
+| **Stage 3 (3.1–3.2)** | **Gated on `xsim`** | Refreshed `xsim` release contract, GPU/container `doctor`, Linux `simctl` shim wiring, runtime extraction | Gated on `xsim` Metal Step 2+ & clean self-boot |
+| **Stage 4** | **Target** | StackFlip Joint v1.0 release (`xtoolbox` + `xsim` together) | Converges with `xsim` Stage 5 |
+| **Post-v1** | **Deferred** | Tauri GUI over `xtoolbox serve` RPC socket, `.xtool-version` pins, nightly promotion, `xtoolbox run`, `.zsync` deltas, store signing | After Joint v1.0 stabilizes |
 
 ## Development
 
@@ -106,5 +111,7 @@ cargo test --workspace
 
 - [GLOSSARY.md](GLOSSARY.md): fixed vocabulary for code, docs, and discussion.
 - [docs/STYLE.md](docs/STYLE.md): TigerStyle rules adapted from Voyager7.
+- [docs/roadmap.md](docs/roadmap.md): detailed stage status, gates, and verification baseline.
+- [docs/releasing.md](docs/releasing.md): release keygen, pinning, and promotion runbook.
 - [docs/dependencies.md](docs/dependencies.md): dependency allowlist with reasons.
 - [docs/adr/README.md](docs/adr/README.md): Architecture Decision Records.
