@@ -1,6 +1,6 @@
 //! Apple Developer download catalogs and Apple Artifact Store handoff (ADR-002).
 
-use std::fs::OpenOptions;
+use std::fs::{self, File, OpenOptions};
 use std::io::{Cursor, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -22,9 +22,9 @@ use crate::apple_store::{
     self, AppleArtifactKind, AppleArtifactRecord, DEFAULT_DISK_SPACE_FLOOR_BYTES, ImportOutcome,
 };
 use crate::artifact_downloader::{
-    ArtifactDownloadRequest, CHUNK_BYTES_MIN, CHUNK_RETRIES_MAX, DownloadEvent,
-    PARALLEL_CONNECTIONS_DEFAULT, is_allowed_apple_cdn_url, redact_url_for_diagnostics,
-    select_artifact_downloader, serialize_public_url,
+    ArtifactDownloadRequest, ArtifactDownloader, CHUNK_BYTES_MIN, CHUNK_RETRIES_MAX, DownloadEvent,
+    NativeRangeDownloader, PARALLEL_CONNECTIONS_DEFAULT, is_allowed_apple_cdn_url,
+    redact_url_for_diagnostics,
 };
 use crate::atomic::ensure_dir;
 use crate::manifest::{ComponentId, is_valid_sha256_hex};
@@ -44,6 +44,9 @@ pub const DEFAULT_APPLE_DOWNLOADS_URL: &str =
 /// Largest catalog response accepted in memory.
 pub const CATALOG_RESPONSE_BYTES_MAX: u64 = 8 * 1024 * 1024;
 
+const SIMULATOR_PLIST_OBJECTS_MAX: u64 = 65_536;
+const SIMULATOR_DOWNLOADABLES_MAX: usize = 4096;
+const SDK_STDERR_SNIPPET_BYTES_MAX: usize = 256;
 const CATALOG_TIMEOUT_SECS: u64 = 30;
 const XCODE_CDN_ORIGIN: &str = "https://download.developer.apple.com";
 const XTOOL_SDK_REFERENCE: &str = "xtool-sdk";
@@ -58,6 +61,16 @@ pub enum CatalogArtifactKind {
     SimulatorRuntimeDmg,
 }
 
+/// Delivery method advertised by the Apple catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogDownloadMethod {
+    /// Download directly from the Apple CDN.
+    DirectUrl,
+    /// Delivered through Apple's `MobileAsset` service.
+    MobileAsset,
+}
+
 /// A catalog record. The transport URL is redacted in diagnostics and JSON.
 #[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct CatalogEntry {
@@ -69,12 +82,16 @@ pub struct CatalogEntry {
     pub name: String,
     /// Advertised version or build identifier.
     pub version: String,
-    /// Basename used for staging and import.
+    /// Whether Apple labels this version as a prerelease.
+    pub is_prerelease: bool,
+    /// Basename used for staging and import, empty for `MobileAsset` entries.
     pub filename: String,
-    /// Transport URL, including any query parameters needed by the CDN.
-    #[serde(serialize_with = "serialize_public_url")]
-    pub download_url: String,
-    /// Exact byte size.
+    /// Delivery method advertised by Apple.
+    pub download_method: CatalogDownloadMethod,
+    /// Direct transport URL, including any query parameters needed by the CDN.
+    #[serde(serialize_with = "serialize_optional_public_url")]
+    pub download_url: Option<String>,
+    /// Advertised byte size, zero when unavailable for a `MobileAsset` entry.
     pub bytes: u64,
     /// Published SHA-256 digest, if present.
     pub sha256: Option<String>,
@@ -90,10 +107,19 @@ impl std::fmt::Debug for CatalogEntry {
             .field("version", &self.version)
             .field(
                 "download_url",
-                &redact_url_for_diagnostics(&self.download_url),
+                &self.download_url.as_deref().map(redact_url_for_diagnostics),
             )
             .finish_non_exhaustive()
     }
+}
+
+fn serialize_optional_public_url<'a, S: serde::Serializer>(
+    url: impl Into<Option<&'a String>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    url.into()
+        .map(|url| redact_url_for_diagnostics(url))
+        .serialize(serializer)
 }
 
 /// Successful catalog download and Apple Artifact Store commit.
@@ -256,6 +282,7 @@ fn parse_simulator_catalog(
     bytes: &[u8],
     allow_loopback_http: bool,
 ) -> Result<Vec<CatalogEntry>, CoreError> {
+    validate_simulator_plist_bounds(bytes)?;
     let root = Value::from_reader(Cursor::new(bytes))
         .map_err(|_| catalog_error("invalid simulator index plist"))?;
     let entries = root
@@ -263,12 +290,40 @@ fn parse_simulator_catalog(
         .and_then(|root| root.get("downloadables"))
         .and_then(Value::as_array)
         .ok_or_else(|| catalog_error("simulator index lacks downloadables"))?;
+    if entries.len() > SIMULATOR_DOWNLOADABLES_MAX {
+        return Err(catalog_error(format!(
+            "simulator index exceeds {SIMULATOR_DOWNLOADABLES_MAX} downloadables"
+        )));
+    }
     let mut parsed = entries
         .iter()
         .filter_map(|item| parse_simulator_entry(item, allow_loopback_http))
         .collect::<Vec<_>>();
     sort_catalog(&mut parsed);
     Ok(parsed)
+}
+
+fn validate_simulator_plist_bounds(bytes: &[u8]) -> Result<(), CoreError> {
+    if bytes.len() as u64 > CATALOG_RESPONSE_BYTES_MAX {
+        return Err(catalog_error("simulator index exceeds 8 MiB"));
+    }
+    if bytes.starts_with(b"bplist00") {
+        let body = bytes
+            .get(8..)
+            .ok_or_else(|| catalog_error("invalid binary plist header"))?;
+        let count = body
+            .len()
+            .checked_sub(32)
+            .and_then(|start| body.get(start..))
+            .and_then(|trailer| trailer.get(8..16))
+            .and_then(|value| <[u8; 8]>::try_from(value).ok())
+            .map(u64::from_be_bytes)
+            .ok_or_else(|| catalog_error("invalid binary plist trailer"))?;
+        if !(1..=SIMULATOR_PLIST_OBJECTS_MAX).contains(&count) {
+            return Err(catalog_error("binary plist object count is out of bounds"));
+        }
+    }
+    Ok(())
 }
 
 fn parse_simulator_entry(item: &Value, allow_loopback_http: bool) -> Option<CatalogEntry> {
@@ -284,13 +339,25 @@ fn parse_simulator_entry(item: &Value, allow_loopback_http: bool) -> Option<Cata
     ) {
         return None;
     }
-    let url = text("source")?;
-    let uri = catalog_uri(url, allow_loopback_http).ok()?;
-    let filename = safe_filename(uri.path().rsplit('/').next()?, ".dmg")?;
     let bytes = dict
-        .get("fileSize")?
-        .as_unsigned_integer()
-        .filter(|size| *size > 0)?;
+        .get("fileSize")
+        .and_then(Value::as_unsigned_integer)
+        .unwrap_or(0);
+    let (method, url, filename) = if text("downloadMethod") == Some("mobileAsset") {
+        (CatalogDownloadMethod::MobileAsset, None, String::new())
+    } else {
+        let url = text("source")?;
+        let uri = catalog_uri(url, allow_loopback_http).ok()?;
+        let filename = safe_filename(uri.path().rsplit('/').next()?, ".dmg")?;
+        if bytes == 0 {
+            return None;
+        }
+        (
+            CatalogDownloadMethod::DirectUrl,
+            Some(url.to_owned()),
+            filename.to_owned(),
+        )
+    };
     let version = dict
         .get("simulatorVersion")
         .and_then(Value::as_dictionary)
@@ -303,13 +370,19 @@ fn parse_simulator_entry(item: &Value, allow_loopback_http: bool) -> Option<Cata
                 .and_then(Value::as_string)
         })
         .or_else(|| text("version"))?;
+    let name = text("name")?;
+    let is_prerelease = [name, version, filename.as_str()]
+        .into_iter()
+        .any(is_prerelease_label);
     Some(CatalogEntry {
         id: text("identifier")?.into(),
         kind: CatalogArtifactKind::SimulatorRuntimeDmg,
-        name: text("name")?.into(),
+        name: name.into(),
         version: version.into(),
-        filename: filename.into(),
-        download_url: url.into(),
+        is_prerelease,
+        filename,
+        download_method: method,
+        download_url: url,
         bytes,
         sha256: parse_digest(text("sha256")).ok()?,
         requires_auth: text("authentication")
@@ -379,15 +452,19 @@ fn parse_xcode_entry(
         .and_then(|value| value.strip_suffix(".xip"));
     let version = name
         .strip_prefix("Xcode ")
-        .filter(|version| version_key(version).is_some())
+        .filter(|version| base_version_key(version).is_some())
         .or(filename_version)?;
     Some(CatalogEntry {
-        id: filename.trim_end_matches(".xip").into(),
+        id: filename.strip_suffix(".xip").unwrap_or(filename).into(),
         kind: CatalogArtifactKind::XcodeXip,
         name: name.into(),
         version: version.into(),
         filename: filename.into(),
-        download_url: url,
+        is_prerelease: [name, version, filename]
+            .into_iter()
+            .any(is_prerelease_label),
+        download_method: CatalogDownloadMethod::DirectUrl,
+        download_url: Some(url),
         bytes,
         sha256: parse_digest(file.get("sha256").and_then(Json::as_str)).ok()?,
         requires_auth: true,
@@ -396,6 +473,8 @@ fn parse_xcode_entry(
 
 fn safe_filename<'a>(name: &'a str, extension: &str) -> Option<&'a str> {
     (name.len() <= 240
+        && name.len() > extension.len()
+        && !name.starts_with('.')
         && name.ends_with(extension)
         && !name.contains(['/', '\\', '?', '#'])
         && !name.contains("..")
@@ -413,31 +492,54 @@ fn parse_digest(raw: Option<&str>) -> Result<Option<String>, ()> {
     }
 }
 
-fn version_key(raw: &str) -> Option<Version> {
-    let (numbers, suffix) = raw.split_at(
+fn version_parts(raw: &str) -> (&str, &str) {
+    raw.split_at(
         raw.find(|ch: char| !ch.is_ascii_digit() && ch != '.')
             .unwrap_or(raw.len()),
-    );
+    )
+}
+
+fn base_version_key(raw: &str) -> Option<Version> {
+    let (numbers, _) = version_parts(raw);
     let padding = match numbers.bytes().filter(|byte| *byte == b'.').count() {
         0 => ".0.0",
         1 => ".0",
         _ => "",
     };
+    Version::parse(&format!("{numbers}{padding}")).ok()
+}
+
+fn version_key(raw: &str) -> Option<Version> {
+    let mut version = base_version_key(raw)?;
+    let (_, suffix) = version_parts(raw);
     let suffix = suffix
         .trim_matches(['-', '_', ' '])
         .to_ascii_lowercase()
         .replace([' ', '_'], ".");
-    let version = if suffix.is_empty() {
-        format!("{numbers}{padding}")
-    } else {
-        format!("{numbers}{padding}-{suffix}")
-    };
-    Version::parse(&version).ok()
+    version.pre = semver::Prerelease::new(&suffix).ok()?;
+    Some(version)
+}
+
+fn is_prerelease_label(raw: &str) -> bool {
+    let (_, label) = version_parts(raw);
+    label
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .any(|word| {
+            let word = word.to_ascii_lowercase();
+            ["beta", "rc", "seed"].iter().any(|prefix| {
+                word.strip_prefix(prefix)
+                    .is_some_and(|suffix| suffix.bytes().all(|byte| byte.is_ascii_digit()))
+            }) || word.strip_prefix('b').is_some_and(|suffix| {
+                !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
+            })
+        })
 }
 
 fn compare_entries(left: &CatalogEntry, right: &CatalogEntry) -> std::cmp::Ordering {
-    version_key(&left.version)
-        .cmp(&version_key(&right.version))
+    base_version_key(&left.version)
+        .cmp(&base_version_key(&right.version))
+        .then_with(|| (!left.is_prerelease).cmp(&(!right.is_prerelease)))
+        .then_with(|| version_key(&left.version).cmp(&version_key(&right.version)))
         .then_with(|| left.version.cmp(&right.version))
         .then_with(|| left.id.cmp(&right.id))
         .then_with(|| left.filename.cmp(&right.filename))
@@ -458,6 +560,12 @@ pub fn select_catalog_entry<'a>(
     query: &str,
 ) -> Result<&'a CatalogEntry, CoreError> {
     let query = query.trim();
+    if query == "latest" {
+        return entries.iter()
+            .filter(|entry| entry.download_method == CatalogDownloadMethod::DirectUrl)
+            .max_by(|left, right| compare_entries(left, right))
+            .ok_or_else(|| catalog_error("no direct Apple Artifact downloads available; use 'xtoolbox apple import <path>'"));
+    }
     if !query.is_empty() {
         if let Some(entry) = entries.iter().find(|entry| entry.id == query) {
             return Ok(entry);
@@ -465,8 +573,7 @@ pub fn select_catalog_entry<'a>(
         if let Some(entry) = entries
             .iter()
             .filter(|entry| {
-                query == "latest"
-                    || entry.version == query
+                entry.version == query
                     || entry
                         .version
                         .strip_prefix(query)
@@ -499,42 +606,27 @@ pub fn download_and_import_catalog_entry(
     allow_loopback_http: bool,
     on_event: &mut dyn FnMut(&DownloadEvent),
 ) -> Result<CatalogDownloadOutcome, CoreError> {
-    let cookies = if entry.requires_auth {
-        Some(
-            cookies
-                .filter(|cookies| cookies.has_download_auth())
-                .ok_or_else(|| {
-                    catalog_error("run 'xtoolbox apple login' before downloading this artifact")
-                })?,
-        )
-    } else {
-        None
-    };
-    let uri = catalog_uri(&entry.download_url, allow_loopback_http)?;
-    if cookies.is_some()
-        && uri.scheme_str() == Some("https")
-        && !uri
-            .host()
-            .is_some_and(|host| host.eq_ignore_ascii_case("download.developer.apple.com"))
-    {
-        return Err(catalog_error(
-            "authenticated downloads require download.developer.apple.com",
-        ));
-    }
-    let fingerprint = format!("{:x}", Sha256::digest(entry.download_url.as_bytes()));
-    let destination_dir = paths.downloads_dir().join(fingerprint);
+    let download_url = entry.download_url.as_deref()
+        .filter(|_| entry.download_method == CatalogDownloadMethod::DirectUrl)
+        .ok_or_else(|| catalog_error(
+            "this runtime uses MobileAsset delivery; obtain the runtime DMG from Apple and run 'xtoolbox apple import <path>'"
+        ))?;
+    let cookies = catalog_download_cookies(entry, cookies, download_url, allow_loopback_http)?;
+
+    let fingerprint = format!(
+        "{:x}",
+        Sha256::digest(redact_url_for_diagnostics(download_url).as_bytes())
+    );
+    let destination_dir = paths.downloads_dir().join(&fingerprint);
+
+    // Keep the outer lock outside staging so a waiter cannot lock an unlinked file.
+    let locks_dir = paths.locks_dir().join("catalog");
+    ensure_dir(&locks_dir)?;
+    let _cleanup_lock = lock_catalog_download(&locks_dir.join(fingerprint))?;
     ensure_dir(&destination_dir)?;
-    let lock_path = destination_dir.join("download.lock");
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&lock_path)
-        .map_err(|err| CoreError::io("open catalog download lock", &lock_path, &err))?;
-    lock.lock()
-        .map_err(|err| CoreError::io("lock catalog download", &lock_path, &err))?;
+    let lock = lock_catalog_download(&destination_dir.join("download.lock"))?;
     let request = ArtifactDownloadRequest {
-        mirror_urls: vec![entry.download_url.clone()],
+        mirror_urls: vec![download_url.into()],
         destination_dir,
         filename: entry.filename.clone(),
         expected_sha256: entry.sha256.clone(),
@@ -544,20 +636,60 @@ pub fn download_and_import_catalog_entry(
         disk_space_floor_bytes: DEFAULT_DISK_SPACE_FLOOR_BYTES,
         retries_max: CHUNK_RETRIES_MAX,
         allow_loopback_http,
-        cookies: cookies.cloned(),
+        cookies,
     };
-    let downloader = select_artifact_downloader(std::env::var("PATH").ok().as_deref());
-    let download = downloader.download_artifact(&request, on_event)?;
+    let download = NativeRangeDownloader::default().download_artifact(&request, on_event)?;
     let import = apple_store::commit_downloaded_artifact(
         paths,
         &download.part_path,
         &entry.filename,
         DEFAULT_DISK_SPACE_FLOOR_BYTES,
     )?;
+    drop(lock);
+    let _ = fs::remove_dir_all(&request.destination_dir);
     Ok(CatalogDownloadOutcome {
         entry: entry.clone(),
         import,
     })
+}
+
+fn lock_catalog_download(path: &Path) -> Result<File, CoreError> {
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .map_err(|err| CoreError::io("open catalog download lock", path, &err))?;
+    lock.lock()
+        .map_err(|err| CoreError::io("lock catalog download", path, &err))?;
+    Ok(lock)
+}
+
+fn catalog_download_cookies(
+    entry: &CatalogEntry,
+    cookies: Option<&AppleSessionCookies>,
+    download_url: &str,
+    allow_loopback_http: bool,
+) -> Result<Option<AppleSessionCookies>, CoreError> {
+    let uri = catalog_uri(download_url, allow_loopback_http)?;
+    if entry.requires_auth
+        && uri.scheme_str() == Some("https")
+        && !uri
+            .host()
+            .is_some_and(|host| host.eq_ignore_ascii_case("download.developer.apple.com"))
+    {
+        return Err(catalog_error(
+            "authenticated downloads require download.developer.apple.com",
+        ));
+    }
+    if !entry.requires_auth {
+        return Ok(None);
+    }
+    cookies
+        .filter(|cookies| cookies.has_download_auth())
+        .cloned()
+        .map(Some)
+        .ok_or_else(|| catalog_error("run 'xtoolbox apple login' before downloading this artifact"))
 }
 
 /// Invokes the active xtool's SDK installer with a stored Xcode archive.
@@ -583,22 +715,15 @@ pub fn install_xtool_sdk_from_store(
         .unwrap_or_default();
     let record = select_stored_xcode(paths, hash_or_prefix)?;
     let blob_path = apple_store::blob_path_for(paths, &record.sha256);
-    if !blob_path.is_file() {
-        return Err(sdk_error("stored Xcode archive is missing"));
-    }
-
-    // Reserve the blob before handing its path to xtool so concurrent removal cannot unlink it.
-    let already_referenced = record
-        .references
-        .iter()
-        .any(|tag| tag == XTOOL_SDK_REFERENCE);
-    apple_store::add_reference(paths, &record.sha256, XTOOL_SDK_REFERENCE)?;
+    let newly_reserved =
+        apple_store::reserve_reference_if_blob_exists(paths, &record.sha256, XTOOL_SDK_REFERENCE)?;
     if let Err(error) = run_sdk_install(paths, &xtool, &blob_path, provider) {
-        if !already_referenced {
-            apple_store::remove_reference(paths, &record.sha256, XTOOL_SDK_REFERENCE)?;
+        if newly_reserved {
+            let _ = apple_store::remove_reference(paths, &record.sha256, XTOOL_SDK_REFERENCE);
         }
         return Err(error);
     }
+    apple_store::replace_exclusive_reference(paths, &record.sha256, XTOOL_SDK_REFERENCE)?;
     Ok(SdkInstallOutcome {
         blob_sha256: record.sha256,
         blob_path,
@@ -647,21 +772,46 @@ fn run_sdk_install(
     if !Path::new("/dev/fuse").exists() {
         command.env("APPIMAGE_EXTRACT_AND_RUN", "1");
     }
-    let output = run_command_bounded(&mut command, SWIFT_INSTALL_TIMEOUT_SECS)?;
-    if output.timed_out {
-        return Err(sdk_error("xtool sdk install timed out"));
+    let output = run_command_bounded(&mut command, SWIFT_INSTALL_TIMEOUT_SECS)
+        .map_err(|err| sdk_error(err.to_string()))?;
+    if output.success {
+        return Ok(());
     }
-    if !output.success {
-        return Err(sdk_error(format!(
+    let mut message = if output.timed_out {
+        "xtool sdk install timed out".into()
+    } else {
+        format!(
             "xtool sdk install exited with status {:?}",
             output.exit_code
-        )));
+        )
+    };
+    let snippet = sdk_stderr_snippet(&output.stderr);
+    if !snippet.is_empty() {
+        message.push_str(": ");
+        message.push_str(&snippet);
     }
-    Ok(())
+    Err(sdk_error(message))
+}
+
+fn sdk_stderr_snippet(stderr: &str) -> String {
+    let mut snippet = String::new();
+    for ch in stderr.trim().chars() {
+        let ch = if ch.is_control() || ch.is_whitespace() {
+            ' '
+        } else {
+            ch
+        };
+        if snippet.len() + ch.len_utf8() > SDK_STDERR_SNIPPET_BYTES_MAX {
+            break;
+        }
+        snippet.push(ch);
+    }
+    snippet.truncate(snippet.trim_end().len());
+    snippet
 }
 
 fn sdk_error(message: impl Into<String>) -> CoreError {
-    CoreError::SwiftProvisionFailed {
+    CoreError::SdkInstallFailed {
         message: message.into(),
     }
 }
@@ -669,6 +819,86 @@ fn sdk_error(message: impl Into<String>) -> CoreError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn simulator_catalog_lists_mobile_assets_and_prefers_stable_direct_downloads() {
+        let runtime = |id: &str, version: &str, name: &str, method: &str| {
+            format!(
+                "<dict><key>identifier</key><string>{id}</string><key>name</key><string>{name}</string>                <key>platform</key><string>iOS</string><key>version</key><string>{version}</string>                {method}</dict>"
+            )
+        };
+        let direct = "<key>source</key><string>https://updates.cdn-apple.com/ios.dmg</string>            <key>fileSize</key><integer>500</integer>";
+        let mobile = "<key>downloadMethod</key><string>mobileAsset</string>";
+        let xml = format!(
+            "<plist version=\"1.0\"><dict><key>downloadables</key><array>{}{}{}{}            </array></dict></plist>",
+            runtime("beta", "18.2", "iOS 18.2 BETA 1", direct),
+            runtime("stable", "18.2", "iOS 18.2", direct),
+            runtime("older", "18.1", "iOS 18.1", direct),
+            runtime("mobile", "18.3", "iOS 18.3", mobile)
+        );
+        let entries = parse_simulator_catalog(xml.as_bytes(), false).unwrap();
+        let ids: Vec<_> = entries.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(ids, ["mobile", "stable", "beta", "older"]);
+        assert_eq!(
+            select_catalog_entry(&entries, "latest").unwrap().id,
+            "stable"
+        );
+        let entry = select_catalog_entry(&entries, "mobile").unwrap();
+        assert_eq!(entry.download_method, CatalogDownloadMethod::MobileAsset);
+        assert!(entry.download_url.is_none());
+        let json = serde_json::to_value(entry).unwrap();
+        assert!(json["download_url"].is_null());
+        assert_eq!(json["download_method"], "mobile_asset");
+        let temp = tempfile::TempDir::new().unwrap();
+        let paths = fixture_paths(temp.path());
+        let error =
+            download_and_import_catalog_entry(&paths, entry, None, None, false, &mut |_| {})
+                .unwrap_err();
+        assert!(error.to_string().contains("xtoolbox apple import <path>"));
+        assert!(!paths.downloads_dir().exists());
+    }
+
+    #[test]
+    fn simulator_catalog_bounds_plists_before_constructing_catalog_entries() {
+        let mut binary = b"bplist00".to_vec();
+        binary.extend([0u8; 8]);
+        binary.extend(65_537u64.to_be_bytes());
+        binary.extend([0u8; 16]);
+        assert!(
+            parse_simulator_catalog(&binary, false)
+                .unwrap_err()
+                .to_string()
+                .contains("object count")
+        );
+        let oversized = vec![b' '; usize::try_from(CATALOG_RESPONSE_BYTES_MAX).unwrap() + 1];
+        assert!(
+            parse_simulator_catalog(&oversized, false)
+                .unwrap_err()
+                .to_string()
+                .contains("8 MiB")
+        );
+        let xml = format!(
+            "<plist><dict><key>downloadables</key><array>{}</array></dict></plist>",
+            "<dict/>".repeat(4097)
+        );
+        assert!(
+            parse_simulator_catalog(xml.as_bytes(), false)
+                .unwrap_err()
+                .to_string()
+                .contains("4096")
+        );
+        for name in [".xip", ".Xcode.xip", "../Xcode.xip", "Xcode..xip"] {
+            assert!(safe_filename(name, ".xip").is_none());
+        }
+        assert_eq!(
+            safe_filename("Xcode_16.4.xip", ".xip"),
+            Some("Xcode_16.4.xip")
+        );
+        for label in ["16.2-B2", "16.2_b2", "16.2 RC2", "16.2 seed 1", "16.2 beta"] {
+            assert!(is_prerelease_label(label), "{label}");
+        }
+        assert!(!is_prerelease_label("iOS 16.2 Birch"));
+    }
 
     #[test]
     fn simulator_catalog_parses_xml_and_binary_and_filters_invalid_entries() {
@@ -725,9 +955,7 @@ mod tests {
 
     #[test]
     fn simulator_catalog_fetch_and_download_commits_exact_bytes() {
-        use std::io::{BufRead as _, BufReader, Write as _};
         use std::net::TcpListener;
-        use std::thread;
         let temp = tempfile::TempDir::new().unwrap();
         let paths = fixture_paths(temp.path());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -743,7 +971,35 @@ mod tests {
             <key>fileSize</key><integer>{}</integer></dict></array></dict></plist>",
             dmg.len()
         );
-        let server = thread::spawn(move || {
+        let server = spawn_simulator_server(listener, index, dmg);
+        let entries = fetch_simulator_catalog(&format!("http://{address}/index"), true).unwrap();
+        let entry = select_catalog_entry(&entries, "18.2").unwrap();
+        let fingerprint = format!(
+            "{:x}",
+            Sha256::digest(format!("http://{address}/iOS_18.2.dmg"))
+        );
+        let staging = paths.downloads_dir().join(fingerprint);
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("stale.part"), b"fixture").unwrap();
+        let result =
+            download_and_import_catalog_entry(&paths, entry, None, Some(1), true, &mut |_| {})
+                .unwrap();
+        assert_eq!(result.import.record.sha256, sha);
+        assert!(!staging.exists());
+        assert_eq!(
+            apple_store::list_artifacts(&paths).unwrap(),
+            vec![result.import.record]
+        );
+        server.join().unwrap();
+    }
+
+    fn spawn_simulator_server(
+        listener: std::net::TcpListener,
+        index: String,
+        dmg: Vec<u8>,
+    ) -> std::thread::JoinHandle<()> {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        std::thread::spawn(move || {
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             for _ in 0..3 {
                 let mut stream = loop {
@@ -751,7 +1007,7 @@ mod tests {
                         Ok((stream, _)) => break stream,
                         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                             assert!(std::time::Instant::now() < deadline);
-                            thread::sleep(Duration::from_millis(5));
+                            std::thread::sleep(Duration::from_millis(5));
                         }
                         Err(err) => panic!("{err}"),
                     }
@@ -783,18 +1039,7 @@ mod tests {
                     stream.write_all(body).unwrap();
                 }
             }
-        });
-        let entries = fetch_simulator_catalog(&format!("http://{address}/index"), true).unwrap();
-        let entry = select_catalog_entry(&entries, "18.2").unwrap();
-        let result =
-            download_and_import_catalog_entry(&paths, entry, None, Some(1), true, &mut |_| {})
-                .unwrap();
-        assert_eq!(result.import.record.sha256, sha);
-        assert_eq!(
-            apple_store::list_artifacts(&paths).unwrap(),
-            vec![result.import.record]
-        );
-        server.join().unwrap();
+        })
     }
 
     fn fixture_dmg() -> Vec<u8> {
@@ -847,9 +1092,23 @@ mod tests {
         )
         .unwrap();
         let xtool = dir.join("xtool");
-        fs::write(&xtool, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::write(
+            &xtool,
+            format!(
+                "#!/bin/sh\nprintf 'fixture detail\\n\\033{}' >&2\nexit 1\n",
+                "é".repeat(300)
+            ),
+        )
+        .unwrap();
         fs::set_permissions(&xtool, fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(install_xtool_sdk_from_store(&paths, None).is_err());
+        let err = install_xtool_sdk_from_store(&paths, None).unwrap_err();
+        let CoreError::SdkInstallFailed { message } = err else {
+            panic!("unexpected SDK error: {err}");
+        };
+        assert!(message.contains("fixture detail"));
+        assert!(message.contains("Some(1)"));
+        assert!(!message.chars().any(char::is_control));
+        assert!(message.len() <= "xtool sdk install exited with status Some(1): ".len() + 256);
         let records = apple_store::list_artifacts(&paths).unwrap();
         assert!(records[0].references.is_empty());
 

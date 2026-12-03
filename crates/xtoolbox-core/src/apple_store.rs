@@ -1302,32 +1302,112 @@ pub fn add_reference(
     reference: &str,
 ) -> Result<AppleArtifactRecord, CoreError> {
     let _lock = AppleStoreLock::acquire(paths)?;
-    let trimmed = reference.trim();
-    if trimmed.is_empty() {
+    let full_hash = resolve_artifact_hash(paths, hash_or_prefix)?;
+    let mut index = load_index(paths)?;
+    let record = reference_record(&mut index, &full_hash)?;
+    let changed = attach_reference(paths, record, reference)?;
+    let updated = record.clone();
+    if changed {
+        save_index(paths, &index)?;
+    }
+    Ok(updated)
+}
+
+/// Reserves a stored blob under the Apple Artifact Store lock.
+/// Returns whether the reference was newly added.
+///
+/// # Errors
+///
+/// Returns an error if the record or blob is missing or the reference cannot be saved.
+pub fn reserve_reference_if_blob_exists(
+    paths: &ToolboxPaths,
+    sha256: &str,
+    tag: &str,
+) -> Result<bool, CoreError> {
+    let _lock = AppleStoreLock::acquire(paths)?;
+    let mut index = load_index(paths)?;
+    let record = reference_record_with_blob(paths, &mut index, sha256)?;
+    let added = attach_reference(paths, record, tag)?;
+    if added {
+        save_index(paths, &index)?;
+    }
+    Ok(added)
+}
+
+/// Keeps a reference on one blob and clears it from all other records of its kind.
+///
+/// # Errors
+///
+/// Returns an error if the retained record or blob is missing or the index cannot be saved.
+pub fn replace_exclusive_reference(
+    paths: &ToolboxPaths,
+    keep_sha256: &str,
+    tag: &str,
+) -> Result<(), CoreError> {
+    let _lock = AppleStoreLock::acquire(paths)?;
+    let mut index = load_index(paths)?;
+    let keep = reference_record_with_blob(paths, &mut index, keep_sha256)?;
+    let kind = keep.kind;
+    attach_reference(paths, keep, tag)?;
+    let tag = tag.trim();
+    for record in index.artifacts.values_mut() {
+        if record.kind == kind && record.sha256 != keep_sha256 {
+            record.references.retain(|reference| reference != tag);
+        }
+    }
+    save_index(paths, &index)
+}
+
+fn reference_record<'a>(
+    index: &'a mut AppleArtifactIndex,
+    sha256: &str,
+) -> Result<&'a mut AppleArtifactRecord, CoreError> {
+    index
+        .artifacts
+        .get_mut(sha256)
+        .ok_or_else(|| CoreError::ArtifactNotFound {
+            query: sha256.into(),
+        })
+}
+
+fn reference_record_with_blob<'a>(
+    paths: &ToolboxPaths,
+    index: &'a mut AppleArtifactIndex,
+    sha256: &str,
+) -> Result<&'a mut AppleArtifactRecord, CoreError> {
+    let record = reference_record(index, sha256)?;
+    if !blob_path_for(paths, &record.sha256).is_file() {
+        return Err(CoreError::ArtifactInvalid {
+            path: blob_path_for(paths, &record.sha256),
+            message: String::from("stored Apple Artifact blob is missing"),
+        });
+    }
+    Ok(record)
+}
+
+fn attach_reference(
+    paths: &ToolboxPaths,
+    record: &mut AppleArtifactRecord,
+    reference: &str,
+) -> Result<bool, CoreError> {
+    let tag = reference.trim();
+    if tag.is_empty() {
         return Err(CoreError::ArtifactInvalid {
             path: paths.apple_index_path(),
             message: String::from("artifact reference tag must not be empty"),
         });
     }
-    let full_hash = resolve_artifact_hash(paths, hash_or_prefix)?;
-    let mut index = load_index(paths)?;
-    let Some(record) = index.artifacts.get_mut(&full_hash) else {
-        return Err(CoreError::ArtifactNotFound {
-            query: hash_or_prefix.to_string(),
-        });
-    };
-    if !record.references.iter().any(|r| r == trimmed) {
-        if record.references.len() >= ARTIFACT_REFERENCES_MAX {
-            return Err(CoreError::ArtifactInvalid {
-                path: paths.apple_index_path(),
-                message: format!("artifact reference count exceeds {ARTIFACT_REFERENCES_MAX}"),
-            });
-        }
-        record.references.push(trimmed.to_string());
+    if record.references.iter().any(|reference| reference == tag) {
+        return Ok(false);
     }
-    let updated = record.clone();
-    save_index(paths, &index)?;
-    Ok(updated)
+    if record.references.len() >= ARTIFACT_REFERENCES_MAX {
+        return Err(CoreError::ArtifactInvalid {
+            path: paths.apple_index_path(),
+            message: format!("artifact reference count exceeds {ARTIFACT_REFERENCES_MAX}"),
+        });
+    }
+    record.references.push(tag.into());
+    Ok(true)
 }
 
 /// Removes a reference tag from a stored Apple Artifact.
@@ -1345,11 +1425,7 @@ pub fn remove_reference(
     let trimmed = reference.trim();
     let full_hash = resolve_artifact_hash(paths, hash_or_prefix)?;
     let mut index = load_index(paths)?;
-    let Some(record) = index.artifacts.get_mut(&full_hash) else {
-        return Err(CoreError::ArtifactNotFound {
-            query: hash_or_prefix.to_string(),
-        });
-    };
+    let record = reference_record(&mut index, &full_hash)?;
     record.references.retain(|r| r != trimmed);
     let updated = record.clone();
     save_index(paths, &index)?;
@@ -1601,6 +1677,33 @@ mod tests {
             import_artifact(&paths, &xip, &opts),
             Err(CoreError::InsufficientDiskSpace { .. })
         ));
+    }
+
+    #[test]
+    fn sdk_reference_reservation_requires_blob_and_releases_only_superseded_xips() {
+        let (temp, paths) = make_paths();
+        let import = |name: &str, bytes: Vec<u8>| {
+            let source = temp.path().join(name);
+            fs::write(&source, bytes).unwrap();
+            import_artifact(&paths, &source, &ImportOptions::default()).unwrap()
+        };
+        let old = import("Xcode_16.2.xip", build_synthetic_xip("16.2", b"old"));
+        let new = import("Xcode_16.3.xip", build_synthetic_xip("16.3", b"new"));
+        let runtime = import("Runtime.dmg", build_synthetic_dmg("18.2", b"runtime"));
+        let tag = "xtool-sdk";
+        assert!(reserve_reference_if_blob_exists(&paths, &old.record.sha256, tag).unwrap());
+        assert!(!reserve_reference_if_blob_exists(&paths, &old.record.sha256, tag).unwrap());
+        add_reference(&paths, &runtime.record.sha256, tag).unwrap();
+        fs::remove_file(&new.blob_path).unwrap();
+        assert!(reserve_reference_if_blob_exists(&paths, &new.record.sha256, tag).is_err());
+        assert!(replace_exclusive_reference(&paths, &new.record.sha256, tag).is_err());
+        assert!(remove_artifact(&paths, &old.record.sha256).is_err());
+
+        fs::write(&new.blob_path, build_synthetic_xip("16.3", b"new")).unwrap();
+        replace_exclusive_reference(&paths, &new.record.sha256, tag).unwrap();
+        remove_artifact(&paths, &old.record.sha256).unwrap();
+        assert!(remove_artifact(&paths, &new.record.sha256).is_err());
+        assert!(remove_artifact(&paths, &runtime.record.sha256).is_err());
     }
 
     #[test]

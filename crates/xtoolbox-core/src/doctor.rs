@@ -341,12 +341,14 @@ fn check_aria2c(ctx: &DoctorContext) -> DoctorCheck {
             id: String::from("aria2c"),
             status: CheckStatus::Ok,
             summary: format!("aria2c found at {}", path.display()),
-            detail: String::from("parallel Apple artifact downloads will use aria2c"),
+            detail: String::from("Apple catalog downloads use the native HTTP Range verifier"),
         },
         None => DoctorCheck {
             id: String::from("aria2c"),
             status: CheckStatus::Warn,
-            summary: String::from("aria2c not on PATH; native parallel Range fallback active"),
+            summary: String::from(
+                "aria2c not on PATH; Apple catalog downloads use the native HTTP Range verifier",
+            ),
             detail: String::from(
                 "built-in pure-Rust multi-connection Range engine remains available",
             ),
@@ -599,15 +601,9 @@ mod tests {
                 .status,
             CheckStatus::Ok
         );
-        assert_eq!(
-            report
-                .checks
-                .iter()
-                .find(|c| c.id == "aria2c")
-                .unwrap()
-                .status,
-            CheckStatus::Ok
-        );
+        let aria2c = report.checks.iter().find(|c| c.id == "aria2c").unwrap();
+        assert_eq!(aria2c.status, CheckStatus::Ok);
+        assert!(aria2c.detail.contains("native HTTP Range verifier"));
         assert_eq!(
             report
                 .checks

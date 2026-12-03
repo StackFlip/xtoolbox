@@ -546,15 +546,60 @@ pub fn is_valid_sha256_hex(digest: &str) -> bool {
 /// Validates that a URL uses HTTPS (or loopback HTTP when explicitly permitted).
 #[must_use]
 pub fn is_allowed_download_url(url: &str, allow_loopback_http: bool) -> bool {
-    if url.starts_with("https://") {
-        return url.len() > "https://".len();
+    parse_download_url(url, allow_loopback_http).is_some()
+}
+
+pub(crate) fn parse_download_url(url: &str, allow_loopback_http: bool) -> Option<ureq::http::Uri> {
+    if url.chars().any(|ch| ch.is_control() || ch.is_whitespace()) || url.contains('\\') {
+        return None;
     }
-    if allow_loopback_http {
-        return url.starts_with("http://127.0.0.1:")
-            || url.starts_with("http://[::1]:")
-            || url.starts_with("http://localhost:");
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.contains('@') || authority.ends_with(':') {
+        return None;
     }
-    false
+    let uri: ureq::http::Uri = url.parse().ok()?;
+    let host = uri.host()?;
+    let port_suffix = authority.strip_prefix(host)?;
+    if !port_suffix.is_empty() {
+        let port = port_suffix.strip_prefix(':')?;
+        if !port.bytes().all(|byte| byte.is_ascii_digit())
+            || uri.port_u16().is_none_or(|value| value == 0)
+        {
+            return None;
+        }
+    }
+    match scheme {
+        "https" if valid_download_host(host) => Some(uri),
+        "http"
+            if allow_loopback_http
+                && matches!(host, "127.0.0.1" | "[::1]" | "localhost")
+                && uri.port_u16().is_some_and(|port| port > 0) =>
+        {
+            Some(uri)
+        }
+        _ => None,
+    }
+}
+
+fn valid_download_host(host: &str) -> bool {
+    if let Some(ipv6) = host
+        .strip_prefix('[')
+        .and_then(|text| text.strip_suffix(']'))
+    {
+        return ipv6.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    let name = host.strip_suffix('.').unwrap_or(host);
+    name.len() <= 253
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
 }
 
 fn decode_public_key(raw: &str) -> Result<PublicKey, CoreError> {
@@ -743,6 +788,32 @@ mod tests {
         )
         .unwrap();
         (pubkey, sig_box.to_string())
+    }
+
+    #[test]
+    fn download_urls_require_a_valid_authority_and_exact_loopback() {
+        assert!(is_allowed_download_url("https://example.test/file", false));
+        for host in ["localhost", "127.0.0.1", "[::1]"] {
+            let url = format!("http://{host}:8080/file");
+            assert!(is_allowed_download_url(&url, true));
+            assert!(!is_allowed_download_url(&url, false));
+        }
+        for url in [
+            "http://127.0.0.1:80@attacker.example/",
+            "http://localhost:/",
+            "http://localhost:+80/",
+            "http://localhost:0/",
+            "http://[::1]:bad/",
+            "http://localhost/",
+            "https:///file",
+            "https://trusted.test@attacker.example/",
+            "https://bad..host/file",
+            "https://example.test:65536/file",
+            "https://example.test/file name",
+            "https://example.test/file\n",
+        ] {
+            assert!(!is_allowed_download_url(url, true), "{url}");
+        }
     }
 
     #[test]

@@ -223,6 +223,11 @@ pub enum CoreError {
         /// Failure detail.
         message: String,
     },
+    /// Installing the Darwin SDK with xtool failed.
+    SdkInstallFailed {
+        /// Failure detail.
+        message: String,
+    },
     /// An Apple Artifact file failed magic, header, or archive validation.
     ArtifactInvalid {
         /// Path to the invalid artifact file.
@@ -360,6 +365,9 @@ fn write_stage2_error(err: &CoreError, f: &mut fmt::Formatter<'_>) -> Result<boo
         }
         CoreError::AppleAuthFailed { stage, message } => {
             write!(f, "Apple authentication failed at {stage}: {message}")?;
+        }
+        CoreError::SdkInstallFailed { message } => {
+            write!(f, "Darwin SDK installation failed: {message}")?;
         }
         CoreError::SetupStepFailed { step, message } => {
             write!(f, "setup step '{step}' failed: {message}")?;

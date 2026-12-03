@@ -5,7 +5,7 @@
 
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Command, ExitCode};
 
 use serde::Serialize;
 
@@ -16,9 +16,9 @@ use xtoolbox_core::apple_auth::{
     KeyringAvailability, KeyringBackend, OsKeyring, SecretString, read_secret_line,
 };
 use xtoolbox_core::apple_catalog::{
-    CatalogDownloadOutcome, CatalogEntry, DEFAULT_APPLE_DOWNLOADS_URL, DEFAULT_SIMULATOR_INDEX_URL,
-    download_and_import_catalog_entry, fetch_simulator_catalog, fetch_xcode_catalog_with_session,
-    install_xtool_sdk_from_store, select_catalog_entry,
+    CatalogDownloadMethod, CatalogDownloadOutcome, CatalogEntry, DEFAULT_APPLE_DOWNLOADS_URL,
+    DEFAULT_SIMULATOR_INDEX_URL, download_and_import_catalog_entry, fetch_simulator_catalog,
+    fetch_xcode_catalog_with_session, install_xtool_sdk_from_store, select_catalog_entry,
 };
 use xtoolbox_core::apple_store::{
     AppleArtifactRecord, ImportOptions, ImportOutcome, import_artifact_with_confirm,
@@ -28,6 +28,8 @@ use xtoolbox_core::artifact_downloader::{DownloadEvent, PARALLEL_CONNECTIONS_MAX
 use xtoolbox_core::doctor::{CheckStatus, DoctorContext, DoctorReport, run_doctor};
 use xtoolbox_core::paths::ToolboxPaths;
 use xtoolbox_core::setup::{SetupEvent, SetupOptions, SetupReport, SetupStep, run_setup};
+
+use xtoolbox_core::swift::{BoundedProcessOutput, run_command_bounded};
 
 use crate::dispatch::EXIT_UNAVAILABLE;
 
@@ -51,7 +53,7 @@ struct AppleListOutput {
     artifacts: Vec<AppleArtifactRecord>,
 }
 
-/// Executes the Apple Account and Apple Artifact Store commands..
+/// Executes the Apple Account and Apple Artifact Store commands.
 pub fn cmd_apple(
     args: &[String],
     paths: &ToolboxPaths,
@@ -85,28 +87,41 @@ usage: xtoolbox apple <command> [options]
   import <path> [--copy] [--yes]
   list
   remove <hash>
-  login [--account <email>] [--password-stdin] [--code-stdin] [--ephemeral] [--idmsa-url <url>]
+  login [--account <email>] [--password-stdin] [--code-stdin] [--ephemeral]
   logout --account <email>
   status [--account <email>]
   catalog [--kind simulator|xip|all] [--account <email>]
   download <version-or-id|latest> [--kind simulator|xip] [--account <email>] [--connections <N>]
   install-sdk [<hash-prefix>]
 
-All commands accept --json. Catalog and download also accept --index-url <url>
-and --downloads-url <url>. Login, catalog, and download accept --allow-loopback-http.
+All commands accept --json.
 ";
+
+struct AppleEndpoints<'a> {
+    simulator_index: &'a str,
+    developer_downloads: &'a str,
+    idmsa: &'a str,
+    allow_loopback_http: bool,
+}
+
+impl Default for AppleEndpoints<'_> {
+    fn default() -> Self {
+        Self {
+            simulator_index: DEFAULT_SIMULATOR_INDEX_URL,
+            developer_downloads: DEFAULT_APPLE_DOWNLOADS_URL,
+            idmsa: DEFAULT_IDMSA_BASE_URL,
+            allow_loopback_http: false,
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 struct AppleOnlineFlags {
     account: Option<String>,
     query: Option<String>,
     kind: Option<CatalogKind>,
-    index_url: Option<String>,
-    downloads_url: Option<String>,
-    idmsa_url: Option<String>,
     connections: Option<u32>,
     login: AppleLoginFlags,
-    allow_loopback_http: bool,
     json: bool,
 }
 
@@ -135,6 +150,8 @@ struct AppleStatusOutput {
 #[derive(Serialize)]
 struct CatalogOutput {
     entries: Vec<CatalogEntry>,
+    direct_downloadable_count: usize,
+    mobile_asset_count: usize,
 }
 
 fn parse_apple_online_flags(command: &str, args: &[String]) -> Result<AppleOnlineFlags, String> {
@@ -148,17 +165,9 @@ fn parse_apple_online_flags(command: &str, args: &[String]) -> Result<AppleOnlin
             "--account" if command != "install-sdk" => {
                 flags.account = Some(flag_value(arg, args.next())?.into());
             }
-            "--index-url" if catalog => {
-                flags.index_url = Some(flag_value(arg, args.next())?.into());
-            }
-            "--downloads-url" if catalog => {
-                flags.downloads_url = Some(flag_value(arg, args.next())?.into());
-            }
-            "--idmsa-url" if login => flags.idmsa_url = Some(flag_value(arg, args.next())?.into()),
             "--password-stdin" if login => flags.login.password_stdin = true,
             "--code-stdin" if login => flags.login.code_stdin = true,
             "--ephemeral" if login => flags.login.ephemeral = true,
-            "--allow-loopback-http" if catalog || login => flags.allow_loopback_http = true,
             "--kind" if catalog => {
                 flags.kind = Some(match flag_value(arg, args.next())? {
                     "simulator" => CatalogKind::Simulator,
@@ -206,9 +215,28 @@ fn cmd_apple_online(
         Ok(flags) => flags,
         Err(err) => return fail_msg(stderr, &err),
     };
-    let keyring = OsKeyring::from_process();
+    run_apple_online(
+        command,
+        &flags,
+        paths,
+        &OsKeyring::from_process(),
+        &AppleEndpoints::default(),
+        stdout,
+        stderr,
+    )
+}
+
+fn run_apple_online(
+    command: &str,
+    flags: &AppleOnlineFlags,
+    paths: &ToolboxPaths,
+    keyring: &OsKeyring,
+    endpoints: &AppleEndpoints<'_>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
     let result = match command {
-        "login" => apple_login(&flags, &keyring, stderr).map(|summary| {
+        "login" => apple_login(flags, keyring, endpoints, stderr).map(|summary| {
             let mode = if summary.persisted_in_keyring {
                 "stored in OS keyring"
             } else {
@@ -222,7 +250,7 @@ fn cmd_apple_online(
                 &format!("Signed in as {} ({mode})", summary.account_name),
             )
         }),
-        "logout" => apple_logout(&flags, &keyring).map(|summary| {
+        "logout" => apple_logout(flags, keyring).map(|summary| {
             emit_apple_result(
                 &summary,
                 flags.json,
@@ -231,7 +259,7 @@ fn cmd_apple_online(
                 "Apple Account session cleared",
             )
         }),
-        "status" => apple_status(&flags, &keyring).map(|status| {
+        "status" => apple_status(flags, keyring).map(|status| {
             let session = if status.has_session {
                 "stored session present"
             } else {
@@ -240,9 +268,9 @@ fn cmd_apple_online(
             let message = format!("{} ({session})", status.keyring.reason);
             emit_apple_result(&status, flags.json, stdout, stderr, &message)
         }),
-        "catalog" => load_apple_catalog(&flags, &keyring, CatalogKind::All)
+        "catalog" => load_apple_catalog(flags, keyring, endpoints, CatalogKind::All, stderr)
             .map(|(entries, _)| emit_catalog(entries, flags.json, stdout, stderr)),
-        "download" => apple_download(&flags, &keyring, paths, stderr).map(|outcome| {
+        "download" => apple_download(flags, keyring, endpoints, paths, stderr).map(|outcome| {
             if flags.json {
                 emit_json(&outcome, stdout, stderr)
             } else {
@@ -282,8 +310,27 @@ fn emit_apple_result<T: Serialize>(
 fn apple_login(
     flags: &AppleOnlineFlags,
     keyring: &OsKeyring,
+    endpoints: &AppleEndpoints<'_>,
     stderr: &mut dyn Write,
 ) -> Result<AuthSessionSummary, String> {
+    let tty = io::stdin().is_terminal();
+    apple_login_with_input(flags, keyring, endpoints, tty, || login_input(tty), stderr)
+}
+
+fn apple_login_with_input<R: Read>(
+    flags: &AppleOnlineFlags,
+    keyring: &OsKeyring,
+    endpoints: &AppleEndpoints<'_>,
+    tty: bool,
+    open_input: impl FnOnce() -> Result<R, String>,
+    stderr: &mut dyn Write,
+) -> Result<AuthSessionSummary, String> {
+    if tty && (flags.login.password_stdin || flags.login.code_stdin) {
+        return Err("--password-stdin and --code-stdin require piped input; omit them when using a terminal".into());
+    }
+    if !tty && !flags.login.password_stdin {
+        return Err("non-interactive login requires --password-stdin".into());
+    }
     if !flags.login.ephemeral {
         let availability = keyring.availability();
         if !availability.available {
@@ -294,42 +341,23 @@ fn apple_login(
         }
     }
     let config = IdmsaConfig {
-        base_url: flags
-            .idmsa_url
-            .as_deref()
-            .unwrap_or(DEFAULT_IDMSA_BASE_URL)
-            .into(),
-        allow_loopback_http: flags.allow_loopback_http,
+        base_url: endpoints.idmsa.into(),
+        allow_loopback_http: endpoints.allow_loopback_http,
         ..IdmsaConfig::default()
     };
     let client = IdmsaClient::new(config).map_err(|err| err.to_string())?;
-    let stdin = io::stdin();
-    let tty = stdin.is_terminal();
-    let mut input = login_input()?;
+    let mut input = open_input()?;
     let account_name = read_login_account(flags.account.as_ref(), tty, &mut input, stderr)?;
-    if !tty && !flags.login.password_stdin {
-        return Err("non-interactive login requires --password-stdin".into());
-    }
     let credentials = AppleCredentials {
         account_name,
-        password: read_login_secret(
-            &mut input,
-            stderr,
-            "Apple Account password: ",
-            !flags.login.password_stdin,
-        )?,
+        password: read_login_secret(&mut input, stderr, "Apple Account password: ", tty)?,
     };
     let mut state = client
         .sign_in(&credentials)
         .map_err(|err| err.to_string())?;
     drop(credentials);
     if matches!(state, IdmsaAuthState::AwaitingTwoFactor { .. }) {
-        let code = read_login_secret(
-            &mut input,
-            stderr,
-            "Apple Account security code: ",
-            !(flags.login.password_stdin || flags.login.code_stdin),
-        )?;
+        let code = read_login_secret(&mut input, stderr, "Apple Account security code: ", tty)?;
         state = client
             .submit_two_factor_code(&state, &code)
             .map_err(|err| err.to_string())?;
@@ -352,9 +380,16 @@ fn apple_login(
     Ok(state.summary(!flags.login.ephemeral))
 }
 
+const LOGIN_TERMINAL_PATH: &str = "/dev/tty";
+
 #[cfg(unix)]
-fn login_input() -> Result<impl Read, String> {
+fn login_input(tty: bool) -> Result<impl Read, String> {
     use std::os::fd::AsFd as _;
+    if tty {
+        // Read from the same terminal on which stty controls echo.
+        return std::fs::File::open(LOGIN_TERMINAL_PATH)
+            .map_err(|_| "could not open the controlling terminal for Apple Account input".into());
+    }
     let fd = io::stdin()
         .as_fd()
         .try_clone_to_owned()
@@ -363,7 +398,7 @@ fn login_input() -> Result<impl Read, String> {
 }
 
 #[cfg(not(unix))]
-fn login_input() -> Result<impl Read, String> {
+fn login_input(_tty: bool) -> Result<impl Read, String> {
     Ok(io::stdin().lock())
 }
 
@@ -389,7 +424,7 @@ fn read_login_account(
         || account_name.len() > 256
         || account_name
             .chars()
-            .any(|ch| ch.is_whitespace() || ch.is_control())
+            .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '"' | '\\'))
     {
         return Err("invalid Apple Account email".into());
     }
@@ -424,21 +459,13 @@ struct TerminalEchoGuard(String);
 impl TerminalEchoGuard {
     fn disable() -> Result<Self, String> {
         const ERROR: &str = "could not disable terminal echo; use --password-stdin with a pipe";
-        let saved = Command::new("stty")
-            .arg("-g")
-            .stdin(Stdio::inherit())
-            .stderr(Stdio::null())
-            .output()
-            .map_err(|_| ERROR)?;
-        if !saved.status.success() {
+        let saved = stty(&["-g"]).ok_or(ERROR)?;
+        let mode = saved.stdout.trim().to_string();
+        if mode.is_empty() {
             return Err(ERROR.into());
         }
-        let mode = std::str::from_utf8(&saved.stdout)
-            .map_err(|_| ERROR)?
-            .trim()
-            .to_string();
         let guard = Self(mode);
-        if !stty(&["-echo"]) {
+        if stty(&["-echo"]).is_none() {
             return Err(ERROR.into());
         }
         Ok(guard)
@@ -451,14 +478,19 @@ impl Drop for TerminalEchoGuard {
     }
 }
 
-fn stty(args: &[&str]) -> bool {
-    Command::new("stty")
-        .args(args)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+fn stty(args: &[&str]) -> Option<BoundedProcessOutput> {
+    const STTY_TIMEOUT_SECS: u64 = 2;
+    // The bounded runner gives the child null stdin, so open the terminal explicitly.
+    let device_flag = if cfg!(target_os = "linux") {
+        "-F"
+    } else {
+        "-f"
+    };
+    let mut command = Command::new("stty");
+    command.args([device_flag, LOGIN_TERMINAL_PATH]).args(args);
+    run_command_bounded(&mut command, STTY_TIMEOUT_SECS)
+        .ok()
+        .filter(|output| output.success)
 }
 
 fn apple_logout(
@@ -505,7 +537,9 @@ fn apple_status(
 fn load_apple_catalog(
     flags: &AppleOnlineFlags,
     keyring: &OsKeyring,
+    endpoints: &AppleEndpoints<'_>,
     default_kind: CatalogKind,
+    stderr: &mut dyn Write,
 ) -> Result<(Vec<CatalogEntry>, Option<AppleSessionCookies>), String> {
     let kind = flags.kind.unwrap_or(default_kind);
     let mut cookies = if kind != CatalogKind::Simulator
@@ -516,6 +550,12 @@ fn load_apple_catalog(
                 .load_session(account)
                 .map_err(|err| err.to_string())?
         } else {
+            if default_kind == CatalogKind::All && !flags.json {
+                let _ = writeln!(
+                    stderr,
+                    "Skipping Xcode entries because the OS keyring is unavailable."
+                );
+            }
             None
         }
     } else {
@@ -529,24 +569,15 @@ fn load_apple_catalog(
     }
     let mut entries = Vec::new();
     if kind != CatalogKind::Xip {
-        entries = fetch_simulator_catalog(
-            flags
-                .index_url
-                .as_deref()
-                .unwrap_or(DEFAULT_SIMULATOR_INDEX_URL),
-            flags.allow_loopback_http,
-        )
-        .map_err(|err| err.to_string())?;
+        entries = fetch_simulator_catalog(endpoints.simulator_index, endpoints.allow_loopback_http)
+            .map_err(|err| err.to_string())?;
     }
     if let Some(session) = &mut cookies {
         entries.extend(
             fetch_xcode_catalog_with_session(
-                flags
-                    .downloads_url
-                    .as_deref()
-                    .unwrap_or(DEFAULT_APPLE_DOWNLOADS_URL),
+                endpoints.developer_downloads,
                 session,
-                flags.allow_loopback_http,
+                endpoints.allow_loopback_http,
             )
             .map_err(|err| err.to_string())?,
         );
@@ -557,6 +588,7 @@ fn load_apple_catalog(
 fn apple_download(
     flags: &AppleOnlineFlags,
     keyring: &OsKeyring,
+    endpoints: &AppleEndpoints<'_>,
     paths: &ToolboxPaths,
     stderr: &mut dyn Write,
 ) -> Result<CatalogDownloadOutcome, String> {
@@ -564,9 +596,24 @@ fn apple_download(
         .query
         .as_deref()
         .ok_or("apple download requires a version, ID, or latest")?;
-    let (entries, mut session) = load_apple_catalog(flags, keyring, CatalogKind::Simulator)?;
+    let (entries, mut session) =
+        load_apple_catalog(flags, keyring, endpoints, CatalogKind::Simulator, stderr)?;
     let entry = select_catalog_entry(&entries, query).map_err(|err| err.to_string())?;
+    if !flags.json
+        && query.trim() == "latest"
+        && entries
+            .iter()
+            .take_while(|candidate| *candidate != entry)
+            .any(|candidate| candidate.download_method == CatalogDownloadMethod::MobileAsset)
+    {
+        let _ = writeln!(
+            stderr,
+            "Selecting {} for direct download. The catalog lists newer MobileAsset runtimes.",
+            entry.name
+        );
+    }
     if session.is_none()
+        && entry.download_method == CatalogDownloadMethod::DirectUrl
         && entry.requires_auth
         && let Some(account) = &flags.account
     {
@@ -579,7 +626,7 @@ fn apple_download(
         entry,
         session.as_ref(),
         flags.connections,
-        flags.allow_loopback_http,
+        endpoints.allow_loopback_http,
         &mut |event| {
             if !flags.json
                 && let DownloadEvent::DownloadStarted {
@@ -606,13 +653,30 @@ fn emit_catalog(
     stderr: &mut dyn Write,
 ) -> ExitCode {
     if json {
-        return emit_json(&CatalogOutput { entries }, stdout, stderr);
+        let direct_downloadable_count = entries
+            .iter()
+            .filter(|entry| entry.download_method == CatalogDownloadMethod::DirectUrl)
+            .count();
+        let mobile_asset_count = entries.len().saturating_sub(direct_downloadable_count);
+        return emit_json(
+            &CatalogOutput {
+                entries,
+                direct_downloadable_count,
+                mobile_asset_count,
+            },
+            stdout,
+            stderr,
+        );
     }
     for entry in entries {
+        let delivery = match entry.download_method {
+            CatalogDownloadMethod::DirectUrl => format!("{} bytes", entry.bytes),
+            CatalogDownloadMethod::MobileAsset => String::from("MobileAsset"),
+        };
         let _ = writeln!(
             stdout,
-            "{}  {}  {} ({} bytes)",
-            entry.id, entry.version, entry.name, entry.bytes
+            "{}  {}  {} ({delivery})",
+            entry.id, entry.version, entry.name
         );
     }
     ExitCode::SUCCESS
@@ -1018,4 +1082,323 @@ fn emit_json<T: Serialize>(value: &T, stdout: &mut dyn Write, stderr: &mut dyn W
 fn fail_msg(stderr: &mut dyn Write, message: &str) -> ExitCode {
     let _ = writeln!(stderr, "{PRODUCT_NAME}: {message}");
     ExitCode::from(EXIT_UNAVAILABLE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+    use xtoolbox_core::apple_auth::KeyringProbeEnv;
+    use xtoolbox_core::paths::EnvSnapshot;
+
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(|arg| (*arg).into()).collect()
+    }
+
+    fn fixture_paths(dir: &TempDir) -> ToolboxPaths {
+        ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(dir.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap()
+    }
+
+    fn keyring_for_fixture(dir: &TempDir, address: Option<String>) -> OsKeyring {
+        OsKeyring::new(
+            KeyringProbeEnv {
+                os: "linux".into(),
+                dbus_session_bus_address: address,
+                xdg_runtime_dir: None,
+            },
+            Some(dir.path().as_os_str().to_os_string()),
+        )
+    }
+
+    fn loopback_endpoints(url: &str) -> AppleEndpoints<'_> {
+        AppleEndpoints {
+            simulator_index: url,
+            developer_downloads: url,
+            idmsa: url,
+            allow_loopback_http: true,
+        }
+    }
+
+    fn run_fixture_online(
+        command: &str,
+        args: &[&str],
+        paths: &ToolboxPaths,
+        keyring: &OsKeyring,
+        endpoints: &AppleEndpoints<'_>,
+    ) -> (serde_json::Value, String) {
+        let mut args = strings(args);
+        args.push("--json".into());
+        let flags = parse_apple_online_flags(command, &args).unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let status = run_apple_online(
+            command,
+            &flags,
+            paths,
+            keyring,
+            endpoints,
+            &mut stdout,
+            &mut stderr,
+        );
+        let stderr = String::from_utf8(stderr).unwrap();
+        assert_eq!(status, ExitCode::SUCCESS, "{stderr}");
+        assert!(!stderr.contains("mock-private"));
+        assert!(!String::from_utf8_lossy(&stdout).contains("mock-private"));
+        (serde_json::from_slice(&stdout).unwrap(), stderr)
+    }
+
+    #[test]
+    fn login_rejects_stdin_secret_flags_when_input_is_a_terminal() {
+        for flag in ["--password-stdin", "--code-stdin"] {
+            let flags =
+                parse_apple_online_flags("login", &strings(&[flag, "--ephemeral"])).unwrap();
+            let dir = TempDir::new().unwrap();
+            let keyring = keyring_for_fixture(&dir, None);
+            let mut stdin = b"test-private\n".as_slice();
+            let mut stderr = Vec::new();
+            let err = apple_login_with_input(
+                &flags,
+                &keyring,
+                &AppleEndpoints::default(),
+                true,
+                || Ok(&mut stdin),
+                &mut stderr,
+            )
+            .unwrap_err();
+            assert!(err.contains("terminal"));
+            assert_eq!(stdin, b"test-private\n");
+            assert!(stderr.is_empty());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn loopback_login_status_and_logout_via_secret_service() {
+        use std::os::unix::net::UnixListener;
+        let dir = TempDir::new().unwrap();
+        let socket = dir.path().join("bus");
+        let _bus = UnixListener::bind(&socket).unwrap();
+        let paths = fixture_paths(&dir);
+        let keyring = keyring_for_fixture(&dir, Some(format!("unix:path={}", socket.display())));
+        let script = format!(
+            r#"#!/bin/sh
+cd '{}'
+case "$1:$5" in
+    lookup:__xtoolbox_probe__) exit 1 ;;
+    store:*) /bin/cat > session ;;
+    lookup:*) test -f session && /bin/cat session ;;
+    clear:*) /bin/rm -f session ;;
+esac
+"#,
+            dir.path().display()
+        );
+        mock_executable(&dir.path().join("secret-tool"), &script);
+        let (url, server) = idmsa_fixture_server();
+        let endpoints = loopback_endpoints(&url);
+        let account = ["--account", "dev@example.test"];
+        let flags = parse_apple_online_flags(
+            "login",
+            &strings(&[account[0], account[1], "--password-stdin"]),
+        )
+        .unwrap();
+        let mut input = b"test-private\n123456\n".as_slice();
+        let mut stderr = Vec::new();
+        let login = apple_login_with_input(
+            &flags,
+            &keyring,
+            &endpoints,
+            false,
+            || Ok(&mut input),
+            &mut stderr,
+        )
+        .unwrap();
+        let json = serde_json::to_value(&login).unwrap();
+        assert_eq!(json["persisted_in_keyring"], true);
+        assert_eq!(json["cookies"]["myacinfo"], true);
+        assert!(stderr.is_empty());
+        assert!(
+            !serde_json::to_string(&login)
+                .unwrap()
+                .contains("mock-private")
+        );
+        server.join().unwrap();
+
+        let status = || run_fixture_online("status", &account, &paths, &keyring, &endpoints).0;
+        assert_eq!(status()["has_session"], true);
+        run_fixture_online("logout", &account, &paths, &keyring, &endpoints);
+        assert_eq!(status()["has_session"], false);
+    }
+
+    fn synthetic_dmg(version: &str, body: &[u8]) -> Vec<u8> {
+        let plist = format!(
+            "<plist><dict><key>CFBundleShortVersionString</key><string>{version}</string></dict></plist>"
+        );
+        let mut trailer = [0u8; 512];
+        trailer[0..4].copy_from_slice(b"koly");
+        trailer[4..8].copy_from_slice(&4u32.to_be_bytes());
+        trailer[8..12].copy_from_slice(&512u32.to_be_bytes());
+        trailer[216..224].copy_from_slice(&(body.len() as u64).to_be_bytes());
+        trailer[224..232].copy_from_slice(&(plist.len() as u64).to_be_bytes());
+
+        let mut out = Vec::with_capacity(body.len() + plist.len() + 512);
+        out.extend_from_slice(body);
+        out.extend_from_slice(plist.as_bytes());
+        out.extend_from_slice(&trailer);
+        out
+    }
+
+    #[cfg(target_os = "linux")]
+    fn mock_executable(path: &Path, script: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::write(path, script).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    fn fixture_server(
+        requests: usize,
+        mut respond: impl FnMut(&str, &[u8]) -> (String, Vec<u8>) + Send + 'static,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead as _, BufReader, Read as _};
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let thread = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            for _ in 0..requests {
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < deadline, "fixture request timed out");
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(err) => panic!("{err}"),
+                    }
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut headers = String::new();
+                let mut length = 0;
+                for _ in 0..64 {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    headers.push_str(&line);
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let (response, body) = respond(&headers, &body);
+                write!(stream, "{response}\r\nConnection: close\r\n\r\n").unwrap();
+                stream.write_all(&body).unwrap();
+            }
+        });
+        (url, thread)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn idmsa_fixture_server() -> (String, std::thread::JoinHandle<()>) {
+        fixture_server(3, |headers, body| {
+            if headers.starts_with("POST /signin ") {
+                assert!(body.windows(12).any(|window| window == b"test-private"));
+                return ("HTTP/1.1 409 Conflict\r\nX-Apple-ID-Session-Id: mock-id\r\nscnt: mock-scnt\r\nContent-Length: 0".into(), vec![]);
+            }
+            if headers.starts_with("POST /verify/trusteddevice/securitycode ") {
+                assert!(body.windows(6).any(|window| window == b"123456"));
+                return (
+                    "HTTP/1.1 204 No Content\r\nContent-Length: 0".into(),
+                    vec![],
+                );
+            }
+            assert!(headers.starts_with("GET /2sv/trust "));
+            ("HTTP/1.1 200 OK\r\nSet-Cookie: myacinfo=mock-private-cookie; Path=/\r\nContent-Length: 0".into(), vec![])
+        })
+    }
+
+    #[test]
+    fn cli_apple_catalog_and_download_commits_a_digestless_runtime() {
+        use sha2::{Digest as _, Sha256};
+        let dir = TempDir::new().unwrap();
+        let dmg = synthetic_dmg("18.2", b"test-dmg");
+        let sha = format!("{:x}", Sha256::digest(&dmg));
+        let bytes = dmg.len();
+        let (url, server) = fixture_server(8, move |headers, _| {
+            let body = if headers.starts_with("GET /index ") {
+                let host = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("Host: ")
+                            .or_else(|| line.strip_prefix("host: "))
+                    })
+                    .unwrap();
+                format!("<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>downloadables</key><array><dict>\
+                    <key>name</key><string>iOS 18.2 Simulator Runtime</string><key>platform</key><string>com.apple.platform.iphoneos</string>\
+                    <key>identifier</key><string>ios-18.2</string><key>source</key><string>http://{host}/runtime.dmg?ticket=mock-private</string>\
+                    <key>fileSize</key><integer>{bytes}</integer><key>version</key><string>18.2</string></dict>\
+                    <dict><key>name</key><string>iOS 19.0 Simulator Runtime</string><key>platform</key><string>iOS</string>\
+                    <key>identifier</key><string>ios-19.0</string><key>downloadMethod</key><string>mobileAsset</string>\
+                    <key>version</key><string>19.0</string></dict></array></dict></plist>").into_bytes()
+            } else {
+                assert!(headers.contains("/runtime.dmg?ticket=mock-private "));
+                dmg.clone()
+            };
+            let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}", body.len());
+            (
+                response,
+                if headers.starts_with("HEAD ") {
+                    Vec::new()
+                } else {
+                    body
+                },
+            )
+        });
+        let paths = fixture_paths(&dir);
+        let keyring = keyring_for_fixture(&dir, None);
+        let index = format!("{url}/index");
+        let endpoints = loopback_endpoints(&index);
+        let (listed, stderr) = run_fixture_online(
+            "catalog",
+            &["--account", "dev@example.test"],
+            &paths,
+            &keyring,
+            &endpoints,
+        );
+        assert_eq!(listed["entries"][0]["id"], "ios-19.0");
+        assert_eq!(listed["mobile_asset_count"], 1);
+        assert_eq!(listed["direct_downloadable_count"], 1);
+        assert!(!stderr.contains("Skipping Xcode"));
+        let (downloaded, _) =
+            run_fixture_online("download", &["latest"], &paths, &keyring, &endpoints);
+        assert_eq!(downloaded["import"]["record"]["sha256"], sha);
+        assert!(Path::new(downloaded["import"]["blob_path"].as_str().unwrap()).is_file());
+        assert_eq!(fs::read_dir(paths.downloads_dir()).unwrap().count(), 0);
+
+        let account_args = strings(&["--account", "dev@example.test"]);
+        let flags = parse_apple_online_flags("catalog", &account_args).unwrap();
+        let mut stderr = Vec::new();
+        load_apple_catalog(&flags, &keyring, &endpoints, CatalogKind::All, &mut stderr).unwrap();
+        assert!(String::from_utf8_lossy(&stderr).contains("Skipping Xcode"));
+        stderr.clear();
+        let flags = parse_apple_online_flags("download", &strings(&["latest"])).unwrap();
+        apple_download(&flags, &keyring, &endpoints, &paths, &mut stderr).unwrap();
+        assert!(
+            String::from_utf8(stderr)
+                .unwrap()
+                .contains("newer MobileAsset")
+        );
+        server.join().unwrap();
+    }
 }

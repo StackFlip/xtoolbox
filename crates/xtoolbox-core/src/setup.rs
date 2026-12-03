@@ -13,6 +13,7 @@ use crate::apple_auth::{KeyringBackend, KeyringProbeEnv, OsKeyring};
 use crate::apple_store::{AppleArtifactKind, list_artifacts};
 use crate::atomic::{read_bounded, write_atomic};
 use crate::doctor::{DoctorContext, run_doctor};
+use crate::installer::check_xtool_sdk_status;
 use crate::manifest::{ComponentId, PRODUCTION_MINISIGN_PUBKEY, load_cached_manifest};
 use crate::paths::ToolboxPaths;
 use crate::store::ComponentStore;
@@ -633,6 +634,12 @@ fn run_verify_step(paths: &ToolboxPaths, state: &SetupState) -> (StepStatus, Str
             ),
         );
     }
+    if cfg!(target_os = "linux") && check_xtool_sdk_status(paths).is_some() {
+        return (
+            StepStatus::ActionRequired,
+            String::from("Darwin SDK not installed in xtool; run 'xtoolbox apple install-sdk'"),
+        );
+    }
     (
         StepStatus::Completed,
         String::from("all setup steps verified"),
@@ -813,10 +820,8 @@ mod tests {
         }));
     }
 
-    #[test]
-    fn setup_completes_all_steps_once_components_and_xcode_xip_exist() {
-        let dir = TempDir::new().unwrap();
-        let (paths, options) = make_isolated_setup_options(&dir);
+    fn make_setup_with_xcode(dir: &TempDir) -> (ToolboxPaths, SetupOptions) {
+        let (paths, options) = make_isolated_setup_options(dir);
         stage_active_component(&paths, ComponentId::Xtool, "1.22.2");
         stage_active_component(&paths, ComponentId::Swift, "6.4.0");
 
@@ -831,6 +836,51 @@ mod tests {
             },
         )
         .unwrap();
+
+        (paths, options)
+    }
+
+    fn write_xtool_sdk_status(paths: &ToolboxPaths, status: &str) {
+        let xtool = ComponentStore::new(paths)
+            .active_executable_path(ComponentId::Xtool, &IsolatedSwiftlyProvider)
+            .unwrap()
+            .unwrap();
+        write_atomic(
+            &xtool,
+            format!("#!/bin/sh\nif test \"$1:$2\" = sdk:status; then echo '{status}'; fi\n")
+                .as_bytes(),
+        )
+        .unwrap();
+        set_exec(&xtool);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn setup_is_not_ready_when_xcode_exists_without_an_installed_sdk() {
+        let dir = TempDir::new().unwrap();
+        let (paths, options) = make_setup_with_xcode(&dir);
+        write_xtool_sdk_status(&paths, "Darwin SDK is not installed");
+
+        let report = run_setup(&paths, &options, |_| {}).unwrap();
+        assert!(report.ok);
+        assert!(!report.ready);
+        assert_eq!(
+            report.state.steps[&SetupStep::Apple].status,
+            StepStatus::Completed
+        );
+        let verify = &report.state.steps[&SetupStep::Verify];
+        assert_eq!(verify.status, StepStatus::ActionRequired);
+        assert_eq!(
+            verify.detail,
+            "Darwin SDK not installed in xtool; run 'xtoolbox apple install-sdk'"
+        );
+    }
+
+    #[test]
+    fn setup_completes_all_steps_once_components_and_xcode_xip_exist() {
+        let dir = TempDir::new().unwrap();
+        let (paths, options) = make_setup_with_xcode(&dir);
+        write_xtool_sdk_status(&paths, "Darwin SDK is installed");
 
         let report = run_setup(&paths, &options, |_| {}).unwrap();
         assert!(report.ok);

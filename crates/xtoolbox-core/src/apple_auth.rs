@@ -29,7 +29,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::doctor::find_executable_in_os_path;
 use crate::swift::SUBPROCESS_OUTPUT_BYTES_MAX;
 
-use crate::manifest::is_allowed_download_url;
+use crate::manifest::parse_download_url;
 use crate::{CoreError, PRODUCT_NAME, TOOLBOX_VERSION};
 
 /// Official Apple IDMSA web authentication base URL (`xcodes` / browser model).
@@ -220,6 +220,10 @@ impl AppleSessionCookies {
             };
             let key = name.trim();
             let val = value.trim();
+            let val = val
+                .strip_prefix('"')
+                .and_then(|value| value.strip_suffix('"'))
+                .unwrap_or(val);
             if val.is_empty() || val.eq_ignore_ascii_case("deleted") {
                 continue;
             }
@@ -453,18 +457,34 @@ struct SecurityCodePayload<'a> {
     security_code: SecurityCodeInner<'a>,
 }
 
+/// Accepts the pinned Apple IDMSA origin or an explicitly enabled loopback test origin.
+#[must_use]
+pub fn is_allowed_idmsa_url(url: &str, allow_loopback_http: bool) -> bool {
+    if url.contains(['?', '#']) {
+        return false;
+    }
+    let Some(uri) = parse_download_url(url, allow_loopback_http) else {
+        return false;
+    };
+    uri.scheme_str() == Some("http")
+        || (uri
+            .host()
+            .is_some_and(|host| host.eq_ignore_ascii_case("idmsa.apple.com"))
+            && uri.port_u16().is_none_or(|port| port == 443))
+}
+
 impl IdmsaClient {
     /// Constructs a new [`IdmsaClient`] after validating `config.base_url`.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::AppleAuthFailed`] if `config.base_url` is not HTTPS
+    /// Returns [`CoreError::AppleAuthFailed`] if `config.base_url` is outside the pinned IDMSA origin
     /// (unless `allow_loopback_http` is set for loopback test servers).
     pub fn new(config: IdmsaConfig) -> Result<Self, CoreError> {
-        if !is_allowed_download_url(&config.base_url, config.allow_loopback_http) {
+        if !is_allowed_idmsa_url(&config.base_url, config.allow_loopback_http) {
             return Err(CoreError::AppleAuthFailed {
                 stage: "config",
-                message: String::from("IDMSA base URL must use https://"),
+                message: String::from("IDMSA base URL must use https://idmsa.apple.com"),
             });
         }
         let agent_cfg = ureq::Agent::config_builder()
@@ -810,12 +830,12 @@ pub fn probe_keyring_availability(env: &KeyringProbeEnv) -> KeyringAvailability 
         };
     }
     if let Some(addr) = &env.dbus_session_bus_address
-        && is_usable_dbus_address(addr)
+        && usable_keyring_bus(addr).is_some()
     {
         return KeyringAvailability {
             available: true,
             backend: "dbus-secret-service",
-            reason: String::from("DBUS_SESSION_BUS_ADDRESS socket verified"),
+            reason: String::from("local DBUS_SESSION_BUS_ADDRESS configured"),
         };
     }
     if let Some(runtime_dir) = &env.xdg_runtime_dir
@@ -835,24 +855,6 @@ pub fn probe_keyring_availability(env: &KeyringProbeEnv) -> KeyringAvailability 
              refusing to persist interactive Apple cookies",
         ),
     }
-}
-
-fn is_usable_dbus_address(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    for segment in trimmed.split(';') {
-        if let Some(rest) = segment.strip_prefix("unix:path=") {
-            let sock_path = rest.split(',').next().unwrap_or("");
-            if !sock_path.is_empty() && is_unix_socket(Path::new(sock_path)) {
-                return true;
-            }
-        } else if segment.starts_with("unix:abstract=") {
-            return true;
-        }
-    }
-    false
 }
 
 #[cfg(unix)]
@@ -997,15 +999,8 @@ impl OsKeyring {
             .ok_or_else(|| keyring_error("keyring executable disappeared"))?;
         let mut command = Command::new(bin);
         if self.env.os == "linux" {
-            command.arg(action);
-            if action == "store" {
-                command.arg("--label=xtoolbox Apple Account");
-            }
-            if account.starts_with('-') {
-                command.arg("--");
-            }
-            command.args(["service", KEYRING_SERVICE_NAME, "account", account]);
-            configure_secret_service(&mut command, &self.env);
+            configure_secret_service(&mut command, &self.env)?;
+            secret_tool_args(&mut command, action, account);
         } else {
             match action {
                 "store" => {
@@ -1034,68 +1029,108 @@ impl OsKeyring {
         }
         Ok(command)
     }
-
-    fn session_missing(&self, status: ExitStatus, output: &[u8]) -> bool {
-        output.is_empty() && status.code() == Some(if self.env.os == "macos" { 44 } else { 1 })
-    }
 }
 
-fn configure_secret_service(command: &mut Command, probe: &KeyringProbeEnv) {
-    command
-        .env_remove("DBUS_SESSION_BUS_ADDRESS")
-        .env_remove("XDG_RUNTIME_DIR");
-    if let Some(address) = probe
+fn secret_tool_args(command: &mut Command, action: &str, account: &str) {
+    command.arg(action);
+    if action == "store" {
+        command.arg("--label=xtoolbox Apple Account");
+    }
+    if account.starts_with('-') {
+        command.arg("--");
+    }
+    command.args(["service", KEYRING_SERVICE_NAME, "account", account]);
+}
+
+fn configure_secret_service(
+    command: &mut Command,
+    probe: &KeyringProbeEnv,
+) -> Result<(), CoreError> {
+    let address = probe
         .dbus_session_bus_address
         .as_deref()
-        .filter(|addr| usable_keyring_bus(addr))
-    {
-        command.env("DBUS_SESSION_BUS_ADDRESS", address);
-    } else if let Some(dir) = &probe.xdg_runtime_dir {
-        command.env("XDG_RUNTIME_DIR", dir);
-    }
+        .and_then(usable_keyring_bus);
+    let runtime_bus;
+    let address = if let Some(address) = address {
+        address
+    } else {
+        let path = probe
+            .xdg_runtime_dir
+            .as_ref()
+            .map(|dir| dir.join("bus"))
+            .filter(|path| path.is_absolute() && is_unix_socket(path))
+            .ok_or_else(|| keyring_error("no local D-Bus session bus socket"))?;
+        let path = path
+            .to_str()
+            .filter(|path| valid_bus_endpoint(path))
+            .ok_or_else(|| keyring_error("unsupported D-Bus session bus path"))?;
+        runtime_bus = format!("unix:path={path}");
+        &runtime_bus
+    };
+    command
+        .env("DBUS_SESSION_BUS_ADDRESS", address)
+        .env_remove("XDG_RUNTIME_DIR");
+    Ok(())
 }
 
-fn usable_keyring_bus(address: &str) -> bool {
-    for segment in address.trim().split(';') {
-        if segment.starts_with("unix:path=") && is_usable_dbus_address(segment) {
-            return true;
+fn usable_keyring_bus(address: &str) -> Option<&str> {
+    address.trim().split(';').find(|segment| {
+        let (endpoint, guid) = segment
+            .split_once(',')
+            .map_or((*segment, None), |(endpoint, guid)| (endpoint, Some(guid)));
+        if guid.is_some_and(|guid| {
+            !guid.strip_prefix("guid=").is_some_and(|guid| {
+                guid.len() == 32 && guid.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+        }) {
+            return false;
         }
-        #[cfg(target_os = "linux")]
-        if let Some(name) = segment.strip_prefix("unix:abstract=") {
-            use std::os::linux::net::SocketAddrExt as _;
-            use std::os::unix::net::{SocketAddr, UnixStream};
-            let name = name.split(',').next().unwrap_or("");
-            if SocketAddr::from_abstract_name(name)
-                .is_ok_and(|addr| UnixStream::connect_addr(&addr).is_ok())
-            {
-                return true;
-            }
+        if let Some(path) = endpoint.strip_prefix("unix:path=") {
+            return Path::new(path).is_absolute()
+                && valid_bus_endpoint(path)
+                && is_unix_socket(Path::new(path));
         }
+        // The bounded Secret Service probe verifies abstract sockets on Linux.
+        cfg!(target_os = "linux")
+            && endpoint
+                .strip_prefix("unix:abstract=")
+                .is_some_and(valid_bus_endpoint)
+    })
+}
+
+fn valid_bus_endpoint(endpoint: &str) -> bool {
+    !endpoint.is_empty()
+        && !endpoint.contains(['%', ',', ';'])
+        && !endpoint
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+}
+
+fn probe_secret_service(bin: PathBuf, env: &KeyringProbeEnv) -> Result<(), CoreError> {
+    let mut command = Command::new(bin);
+    configure_secret_service(&mut command, env)?;
+    secret_tool_args(&mut command, "lookup", "__xtoolbox_probe__");
+    let output = run_command_with_stdin_bounded(&mut command, Zeroizing::new(Vec::new()))?;
+    if output.status.success() || output.secret_tool_lookup_missing() {
+        return Ok(());
     }
-    false
+    Err(keyring_error(
+        "D-Bus Secret Service is unavailable or locked",
+    ))
 }
 
 impl KeyringBackend for OsKeyring {
     fn availability(&self) -> KeyringAvailability {
         let mut availability = probe_keyring_availability(&self.env);
-        if self.env.os == "linux" && availability.available {
-            let has_bus = self
-                .env
-                .dbus_session_bus_address
-                .as_deref()
-                .is_some_and(usable_keyring_bus)
-                || self
-                    .env
-                    .xdg_runtime_dir
-                    .as_ref()
-                    .is_some_and(|dir| is_unix_socket(&dir.join("bus")));
-            if !has_bus {
-                let mut without_address = self.env.clone();
-                without_address.dbus_session_bus_address = None;
-                return probe_keyring_availability(&without_address);
-            }
+        if !availability.available {
+            return availability;
         }
-        if availability.available && self.executable().is_none() {
+        if let Some(bin) = self.executable() {
+            if self.env.os == "linux" && probe_secret_service(bin, &self.env).is_err() {
+                availability.available = false;
+                availability.reason = "D-Bus Secret Service is unavailable or locked".into();
+            }
+        } else {
             availability.available = false;
             availability.reason = match self.env.os.as_str() {
                 "linux" => "D-Bus session bus present; install secret-tool (libsecret-tools) to use the OS keyring",
@@ -1111,8 +1146,8 @@ impl KeyringBackend for OsKeyring {
         if self.env.os == "macos" {
             input = keychain_store_input(account, &input)?;
         }
-        let (status, _) = run_command_with_stdin_bounded(&mut command, input)?;
-        if status.success() {
+        let output = run_command_with_stdin_bounded(&mut command, input)?;
+        if output.status.success() {
             return Ok(());
         }
         Err(keyring_error("could not store Apple Account session"))
@@ -1120,24 +1155,28 @@ impl KeyringBackend for OsKeyring {
 
     fn load_session(&self, account: &str) -> Result<Option<AppleSessionCookies>, CoreError> {
         let mut command = self.command(account, "lookup")?;
-        let (status, mut output) =
-            run_command_with_stdin_bounded(&mut command, Zeroizing::new(Vec::new()))?;
-        let result = if status.success() {
-            decode_keyring_session(&output, self.env.os == "macos").map(Some)
-        } else if self.session_missing(status, &output) {
+        let output = run_command_with_stdin_bounded(&mut command, Zeroizing::new(Vec::new()))?;
+        if output.status.success() {
+            decode_keyring_session(&output.stdout, self.env.os == "macos").map(Some)
+        } else if self.env.os == "linux" && output.secret_tool_lookup_missing()
+            || self.env.os == "macos"
+                && output.status.code() == Some(44)
+                && output.stdout.is_empty()
+        {
             Ok(None)
         } else {
             Err(keyring_error("could not load Apple Account session"))
-        };
-        output.zeroize();
-        result
+        }
     }
 
     fn clear_session(&self, account: &str) -> Result<(), CoreError> {
         let mut command = self.command(account, "clear")?;
-        let (status, output) =
-            run_command_with_stdin_bounded(&mut command, Zeroizing::new(Vec::new()))?;
-        if status.success() || self.session_missing(status, &output) {
+        let output = run_command_with_stdin_bounded(&mut command, Zeroizing::new(Vec::new()))?;
+        if output.status.success()
+            || self.env.os == "macos"
+                && output.status.code() == Some(44)
+                && output.stdout.is_empty()
+        {
             return Ok(());
         }
         Err(keyring_error("could not clear Apple Account session"))
@@ -1156,10 +1195,10 @@ fn validate_keyring_account(account: &str) -> Result<(), CoreError> {
         || account.len() > ACCOUNT_BYTES_MAX
         || account
             .chars()
-            .any(|ch| ch.is_whitespace() || ch.is_control())
+            .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '"' | '\\'))
     {
         return Err(keyring_error(
-            "account must contain 1–256 bytes without whitespace or control characters",
+            "account must contain 1–256 bytes without quotes, backslashes, whitespace or control characters",
         ));
     }
     Ok(())
@@ -1272,16 +1311,28 @@ fn decode_keychain_hex(bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>, CoreError> {
     Ok(output)
 }
 
+struct KeyringCommandOutput {
+    status: ExitStatus,
+    stdout: Zeroizing<Vec<u8>>,
+    stderr: Zeroizing<Vec<u8>>,
+}
+
+impl KeyringCommandOutput {
+    fn secret_tool_lookup_missing(&self) -> bool {
+        self.status.code() == Some(1) && self.stdout.is_empty() && self.stderr.is_empty()
+    }
+}
+
 #[cfg(unix)]
 fn run_command_with_stdin_bounded(
     command: &mut Command,
     input: Zeroizing<Vec<u8>>,
-) -> Result<(ExitStatus, Zeroizing<Vec<u8>>), CoreError> {
+) -> Result<KeyringCommandOutput, CoreError> {
     let deadline = Instant::now() + Duration::from_secs(KEYRING_TIMEOUT_SECS);
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     let mut child = spawn_keyring(command)?;
     let result = exchange_keyring_pipes(&mut child, deadline, input);
     if result.is_err() {
@@ -1295,7 +1346,7 @@ fn run_command_with_stdin_bounded(
 fn run_command_with_stdin_bounded(
     _command: &mut Command,
     _input: Zeroizing<Vec<u8>>,
-) -> Result<(ExitStatus, Zeroizing<Vec<u8>>), CoreError> {
+) -> Result<KeyringCommandOutput, CoreError> {
     Err(keyring_error("OS keyring subprocesses require Unix"))
 }
 
@@ -1318,15 +1369,20 @@ fn exchange_keyring_pipes(
     child: &mut Child,
     deadline: Instant,
     mut input: Zeroizing<Vec<u8>>,
-) -> Result<(ExitStatus, Zeroizing<Vec<u8>>), CoreError> {
+) -> Result<KeyringCommandOutput, CoreError> {
+    const KEYRING_STDERR_BYTES_MAX: usize = 4096;
     let stdin = child.stdin.take().ok_or_else(keyring_pipe_error)?;
-    let mut stdout = child.stdout.take().ok_or_else(keyring_pipe_error)?;
+    let stdout = child.stdout.take().ok_or_else(keyring_pipe_error)?;
+    let stderr = child.stderr.take().ok_or_else(keyring_pipe_error)?;
     set_nonblocking(&stdin)?;
     set_nonblocking(&stdout)?;
+    set_nonblocking(&stderr)?;
+    let mut stdout = Some(stdout);
+    let mut stderr = Some(stderr);
     let mut stdin = Some(stdin);
     let mut output = Zeroizing::new(Vec::with_capacity(SUBPROCESS_OUTPUT_BYTES_MAX));
     let mut written = 0;
-    let mut eof = false;
+    let mut diagnostics = Zeroizing::new(Vec::with_capacity(KEYRING_STDERR_BYTES_MAX));
     let mut status = None;
     for _ in 0..=KEYRING_TIMEOUT_SECS
         .saturating_mul(1_000)
@@ -1342,16 +1398,25 @@ fn exchange_keyring_pipes(
                 stdin.take();
             }
         }
-        if !eof {
-            eof = read_keyring_output(&mut stdout, &mut output)?;
-        }
+        drain_keyring_pipe(&mut stdout, &mut output, SUBPROCESS_OUTPUT_BYTES_MAX, true)?;
+        drain_keyring_pipe(
+            &mut stderr,
+            &mut diagnostics,
+            KEYRING_STDERR_BYTES_MAX,
+            false,
+        )?;
         if status.is_none() {
             status = child.try_wait().map_err(|_| keyring_pipe_error())?;
         }
         if let Some(exit) = status
-            && eof
+            && stdout.is_none()
+            && stderr.is_none()
         {
-            return Ok((exit, output));
+            return Ok(KeyringCommandOutput {
+                status: exit,
+                stdout: output,
+                stderr: diagnostics,
+            });
         }
         thread::sleep(Duration::from_millis(KEYRING_POLL_MS));
     }
@@ -1382,25 +1447,37 @@ fn write_keyring_input(
 }
 
 #[cfg(unix)]
-fn read_keyring_output(pipe: &mut impl Read, output: &mut Vec<u8>) -> Result<bool, CoreError> {
+fn drain_keyring_pipe(
+    pipe: &mut Option<impl Read>,
+    output: &mut Vec<u8>,
+    limit: usize,
+    fail_on_overflow: bool,
+) -> Result<(), CoreError> {
+    let Some(reader) = pipe.as_mut() else {
+        return Ok(());
+    };
     let mut buffer = Zeroizing::new([0u8; 4096]);
-    match pipe.read(&mut *buffer) {
-        Ok(0) => Ok(true),
+    match reader.read(&mut *buffer) {
+        Ok(0) => {
+            pipe.take();
+        }
         Ok(count) => {
-            if count > SUBPROCESS_OUTPUT_BYTES_MAX.saturating_sub(output.len()) {
+            let remaining = limit.saturating_sub(output.len());
+            if fail_on_overflow && count > remaining {
                 return Err(keyring_error("OS keyring output exceeded the size limit"));
             }
-            output.extend_from_slice(buffer.get(..count).ok_or_else(keyring_pipe_error)?);
-            Ok(false)
+            output.extend_from_slice(
+                buffer
+                    .get(..count.min(remaining))
+                    .ok_or_else(keyring_pipe_error)?,
+            );
         }
-        Err(err) if matches!(err.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => {
-            Ok(false)
-        }
-        Err(_) => Err(keyring_pipe_error()),
+        Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+        Err(_) => return Err(keyring_pipe_error()),
     }
+    Ok(())
 }
 
-#[cfg(unix)]
 fn keyring_pipe_error() -> CoreError {
     keyring_error("OS keyring command pipe failed")
 }
@@ -1429,8 +1506,7 @@ impl KeyringBackend for SystemKeyringProbe {
             available: false,
             backend: probed.backend,
             reason: format!(
-                "{} detected, but OS keyring persistence is not implemented yet; \
-                 keep interactive Apple sessions ephemeral",
+                "{}; this offline probe does not access the OS keyring",
                 probed.reason
             ),
         }
@@ -1566,6 +1642,29 @@ mod tests {
     }
 
     #[test]
+    fn idmsa_client_pins_authority_and_rejects_unsafe_base_paths() {
+        for (url, loopback, allowed) in [
+            (DEFAULT_IDMSA_BASE_URL, false, true),
+            ("https://idmsa.apple.com:443/appleauth/auth", false, true),
+            ("http://localhost:8080/auth", true, true),
+            ("http://localhost:8080/auth", false, false),
+            ("https://idmsa.apple.com:8443/auth", true, false),
+            ("https://idmsa.apple.com@remote.test/auth", true, false),
+            ("https://idmsa.apple.com.remote.test/auth", true, false),
+            ("https://idmsa.apple.com/auth?account=remote", true, false),
+            ("https://idmsa.apple.com/auth#fragment", true, false),
+            ("http://127.0.0.1:80@remote.test/auth", true, false),
+        ] {
+            let config = IdmsaConfig {
+                base_url: url.into(),
+                allow_loopback_http: loopback,
+                ..IdmsaConfig::default()
+            };
+            assert_eq!(IdmsaClient::new(config).is_ok(), allowed, "{url}");
+        }
+    }
+
+    #[test]
     fn idmsa_409_two_factor_flow_captures_cookies_without_anisette() {
         let resp_409 = b"HTTP/1.1 409 Conflict\r\n\
             X-Apple-ID-Session-Id: sess-123\r\n\
@@ -1676,7 +1775,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn keyring_probe_requires_real_socket_and_reports_unimplemented_writer() {
+    fn keyring_probe_requires_real_socket_and_reports_offline_mode() {
         let dir = tempfile::TempDir::new().unwrap();
         let fake_file = dir.path().join("bus");
         std::fs::write(&fake_file, b"").unwrap();
@@ -1695,7 +1794,9 @@ mod tests {
             xdg_runtime_dir: None,
         };
         assert!(probe_keyring_availability(&sock_env).available);
-        assert!(!SystemKeyringProbe::new(sock_env).availability().available);
+        let offline = SystemKeyringProbe::new(sock_env).availability();
+        assert!(!offline.available);
+        assert!(offline.reason.contains("offline probe"));
     }
 
     #[test]
@@ -1818,6 +1919,62 @@ mod os_keyring_tests {
         let argv = fs::read_to_string(dir.path().join("argv")).unwrap();
         assert!(!argv.contains("mock-private-cookie"));
         assert!(!argv.contains("6d6f636b2d707269766174652d636f6f6b6965"));
+    }
+
+    #[test]
+    fn secret_tool_pins_local_bus_and_distinguishes_errors_from_missing_sessions() {
+        let (dir, _listener, mut backend) = mock_keyring(
+            "linux",
+            "secret-tool",
+            r#"
+printf '%s' "$DBUS_SESSION_BUS_ADDRESS" > address
+case "$1:$5" in
+  lookup:__xtoolbox_probe__)
+    if test -f offline; then echo 'backend-private-detail' >&2; fi
+    exit 1 ;;
+  lookup:noisy)
+    /bin/dd if=/dev/zero bs=4096 count=2 >&2 2>/dev/null
+    exit 1 ;;
+  lookup:present) echo 'backend-private-detail' >&2; exit 1 ;;
+  lookup:*) exit 1 ;;
+  clear:missing) exit 0 ;;
+  clear:*) exit 1 ;;
+esac"#,
+        );
+        let local = format!("unix:path={}", dir.path().join("bus").display());
+        backend.env.dbus_session_bus_address =
+            Some(format!("tcp:host=remote.test;{local};unix:path=/missing"));
+        assert!(backend.availability().available);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("address")).unwrap(),
+            local
+        );
+        assert_eq!(backend.load_session("missing").unwrap(), None);
+        for account in ["present", "noisy", "bad\"account", "bad\\account"] {
+            let err = backend.load_session(account).unwrap_err();
+            assert!(!err.to_string().contains("backend-private-detail"));
+        }
+        backend.clear_session("missing").unwrap();
+        assert!(backend.clear_session("present").is_err());
+
+        fs::write(dir.path().join("offline"), "").unwrap();
+        let offline = backend.availability();
+        assert!(!offline.available);
+        assert!(!offline.reason.contains("backend-private-detail"));
+    }
+
+    #[test]
+    fn quoted_cookie_values_are_unwrapped_before_use() {
+        let mut cookies = AppleSessionCookies::default();
+        cookies.merge_from_set_cookie_headers([
+            "myacinfo=\"value=abc\"; Secure",
+            "itctx=\"deleted\"",
+            "ADCDownloadAuth=\"\"",
+        ]);
+        assert_eq!(
+            cookies.to_cookie_header().unwrap().expose(),
+            "myacinfo=value=abc"
+        );
     }
 
     #[test]
