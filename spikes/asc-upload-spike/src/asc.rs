@@ -1,0 +1,2259 @@
+//! App Store Connect `ASSET`-only Build Uploads API client (`v1` and `iris`).
+//!
+//! Executes the Build Uploads workflow (`GET /apps`, `POST /buildUploads`,
+//! `POST /buildUploadFiles`, chunked presigned `PUT`s, `PATCH /buildUploadFiles/{id}`,
+//! and optional `GET /buildUploads/{id}` polling) with strict secret redaction and
+//! separate `ureq::Agent` configurations for JSON API calls vs raw-byte presigned PUTs.
+
+use std::fmt;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, mpsc};
+use std::thread;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use ureq::SendBody;
+use ureq::config::AutoHeaderValue;
+
+use crate::auth::{ApiMode, AuthError, AuthMode, RedactedAuthSummary};
+use crate::ipa::{FileChecksums, IpaMetadata, STREAM_BUFFER_BYTES};
+
+/// Default parallel worker count for presigned chunk `PUT` uploads.
+pub const DEFAULT_CONCURRENCY: usize = 4;
+
+/// Hard upper bound on parallel presigned chunk `PUT` workers.
+pub const MAX_CONCURRENCY: usize = 8;
+
+/// Maximum attempts per presigned chunk `PUT` on transient 5xx/timeout errors.
+pub const CHUNK_RETRIES_MAX: u32 = 3;
+
+/// Maximum attempts for idempotent JSON API calls (`GET` / `PATCH`) on transient errors.
+pub const API_RETRIES_MAX: u32 = 3;
+
+/// Maximum `uploadOperations` entries accepted for one `.ipa` file.
+pub const UPLOAD_OPERATIONS_MAX: usize = 10_000;
+
+/// Maximum JSON API response payload accepted (4 MiB).
+pub const API_RESPONSE_BYTES_MAX: u64 = 4_194_304;
+
+/// Maximum redirects followed by JSON API requests (presigned `PUT`s allow 0).
+pub const HTTP_REDIRECTS_MAX: u32 = 5;
+
+/// Default TCP/TLS connect timeout in seconds.
+pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 15;
+
+/// Default API response receive timeout in seconds.
+pub const DEFAULT_RECV_TIMEOUT_SECS: u64 = 60;
+
+/// Default presigned chunk upload body send timeout in seconds.
+pub const DEFAULT_CHUNK_SEND_TIMEOUT_SECS: u64 = 300;
+
+/// Default base backoff in milliseconds between retries.
+pub const DEFAULT_RETRY_BACKOFF_MS: u64 = 500;
+
+/// Default maximum poll iterations when `--wait` is enabled.
+pub const DEFAULT_POLL_MAX: u32 = 60;
+
+/// Hard upper bound on `--poll-max` iterations.
+pub const MAX_POLL_ITERATIONS: u32 = 1_000;
+
+/// Default interval in seconds between `GET /buildUploads/{id}` polls.
+pub const DEFAULT_POLL_INTERVAL_SECS: u64 = 5;
+
+/// Hard upper bound on `--poll-interval-secs`.
+pub const MAX_POLL_INTERVAL_SECS: u64 = 300;
+
+/// Checksum algorithm submitted in `sourceFileChecksums`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum ChecksumAlgorithm {
+    /// SHA-256 (`SHA_256`).
+    #[serde(rename = "SHA_256")]
+    Sha256,
+    /// MD5 (`MD5`).
+    #[serde(rename = "MD5")]
+    Md5,
+}
+
+impl ChecksumAlgorithm {
+    /// Parses CLI algorithm values (`sha256`, `sha_256`, `md5`).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "sha256" | "sha_256" => Some(Self::Sha256),
+            "md5" => Some(Self::Md5),
+            _ => None,
+        }
+    }
+
+    /// Returns the App Store Connect API checksum algorithm enum string.
+    #[must_use]
+    pub const fn as_api_str(self) -> &'static str {
+        match self {
+            Self::Sha256 => "SHA_256",
+            Self::Md5 => "MD5",
+        }
+    }
+
+    /// Selects the corresponding precomputed hex digest from [`FileChecksums`].
+    #[must_use]
+    pub fn select_hash(self, checksums: &FileChecksums) -> &str {
+        match self {
+            Self::Sha256 => &checksums.sha256_hex,
+            Self::Md5 => &checksums.md5_hex,
+        }
+    }
+}
+
+/// Controls whether the uploader performs live network requests or an offline dry run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecutionMode {
+    /// Execute live HTTP requests against the configured endpoint.
+    Live,
+    /// Validate `.ipa` + auth, compute hashes, and emit planned requests without network I/O.
+    DryRun,
+}
+
+/// Controls post-commit `GET /buildUploads/{id}` status polling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PollMode {
+    /// Exit immediately after committing `buildUploadFiles`.
+    Disabled,
+    /// Poll `GET /buildUploads/{id}` up to `max_attempts` every `interval_secs`.
+    Enabled {
+        /// Maximum poll requests to send.
+        max_attempts: u32,
+        /// Delay between non-terminal poll attempts.
+        interval_secs: u64,
+    },
+}
+
+/// Configuration for [`AscClient`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AscClientConfig {
+    /// Base URL (`https://api.appstoreconnect.apple.com/v1`, `.../iris/v1`, or loopback `http://`).
+    pub base_url: String,
+    /// Presigned chunk `PUT` concurrency (`1..=MAX_CONCURRENCY`).
+    pub concurrency: usize,
+    /// Maximum attempts per presigned chunk `PUT`.
+    pub chunk_retries_max: u32,
+    /// Linear retry backoff multiplier in milliseconds.
+    pub retry_backoff_ms: u64,
+    /// Connect timeout in seconds.
+    pub connect_timeout_secs: u64,
+    /// Response receive timeout in seconds.
+    pub recv_timeout_secs: u64,
+    /// Chunk body send timeout in seconds.
+    pub chunk_send_timeout_secs: u64,
+}
+
+impl Default for AscClientConfig {
+    fn default() -> Self {
+        Self {
+            base_url: String::from(ApiMode::V1.default_base_url()),
+            concurrency: DEFAULT_CONCURRENCY,
+            chunk_retries_max: CHUNK_RETRIES_MAX,
+            retry_backoff_ms: DEFAULT_RETRY_BACKOFF_MS,
+            connect_timeout_secs: DEFAULT_CONNECT_TIMEOUT_SECS,
+            recv_timeout_secs: DEFAULT_RECV_TIMEOUT_SECS,
+            chunk_send_timeout_secs: DEFAULT_CHUNK_SEND_TIMEOUT_SECS,
+        }
+    }
+}
+
+/// Per-invocation options for [`AscClient::upload_ipa`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadOptions {
+    /// Optional explicit App Store Connect app ID skipping `GET /apps?filter[bundleId]=...`.
+    pub app_id_override: Option<String>,
+    /// Checksum algorithm submitted in `sourceFileChecksums`.
+    pub checksum_algo: ChecksumAlgorithm,
+    /// Whether to poll `GET /buildUploads/{id}` after committing the file.
+    pub poll: PollMode,
+    /// Live network upload vs zero-network dry run.
+    pub execution: ExecutionMode,
+}
+
+/// Diagnostic item returned inside `BuildUpload` status (`infos`, `warnings`, `errors`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateDetail {
+    /// Machine-readable Apple validation code, if provided.
+    pub code: Option<String>,
+    /// Human-readable diagnostic description, if provided.
+    pub description: Option<String>,
+}
+
+/// Snapshot returned by polling `GET /buildUploads/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BuildUploadStatus {
+    /// App Store Connect `buildUploads` resource ID.
+    pub build_upload_id: String,
+    /// Current state (e.g. `AWAITING_UPLOAD`, `PROCESSING`, `COMPLETE`, `FAILED`).
+    pub state: String,
+    /// Informational diagnostics reported by Apple.
+    pub infos: Vec<StateDetail>,
+    /// Non-fatal warnings reported by Apple.
+    pub warnings: Vec<StateDetail>,
+    /// Fatal validation errors reported by Apple.
+    pub errors: Vec<StateDetail>,
+    /// Number of poll requests executed.
+    pub polls_executed: u32,
+}
+
+/// Redacted HTTP header displayed in [`PlannedRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RedactedHeader {
+    /// HTTP header name.
+    pub name: String,
+    /// Redacted or non-secret header value.
+    pub value: String,
+}
+
+/// Redacted planned request emitted for `--dry-run`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PlannedRequest {
+    /// Short workflow step name.
+    pub step: &'static str,
+    /// HTTP method.
+    pub method: &'static str,
+    /// Target endpoint URL (presigned chunk URLs remain symbolic).
+    pub url: String,
+    /// Redacted headers.
+    pub headers: Vec<RedactedHeader>,
+    /// JSON request body when applicable.
+    pub body: Option<serde_json::Value>,
+    /// Optional clarifying note.
+    pub note: Option<String>,
+}
+
+/// Machine-readable upload summary (strictly free of credentials and presigned URLs).
+#[derive(Debug, Clone, Serialize)]
+pub struct UploadReport {
+    /// Whether execution ran in `--dry-run` mode with zero network requests.
+    pub dry_run: bool,
+    /// Selected App Store Connect API mode (`v1` or `iris`).
+    pub mode: ApiMode,
+    /// Normalized base URL targeted by API calls.
+    pub base_url: String,
+    /// Redacted authentication summary.
+    pub auth: RedactedAuthSummary,
+    /// Inspected `.ipa` metadata and streaming checksums.
+    pub ipa: IpaMetadata,
+    /// Checksum algorithm chosen for `sourceFileChecksums`.
+    pub checksum_algo: ChecksumAlgorithm,
+    /// Matched or supplied App Store Connect app ID (`None` in dry-run without `--app-id`).
+    pub app_id: Option<String>,
+    /// Created `buildUploads` resource ID.
+    pub build_upload_id: Option<String>,
+    /// Created `buildUploadFiles` resource ID.
+    pub build_upload_file_id: Option<String>,
+    /// Total presigned chunk `PUT` operations completed.
+    pub chunks_uploaded: u64,
+    /// Total bytes uploaded across all presigned chunks.
+    pub bytes_uploaded: u64,
+    /// Final polled status when `--wait` was enabled.
+    pub final_status: Option<BuildUploadStatus>,
+    /// Planned requests populated during `--dry-run`.
+    pub planned_requests: Vec<PlannedRequest>,
+}
+
+/// Errors produced by the App Store Connect upload client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AscError {
+    /// Invalid client configuration or bounds.
+    InvalidConfig {
+        /// Explanation.
+        message: String,
+    },
+    /// Attempted to target a non-loopback plain `http://` URL.
+    InsecureUrl {
+        /// Rejected non-secret label or base URL.
+        message: String,
+    },
+    /// Authentication or signing error.
+    Auth(AuthError),
+    /// Network or HTTP transport error.
+    HttpTransport {
+        /// Operation label.
+        operation: &'static str,
+        /// Redacted error detail.
+        message: String,
+    },
+    /// App Store Connect API returned a non-2xx JSON:API response.
+    ApiRejected {
+        /// Operation label.
+        operation: &'static str,
+        /// HTTP status code.
+        status: u16,
+        /// Parsed JSON:API error summary.
+        detail: String,
+    },
+    /// API returned malformed or unexpected JSON.
+    InvalidResponse {
+        /// Operation label.
+        operation: &'static str,
+        /// Explanation.
+        message: String,
+    },
+    /// No App Store Connect app matched `CFBundleIdentifier`.
+    AppNotFound {
+        /// Bundle identifier searched.
+        bundle_id: String,
+    },
+    /// Multiple App Store Connect apps matched `CFBundleIdentifier`.
+    AmbiguousAppLookup {
+        /// Bundle identifier searched.
+        bundle_id: String,
+        /// Count returned.
+        count: usize,
+    },
+    /// Apple returned malformed or out-of-bounds `uploadOperations`.
+    InvalidUploadOperation {
+        /// Explanation.
+        message: String,
+    },
+    /// Local `.ipa` I/O failure during chunked reading.
+    Io {
+        /// Context label.
+        operation: &'static str,
+        /// OS error detail.
+        message: String,
+    },
+}
+
+impl From<AuthError> for AscError {
+    fn from(err: AuthError) -> Self {
+        Self::Auth(err)
+    }
+}
+
+impl fmt::Display for AscError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidConfig { message }
+            | Self::InsecureUrl { message }
+            | Self::InvalidUploadOperation { message } => write!(f, "{message}"),
+            Self::Auth(err) => write!(f, "{err}"),
+            Self::HttpTransport { operation, message } => {
+                write!(f, "{operation} transport error: {message}")
+            }
+            Self::ApiRejected {
+                operation,
+                status,
+                detail,
+            } => write!(f, "{operation} failed with HTTP {status}: {detail}"),
+            Self::InvalidResponse { operation, message } => {
+                write!(f, "unexpected {operation} response: {message}")
+            }
+            Self::AppNotFound { bundle_id } => {
+                write!(
+                    f,
+                    "no App Store Connect app found for bundle identifier '{bundle_id}'; \
+                     pass --app-id <id> to override"
+                )
+            }
+            Self::AmbiguousAppLookup { bundle_id, count } => {
+                write!(
+                    f,
+                    "lookup for '{bundle_id}' returned {count} apps; pass --app-id <id> to disambiguate"
+                )
+            }
+            Self::Io { operation, message } => write!(f, "{operation}: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for AscError {}
+
+#[derive(Clone, Deserialize)]
+struct UploadHeader {
+    name: String,
+    value: String,
+}
+
+impl fmt::Debug for UploadHeader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UploadHeader")
+            .field("name", &self.name)
+            .field("value", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UploadOperation {
+    method: String,
+    url: String,
+    offset: u64,
+    length: u64,
+    #[serde(default)]
+    request_headers: Vec<UploadHeader>,
+}
+
+impl fmt::Debug for UploadOperation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UploadOperation")
+            .field("method", &self.method)
+            .field("url", &"[REDACTED]")
+            .field("offset", &self.offset)
+            .field("length", &self.length)
+            .field("request_headers", &self.request_headers)
+            .finish()
+    }
+}
+
+/// Blocking App Store Connect `ASSET`-only uploader using isolated API and PUT agents.
+#[derive(Debug, Clone)]
+pub struct AscClient {
+    config: AscClientConfig,
+    allow_loopback_http: bool,
+    api_agent: ureq::Agent,
+    put_agent: ureq::Agent,
+}
+
+impl AscClient {
+    /// Builds a validated [`AscClient`] with dedicated JSON API and raw-byte PUT transports.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AscError::InvalidConfig`] or [`AscError::InsecureUrl`] when bounds or
+    /// URL security checks fail.
+    pub fn new(mut config: AscClientConfig) -> Result<Self, AscError> {
+        if config.concurrency == 0 || config.concurrency > MAX_CONCURRENCY {
+            return Err(AscError::InvalidConfig {
+                message: format!(
+                    "concurrency must be between 1 and {MAX_CONCURRENCY}, got {}",
+                    config.concurrency
+                ),
+            });
+        }
+        if config.chunk_retries_max == 0 {
+            return Err(AscError::InvalidConfig {
+                message: String::from("chunk_retries_max must be at least 1"),
+            });
+        }
+        let (normalized_base, allow_loopback_http) = normalize_base_url(&config.base_url)?;
+        config.base_url = normalized_base;
+
+        let api_agent = build_api_agent(&config, allow_loopback_http);
+        let put_agent = build_put_agent(&config, allow_loopback_http);
+        Ok(Self {
+            config,
+            allow_loopback_http,
+            api_agent,
+            put_agent,
+        })
+    }
+
+    /// Executes either a zero-network `--dry-run` plan or the full `ASSET`-only upload flow.
+    ///
+    /// Diagnostics and progress lines write exclusively to `stderr`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AscError`] on credential errors, invalid URLs, HTTP failures, malformed
+    /// responses, or failed polling checks.
+    pub fn upload_ipa(
+        &self,
+        ipa_path: &Path,
+        ipa: &IpaMetadata,
+        auth: &mut AuthMode,
+        options: &UploadOptions,
+        stderr: &mut dyn Write,
+    ) -> Result<UploadReport, AscError> {
+        validate_poll_mode(options.poll)?;
+        if options.execution == ExecutionMode::DryRun {
+            auth.validate_ready()?;
+            return Ok(self.build_dry_run_report(ipa, auth, options));
+        }
+        self.run_live_upload(ipa_path, ipa, auth, options, stderr)
+    }
+
+    fn run_live_upload(
+        &self,
+        ipa_path: &Path,
+        ipa: &IpaMetadata,
+        auth: &mut AuthMode,
+        options: &UploadOptions,
+        stderr: &mut dyn Write,
+    ) -> Result<UploadReport, AscError> {
+        let app_id = self.resolve_app_id(auth, &ipa.bundle_id, options, stderr)?;
+        let _ = writeln!(stderr, "Creating buildUpload for app {app_id}...");
+        let build_upload_id = self.create_build_upload(auth, &app_id, ipa)?;
+
+        let _ = writeln!(
+            stderr,
+            "Reserving buildUploadFile (ASSET, com.apple.ipa, {} bytes)...",
+            ipa.file_size
+        );
+        let (file_id, ops) = self.create_build_upload_file(auth, &build_upload_id, ipa)?;
+        self.validate_upload_operations(&ops, ipa.file_size)?;
+
+        let (chunks_uploaded, bytes_uploaded) =
+            self.execute_upload_operations(ipa_path, &ops, stderr)?;
+        let _ = writeln!(
+            stderr,
+            "Committing buildUploadFile {file_id} ({})...",
+            options.checksum_algo.as_api_str()
+        );
+        self.commit_upload_file(auth, &file_id, options.checksum_algo, &ipa.checksums)?;
+
+        let final_status = match options.poll {
+            PollMode::Disabled => None,
+            PollMode::Enabled {
+                max_attempts,
+                interval_secs,
+            } => Some(self.poll_build_upload(
+                auth,
+                &build_upload_id,
+                max_attempts,
+                interval_secs,
+                stderr,
+            )?),
+        };
+
+        Ok(UploadReport {
+            dry_run: false,
+            mode: auth.api_mode(),
+            base_url: self.config.base_url.clone(),
+            auth: auth.redacted_summary(),
+            ipa: ipa.clone(),
+            checksum_algo: options.checksum_algo,
+            app_id: Some(app_id),
+            build_upload_id: Some(build_upload_id),
+            build_upload_file_id: Some(file_id),
+            chunks_uploaded,
+            bytes_uploaded,
+            final_status,
+            planned_requests: Vec::new(),
+        })
+    }
+
+    fn resolve_app_id(
+        &self,
+        auth: &mut AuthMode,
+        bundle_id: &str,
+        options: &UploadOptions,
+        stderr: &mut dyn Write,
+    ) -> Result<String, AscError> {
+        if let Some(id) = options.app_id_override.as_deref() {
+            Ok(id.trim().to_string())
+        } else {
+            let _ = writeln!(
+                stderr,
+                "Looking up App Store Connect app for '{bundle_id}'..."
+            );
+            self.lookup_app_id(auth, bundle_id)
+        }
+    }
+
+    fn build_dry_run_report(
+        &self,
+        ipa: &IpaMetadata,
+        auth: &AuthMode,
+        options: &UploadOptions,
+    ) -> UploadReport {
+        let auth_summary = auth.redacted_summary();
+        let planned = self.build_planned_requests(ipa, &auth_summary, options);
+        UploadReport {
+            dry_run: true,
+            mode: auth.api_mode(),
+            base_url: self.config.base_url.clone(),
+            auth: auth_summary,
+            ipa: ipa.clone(),
+            checksum_algo: options.checksum_algo,
+            app_id: options.app_id_override.clone(),
+            build_upload_id: None,
+            build_upload_file_id: None,
+            chunks_uploaded: 0,
+            bytes_uploaded: 0,
+            final_status: None,
+            planned_requests: planned,
+        }
+    }
+
+    fn build_planned_requests(
+        &self,
+        ipa: &IpaMetadata,
+        auth_summary: &RedactedAuthSummary,
+        options: &UploadOptions,
+    ) -> Vec<PlannedRequest> {
+        let headers = build_api_plan_headers(auth_summary);
+        let app_id = options
+            .app_id_override
+            .as_deref()
+            .map_or("<APP_ID>", str::trim);
+        let base = &self.config.base_url;
+        let mut planned = Vec::new();
+        if options.app_id_override.is_none() {
+            let url = format!(
+                "{base}/apps?filter[bundleId]={}",
+                percent_encode_component(&ipa.bundle_id)
+            );
+            planned.push(planned_req("lookup_app", "GET", url, &headers, None, None));
+        }
+        planned.push(planned_req(
+            "create_build_upload",
+            "POST",
+            format!("{base}/buildUploads"),
+            &headers,
+            Some(build_upload_request_json(app_id, ipa)),
+            None,
+        ));
+        planned.push(planned_req(
+            "reserve_build_upload_file",
+            "POST",
+            format!("{base}/buildUploadFiles"),
+            &headers,
+            Some(build_upload_file_request_json("<BUILD_UPLOAD_ID>", ipa)),
+            None,
+        ));
+        planned.push(build_put_plan_step());
+        let commit_body = commit_upload_file_request_json(
+            "<BUILD_UPLOAD_FILE_ID>",
+            options.checksum_algo,
+            &ipa.checksums,
+        );
+        planned.push(planned_req(
+            "commit_build_upload_file",
+            "PATCH",
+            format!("{base}/buildUploadFiles/<BUILD_UPLOAD_FILE_ID>"),
+            &headers,
+            Some(commit_body),
+            None,
+        ));
+        if !matches!(options.poll, PollMode::Disabled) {
+            planned.push(planned_req(
+                "poll_build_upload",
+                "GET",
+                format!("{base}/buildUploads/<BUILD_UPLOAD_ID>"),
+                &headers,
+                None,
+                None,
+            ));
+        }
+        planned
+    }
+
+    fn lookup_app_id(&self, auth: &mut AuthMode, bundle_id: &str) -> Result<String, AscError> {
+        let url = format!(
+            "{}/apps?filter[bundleId]={}",
+            self.config.base_url,
+            percent_encode_component(bundle_id)
+        );
+        let value = self.send_api_json(auth, ApiMethod::Get, &url, None, "lookup app")?;
+        let items = value
+            .get("data")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| AscError::InvalidResponse {
+                operation: "lookup app",
+                message: String::from("missing 'data' array"),
+            })?;
+
+        if items.is_empty() {
+            return Err(AscError::AppNotFound {
+                bundle_id: bundle_id.to_string(),
+            });
+        }
+        let mut exact_ids = Vec::new();
+        for item in items {
+            let id = item
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| AscError::InvalidResponse {
+                    operation: "lookup app",
+                    message: String::from("app item missing string 'id'"),
+                })?;
+            let item_bundle = item
+                .get("attributes")
+                .and_then(|attrs| attrs.get("bundleId"))
+                .and_then(serde_json::Value::as_str);
+            if item_bundle.is_none_or(|found| found == bundle_id) {
+                exact_ids.push(id.to_string());
+            }
+        }
+        if exact_ids.len() == 1 {
+            return Ok(exact_ids.swap_remove(0));
+        }
+        if exact_ids.is_empty() {
+            return Err(AscError::AppNotFound {
+                bundle_id: bundle_id.to_string(),
+            });
+        }
+        Err(AscError::AmbiguousAppLookup {
+            bundle_id: bundle_id.to_string(),
+            count: exact_ids.len(),
+        })
+    }
+
+    fn create_build_upload(
+        &self,
+        auth: &mut AuthMode,
+        app_id: &str,
+        ipa: &IpaMetadata,
+    ) -> Result<String, AscError> {
+        let url = format!("{}/buildUploads", self.config.base_url);
+        let payload = build_upload_request_json(app_id, ipa);
+        let value = self.send_api_json(
+            auth,
+            ApiMethod::Post,
+            &url,
+            Some(&payload),
+            "create buildUpload",
+        )?;
+        extract_json_api_id(&value, "create buildUpload")
+    }
+
+    fn create_build_upload_file(
+        &self,
+        auth: &mut AuthMode,
+        build_upload_id: &str,
+        ipa: &IpaMetadata,
+    ) -> Result<(String, Vec<UploadOperation>), AscError> {
+        let url = format!("{}/buildUploadFiles", self.config.base_url);
+        let payload = build_upload_file_request_json(build_upload_id, ipa);
+        let value = self.send_api_json(
+            auth,
+            ApiMethod::Post,
+            &url,
+            Some(&payload),
+            "reserve buildUploadFile",
+        )?;
+        let file_id = extract_json_api_id(&value, "reserve buildUploadFile")?;
+        let ops_val = value
+            .get("data")
+            .and_then(|d| d.get("attributes"))
+            .and_then(|a| a.get("uploadOperations"))
+            .cloned()
+            .ok_or_else(|| AscError::InvalidResponse {
+                operation: "reserve buildUploadFile",
+                message: String::from("missing data.attributes.uploadOperations"),
+            })?;
+        let ops: Vec<UploadOperation> =
+            serde_json::from_value(ops_val).map_err(|err| AscError::InvalidResponse {
+                operation: "reserve buildUploadFile",
+                message: format!("malformed uploadOperations: {err}"),
+            })?;
+        Ok((file_id, ops))
+    }
+
+    fn validate_upload_operations(
+        &self,
+        ops: &[UploadOperation],
+        file_size: u64,
+    ) -> Result<(), AscError> {
+        if ops.is_empty() {
+            return Err(AscError::InvalidUploadOperation {
+                message: String::from("Apple returned zero uploadOperations"),
+            });
+        }
+        if ops.len() > UPLOAD_OPERATIONS_MAX {
+            return Err(AscError::InvalidUploadOperation {
+                message: format!(
+                    "uploadOperations count {} exceeds cap {UPLOAD_OPERATIONS_MAX}",
+                    ops.len()
+                ),
+            });
+        }
+        for (idx, op) in ops.iter().enumerate() {
+            if !op.method.eq_ignore_ascii_case("PUT") {
+                return Err(AscError::InvalidUploadOperation {
+                    message: format!(
+                        "uploadOperation #{idx} uses unsupported method '{}'",
+                        op.method
+                    ),
+                });
+            }
+            if op.length == 0 {
+                return Err(AscError::InvalidUploadOperation {
+                    message: format!("uploadOperation #{idx} has zero length"),
+                });
+            }
+            let end = op.offset.checked_add(op.length).ok_or_else(|| {
+                AscError::InvalidUploadOperation {
+                    message: format!("uploadOperation #{idx} offset + length overflows u64"),
+                }
+            })?;
+            if end > file_size {
+                return Err(AscError::InvalidUploadOperation {
+                    message: format!(
+                        "uploadOperation #{idx} range [{}..{end}) exceeds file size {file_size}",
+                        op.offset
+                    ),
+                });
+            }
+            validate_presigned_url(&op.url, self.allow_loopback_http)?;
+        }
+        Ok(())
+    }
+
+    fn execute_upload_operations(
+        &self,
+        ipa_path: &Path,
+        ops: &[UploadOperation],
+        stderr: &mut dyn Write,
+    ) -> Result<(u64, u64), AscError> {
+        let workers = self
+            .config
+            .concurrency
+            .clamp(1, MAX_CONCURRENCY)
+            .min(ops.len());
+        let next_idx = AtomicUsize::new(0);
+        let abort_flag = AtomicBool::new(false);
+        let chunks_uploaded = AtomicU64::new(0);
+        let bytes_uploaded = AtomicU64::new(0);
+        let first_error: Mutex<Option<AscError>> = Mutex::new(None);
+        let (log_tx, log_rx) = mpsc::channel::<String>();
+
+        thread::scope(|scope| {
+            for _ in 0..workers {
+                let ctx = ChunkWorkerCtx {
+                    client: self,
+                    ipa_path,
+                    ops,
+                    next_idx: &next_idx,
+                    abort_flag: &abort_flag,
+                    chunks_uploaded: &chunks_uploaded,
+                    bytes_uploaded: &bytes_uploaded,
+                    first_error: &first_error,
+                    log_tx: log_tx.clone(),
+                };
+                scope.spawn(move || run_chunk_worker(&ctx));
+            }
+            drop(log_tx);
+            for line in log_rx {
+                let _ = writeln!(stderr, "{line}");
+            }
+        });
+
+        let error_opt = match first_error.into_inner() {
+            Ok(opt) => opt,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(err) = error_opt {
+            return Err(err);
+        }
+        Ok((
+            chunks_uploaded.load(Ordering::SeqCst),
+            bytes_uploaded.load(Ordering::SeqCst),
+        ))
+    }
+
+    fn upload_single_chunk_with_retries(
+        &self,
+        ipa_path: &Path,
+        chunk_index: usize,
+        total_chunks: usize,
+        op: &UploadOperation,
+        log_tx: &mpsc::Sender<String>,
+    ) -> Result<(), AscError> {
+        let mut last_err: Option<AscError> = None;
+        for attempt in 1..=self.config.chunk_retries_max {
+            match self.send_single_chunk_put(ipa_path, op) {
+                Ok(()) => {
+                    let _ = log_tx.send(format!(
+                        "Uploaded chunk {}/{total_chunks} (offset={}, bytes={})",
+                        chunk_index.saturating_add(1),
+                        op.offset,
+                        op.length
+                    ));
+                    return Ok(());
+                }
+                Err(ChunkAttemptError::Fatal(err)) => return Err(err),
+                Err(ChunkAttemptError::Retryable(err)) => {
+                    let _ = log_tx.send(format!(
+                        "Chunk {}/{total_chunks} attempt {attempt}/{} failed: {err}",
+                        chunk_index.saturating_add(1),
+                        self.config.chunk_retries_max
+                    ));
+                    last_err = Some(err);
+                    sleep_retry_backoff(
+                        self.config.retry_backoff_ms,
+                        attempt,
+                        self.config.chunk_retries_max,
+                    );
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| AscError::HttpTransport {
+            operation: "chunk PUT",
+            message: String::from("chunk upload retries exhausted"),
+        }))
+    }
+
+    fn send_single_chunk_put(
+        &self,
+        ipa_path: &Path,
+        op: &UploadOperation,
+    ) -> Result<(), ChunkAttemptError> {
+        let mut file = File::open(ipa_path).map_err(|err| {
+            ChunkAttemptError::Fatal(AscError::Io {
+                operation: "open .ipa for chunk PUT",
+                message: err.to_string(),
+            })
+        })?;
+        file.seek(SeekFrom::Start(op.offset)).map_err(|err| {
+            ChunkAttemptError::Fatal(AscError::Io {
+                operation: "seek .ipa for chunk PUT",
+                message: err.to_string(),
+            })
+        })?;
+
+        let req = apply_presigned_headers(self.put_agent.put(&op.url), op)?;
+        let mut reader = FixedChunkReader {
+            file,
+            remaining: op.length,
+        };
+        let response = req
+            .send(SendBody::from_reader(&mut reader))
+            .map_err(|err| map_chunk_transport_error(&err))?;
+
+        let status = response.status().as_u16();
+        let _ = read_bounded_bytes(response.into_body().into_reader(), API_RESPONSE_BYTES_MAX);
+        if (200..300).contains(&status) {
+            if reader.remaining != 0 {
+                return Err(ChunkAttemptError::Retryable(AscError::HttpTransport {
+                    operation: "chunk PUT",
+                    message: format!(
+                        "short chunk body read ({} bytes remaining)",
+                        reader.remaining
+                    ),
+                }));
+            }
+            return Ok(());
+        }
+        let err = AscError::ApiRejected {
+            operation: "chunk PUT",
+            status,
+            detail: format!("presigned upload returned HTTP {status}"),
+        };
+        if is_retryable_status(status) {
+            Err(ChunkAttemptError::Retryable(err))
+        } else {
+            Err(ChunkAttemptError::Fatal(err))
+        }
+    }
+
+    fn commit_upload_file(
+        &self,
+        auth: &mut AuthMode,
+        file_id: &str,
+        algo: ChecksumAlgorithm,
+        checksums: &FileChecksums,
+    ) -> Result<(), AscError> {
+        let url = format!("{}/buildUploadFiles/{file_id}", self.config.base_url);
+        let payload = commit_upload_file_request_json(file_id, algo, checksums);
+        let _ = self.send_api_json(
+            auth,
+            ApiMethod::Patch,
+            &url,
+            Some(&payload),
+            "commit buildUploadFile",
+        )?;
+        Ok(())
+    }
+
+    fn poll_build_upload(
+        &self,
+        auth: &mut AuthMode,
+        build_upload_id: &str,
+        max_attempts: u32,
+        interval_secs: u64,
+        stderr: &mut dyn Write,
+    ) -> Result<BuildUploadStatus, AscError> {
+        let url = format!("{}/buildUploads/{build_upload_id}", self.config.base_url);
+        for attempt in 1..=max_attempts {
+            let value = self.send_api_json(auth, ApiMethod::Get, &url, None, "poll buildUpload")?;
+            let status = parse_build_upload_status(build_upload_id, &value, attempt)?;
+            let _ = writeln!(
+                stderr,
+                "Poll {attempt}/{max_attempts}: state={} (infos={}, warnings={}, errors={})",
+                status.state,
+                status.infos.len(),
+                status.warnings.len(),
+                status.errors.len()
+            );
+            if status.state == "COMPLETE" || status.state == "FAILED" || status.state == "INVALID" {
+                return Ok(status);
+            }
+            if attempt < max_attempts && interval_secs > 0 {
+                thread::sleep(Duration::from_secs(interval_secs));
+            }
+        }
+        let last = self.send_api_json(auth, ApiMethod::Get, &url, None, "poll buildUpload")?;
+        parse_build_upload_status(build_upload_id, &last, max_attempts)
+    }
+
+    fn send_api_json(
+        &self,
+        auth: &mut AuthMode,
+        method: ApiMethod,
+        url: &str,
+        body: Option<&serde_json::Value>,
+        operation: &'static str,
+    ) -> Result<serde_json::Value, AscError> {
+        let body_bytes = match body {
+            Some(val) => Some(
+                serde_json::to_vec(val).map_err(|err| AscError::InvalidConfig {
+                    message: format!("failed to encode JSON payload for {operation}: {err}"),
+                })?,
+            ),
+            None => None,
+        };
+        let max_attempts = if method.is_idempotent() {
+            API_RETRIES_MAX
+        } else {
+            1
+        };
+
+        let mut last_err: Option<AscError> = None;
+        for attempt in 1..=max_attempts {
+            match self.send_api_once(auth, method, url, body_bytes.as_deref(), operation) {
+                Ok(val) => return Ok(val),
+                Err(ApiAttemptError::Fatal(err)) => return Err(err),
+                Err(ApiAttemptError::Retryable(err)) => {
+                    last_err = Some(err);
+                    sleep_retry_backoff(self.config.retry_backoff_ms, attempt, max_attempts);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| AscError::HttpTransport {
+            operation,
+            message: String::from("API retries exhausted"),
+        }))
+    }
+
+    fn send_api_once(
+        &self,
+        auth: &mut AuthMode,
+        method: ApiMethod,
+        url: &str,
+        body_bytes: Option<&[u8]>,
+        operation: &'static str,
+    ) -> Result<serde_json::Value, ApiAttemptError> {
+        let (auth_name, auth_value) = auth
+            .authorization_header()
+            .map_err(|err| ApiAttemptError::Fatal(AscError::Auth(err)))?;
+        let resp_res = match method {
+            ApiMethod::Get => self
+                .api_agent
+                .get(url)
+                .header(auth_name, auth_value.expose())
+                .call(),
+            ApiMethod::Post => self
+                .api_agent
+                .post(url)
+                .header(auth_name, auth_value.expose())
+                .header("Content-Type", "application/json")
+                .send(body_bytes.unwrap_or(&[])),
+            ApiMethod::Patch => self
+                .api_agent
+                .patch(url)
+                .header(auth_name, auth_value.expose())
+                .header("Content-Type", "application/json")
+                .send(body_bytes.unwrap_or(&[])),
+        };
+        drop(auth_value);
+
+        let response = resp_res.map_err(|err| map_api_transport_error(&err, operation))?;
+        let status = response.status().as_u16();
+        let bytes = read_bounded_bytes(response.into_body().into_reader(), API_RESPONSE_BYTES_MAX)
+            .map_err(|msg| {
+                ApiAttemptError::Fatal(AscError::InvalidResponse {
+                    operation,
+                    message: msg,
+                })
+            })?;
+
+        if (200..300).contains(&status) {
+            if bytes.is_empty() {
+                return Ok(serde_json::Value::Null);
+            }
+            let parsed = serde_json::from_slice(&bytes).map_err(|err| {
+                ApiAttemptError::Fatal(AscError::InvalidResponse {
+                    operation,
+                    message: format!("invalid JSON body: {err}"),
+                })
+            })?;
+            return Ok(parsed);
+        }
+
+        let err = AscError::ApiRejected {
+            operation,
+            status,
+            detail: format_api_error(&bytes),
+        };
+        if method.is_idempotent() && is_retryable_status(status) {
+            Err(ApiAttemptError::Retryable(err))
+        } else {
+            Err(ApiAttemptError::Fatal(err))
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ApiMethod {
+    Get,
+    Post,
+    Patch,
+}
+
+impl ApiMethod {
+    const fn is_idempotent(self) -> bool {
+        matches!(self, Self::Get | Self::Patch)
+    }
+}
+
+enum ChunkAttemptError {
+    Fatal(AscError),
+    Retryable(AscError),
+}
+
+enum ApiAttemptError {
+    Fatal(AscError),
+    Retryable(AscError),
+}
+
+struct ChunkWorkerCtx<'a> {
+    client: &'a AscClient,
+    ipa_path: &'a Path,
+    ops: &'a [UploadOperation],
+    next_idx: &'a AtomicUsize,
+    abort_flag: &'a AtomicBool,
+    chunks_uploaded: &'a AtomicU64,
+    bytes_uploaded: &'a AtomicU64,
+    first_error: &'a Mutex<Option<AscError>>,
+    log_tx: mpsc::Sender<String>,
+}
+
+fn run_chunk_worker(ctx: &ChunkWorkerCtx<'_>) {
+    loop {
+        if ctx.abort_flag.load(Ordering::Acquire) {
+            break;
+        }
+        let idx = ctx.next_idx.fetch_add(1, Ordering::Relaxed);
+        let Some(op) = ctx.ops.get(idx) else {
+            break;
+        };
+        if let Err(err) = ctx.client.upload_single_chunk_with_retries(
+            ctx.ipa_path,
+            idx,
+            ctx.ops.len(),
+            op,
+            &ctx.log_tx,
+        ) {
+            ctx.abort_flag.store(true, Ordering::Release);
+            let mut guard = match ctx.first_error.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if guard.is_none() {
+                *guard = Some(err);
+            }
+            break;
+        }
+        ctx.chunks_uploaded.fetch_add(1, Ordering::Relaxed);
+        ctx.bytes_uploaded.fetch_add(op.length, Ordering::Relaxed);
+    }
+}
+
+struct FixedChunkReader {
+    file: File,
+    remaining: u64,
+}
+
+impl Read for FixedChunkReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.remaining == 0 || buf.is_empty() {
+            return Ok(0);
+        }
+        let cap_u64 = self.remaining.min(STREAM_BUFFER_BYTES as u64);
+        let cap = usize::try_from(cap_u64).unwrap_or(STREAM_BUFFER_BYTES);
+        let max_len = buf.len().min(cap);
+        let Some(slice) = buf.get_mut(..max_len) else {
+            return Ok(0);
+        };
+        let n = self.file.read(slice)?;
+        let read_u64 = u64::try_from(n).unwrap_or(u64::MAX);
+        self.remaining = self.remaining.saturating_sub(read_u64);
+        Ok(n)
+    }
+}
+
+fn build_api_agent(config: &AscClientConfig, allow_loopback_http: bool) -> ureq::Agent {
+    let agent_config = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(config.connect_timeout_secs)))
+        .timeout_recv_response(Some(Duration::from_secs(config.recv_timeout_secs)))
+        .timeout_recv_body(Some(Duration::from_secs(config.recv_timeout_secs)))
+        .max_redirects(HTTP_REDIRECTS_MAX)
+        .http_status_as_error(false)
+        .https_only(!allow_loopback_http)
+        .user_agent(format!("xtoolbox-asc-spike/{}", env!("CARGO_PKG_VERSION")))
+        .accept("application/json")
+        .accept_encoding("gzip")
+        .build();
+    ureq::Agent::new_with_config(agent_config)
+}
+
+fn build_put_agent(config: &AscClientConfig, allow_loopback_http: bool) -> ureq::Agent {
+    let agent_config = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(config.connect_timeout_secs)))
+        .timeout_send_body(Some(Duration::from_secs(config.chunk_send_timeout_secs)))
+        .timeout_recv_response(Some(Duration::from_secs(config.recv_timeout_secs)))
+        .timeout_recv_body(Some(Duration::from_secs(config.recv_timeout_secs)))
+        .max_redirects(0)
+        .max_redirects_will_error(false)
+        .http_status_as_error(false)
+        .https_only(!allow_loopback_http)
+        .output_buffer_size(STREAM_BUFFER_BYTES)
+        .user_agent(AutoHeaderValue::None)
+        .accept(AutoHeaderValue::None)
+        .accept_encoding(AutoHeaderValue::None)
+        .build();
+    ureq::Agent::new_with_config(agent_config)
+}
+
+/// Returns `true` only when `url` is a plain `http://` loopback address.
+#[must_use]
+pub fn is_loopback_http_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("http://127.0.0.1:")
+        || lower.starts_with("http://127.0.0.1/")
+        || lower.starts_with("http://localhost:")
+        || lower.starts_with("http://localhost/")
+        || lower.starts_with("http://[::1]:")
+        || lower.starts_with("http://[::1]/")
+}
+
+fn normalize_base_url(raw: &str) -> Result<(String, bool), AscError> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let allow_loopback = is_loopback_http_url(trimmed);
+    if trimmed.to_ascii_lowercase().starts_with("https://") {
+        if trimmed.len() <= "https://".len() {
+            return Err(AscError::InvalidConfig {
+                message: String::from("base URL host is empty"),
+            });
+        }
+        return Ok((trimmed.to_string(), false));
+    }
+    if allow_loopback {
+        return Ok((trimmed.to_string(), true));
+    }
+    Err(AscError::InsecureUrl {
+        message: format!("base URL '{trimmed}' must use https:// (or loopback http:// for tests)"),
+    })
+}
+
+fn validate_presigned_url(url: &str, allow_loopback_http: bool) -> Result<(), AscError> {
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("https://") {
+        return Ok(());
+    }
+    if allow_loopback_http && is_loopback_http_url(url) {
+        return Ok(());
+    }
+    Err(AscError::InsecureUrl {
+        message: String::from("presigned upload URL must use https://"),
+    })
+}
+
+fn validate_poll_mode(poll: PollMode) -> Result<(), AscError> {
+    if let PollMode::Enabled {
+        max_attempts,
+        interval_secs,
+    } = poll
+    {
+        if max_attempts == 0 || max_attempts > MAX_POLL_ITERATIONS {
+            return Err(AscError::InvalidConfig {
+                message: format!(
+                    "poll_max must be between 1 and {MAX_POLL_ITERATIONS}, got {max_attempts}"
+                ),
+            });
+        }
+        if interval_secs > MAX_POLL_INTERVAL_SECS {
+            return Err(AscError::InvalidConfig {
+                message: format!(
+                    "poll_interval_secs must be <= {MAX_POLL_INTERVAL_SECS}, got {interval_secs}"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn apply_presigned_headers(
+    mut req: ureq::RequestBuilder<ureq::typestate::WithBody>,
+    op: &UploadOperation,
+) -> Result<ureq::RequestBuilder<ureq::typestate::WithBody>, ChunkAttemptError> {
+    let mut has_content_length = false;
+    for header in &op.request_headers {
+        let name = header.name.trim();
+        let lower = name.to_ascii_lowercase();
+        if lower == "content-encoding" || lower == "transfer-encoding" || lower == "accept-encoding"
+        {
+            continue;
+        }
+        if lower == "content-length" {
+            let declared = header.value.trim().parse::<u64>().map_err(|_| {
+                ChunkAttemptError::Fatal(AscError::InvalidUploadOperation {
+                    message: String::from("presigned Content-Length header is invalid"),
+                })
+            })?;
+            if declared != op.length {
+                return Err(ChunkAttemptError::Fatal(AscError::InvalidUploadOperation {
+                    message: format!(
+                        "presigned Content-Length {declared} != operation length {}",
+                        op.length
+                    ),
+                }));
+            }
+            has_content_length = true;
+        }
+        req = req.header(name, header.value.as_str());
+    }
+    if !has_content_length {
+        req = req.header("Content-Length", op.length.to_string());
+    }
+    Ok(req)
+}
+
+fn build_api_plan_headers(auth_summary: &RedactedAuthSummary) -> Vec<RedactedHeader> {
+    vec![
+        RedactedHeader {
+            name: auth_summary.header_name.to_string(),
+            value: auth_summary.header_preview.clone(),
+        },
+        RedactedHeader {
+            name: String::from("Accept-Encoding"),
+            value: String::from("gzip"),
+        },
+    ]
+}
+
+fn build_put_plan_step() -> PlannedRequest {
+    let put_note = "Raw file bytes streamed per uploadOperations with zero injected Content-Encoding or Accept-Encoding";
+    planned_req(
+        "upload_chunks",
+        "PUT",
+        String::from("<PRESIGNED_UPLOAD_OPERATION_URL_REDACTED>"),
+        &[RedactedHeader {
+            name: String::from("Content-Length"),
+            value: String::from("<CHUNK_LENGTH>"),
+        }],
+        None,
+        Some(String::from(put_note)),
+    )
+}
+
+fn planned_req(
+    step: &'static str,
+    method: &'static str,
+    url: String,
+    headers: &[RedactedHeader],
+    body: Option<serde_json::Value>,
+    note: Option<String>,
+) -> PlannedRequest {
+    PlannedRequest {
+        step,
+        method,
+        url,
+        headers: headers.to_vec(),
+        body,
+        note,
+    }
+}
+
+fn build_upload_request_json(app_id: &str, ipa: &IpaMetadata) -> serde_json::Value {
+    serde_json::json!({
+        "data": {
+            "type": "buildUploads",
+            "attributes": {
+                "cfBundleShortVersionString": ipa.short_version,
+                "cfBundleVersion": ipa.bundle_version,
+                "platform": ipa.platform.as_api_str(),
+            },
+            "relationships": {
+                "app": {
+                    "data": {
+                        "type": "apps",
+                        "id": app_id,
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn build_upload_file_request_json(build_upload_id: &str, ipa: &IpaMetadata) -> serde_json::Value {
+    serde_json::json!({
+        "data": {
+            "type": "buildUploadFiles",
+            "attributes": {
+                "assetType": "ASSET",
+                "fileName": ipa.file_name,
+                "fileSize": ipa.file_size,
+                "uti": "com.apple.ipa",
+            },
+            "relationships": {
+                "buildUpload": {
+                    "data": {
+                        "type": "buildUploads",
+                        "id": build_upload_id,
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn commit_upload_file_request_json(
+    file_id: &str,
+    algo: ChecksumAlgorithm,
+    checksums: &FileChecksums,
+) -> serde_json::Value {
+    serde_json::json!({
+        "data": {
+            "type": "buildUploadFiles",
+            "id": file_id,
+            "attributes": {
+                "uploaded": true,
+                "sourceFileChecksums": {
+                    "file": {
+                        "algorithm": algo.as_api_str(),
+                        "hash": algo.select_hash(checksums),
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn extract_json_api_id(
+    value: &serde_json::Value,
+    operation: &'static str,
+) -> Result<String, AscError> {
+    value
+        .get("data")
+        .and_then(|d| d.get("id"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| AscError::InvalidResponse {
+            operation,
+            message: String::from("missing non-empty data.id"),
+        })
+}
+
+fn parse_build_upload_status(
+    build_upload_id: &str,
+    value: &serde_json::Value,
+    polls_executed: u32,
+) -> Result<BuildUploadStatus, AscError> {
+    let attrs = value
+        .get("data")
+        .and_then(|d| d.get("attributes"))
+        .ok_or_else(|| AscError::InvalidResponse {
+            operation: "poll buildUpload",
+            message: String::from("missing data.attributes"),
+        })?;
+    let state_field = attrs
+        .get("state")
+        .ok_or_else(|| AscError::InvalidResponse {
+            operation: "poll buildUpload",
+            message: String::from("missing data.attributes.state"),
+        })?;
+
+    let (state, detail_container) = match state_field {
+        serde_json::Value::String(s) => (s.clone(), attrs),
+        serde_json::Value::Object(map) => {
+            let state_str = map
+                .get("state")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| AscError::InvalidResponse {
+                    operation: "poll buildUpload",
+                    message: String::from("missing data.attributes.state.state"),
+                })?;
+            (state_str.to_string(), state_field)
+        }
+        _ => {
+            return Err(AscError::InvalidResponse {
+                operation: "poll buildUpload",
+                message: String::from("data.attributes.state must be string or object"),
+            });
+        }
+    };
+
+    Ok(BuildUploadStatus {
+        build_upload_id: build_upload_id.to_string(),
+        state,
+        infos: parse_state_details(detail_container.get("infos").or_else(|| attrs.get("infos"))),
+        warnings: parse_state_details(
+            detail_container
+                .get("warnings")
+                .or_else(|| attrs.get("warnings")),
+        ),
+        errors: parse_state_details(
+            detail_container
+                .get("errors")
+                .or_else(|| attrs.get("errors")),
+        ),
+        polls_executed,
+    })
+}
+
+fn parse_state_details(raw: Option<&serde_json::Value>) -> Vec<StateDetail> {
+    let Some(items) = raw.and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let code = item
+            .get("code")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let description = item
+            .get("description")
+            .or_else(|| item.get("detail"))
+            .or_else(|| item.get("title"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        out.push(StateDetail { code, description });
+    }
+    out
+}
+
+fn read_bounded_bytes<R: Read>(reader: R, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|err| err.to_string())?;
+    let actual = u64::try_from(out.len()).unwrap_or(u64::MAX);
+    if actual > max_bytes {
+        return Err(format!("response exceeds {max_bytes}-byte cap"));
+    }
+    Ok(out)
+}
+
+fn format_api_error(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::from("empty error response");
+    }
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes)
+        && let Some(errors) = val.get("errors").and_then(serde_json::Value::as_array)
+        && !errors.is_empty()
+    {
+        let mut parts = Vec::with_capacity(errors.len());
+        for err in errors.iter().take(5) {
+            let code = err
+                .get("code")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("UNKNOWN");
+            let title = err
+                .get("title")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let detail = err
+                .get("detail")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            parts.push(format!("[{code}] {title}: {detail}"));
+        }
+        return parts.join("; ");
+    }
+    String::from("non-JSON API error response")
+}
+
+fn map_chunk_transport_error(err: &ureq::Error) -> ChunkAttemptError {
+    let (retryable, message) = classify_ureq_error(err, false);
+    let asc = AscError::HttpTransport {
+        operation: "chunk PUT",
+        message,
+    };
+    if retryable {
+        ChunkAttemptError::Retryable(asc)
+    } else {
+        ChunkAttemptError::Fatal(asc)
+    }
+}
+
+fn map_api_transport_error(err: &ureq::Error, operation: &'static str) -> ApiAttemptError {
+    let (retryable, message) = classify_ureq_error(err, true);
+    let asc = AscError::HttpTransport { operation, message };
+    if retryable {
+        ApiAttemptError::Retryable(asc)
+    } else {
+        ApiAttemptError::Fatal(asc)
+    }
+}
+
+fn classify_ureq_error(err: &ureq::Error, include_bad_uri: bool) -> (bool, String) {
+    match err {
+        ureq::Error::Timeout(t) => (true, format!("timeout: {t:?}")),
+        ureq::Error::Io(io_err) => (true, format!("I/O error: {io_err}")),
+        ureq::Error::ConnectionFailed => (true, String::from("connection failed")),
+        ureq::Error::HostNotFound => (false, String::from("host not found")),
+        ureq::Error::Protocol(p) => (true, format!("HTTP protocol error: {p}")),
+        ureq::Error::BadUri(uri_err) => {
+            if include_bad_uri {
+                (false, format!("invalid URI: {uri_err}"))
+            } else {
+                (false, String::from("invalid presigned URI"))
+            }
+        }
+        ureq::Error::Tls(msg) => (false, format!("TLS error: {msg}")),
+        other => (false, format!("HTTP transport error ({other:?})")),
+    }
+}
+
+const fn is_retryable_status(status: u16) -> bool {
+    status == 408 || status == 429 || (status >= 500 && status < 600)
+}
+
+fn sleep_retry_backoff(base_ms: u64, attempt: u32, max_attempts: u32) {
+    if attempt < max_attempts && base_ms > 0 {
+        let delay_ms = base_ms.saturating_mul(u64::from(attempt));
+        thread::sleep(Duration::from_millis(delay_ms));
+    }
+}
+
+fn percent_encode_component(raw: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.as_bytes() {
+        let is_unreserved =
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
+        if is_unreserved {
+            out.push(char::from(*byte));
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::io::{BufRead, BufReader};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Arc;
+
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use p256::SecretKey;
+    use p256::ecdsa::signature::Verifier as _;
+    use p256::ecdsa::{Signature, VerifyingKey};
+    use p256::pkcs8::{EncodePrivateKey, LineEnding};
+    use tempfile::TempDir;
+    use zip::CompressionMethod;
+    use zip::write::{SimpleFileOptions, ZipWriter};
+
+    use super::*;
+    use crate::auth::{AscJwtGenerator, AscKey, IrisSession, SecretString};
+    use crate::ipa::{SignaturePolicy, inspect_ipa};
+
+    #[derive(Clone)]
+    struct RecordedRequest {
+        method: String,
+        target: String,
+        headers: BTreeMap<String, String>,
+        body: Vec<u8>,
+    }
+
+    struct MockResponse {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    impl MockResponse {
+        fn json(status: u16, val: &serde_json::Value) -> Self {
+            Self {
+                status,
+                headers: vec![(
+                    String::from("Content-Type"),
+                    String::from("application/json"),
+                )],
+                body: serde_json::to_vec(val).unwrap(),
+            }
+        }
+    }
+
+    fn read_http_request(stream: &mut TcpStream) -> RecordedRequest {
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut req_line = String::new();
+        reader.read_line(&mut req_line).unwrap();
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().unwrap().to_string();
+        let target = parts.next().unwrap().to_string();
+
+        let mut headers = BTreeMap::new();
+        let mut content_length: usize = 0;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line.trim().is_empty() {
+                break;
+            }
+            if let Some((name, val)) = line.split_once(':') {
+                let lower = name.trim().to_ascii_lowercase();
+                let trimmed_val = val.trim().to_string();
+                if lower == "content-length" {
+                    content_length = trimmed_val.parse().unwrap();
+                }
+                headers.insert(lower, trimmed_val);
+            }
+        }
+        let mut body = vec![0u8; content_length];
+        reader.read_exact(&mut body).unwrap();
+        RecordedRequest {
+            method,
+            target,
+            headers,
+            body,
+        }
+    }
+
+    fn write_http_response(stream: &mut TcpStream, resp: MockResponse) {
+        use std::fmt::Write as _;
+        let reason = match resp.status {
+            200 => "OK",
+            201 => "Created",
+            422 => "Unprocessable Entity",
+            503 => "Service Unavailable",
+            _ => "Status",
+        };
+        let mut raw = format!(
+            "HTTP/1.1 {} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            resp.status,
+            resp.body.len()
+        );
+        for (name, val) in resp.headers {
+            let _ = write!(raw, "{name}: {val}\r\n");
+        }
+        raw.push_str("\r\n");
+        let _ = stream.write_all(raw.as_bytes());
+        let _ = stream.write_all(&resp.body);
+        let _ = stream.flush();
+    }
+
+    fn spawn_loopback_server<F>(
+        expected_requests: usize,
+        handler: F,
+    ) -> (
+        String,
+        Arc<Mutex<Vec<RecordedRequest>>>,
+        thread::JoinHandle<()>,
+    )
+    where
+        F: Fn(&RecordedRequest) -> MockResponse + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let recorded_bg = Arc::clone(&recorded);
+        let handler = Arc::new(handler);
+
+        let handle = thread::spawn(move || {
+            let mut workers = Vec::with_capacity(expected_requests);
+            for _ in 0..expected_requests {
+                let (mut stream, _) = listener.accept().unwrap();
+                let rec = Arc::clone(&recorded_bg);
+                let h = Arc::clone(&handler);
+                workers.push(thread::spawn(move || {
+                    let req = read_http_request(&mut stream);
+                    let resp = h(&req);
+                    rec.lock().unwrap().push(req);
+                    write_http_response(&mut stream, resp);
+                }));
+            }
+            for w in workers {
+                w.join().unwrap();
+            }
+        });
+        (format!("http://{addr}"), recorded, handle)
+    }
+
+    fn build_large_test_ipa(dir: &TempDir) -> std::path::PathBuf {
+        let path = dir.path().join("Throwaway.ipa");
+        let file = File::create(&path).unwrap();
+        let mut writer = ZipWriter::new(file);
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+        let mut dict = plist::Dictionary::new();
+        dict.insert(
+            String::from("CFBundleIdentifier"),
+            plist::Value::String(String::from("dev.stackflip.Throwaway")),
+        );
+        dict.insert(
+            String::from("CFBundleShortVersionString"),
+            plist::Value::String(String::from("1.0.0")),
+        );
+        dict.insert(
+            String::from("CFBundleVersion"),
+            plist::Value::String(String::from("99")),
+        );
+        dict.insert(
+            String::from("DTPlatformName"),
+            plist::Value::String(String::from("iphoneos")),
+        );
+        let mut plist_bytes = Vec::new();
+        plist::to_writer_xml(&mut plist_bytes, &dict).unwrap();
+
+        writer
+            .start_file("Payload/Throwaway.app/Info.plist", options)
+            .unwrap();
+        writer.write_all(&plist_bytes).unwrap();
+        writer
+            .start_file(
+                "Payload/Throwaway.app/_CodeSignature/CodeResources",
+                options,
+            )
+            .unwrap();
+        writer.write_all(b"<plist/>").unwrap();
+        writer
+            .start_file("Payload/Throwaway.app/embedded.mobileprovision", options)
+            .unwrap();
+        writer.write_all(b"prov").unwrap();
+
+        let payload: Vec<u8> = (0..180_000u32)
+            .map(|i| ((i * 31 + 7) % 251) as u8)
+            .collect();
+        writer
+            .start_file(
+                "Payload/Throwaway.app/Throwaway",
+                SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+            )
+            .unwrap();
+        writer.write_all(&payload).unwrap();
+        writer.finish().unwrap();
+        path
+    }
+
+    fn test_v1_auth() -> (String, AscJwtGenerator, VerifyingKey) {
+        let scalar = [0x33u8; 32];
+        let secret = SecretKey::from_slice(&scalar).unwrap();
+        let pem = secret.to_pkcs8_pem(LineEnding::LF).unwrap().to_string();
+        let key = AscKey::new(
+            "KEY1234567",
+            "11111111-2222-3333-4444-555555555555",
+            SecretString::new(pem.clone()),
+        )
+        .unwrap();
+        let jwt_gen = AscJwtGenerator::new(&key).unwrap();
+        let vk = jwt_gen.verifying_key();
+        (pem, jwt_gen, vk)
+    }
+
+    fn verify_bearer_jwt(auth_header: &str, vk: &VerifyingKey) {
+        let jwt = auth_header.strip_prefix("Bearer ").unwrap();
+        let parts: Vec<&str> = jwt.split('.').collect();
+        assert_eq!(parts.len(), 3);
+        let sig_bytes = URL_SAFE_NO_PAD.decode(parts[2]).unwrap();
+        let sig = Signature::from_slice(&sig_bytes).unwrap();
+        let signing_input = format!("{}.{}", parts[0], parts[1]);
+        vk.verify(signing_input.as_bytes(), &sig).unwrap();
+    }
+
+    fn v1_upload_ops_json(base: &str, file_len: u64) -> serde_json::Value {
+        let c0 = 70_000u64;
+        let c1 = 70_000u64;
+        let c2 = file_len - c0 - c1;
+        let hdrs = serde_json::json!([
+            {"name": "Content-Type", "value": "application/octet-stream"},
+            {"name": "X-Apple-Upload-Token", "value": "secret-upload-header-val"}
+        ]);
+        serde_json::json!([
+            {"method":"PUT","url":format!("{base}/upload/chunk/0?sig=secret-presigned-url-token"),"offset":0,"length":c0,"requestHeaders":hdrs},
+            {"method":"PUT","url":format!("{base}/upload/chunk/1?sig=secret-presigned-url-token"),"offset":c0,"length":c1,"requestHeaders":hdrs},
+            {"method":"PUT","url":format!("{base}/upload/chunk/2?sig=secret-presigned-url-token"),"offset":c0+c1,"length":c2,"requestHeaders":hdrs}
+        ])
+    }
+
+    fn v1_mock_handler(
+        base: &str,
+        file_len: u64,
+        chunk1_hits: &Arc<AtomicUsize>,
+        poll_hits: &Arc<AtomicUsize>,
+        vk: VerifyingKey,
+        req: &RecordedRequest,
+    ) -> MockResponse {
+        if req.method == "PUT" {
+            let status = if req.target.starts_with("/upload/chunk/0")
+                && chunk1_hits.fetch_add(1, Ordering::SeqCst) == 0
+            {
+                503
+            } else {
+                200
+            };
+            return MockResponse {
+                status,
+                headers: Vec::new(),
+                body: Vec::new(),
+            };
+        }
+        verify_bearer_jwt(req.headers.get("authorization").unwrap(), &vk);
+        assert_eq!(
+            req.headers.get("accept-encoding").map(String::as_str),
+            Some("gzip")
+        );
+        match (req.method.as_str(), req.target.as_str()) {
+            ("GET", t) if t.starts_with("/v1/apps?") => MockResponse::json(
+                200,
+                &serde_json::json!({"data": [{"type": "apps", "id": "app-42", "attributes": {"bundleId": "dev.stackflip.Throwaway"}}]}),
+            ),
+            ("POST", "/v1/buildUploads") => MockResponse::json(
+                201,
+                &serde_json::json!({"data": {"type": "buildUploads", "id": "bu-100"}}),
+            ),
+            ("POST", "/v1/buildUploadFiles") => MockResponse::json(
+                201,
+                &serde_json::json!({"data": {"type": "buildUploadFiles", "id": "buf-200", "attributes": {"uploadOperations": v1_upload_ops_json(base, file_len)}}}),
+            ),
+            ("PATCH", "/v1/buildUploadFiles/buf-200") => MockResponse::json(
+                200,
+                &serde_json::json!({"data": {"type": "buildUploadFiles", "id": "buf-200"}}),
+            ),
+            ("GET", "/v1/buildUploads/bu-100") => {
+                let state = if poll_hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                    "PROCESSING"
+                } else {
+                    "COMPLETE"
+                };
+                MockResponse::json(
+                    200,
+                    &serde_json::json!({"data": {"type": "buildUploads", "id": "bu-100", "attributes": {"state": {"state": state, "infos": [{"code": "INFO_OK", "description": "accepted"}], "warnings": [], "errors": []}}}}),
+                )
+            }
+            _ => MockResponse::json(404, &serde_json::json!({})),
+        }
+    }
+
+    #[test]
+    fn public_v1_chunked_upload_with_retries_and_redaction() {
+        let dir = TempDir::new().unwrap();
+        let ipa_path = build_large_test_ipa(&dir);
+        let ipa_bytes = std::fs::read(&ipa_path).unwrap();
+        let ipa = inspect_ipa(&ipa_path, SignaturePolicy::RequireSigned).unwrap();
+        let (pem, jwt_gen, vk) = test_v1_auth();
+
+        let chunk_hits = Arc::new(AtomicUsize::new(0));
+        let poll_hits = Arc::new(AtomicUsize::new(0));
+        let (server_url, recorded, handle) = spawn_loopback_server(10, {
+            let c = Arc::clone(&chunk_hits);
+            let p = Arc::clone(&poll_hits);
+            let len = ipa.file_size;
+            move |req| {
+                let b = format!("http://{}", req.headers.get("host").unwrap());
+                v1_mock_handler(&b, len, &c, &p, vk, req)
+            }
+        });
+
+        let client = AscClient::new(AscClientConfig {
+            base_url: format!("{server_url}/v1"),
+            concurrency: 2,
+            chunk_retries_max: 3,
+            retry_backoff_ms: 1,
+            ..AscClientConfig::default()
+        })
+        .unwrap();
+        let mut auth = AuthMode::PublicV1(jwt_gen);
+        let options = UploadOptions {
+            app_id_override: None,
+            checksum_algo: ChecksumAlgorithm::Sha256,
+            poll: PollMode::Enabled {
+                max_attempts: 4,
+                interval_secs: 0,
+            },
+            execution: ExecutionMode::Live,
+        };
+        let mut stderr_buf = Vec::new();
+        let report = client
+            .upload_ipa(&ipa_path, &ipa, &mut auth, &options, &mut stderr_buf)
+            .unwrap();
+        handle.join().unwrap();
+
+        assert_eq!(report.chunks_uploaded, 3);
+        assert_eq!(report.bytes_uploaded, ipa.file_size);
+        assert_eq!(report.final_status.as_ref().unwrap().state, "COMPLETE");
+        assert_eq!(report.final_status.as_ref().unwrap().polls_executed, 2);
+        verify_v1_recorded_requests(
+            &recorded.lock().unwrap(),
+            &ipa_bytes,
+            &ipa.checksums.sha256_hex,
+        );
+
+        let report_json = serde_json::to_string(&report).unwrap();
+        let stderr_str = String::from_utf8(stderr_buf).unwrap();
+        for forbidden in [
+            pem.as_str(),
+            "eyJ",
+            "secret-presigned-url-token",
+            "secret-upload-header-val",
+        ] {
+            assert!(!report_json.contains(forbidden));
+            assert!(!stderr_str.contains(forbidden));
+        }
+    }
+
+    fn verify_v1_recorded_requests(
+        reqs: &[RecordedRequest],
+        ipa_bytes: &[u8],
+        expected_sha256: &str,
+    ) {
+        let mut reconstructed = vec![0u8; ipa_bytes.len()];
+        let mut seen_patch = false;
+        for req in reqs {
+            if req.method == "PUT" {
+                assert!(!req.headers.contains_key("content-encoding"));
+                assert!(!req.headers.contains_key("accept-encoding"));
+                assert!(!req.headers.contains_key("transfer-encoding"));
+                assert!(!req.headers.contains_key("authorization"));
+                assert!(!req.headers.contains_key("cookie"));
+                assert_eq!(
+                    req.headers.get("x-apple-upload-token").map(String::as_str),
+                    Some("secret-upload-header-val")
+                );
+                let offset = if req.target.starts_with("/upload/chunk/0") {
+                    0
+                } else if req.target.starts_with("/upload/chunk/1") {
+                    70_000
+                } else {
+                    140_000
+                };
+                reconstructed[offset..offset + req.body.len()].copy_from_slice(&req.body);
+            } else if req.method == "POST" && req.target == "/v1/buildUploadFiles" {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                assert_eq!(body["data"]["attributes"]["assetType"], "ASSET");
+                assert_eq!(body["data"]["attributes"]["uti"], "com.apple.ipa");
+            } else if req.method == "PATCH" {
+                seen_patch = true;
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                assert_eq!(body["data"]["attributes"]["uploaded"], true);
+                assert_eq!(
+                    body["data"]["attributes"]["sourceFileChecksums"]["file"]["algorithm"],
+                    "SHA_256"
+                );
+                assert_eq!(
+                    body["data"]["attributes"]["sourceFileChecksums"]["file"]["hash"],
+                    expected_sha256
+                );
+            }
+        }
+        assert!(seen_patch);
+        assert_eq!(reconstructed, ipa_bytes);
+    }
+
+    fn iris_mock_handler(file_size: u64, req: &RecordedRequest) -> MockResponse {
+        if req.method == "PUT" {
+            return MockResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: Vec::new(),
+            };
+        }
+        assert!(!req.headers.contains_key("authorization"));
+        assert_eq!(
+            req.headers.get("cookie").map(String::as_str),
+            Some("myacinfo=secret_cookie_tok; itctx=secret_itctx_tok")
+        );
+        match (req.method.as_str(), req.target.as_str()) {
+            ("POST", "/iris/v1/buildUploads") => MockResponse::json(
+                201,
+                &serde_json::json!({"data": {"type": "buildUploads", "id": "iris-bu-1"}}),
+            ),
+            ("POST", "/iris/v1/buildUploadFiles") => {
+                let b = format!("http://{}", req.headers.get("host").unwrap());
+                MockResponse::json(
+                    201,
+                    &serde_json::json!({"data": {"type": "buildUploadFiles", "id": "iris-f-1", "attributes": {"uploadOperations": [{"method":"PUT","url":format!("{b}/iris-put?tok=iris-secret-url"),"offset":0,"length":file_size,"requestHeaders":[]}]}}}),
+                )
+            }
+            ("PATCH", "/iris/v1/buildUploadFiles/iris-f-1") => MockResponse::json(
+                200,
+                &serde_json::json!({"data": {"type": "buildUploadFiles", "id": "iris-f-1"}}),
+            ),
+            _ => MockResponse::json(404, &serde_json::json!({})),
+        }
+    }
+
+    #[test]
+    fn iris_upload_skips_app_lookup_and_uses_cookie_and_md5() {
+        let dir = TempDir::new().unwrap();
+        let ipa_path = build_large_test_ipa(&dir);
+        let ipa = inspect_ipa(&ipa_path, SignaturePolicy::RequireSigned).unwrap();
+        let file_size = ipa.file_size;
+
+        let (server_url, recorded, handle) =
+            spawn_loopback_server(4, move |req| iris_mock_handler(file_size, req));
+
+        let client = AscClient::new(AscClientConfig {
+            base_url: format!("{server_url}/iris/v1"),
+            retry_backoff_ms: 1,
+            ..AscClientConfig::default()
+        })
+        .unwrap();
+        let cookie = SecretString::new(String::from("secret_cookie_tok"));
+        let itctx = SecretString::new(String::from("secret_itctx_tok"));
+        let iris = IrisSession::new(&cookie, Some(&itctx)).unwrap();
+        let mut auth = AuthMode::Iris(iris);
+        let options = UploadOptions {
+            app_id_override: Some(String::from("999888")),
+            checksum_algo: ChecksumAlgorithm::Md5,
+            poll: PollMode::Disabled,
+            execution: ExecutionMode::Live,
+        };
+        let mut stderr_buf = Vec::new();
+        let report = client
+            .upload_ipa(&ipa_path, &ipa, &mut auth, &options, &mut stderr_buf)
+            .unwrap();
+        handle.join().unwrap();
+
+        let reqs = recorded.lock().unwrap();
+        assert!(!reqs.iter().any(|r| r.target.contains("/apps")));
+        let patch = reqs.iter().find(|r| r.method == "PATCH").unwrap();
+        let patch_json: serde_json::Value = serde_json::from_slice(&patch.body).unwrap();
+        assert_eq!(
+            patch_json["data"]["attributes"]["sourceFileChecksums"]["file"]["algorithm"],
+            "MD5"
+        );
+        assert_eq!(
+            patch_json["data"]["attributes"]["sourceFileChecksums"]["file"]["hash"],
+            ipa.checksums.md5_hex
+        );
+
+        let out_json = serde_json::to_string(&report).unwrap();
+        let stderr_str = String::from_utf8(stderr_buf).unwrap();
+        for secret in ["secret_cookie_tok", "secret_itctx_tok", "iris-secret-url"] {
+            assert!(!out_json.contains(secret));
+            assert!(!stderr_str.contains(secret));
+        }
+    }
+
+    #[test]
+    fn dry_run_makes_zero_network_calls_and_redacts_secrets() {
+        let dir = TempDir::new().unwrap();
+        let ipa_path = build_large_test_ipa(&dir);
+        let ipa = inspect_ipa(&ipa_path, SignaturePolicy::RequireSigned).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (pem, jwt_gen, _) = test_v1_auth();
+        let client = AscClient::new(AscClientConfig {
+            base_url: format!("http://{addr}/v1"),
+            ..AscClientConfig::default()
+        })
+        .unwrap();
+        let mut auth = AuthMode::PublicV1(jwt_gen);
+        let options = UploadOptions {
+            app_id_override: None,
+            checksum_algo: ChecksumAlgorithm::Sha256,
+            poll: PollMode::Enabled {
+                max_attempts: 5,
+                interval_secs: 1,
+            },
+            execution: ExecutionMode::DryRun,
+        };
+        let mut stderr_buf = Vec::new();
+        let report = client
+            .upload_ipa(&ipa_path, &ipa, &mut auth, &options, &mut stderr_buf)
+            .unwrap();
+
+        assert!(report.dry_run);
+        assert_eq!(report.planned_requests.len(), 6);
+        assert!(listener.accept().is_err());
+
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(!json.contains(&pem));
+        assert!(!json.contains("eyJ"));
+        assert!(json.contains(&ipa.checksums.sha256_hex));
+        assert!(json.contains(&ipa.checksums.md5_hex));
+    }
+
+    #[test]
+    fn rejects_insecure_url_and_oob_upload_op() {
+        let dir = TempDir::new().unwrap();
+        let ipa_path = build_large_test_ipa(&dir);
+        let ipa = inspect_ipa(&ipa_path, SignaturePolicy::RequireSigned).unwrap();
+
+        let insecure = AscClient::new(AscClientConfig {
+            base_url: String::from("http://api.example.com/v1"),
+            ..AscClientConfig::default()
+        })
+        .unwrap_err();
+        assert!(matches!(insecure, AscError::InsecureUrl { .. }));
+
+        let (_pem, jwt_gen, _) = test_v1_auth();
+        let (oob_url, _rec, handle) = spawn_loopback_server(2, move |req| {
+            match req.target.as_str() {
+                "/v1/buildUploads" => MockResponse::json(
+                    201,
+                    &serde_json::json!({"data": {"type": "buildUploads", "id": "bu-1"}}),
+                ),
+                "/v1/buildUploadFiles" => MockResponse::json(
+                    201,
+                    &serde_json::json!({"data": {"type": "buildUploadFiles", "id": "f-1", "attributes": {"uploadOperations": [{"method":"PUT","url":"https://upload.example.com/p","offset":ipa.file_size,"length":10,"requestHeaders":[]}]}}}),
+                ),
+                _ => MockResponse::json(404, &serde_json::json!({})),
+            }
+        });
+        let client = AscClient::new(AscClientConfig {
+            base_url: format!("{oob_url}/v1"),
+            ..AscClientConfig::default()
+        })
+        .unwrap();
+        let mut auth = AuthMode::PublicV1(jwt_gen);
+        let opts = UploadOptions {
+            app_id_override: Some(String::from("123")),
+            checksum_algo: ChecksumAlgorithm::Sha256,
+            poll: PollMode::Disabled,
+            execution: ExecutionMode::Live,
+        };
+        let oob_err = client
+            .upload_ipa(&ipa_path, &ipa, &mut auth, &opts, &mut Vec::new())
+            .unwrap_err();
+        handle.join().unwrap();
+        assert!(matches!(oob_err, AscError::InvalidUploadOperation { .. }));
+    }
+
+    #[test]
+    fn surfaces_api_422_error_without_secret_leaks() {
+        let dir = TempDir::new().unwrap();
+        let ipa_path = build_large_test_ipa(&dir);
+        let ipa = inspect_ipa(&ipa_path, SignaturePolicy::RequireSigned).unwrap();
+        let (pem, jwt_gen, _) = test_v1_auth();
+
+        let (err_url, _rec, handle) = spawn_loopback_server(1, |_| {
+            MockResponse::json(
+                422,
+                &serde_json::json!({"errors": [{"code": "ENTITY_ERROR", "title": "Invalid Version", "detail": "bad build"}]}),
+            )
+        });
+        let client = AscClient::new(AscClientConfig {
+            base_url: format!("{err_url}/v1"),
+            ..AscClientConfig::default()
+        })
+        .unwrap();
+        let mut auth = AuthMode::PublicV1(jwt_gen);
+        let opts = UploadOptions {
+            app_id_override: Some(String::from("123")),
+            checksum_algo: ChecksumAlgorithm::Sha256,
+            poll: PollMode::Disabled,
+            execution: ExecutionMode::Live,
+        };
+        let err = client
+            .upload_ipa(&ipa_path, &ipa, &mut auth, &opts, &mut Vec::new())
+            .unwrap_err();
+        handle.join().unwrap();
+        assert!(matches!(err, AscError::ApiRejected { status: 422, .. }));
+        let msg = err.to_string();
+        assert!(msg.contains("ENTITY_ERROR"));
+        assert!(!msg.contains(&pem));
+        assert!(!msg.contains("eyJ"));
+    }
+}
