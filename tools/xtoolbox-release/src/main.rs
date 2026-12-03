@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use serde::Serialize;
-use xtoolbox_core::manifest::Channel;
+use xtoolbox_core::manifest::{Channel, PRODUCTION_MINISIGN_PUBKEY};
 use xtoolbox_release::{
     BuildManifestOptions, KeygenOptions, PackageTarballOptions, ReleaseError, SecretKeySource,
     VerifyReleaseOptions, run_build_manifest, run_keygen, run_package_tarball, run_verify_release,
@@ -21,9 +21,10 @@ Usage:
   xtoolbox-release package-tarball --bin <path> --out <path.tar.gz> [--json]
   xtoolbox-release build-manifest --spec <spec.json> --channel <stable|nightly> --out-dir <dir>
       [--artifacts-dir <dir>] (--secret-key <path> | --secret-key-env <VAR>)
-      [--allow-loopback-http] [--json]
-  xtoolbox-release verify-release --dir <release-dir> --channel <stable|nightly> --pubkey <base64>
-      [--allow-loopback-http] [--json]
+      [--require-production-pubkey] [--allow-loopback-http] [--json]
+  xtoolbox-release verify-release --dir <release-dir> --channel <stable|nightly>
+      (--pubkey <base64> | --use-production-pubkey)
+      [--verify-binary-format] [--require-static-linux] [--allow-loopback-http] [--json]
 ";
 
 #[derive(Debug)]
@@ -57,7 +58,7 @@ fn main() -> ExitCode {
 fn run_args(args: &[String], stdout: &mut impl Write, stderr: &mut impl Write) -> ExitCode {
     match parse_command(args) {
         Ok(ParsedCommand::Help) => {
-            let _ = write!(stderr, "{USAGE}");
+            let _ = write!(stdout, "{USAGE}");
             ExitCode::SUCCESS
         }
         Ok(cmd) => match execute_command(cmd, stdout) {
@@ -249,6 +250,7 @@ struct BuildManifestBuilder {
     secret_key_file: Option<PathBuf>,
     secret_key_env: Option<String>,
     allow_loopback_http: bool,
+    require_production_pubkey: bool,
     json: bool,
 }
 
@@ -260,6 +262,7 @@ fn parse_build_manifest(args: &[String]) -> Result<ParsedCommand, ReleaseError> 
         match arg {
             "-h" | "--help" => return Ok(ParsedCommand::Help),
             "--allow-loopback-http" => b.allow_loopback_http = true,
+            "--require-production-pubkey" => b.require_production_pubkey = true,
             "--json" => b.json = true,
             "--spec" => b.spec_path = Some(PathBuf::from(next_flag_value(args, &mut idx, arg)?)),
             "--channel" => b.channel = Some(parse_channel(next_flag_value(args, &mut idx, arg)?)?),
@@ -323,23 +326,35 @@ fn finish_build_manifest(b: BuildManifestBuilder) -> Result<ParsedCommand, Relea
             artifacts_dir: b.artifacts_dir,
             secret_key,
             allow_loopback_http: b.allow_loopback_http,
+            require_production_pubkey: b.require_production_pubkey,
         },
         json: b.json,
     })
+}
+
+#[derive(Default)]
+struct VerifyFlags {
+    allow_loopback_http: bool,
+    verify_binary_format: bool,
+    require_static_linux: bool,
 }
 
 fn parse_verify_release(args: &[String]) -> Result<ParsedCommand, ReleaseError> {
     let mut dir: Option<PathBuf> = None;
     let mut channel: Option<Channel> = None;
     let mut pubkey: Option<String> = None;
-    let mut allow_loopback_http = false;
+    let mut use_production_pubkey = false;
+    let mut flags = VerifyFlags::default();
     let mut json = false;
     let mut idx = 0;
 
     while let Some(arg) = args.get(idx).map(String::as_str) {
         match arg {
             "-h" | "--help" => return Ok(ParsedCommand::Help),
-            "--allow-loopback-http" => allow_loopback_http = true,
+            "--use-production-pubkey" => use_production_pubkey = true,
+            "--allow-loopback-http" => flags.allow_loopback_http = true,
+            "--verify-binary-format" => flags.verify_binary_format = true,
+            "--require-static-linux" => flags.require_static_linux = true,
             "--json" => json = true,
             "--dir" => dir = Some(PathBuf::from(next_flag_value(args, &mut idx, arg)?)),
             "--channel" => channel = Some(parse_channel(next_flag_value(args, &mut idx, arg)?)?),
@@ -353,6 +368,38 @@ fn parse_verify_release(args: &[String]) -> Result<ParsedCommand, ReleaseError> 
         idx += 1;
     }
 
+    finish_verify_release(
+        dir,
+        channel,
+        resolve_verify_pubkey(pubkey, use_production_pubkey)?,
+        &flags,
+        json,
+    )
+}
+
+fn resolve_verify_pubkey(
+    explicit: Option<String>,
+    use_production: bool,
+) -> Result<String, ReleaseError> {
+    match (explicit, use_production) {
+        (Some(key), false) => Ok(key),
+        (None, true) => Ok(String::from(PRODUCTION_MINISIGN_PUBKEY)),
+        (Some(_), true) => Err(ReleaseError::InvalidArgument(String::from(
+            "pass either --pubkey or --use-production-pubkey, not both",
+        ))),
+        (None, false) => Err(ReleaseError::InvalidArgument(String::from(
+            "verify-release requires --pubkey <base64> or --use-production-pubkey",
+        ))),
+    }
+}
+
+fn finish_verify_release(
+    dir: Option<PathBuf>,
+    channel: Option<Channel>,
+    pubkey: String,
+    flags: &VerifyFlags,
+    json: bool,
+) -> Result<ParsedCommand, ReleaseError> {
     let Some(dir) = dir else {
         return Err(ReleaseError::InvalidArgument(String::from(
             "verify-release requires --dir <release-dir>",
@@ -363,17 +410,14 @@ fn parse_verify_release(args: &[String]) -> Result<ParsedCommand, ReleaseError> 
             "verify-release requires --channel <stable|nightly>",
         )));
     };
-    let Some(pubkey) = pubkey else {
-        return Err(ReleaseError::InvalidArgument(String::from(
-            "verify-release requires --pubkey <base64>",
-        )));
-    };
     Ok(ParsedCommand::VerifyRelease {
         options: VerifyReleaseOptions {
             dir,
             channel,
             pubkey,
-            allow_loopback_http,
+            allow_loopback_http: flags.allow_loopback_http,
+            verify_binary_format: flags.verify_binary_format,
+            require_static_linux: flags.require_static_linux,
         },
         json,
     })
@@ -390,6 +434,11 @@ fn next_flag_value<'a>(
             "flag '{flag}' requires a value"
         )));
     };
+    if val.starts_with("--") {
+        return Err(ReleaseError::InvalidArgument(format!(
+            "flag '{flag}' requires a value, got flag '{val}'"
+        )));
+    }
     *idx = next;
     Ok(val.as_str())
 }
@@ -512,5 +561,175 @@ mod tests {
         assert_eq!(code, ExitCode::FAILURE);
         assert!(out.is_empty());
         assert!(String::from_utf8(err).unwrap().contains("not both"));
+    }
+
+    #[test]
+    fn cli_help_writes_to_stdout_and_rejects_flag_like_values() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_args(&vec_args(&["--help"]), &mut out, &mut err);
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+        let stdout_text = String::from_utf8(out).unwrap();
+        assert!(stdout_text.contains("--require-production-pubkey"));
+        assert!(stdout_text.contains("--use-production-pubkey"));
+        assert!(stdout_text.contains("--verify-binary-format"));
+        assert!(stdout_text.contains("--require-static-linux"));
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_args(
+            &vec_args(&["keygen", "--out-dir", "--force"]),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(out.is_empty());
+        assert!(
+            String::from_utf8(err)
+                .unwrap()
+                .contains("got flag '--force'")
+        );
+    }
+
+    fn setup_cli_release_fixture(dir: &std::path::Path) -> (String, String, PathBuf, PathBuf) {
+        let keys_dir = dir.join("keys");
+        let kg = run_json_ok(&["keygen", "--out-dir", keys_dir.to_str().unwrap(), "--json"]);
+        let sk_path = kg["secret_key_path"].as_str().unwrap().to_string();
+        let pubkey = kg["public_key_base64"].as_str().unwrap().to_string();
+        let fake_bin = dir.join("xtoolbox");
+        fs::write(&fake_bin, b"#!/bin/sh\necho xtoolbox 0.2.0\n").unwrap();
+        let rel_dir = dir.join("rel");
+        run_json_ok(&[
+            "package-tarball",
+            "--bin",
+            fake_bin.to_str().unwrap(),
+            "--out",
+            rel_dir
+                .join("xtoolbox-linux-x86_64.tar.gz")
+                .to_str()
+                .unwrap(),
+            "--json",
+        ]);
+        let spec_path = dir.join("spec.json");
+        let spec = serde_json::json!({
+            "version": "0.2.0",
+            "min_version_to_apply": "0.1.0",
+            "release_base_url": "https://xtoolbox.dev/releases",
+            "xtoolbox_targets": ["linux-x86_64"],
+            "components": {},
+            "compat": []
+        });
+        fs::write(&spec_path, serde_json::to_vec(&spec).unwrap()).unwrap();
+        (sk_path, pubkey, rel_dir, spec_path)
+    }
+
+    #[test]
+    fn cli_rejects_conflicting_pubkey_and_mismatched_production_key() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_args(
+            &vec_args(&[
+                "verify-release",
+                "--dir",
+                "rel",
+                "--channel",
+                "stable",
+                "--pubkey",
+                PRODUCTION_MINISIGN_PUBKEY,
+                "--use-production-pubkey",
+            ]),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(String::from_utf8(err).unwrap().contains("not both"));
+
+        let dir = TempDir::new().unwrap();
+        let (sk_path, _pubkey, rel_dir, spec_path) = setup_cli_release_fixture(dir.path());
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_args(
+            &vec_args(&[
+                "build-manifest",
+                "--spec",
+                spec_path.to_str().unwrap(),
+                "--channel",
+                "stable",
+                "--out-dir",
+                rel_dir.to_str().unwrap(),
+                "--artifacts-dir",
+                rel_dir.to_str().unwrap(),
+                "--secret-key",
+                &sk_path,
+                "--require-production-pubkey",
+            ]),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(
+            String::from_utf8(err)
+                .unwrap()
+                .contains("PRODUCTION_MINISIGN_PUBKEY")
+        );
+    }
+
+    #[test]
+    fn cli_enforces_use_production_pubkey_and_binary_format_flags() {
+        let dir = TempDir::new().unwrap();
+        let (sk_path, pubkey, rel_dir, spec_path) = setup_cli_release_fixture(dir.path());
+        run_json_ok(&[
+            "build-manifest",
+            "--spec",
+            spec_path.to_str().unwrap(),
+            "--channel",
+            "stable",
+            "--out-dir",
+            rel_dir.to_str().unwrap(),
+            "--artifacts-dir",
+            rel_dir.to_str().unwrap(),
+            "--secret-key",
+            &sk_path,
+            "--json",
+        ]);
+
+        // --use-production-pubkey rejects release signed with throwaway key.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_args(
+            &vec_args(&[
+                "verify-release",
+                "--dir",
+                rel_dir.to_str().unwrap(),
+                "--channel",
+                "stable",
+                "--use-production-pubkey",
+            ]),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, ExitCode::FAILURE);
+
+        // --verify-binary-format --require-static-linux rejects shell script binary.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_args(
+            &vec_args(&[
+                "verify-release",
+                "--dir",
+                rel_dir.to_str().unwrap(),
+                "--channel",
+                "stable",
+                "--pubkey",
+                &pubkey,
+                "--verify-binary-format",
+                "--require-static-linux",
+            ]),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(String::from_utf8(err).unwrap().contains("ELF"));
     }
 }

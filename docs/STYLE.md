@@ -172,8 +172,13 @@ Enforced by tools, failing the build:
   **Change from TigerStyle:** zero dependencies is not practical once TLS/HTTP,
   minisign, SHA-256, ECDSA P-256, and archive extraction enter in Stages 1–2; the
   allowlist keeps the intent and rejects bloated transitive trees.
-- New repo tooling is a Rust `cargo xtask`, not ad-hoc shell scripts. The only
-  shipped shell script is the minimal POSIX `install.sh` bootstrap.
+- New repo tooling is a Rust CLI (`tools/` or `cargo xtask`), not ad-hoc shell
+  scripts. Only two minimal POSIX shell scripts are permitted:
+  - `install.sh`: the sole shipped user-facing bootstrap script.
+  - `scripts/build-release.sh`: a thin CI and local release build helper that
+    invokes `cargo build --release --locked`, runs static-linkage and version
+    checks, and delegates deterministic `.tar.gz` packaging and verification to
+    `tools/xtoolbox-release`.
 
 ## Testing
 

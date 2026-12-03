@@ -11,19 +11,39 @@ Every release MUST uphold these non-negotiable invariants (enforced by
 
 1. **Zero Apple redistribution (ADR-002):** Release assets and manifests MUST
    NEVER host, mirror, or link to `Xcode.xip` or iOS simulator runtime `.dmg`
-   files. `xtoolbox-release build-manifest` and `verify-release` fail hard if
-   any manifest asset URL ends with `.xip` or `.dmg`.
+   files. `xtoolbox-release build-manifest` and `verify-release` strip both
+   `?` query strings and `#` fragments and inspect `url`, `zsync`, and `sig`
+   across all components, failing hard if any URL ends with `.xip` or `.dmg`.
 2. **Hard Boundary with `xsim` (ADR-001):** Prior to Stage 3, the `xsim` slot
    in `manifest.json` MUST remain `"status": "preview"` with an empty `assets`
-   map. `xtoolbox-release` rejects any spec that marks `xsim` as `"stable"`.
-3. **Minisign trust chain (ADR-002):**
+   map. `xtoolbox-release` rejects any spec that marks `xsim` as `"stable"` or
+   populates `xsim.assets`.
+3. **No placeholder component pins:** `release/components.template.json` ships
+   with intentional placeholder hashes (`0000...`, `bytes: 1`). Both
+   `xtoolbox-release build-manifest` and `verify-release` reject any asset with
+   `bytes <= 1` or a SHA-256 starting with 48 or more leading zeros so template
+   placeholders can never ship accidentally.
+4. **Minisign trust chain & CI secret isolation (ADR-002):**
    - `install.sh` is a minimal POSIX bootstrap: it verifies the downloaded
      `xtoolbox-<os>-<arch>.tar.gz` against `SHA256SUMS`, atomically swaps
      `DATA/current`, and hands off to `xtoolbox setup --from-installer`.
-   - `xtoolbox` itself compiles in `PRODUCTION_MINISIGN_PUBKEY` and refuses any
+   - `xtoolbox` compiles in `PRODUCTION_MINISIGN_PUBKEY` and refuses any
      `manifest.json` whose detached `manifest.json.minisig` signature fails
      Ed25519 verification.
-4. **Secret hygiene:** Never commit `release.key` or print secret key contents
+   - In `.github/workflows/release.yml`, `sign-and-verify` compiles
+     `tools/xtoolbox-release` in a dedicated step **without**
+     `XTOOLBOX_MINISIGN_SECRET_KEY` in its environment, then invokes the
+     pre-built binary directly with `--require-production-pubkey` on
+     `build-manifest` and `--use-production-pubkey --verify-binary-format --require-static-linux`
+     on `verify-release` so CI always verifies against the compiled-in
+     `PRODUCTION_MINISIGN_PUBKEY` rather than a key derived from the secret.
+   - `verify-release` enforces the exact release-directory file set, verifies
+     compressed tarball sizes and SHA-256 digests against `SHA256SUMS` and
+     `manifest.json` before decompressing or extracting (using temporary
+     directories under `std::env::temp_dir()`), and checks ELF `e_machine` /
+     absence of `PT_INTERP` on static Linux targets plus Mach-O CPU types on
+     macOS targets.
+5. **Secret hygiene:** Never commit `release.key` or print secret key contents
    in CI logs or `--json` output.
 
 ---
@@ -38,7 +58,8 @@ cargo run --manifest-path tools/xtoolbox-release/Cargo.toml --locked -- \
   keygen --out-dir /tmp/xtoolbox-keys --json
 ```
 
-This creates three files:
+This writes `release.pub` and `release.pubkey.txt` before atomically committing
+`release.key` (cleaning up newly written files if any step fails):
 
 - `/tmp/xtoolbox-keys/release.key` (mode `0600`): **SECRET**. Never commit this file.
 - `/tmp/xtoolbox-keys/release.pub`: Standard minisign public key box.
@@ -65,15 +86,19 @@ public key, and update `XTOOLBOX_MINISIGN_SECRET_KEY`.
 
 Because `xtool` upstream does not publish checksum files for its Linux
 AppImages, `xtoolbox` pins exact SHA-256 digests and byte lengths in
-`release/components.template.json` (ADR-002).
+`release/components.template.json` (ADR-002). Note that
+`release/components.template.json` intentionally contains placeholder digests
+(`0000...`, `bytes: 1`) that fail `build-manifest` and `verify-release` until
+replaced with verified upstream digests and exact byte lengths.
 
-For each component update:
+For each component update (Linux `x86_64` and `aarch64` first; macOS managed
+component pins follow the Linux-first Joint v1.0 release):
 
-1. Download the upstream artifact from its official HTTPS release URL:
+1. Download each upstream Linux artifact from its official HTTPS release URL:
    - `xtool`: `https://github.com/xtool-org/xtool/releases/download/<ver>/xtool-x86_64.AppImage`
      and `xtool-aarch64.AppImage`.
-   - `swift` (`swiftly`): `https://download.swift.org/swiftly/linux/swiftly-{x86_64,aarch64}.tar.gz`
-     and `https://download.swift.org/swiftly/darwin/swiftly-{x86_64,aarch64}.tar.gz`.
+   - `swift` (`swiftly`): `https://download.swift.org/swiftly/linux/swiftly-x86_64.tar.gz`
+     and `https://download.swift.org/swiftly/linux/swiftly-aarch64.tar.gz`.
 2. Smoke-test each downloaded binary (`<tool> --version`) on a clean host or
    isolated container.
 3. Record exact lowercase hex SHA-256 and byte count:
@@ -86,8 +111,8 @@ For each component update:
    - Set `components.swift.version` and `components.swift.assets.<target>.{url,sha256,bytes}`.
    - Update `compat` rows (`SemVer` `VersionReq` rules) to record tested
      `(xtool, swift)` pairs and any known incompatibilities.
-   - Keep `components.xsim.status` set to `"preview"`.
-   - Bump `min_version_to_apply` only when a manifest schema or installer
+   - Keep `components.xsim.status` set to `"preview"` and `components.xsim.assets` empty (`{}`).
+   - Bump `min_version_to_apply` only when a manifest schema or bootstrap
      behavior requires users to re-run `install.sh` first.
 
 ---
@@ -99,29 +124,38 @@ installed locally:
 
 ```sh
 rustup target add x86_64-unknown-linux-musl
-./scripts/build-release.sh --target x86_64-unknown-linux-musl --out-dir dist
+CC_x86_64_unknown_linux_musl=musl-gcc \
+  ./scripts/build-release.sh --target x86_64-unknown-linux-musl --out-dir dist
 ```
 
 `scripts/build-release.sh` automatically:
 
+- Accepts only the four canonical release triples by default
+  (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`,
+  `x86_64-apple-darwin`, `aarch64-apple-darwin`), refusing glibc Linux targets
+  unless `--allow-glibc-dev` is explicitly passed for local development.
 - Verifies the requested Rust target is installed locally (never runs network
-  installs).
+  installs) and honors `CARGO_TARGET_DIR` when set.
 - Builds `xtoolbox` in `--release --locked` mode with `CARGO_INCREMENTAL=0` and
   `SOURCE_DATE_EPOCH=0`.
 - Verifies static linkage on `*-unknown-linux-musl` targets via `file` and
   `ldd`, failing hard if dynamic libraries or an ELF interpreter appear.
+- When `--expected-version <ver>` is passed (automatic on `v*` tag builds in
+  CI), executes the built binary with `--version` and asserts it prints
+  `xtoolbox <ver>`.
 - Packages a deterministic `dist/xtoolbox-linux-x86_64.tar.gz` containing only
   `bin/xtoolbox` (mode `0755`, mtime `0`, uid `0`, gid `0`) via
   `tools/xtoolbox-release package-tarball` and verifies safe extraction with
   `xtoolbox_core::archive::extract_tar_gz_safe`.
-- Updates `dist/SHA256SUMS` atomically in the exact two-space format consumed
-  by `install.sh`.
+- Refuses symlinked `SHA256SUMS`, serializes writes (`flock` when available,
+  bounded directory lock fallback otherwise), and updates `dist/SHA256SUMS`
+  atomically in the exact two-space format consumed by `install.sh`.
 
-For a quick host-target build without musl (for example on macOS or local glibc
-Linux development), omit `--target`:
+For a quick local glibc Linux dry run without musl, pass `--allow-glibc-dev`
+explicitly (emits a stderr warning and is never for production releases):
 
 ```sh
-./scripts/build-release.sh --out-dir dist
+./scripts/build-release.sh --allow-glibc-dev --out-dir dist
 ```
 
 ---
@@ -141,8 +175,8 @@ cargo run --manifest-path tools/xtoolbox-release/Cargo.toml --locked -- \
 
 PUBKEY=$(cat "${DRY}/keys/release.pubkey.txt")
 
-# 2. Build and package the host binary
-./scripts/build-release.sh --out-dir "${DRY}/dist"
+# 2. Build and package the host binary (--allow-glibc-dev for local glibc Linux hosts)
+./scripts/build-release.sh --allow-glibc-dev --out-dir "${DRY}/dist"
 
 # 3. Create a loopback spec targeting only the locally built platform
 cat > "${DRY}/spec.json" <<'EOF'
@@ -201,11 +235,23 @@ XTOOLBOX_SKIP_SETUP=1 \
 
 1. Trigger **Actions -> Release -> Run workflow** (`workflow_dispatch`) with
    `channel: nightly`, or push a prerelease tag such as `v0.1.0-nightly.1`.
-2. The workflow builds all four targets (`x86_64-unknown-linux-musl`,
-   `aarch64-unknown-linux-musl`, `x86_64-apple-darwin`,
-   `aarch64-apple-darwin`), signs `manifest.json` with
-   `XTOOLBOX_MINISIGN_SECRET_KEY`, runs `verify-release`, and uploads the
-   verified `release-bundle` artifact (and prerelease on tag push).
+2. `.github/workflows/release.yml` runs four scoped jobs:
+   - `prepare` (`contents: read`): resolves and validates single-line SemVer
+     `version`, `channel`, and `spec_path` (and on `v*` tags asserts
+     `[workspace.package].version` in `Cargo.toml` matches the tag).
+   - `build` (`contents: read`): builds all four targets
+     (`x86_64-unknown-linux-musl` on `ubuntu-latest`, native
+     `aarch64-unknown-linux-musl` on `ubuntu-24.04-arm`, and
+     `x86_64-apple-darwin` / `aarch64-apple-darwin` on `macos-latest`), passing
+     `--expected-version` on tag builds.
+   - `sign-and-verify` (`contents: read`): pre-builds `tools/xtoolbox-release`
+     without the signing secret, then invokes the built binary with
+     `XTOOLBOX_MINISIGN_SECRET_KEY`, `--require-production-pubkey`, and
+     `verify-release --use-production-pubkey --verify-binary-format --require-static-linux`
+     against compiled-in `PRODUCTION_MINISIGN_PUBKEY`, and uploads the verified
+     `release-bundle` artifact.
+   - `publish` (`contents: write`, `refs/tags/v*` only): downloads the verified
+     bundle and creates the GitHub Release (marked `--prerelease` for `nightly`).
 3. Publish `manifest.json` + `manifest.json.minisig` to
    `https://xtoolbox.dev/manifests/nightly/` and `nightly/latest` +
    `<version>/{SHA256SUMS,xtoolbox-*.tar.gz}` to `https://xtoolbox.dev/releases/`.
@@ -216,11 +262,12 @@ XTOOLBOX_SKIP_SETUP=1 \
 
 Promote only commits and component pins that have soaked on `nightly`:
 
-1. Ensure `release/components.template.json` has verified production hashes for
-   every `xtool` and `swift` asset (no placeholder `0000...` digests).
+1. Ensure `release/components.template.json` has verified production hashes and
+   exact byte lengths for every `xtool` and `swift` asset (no placeholder
+   `0000...` digests or `bytes: 1` entries, which `build-manifest` rejects).
 2. Confirm CI (`.github/workflows/ci.yml`) is green on `main`, including the
    `musl-static` job.
-3. Bump `[workspace.package].version` in `Cargo.toml` if cutting a new version
+3. Bump `[workspace.package].version` in `Cargo.toml` to match the tag version
    and verify `PRODUCTION_MINISIGN_PUBKEY` matches `XTOOLBOX_MINISIGN_SECRET_KEY`.
 4. Tag the release commit `vX.Y.Z` (annotated tag) and push only when ready to
    publish:
@@ -228,6 +275,7 @@ Promote only commits and component pins that have soaked on `nightly`:
    git tag -a v0.1.0 -m "Release xtoolbox 0.1.0"
    ```
 5. After `.github/workflows/release.yml` finishes, verify the published release
-   directory locally using `xtoolbox-release verify-release --channel stable`
-   against `PRODUCTION_MINISIGN_PUBKEY` before updating
-   `https://xtoolbox.dev/manifests/stable/` and `https://xtoolbox.dev/releases/stable/latest`.
+   directory locally using
+   `xtoolbox-release verify-release --dir <dir> --channel stable --use-production-pubkey --verify-binary-format --require-static-linux`
+   before updating `https://xtoolbox.dev/manifests/stable/` and
+   `https://xtoolbox.dev/releases/stable/latest`.

@@ -22,37 +22,40 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.96.0"
           components: rustfmt, clippy
 
       - name: Workspace fmt, check, clippy, test, and rustdoc
         run: |
           cargo fmt --check
-          cargo check --workspace --all-targets
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo test --workspace
-          RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+          cargo check --workspace --all-targets --locked
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+          RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 
       - name: Check spikes/asc-upload-spike
         working-directory: spikes/asc-upload-spike
         run: |
           cargo fmt --check
-          cargo check --all-targets
-          cargo clippy --all-targets -- -D warnings
-          cargo test
-          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+          cargo check --all-targets --locked
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
+          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
 
       - name: Check tools/xtoolbox-release
         working-directory: tools/xtoolbox-release
         run: |
           cargo fmt --check
-          cargo check --all-targets
-          cargo clippy --all-targets -- -D warnings
-          cargo test
-          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+          cargo check --all-targets --locked
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
+          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
 
       - name: Verify POSIX shell scripts and lint discipline
         run: |
@@ -66,6 +69,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install musl-tools
         run: |
@@ -73,11 +78,14 @@ jobs:
           sudo apt-get install -y --no-install-recommends musl-tools file
 
       - name: Install Rust musl target
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.96.0"
           targets: x86_64-unknown-linux-musl
 
       - name: Build and package static musl binary
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
         run: |
           ./scripts/build-release.sh --target x86_64-unknown-linux-musl --out-dir dist
 

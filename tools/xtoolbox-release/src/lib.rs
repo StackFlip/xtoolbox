@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -24,8 +24,8 @@ use xtoolbox_core::archive::extract_tar_gz_safe;
 use xtoolbox_core::atomic::{ensure_dir, read_bounded, write_atomic};
 use xtoolbox_core::manifest::{
     AssetSpec, Channel, CompatRule, ComponentStatus, MANIFEST_BYTES_MAX, MANIFEST_SCHEMA_VERSION,
-    MINISIG_BYTES_MAX, ManifestComponents, SignedManifest, ToolboxReleaseEntry,
-    is_allowed_download_url, is_valid_sha256_hex, verify_and_parse_manifest,
+    MINISIG_BYTES_MAX, ManifestComponents, PRODUCTION_MINISIGN_PUBKEY, SignedManifest,
+    ToolboxReleaseEntry, is_allowed_download_url, is_valid_sha256_hex, verify_and_parse_manifest,
 };
 use xtoolbox_core::{CoreError, unix_timestamp_secs, validate_version_str};
 use zeroize::Zeroizing;
@@ -63,6 +63,19 @@ pub const RELEASE_TARGETS: [&str; 4] = [
     "macos-x86_64",
     "macos-aarch64",
 ];
+
+const PLACEHOLDER_ZERO_PREFIX_LEN: usize = 48;
+const TAR_DECOMPRESS_OVERHEAD_BYTES: u64 = 65_536;
+const ELF_HEADER_BYTES: usize = 64;
+const ELF_PHDR_ENTRY_BYTES_MIN: u16 = 56;
+const ELF_PHDR_COUNT_MAX: u16 = 1_024;
+const ELF_PHDR_TABLE_BYTES_MAX: usize = 262_144;
+const ELF_MACHINE_X86_64: u16 = 62;
+const ELF_MACHINE_AARCH64: u16 = 183;
+const ELF_PT_INTERP: u32 = 3;
+const MACHO_CPU_TYPE_X86_64: u32 = 0x0100_0007;
+const MACHO_CPU_TYPE_ARM64: u32 = 0x0100_000c;
+const MACHO_FAT_ARCH_MAX: u32 = 32;
 
 static TEMP_DIR_NONCE: AtomicU64 = AtomicU64::new(0);
 
@@ -247,6 +260,9 @@ pub struct BuildManifestOptions {
     pub secret_key: SecretKeySource,
     /// Permit `http://127.0.0.1:*` / `localhost` URLs for offline local release tests.
     pub allow_loopback_http: bool,
+    /// Require the signing key's derived public key to match compiled-in
+    /// [`xtoolbox_core::manifest::PRODUCTION_MINISIGN_PUBKEY`].
+    pub require_production_pubkey: bool,
 }
 
 /// Output metadata returned by [`run_build_manifest`].
@@ -284,6 +300,11 @@ pub struct VerifyReleaseOptions {
     pub pubkey: String,
     /// Permit loopback HTTP URLs during offline tests.
     pub allow_loopback_http: bool,
+    /// Verify extracted `bin/xtoolbox` executable format (`ELF` `e_machine` or `Mach-O` CPU type)
+    /// matches each release target.
+    pub verify_binary_format: bool,
+    /// Require Linux target executables to be static (ELF64 without a `PT_INTERP` header).
+    pub require_static_linux: bool,
 }
 
 /// Output metadata returned by [`run_verify_release`].
@@ -338,10 +359,38 @@ impl Drop for TempDirGuard {
     }
 }
 
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Generates an unencrypted CI minisign Ed25519 keypair under `options.out_dir`.
 ///
-/// Writes `release.key` (mode `0o600` on Unix), `release.pub`, and `release.pubkey.txt`,
-/// refusing symlinks and refusing overwrite unless `options.force` is `true`.
+/// Writes `release.pub` and `release.pubkey.txt` before committing `release.key` (mode
+/// `0o600` on Unix), refusing symlinks and refusing overwrite unless `options.force` is `true`.
+/// Cleans up newly written files if committing or self-verifying fails.
 ///
 /// # Errors
 ///
@@ -358,7 +407,6 @@ pub fn run_keygen(options: &KeygenOptions) -> Result<KeygenReport, ReleaseError>
     let secret_key_path = options.out_dir.join("release.key");
     let public_key_path = options.out_dir.join("release.pub");
     let pubkey_txt_path = options.out_dir.join("release.pubkey.txt");
-
     for path in [&secret_key_path, &public_key_path, &pubkey_txt_path] {
         check_writable_target(path, options.force)?;
     }
@@ -379,19 +427,25 @@ pub fn run_keygen(options: &KeygenOptions) -> Result<KeygenReport, ReleaseError>
             .map_err(|err| ReleaseError::Crypto(format!("encode secret key box: {err}")))?
             .into_string(),
     );
-
-    write_file_guarded(&secret_key_path, sk_box.as_bytes(), options.force, true)?;
-    drop(sk_box);
-    write_file_guarded(&public_key_path, pk_box.as_bytes(), options.force, false)?;
     let pubkey_txt = format!("{public_key_base64}\n");
-    write_file_guarded(
-        &pubkey_txt_path,
-        pubkey_txt.as_bytes(),
-        options.force,
-        false,
-    )?;
 
-    verify_generated_keypair(&secret_key_path, &public_key_base64)?;
+    write_keygen_files(
+        &public_key_path,
+        &pubkey_txt_path,
+        &secret_key_path,
+        pk_box.as_bytes(),
+        pubkey_txt.as_bytes(),
+        sk_box.as_bytes(),
+        options.force,
+    )?;
+    drop(sk_box);
+
+    if let Err(err) = verify_generated_keypair(&secret_key_path, &public_key_base64) {
+        let _ = fs::remove_file(&secret_key_path);
+        let _ = fs::remove_file(&pubkey_txt_path);
+        let _ = fs::remove_file(&public_key_path);
+        return Err(err);
+    }
     Ok(KeygenReport {
         secret_key_path,
         public_key_path,
@@ -399,6 +453,28 @@ pub fn run_keygen(options: &KeygenOptions) -> Result<KeygenReport, ReleaseError>
         public_key_base64,
         key_id_hex,
     })
+}
+
+fn write_keygen_files(
+    public_key_path: &Path,
+    pubkey_txt_path: &Path,
+    secret_key_path: &Path,
+    pk_box_bytes: &[u8],
+    pubkey_txt_bytes: &[u8],
+    sk_box_bytes: &[u8],
+    force: bool,
+) -> Result<(), ReleaseError> {
+    write_file_guarded(public_key_path, pk_box_bytes, force, false)?;
+    if let Err(err) = write_file_guarded(pubkey_txt_path, pubkey_txt_bytes, force, false) {
+        let _ = fs::remove_file(public_key_path);
+        return Err(err);
+    }
+    if let Err(err) = write_file_guarded(secret_key_path, sk_box_bytes, force, true) {
+        let _ = fs::remove_file(pubkey_txt_path);
+        let _ = fs::remove_file(public_key_path);
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Packages a single `xtoolbox` binary into a deterministic `.tar.gz` containing only
@@ -443,30 +519,14 @@ pub fn run_package_tarball(
     let parent = parent_dir(&options.out_path)?;
     ensure_dir(parent)?;
 
-    let temp_path = sibling_temp_path(parent, &options.out_path, "tar.tmp");
-    let build_result = write_deterministic_tar_gz(&options.bin_path, binary_bytes, &temp_path);
-    if let Err(err) = build_result {
-        let _ = fs::remove_file(&temp_path);
-        return Err(err);
-    }
+    let mut temp_guard =
+        TempFileGuard::new(sibling_temp_path(parent, &options.out_path, "tar.tmp"));
+    write_deterministic_tar_gz(&options.bin_path, binary_bytes, temp_guard.path())?;
+    let (sha256, bytes) = verify_packaged_tarball(temp_guard.path(), Some(binary_bytes))?;
 
-    let verify_result = verify_packaged_tarball(&temp_path, parent, Some(binary_bytes));
-    let (sha256, bytes) = match verify_result {
-        Ok(stats) => stats,
-        Err(err) => {
-            let _ = fs::remove_file(&temp_path);
-            return Err(err);
-        }
-    };
-
-    if let Err(err) = fs::rename(&temp_path, &options.out_path) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(ReleaseError::io(
-            "atomic rename tarball",
-            &options.out_path,
-            &err,
-        ));
-    }
+    fs::rename(temp_guard.path(), &options.out_path)
+        .map_err(|err| ReleaseError::io("atomic rename tarball", &options.out_path, &err))?;
+    temp_guard.disarm();
     sync_dir(parent);
     assert!(is_valid_sha256_hex(&sha256));
     assert!(bytes > 0);
@@ -487,8 +547,8 @@ pub fn run_package_tarball(
 /// # Errors
 ///
 /// Returns [`ReleaseError`] on invalid spec JSON, forbidden URLs or Apple artifacts,
-/// non-preview `xsim`, missing target archives, secret-key loading/signing errors, or
-/// signature verification failure.
+/// non-preview `xsim`, placeholder digests/sizes, missing target archives, secret-key
+/// loading/signing errors, production pubkey mismatch, or signature verification failure.
 ///
 /// # Panics
 ///
@@ -505,7 +565,7 @@ pub fn run_build_manifest(
 
     let published_at = resolve_published_at(spec.published_at.as_deref())?;
     let (xtoolbox_assets, discovered_tarballs) =
-        collect_xtoolbox_assets(&spec, options.artifacts_dir.as_deref(), &options.out_dir)?;
+        collect_xtoolbox_assets(&spec, options.artifacts_dir.as_deref())?;
 
     let manifest = SignedManifest {
         schema: MANIFEST_SCHEMA_VERSION,
@@ -532,6 +592,7 @@ pub fn run_build_manifest(
         options.channel,
         &manifest.xtoolbox.version,
         options.allow_loopback_http,
+        options.require_production_pubkey,
     )?;
 
     write_release_outputs(
@@ -546,14 +607,15 @@ pub fn run_build_manifest(
 
 /// Verifies a complete release directory against `options.pubkey` and `options.channel`.
 ///
-/// Checks minisign signature, schema v1 validity, ADR-001/ADR-002 policy, `<channel>/latest`,
-/// `SHA256SUMS`, tarball archive safety, and exact SHA-256 + byte-size agreement across all
-/// release tarballs and `manifest.json`.
+/// Checks exact release-directory file set, minisign signature, schema v1 validity,
+/// ADR-001/ADR-002 policy, `<channel>/latest`, `SHA256SUMS`, compressed size + SHA-256
+/// agreement before extraction, tarball archive safety, and optional executable format /
+/// static Linux ELF linkage checks.
 ///
 /// # Errors
 ///
 /// Returns [`ReleaseError`] on any signature, schema, checksum, byte-size, archive-safety,
-/// missing-file, or unexpected-file mismatch.
+/// binary-format, missing-file, or unexpected-file mismatch.
 ///
 /// # Panics
 ///
@@ -562,6 +624,8 @@ pub fn run_verify_release(
     options: &VerifyReleaseOptions,
 ) -> Result<VerifyReleaseReport, ReleaseError> {
     refuse_symlink_if_present(&options.dir, "release directory")?;
+    let dir_tarballs = verify_release_dir_entries(&options.dir, options.channel)?;
+
     let manifest_path = options.dir.join("manifest.json");
     let sig_path = options.dir.join("manifest.json.minisig");
     refuse_symlink_if_present(&manifest_path, "manifest.json")?;
@@ -589,7 +653,8 @@ pub fn run_verify_release(
 
     verify_latest_pointer(&options.dir, options.channel, &manifest.xtoolbox.version)?;
     let sums = read_and_parse_sha256sums(&options.dir.join("SHA256SUMS"))?;
-    let verified_targets = verify_tarballs_against_manifest(&options.dir, &manifest, &sums)?;
+    let verified_targets =
+        verify_tarballs_against_manifest(options, &manifest, &sums, &dir_tarballs)?;
     assert_eq!(verified_targets.len(), sums.len());
 
     Ok(VerifyReleaseReport {
@@ -633,7 +698,8 @@ pub fn format_rfc3339_utc(unix_secs: u64) -> String {
     formatted
 }
 
-/// Returns `true` if `raw` is a valid `YYYY-MM-DDTHH:MM:SSZ` UTC timestamp.
+/// Returns `true` if `raw` is a valid `YYYY-MM-DDTHH:MM:SSZ` UTC timestamp with
+/// calendar-accurate day counts (including Gregorian leap years) and seconds in `00..=59`.
 #[must_use]
 pub fn is_valid_rfc3339_utc(raw: &str) -> bool {
     let bytes = raw.as_bytes();
@@ -649,31 +715,38 @@ pub fn is_valid_rfc3339_utc(raw: &str) -> bool {
     if !sep_ok {
         return false;
     }
-    let parse_two = |start: usize| -> Option<u32> {
-        let slice = raw.get(start..start + 2)?;
+    let parse_digits = |start: usize, len: usize| -> Option<u32> {
+        let slice = raw.get(start..start.checked_add(len)?)?;
         if !slice.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
         slice.parse::<u32>().ok()
     };
-    let year_ok = raw
-        .get(0..4)
-        .is_some_and(|s| s.bytes().all(|b| b.is_ascii_digit()));
-    let (Some(month), Some(day), Some(hour), Some(minute), Some(second)) = (
-        parse_two(5),
-        parse_two(8),
-        parse_two(11),
-        parse_two(14),
-        parse_two(17),
+    let (Some(year), Some(month), Some(day), Some(hour), Some(minute), Some(second)) = (
+        parse_digits(0, 4),
+        parse_digits(5, 2),
+        parse_digits(8, 2),
+        parse_digits(11, 2),
+        parse_digits(14, 2),
+        parse_digits(17, 2),
     ) else {
         return false;
     };
-    year_ok
-        && (1..=12).contains(&month)
-        && (1..=31).contains(&day)
-        && hour <= 23
-        && minute <= 59
-        && second <= 60
+    let max_day = days_in_month(year, month);
+    max_day > 0 && (1..=max_day).contains(&day) && hour <= 23 && minute <= 59 && second <= 59
+}
+
+fn days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let is_leap =
+                (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+            if is_leap { 29 } else { 28 }
+        }
+        _ => 0,
+    }
 }
 
 /// Computes the streaming lowercase hex SHA-256 digest and exact byte length of a file.
@@ -793,27 +866,22 @@ fn write_file_guarded(
     let parent = parent_dir(path)?;
     ensure_dir(parent)?;
 
-    let temp_path = sibling_temp_path(parent, path, "tmp");
-    let mut file = open_new_temp_file(&temp_path, secret_mode)?;
-    if let Err(err) = file.write_all(contents).and_then(|()| file.sync_all()) {
-        drop(file);
-        let _ = fs::remove_file(&temp_path);
-        return Err(ReleaseError::io("write temp file", &temp_path, &err));
-    }
+    let mut temp_guard = TempFileGuard::new(sibling_temp_path(parent, path, "tmp"));
+    let mut file = open_new_temp_file(temp_guard.path(), secret_mode)?;
+    file.write_all(contents)
+        .and_then(|()| file.sync_all())
+        .map_err(|err| ReleaseError::io("write temp file", temp_guard.path(), &err))?;
     drop(file);
-    set_file_mode(&temp_path, secret_mode)?;
+    set_file_mode(temp_guard.path(), secret_mode)?;
 
-    let commit_res = if force {
+    if force {
         refuse_symlink_if_present(path, "target file")?;
-        fs::rename(&temp_path, path)
+        fs::rename(temp_guard.path(), path)
+            .map_err(|err| ReleaseError::io("commit file", path, &err))?;
+        temp_guard.disarm();
     } else {
-        fs::hard_link(&temp_path, path).map(|()| {
-            let _ = fs::remove_file(&temp_path);
-        })
-    };
-    if let Err(err) = commit_res {
-        let _ = fs::remove_file(&temp_path);
-        return Err(ReleaseError::io("commit file", path, &err));
+        fs::hard_link(temp_guard.path(), path)
+            .map_err(|err| ReleaseError::io("commit file", path, &err))?;
     }
     sync_dir(parent);
     Ok(())
@@ -905,7 +973,6 @@ fn write_deterministic_tar_gz(
 
 fn verify_packaged_tarball(
     tarball_path: &Path,
-    temp_parent: &Path,
     expected_binary_bytes: Option<u64>,
 ) -> Result<(String, u64), ReleaseError> {
     let (sha256, compressed_bytes) = hash_file_streaming(tarball_path, RELEASE_TARBALL_BYTES_MAX)?;
@@ -915,10 +982,24 @@ fn verify_packaged_tarball(
             message: String::from("tarball is empty"),
         });
     }
+    extract_and_verify_tarball(tarball_path, expected_binary_bytes, None)?;
+    Ok((sha256, compressed_bytes))
+}
 
+struct BinaryFormatCheck<'a> {
+    target: &'a str,
+    verify_binary_format: bool,
+    require_static_linux: bool,
+}
+
+fn extract_and_verify_tarball(
+    tarball_path: &Path,
+    expected_binary_bytes: Option<u64>,
+    format_check: Option<&BinaryFormatCheck<'_>>,
+) -> Result<(), ReleaseError> {
     inspect_single_binary_tarball(tarball_path)?;
 
-    let verify_dir = TempDirGuard::create_in(temp_parent, "xtoolbox-verify")?;
+    let verify_dir = TempDirGuard::create_in(&std::env::temp_dir(), "xtoolbox-verify")?;
     let summary = extract_tar_gz_safe(tarball_path, verify_dir.path())?;
     if summary.entry_count != 1 {
         return Err(ReleaseError::ArchiveInvalid {
@@ -949,13 +1030,23 @@ fn verify_packaged_tarball(
             message: String::from("extracted bin/xtoolbox is not a regular file"),
         });
     }
-    Ok((sha256, compressed_bytes))
+    if let Some(check) = format_check {
+        verify_extracted_binary_format(
+            &extracted_bin,
+            check.target,
+            check.verify_binary_format,
+            check.require_static_linux,
+        )?;
+    }
+    Ok(())
 }
 
 fn inspect_single_binary_tarball(tarball_path: &Path) -> Result<(), ReleaseError> {
     let file = File::open(tarball_path)
         .map_err(|err| ReleaseError::io("open tarball", tarball_path, &err))?;
-    let mut archive = Archive::new(GzDecoder::new(file));
+    let limited_gz = GzDecoder::new(file)
+        .take(RELEASE_BIN_BYTES_MAX.saturating_add(TAR_DECOMPRESS_OVERHEAD_BYTES));
+    let mut archive = Archive::new(limited_gz);
     let entries = archive
         .entries()
         .map_err(|err| ReleaseError::io("read tar entries", tarball_path, &err))?;
@@ -971,40 +1062,63 @@ fn inspect_single_binary_tarball(tarball_path: &Path) -> Result<(), ReleaseError
         }
         let entry =
             entry_result.map_err(|err| ReleaseError::io("read tar entry", tarball_path, &err))?;
-        let raw_path = entry
-            .path()
-            .map_err(|err| ReleaseError::ArchiveInvalid {
-                path: tarball_path.to_path_buf(),
-                message: format!("invalid entry path: {err}"),
-            })?
-            .into_owned();
-        if raw_path != Path::new(RELEASE_ARCHIVE_ENTRY_PATH) {
-            return Err(ReleaseError::ArchiveInvalid {
-                path: tarball_path.to_path_buf(),
-                message: format!(
-                    "unexpected archive entry '{}' (expected '{RELEASE_ARCHIVE_ENTRY_PATH}')",
-                    raw_path.display()
-                ),
-            });
-        }
-        if entry.header().entry_type() != EntryType::Regular {
-            return Err(ReleaseError::ArchiveInvalid {
-                path: tarball_path.to_path_buf(),
-                message: String::from("bin/xtoolbox entry must be a regular file"),
-            });
-        }
-        let mode = entry.header().mode().unwrap_or(0);
-        if (mode & 0o111) == 0 {
-            return Err(ReleaseError::ArchiveInvalid {
-                path: tarball_path.to_path_buf(),
-                message: String::from("bin/xtoolbox entry must be executable"),
-            });
-        }
+        validate_single_tar_entry(tarball_path, &entry)?;
     }
     if count != 1 {
         return Err(ReleaseError::ArchiveInvalid {
             path: tarball_path.to_path_buf(),
             message: String::from("tarball contains no entries"),
+        });
+    }
+    Ok(())
+}
+
+fn validate_single_tar_entry<R: Read>(
+    tarball_path: &Path,
+    entry: &tar::Entry<'_, R>,
+) -> Result<(), ReleaseError> {
+    let raw_path = entry
+        .path()
+        .map_err(|err| ReleaseError::ArchiveInvalid {
+            path: tarball_path.to_path_buf(),
+            message: format!("invalid entry path: {err}"),
+        })?
+        .into_owned();
+    if raw_path != Path::new(RELEASE_ARCHIVE_ENTRY_PATH) {
+        return Err(ReleaseError::ArchiveInvalid {
+            path: tarball_path.to_path_buf(),
+            message: format!(
+                "unexpected archive entry '{}' (expected '{RELEASE_ARCHIVE_ENTRY_PATH}')",
+                raw_path.display()
+            ),
+        });
+    }
+    if entry.header().entry_type() != EntryType::Regular {
+        return Err(ReleaseError::ArchiveInvalid {
+            path: tarball_path.to_path_buf(),
+            message: String::from("bin/xtoolbox entry must be a regular file"),
+        });
+    }
+    let entry_size = entry
+        .header()
+        .size()
+        .map_err(|err| ReleaseError::ArchiveInvalid {
+            path: tarball_path.to_path_buf(),
+            message: format!("invalid tar entry size: {err}"),
+        })?;
+    if entry_size == 0 || entry_size > RELEASE_BIN_BYTES_MAX {
+        return Err(ReleaseError::ArchiveInvalid {
+            path: tarball_path.to_path_buf(),
+            message: format!(
+                "bin/xtoolbox entry size ({entry_size} bytes) must be in 1..={RELEASE_BIN_BYTES_MAX}"
+            ),
+        });
+    }
+    let mode = entry.header().mode().unwrap_or(0);
+    if (mode & 0o111) == 0 {
+        return Err(ReleaseError::ArchiveInvalid {
+            path: tarball_path.to_path_buf(),
+            message: String::from("bin/xtoolbox entry must be executable"),
         });
     }
     Ok(())
@@ -1056,7 +1170,6 @@ struct DiscoveredTarball {
 fn collect_xtoolbox_assets(
     spec: &ReleaseSpec,
     artifacts_dir: Option<&Path>,
-    out_dir: &Path,
 ) -> Result<(BTreeMap<String, AssetSpec>, Vec<DiscoveredTarball>), ReleaseError> {
     let mut assets = spec.xtoolbox_assets.clone();
     let mut discovered = Vec::new();
@@ -1064,7 +1177,6 @@ fn collect_xtoolbox_assets(
 
     if let Some(dir) = artifacts_dir {
         refuse_symlink_if_present(dir, "artifacts directory")?;
-        ensure_dir(out_dir)?;
         for target in RELEASE_TARGETS {
             let filename = format!("xtoolbox-{target}.tar.gz");
             let candidate = dir.join(&filename);
@@ -1076,7 +1188,7 @@ fn collect_xtoolbox_assets(
                             reason: String::from("artifact tarball must be a regular non-symlink"),
                         });
                     }
-                    let (sha256, bytes) = verify_packaged_tarball(&candidate, out_dir, None)?;
+                    let (sha256, bytes) = verify_packaged_tarball(&candidate, None)?;
                     let url = format!("{base_url}/{}/{filename}", spec.version);
                     assets.insert(
                         target.to_string(),
@@ -1122,34 +1234,77 @@ fn collect_xtoolbox_assets(
 }
 
 fn enforce_manifest_policy(manifest: &SignedManifest) -> Result<(), ReleaseError> {
-    if let Some(xsim) = &manifest.components.xsim
-        && xsim.status != ComponentStatus::Preview
-    {
-        return Err(ReleaseError::SpecInvalid(String::from(
-            "xsim component must remain status \"preview\" prior to Stage 3 (ADR-001)",
-        )));
+    if let Some(xsim) = &manifest.components.xsim {
+        if xsim.status != ComponentStatus::Preview {
+            return Err(ReleaseError::SpecInvalid(String::from(
+                "xsim component must remain status \"preview\" prior to Stage 3 (ADR-001)",
+            )));
+        }
+        if !xsim.assets.is_empty() {
+            return Err(ReleaseError::SpecInvalid(String::from(
+                "xsim component must keep an empty assets map prior to Stage 3 (ADR-001)",
+            )));
+        }
     }
     for (target, asset) in &manifest.xtoolbox.assets {
-        reject_apple_artifact_url(target, &asset.url)?;
+        validate_manifest_asset("xtoolbox", target, asset)?;
     }
-    for entry in [
-        manifest.components.xtool.as_ref(),
-        manifest.components.swift.as_ref(),
-        manifest.components.xsim.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        for (target, asset) in &entry.assets {
-            reject_apple_artifact_url(target, &asset.url)?;
+    for (component, entry) in [
+        ("xtool", manifest.components.xtool.as_ref()),
+        ("swift", manifest.components.swift.as_ref()),
+        ("xsim", manifest.components.xsim.as_ref()),
+    ] {
+        if let Some(entry) = entry {
+            for (target, asset) in &entry.assets {
+                validate_manifest_asset(component, target, asset)?;
+            }
         }
     }
     Ok(())
 }
 
+fn validate_manifest_asset(
+    component: &str,
+    target: &str,
+    asset: &AssetSpec,
+) -> Result<(), ReleaseError> {
+    let label = format!("{component}.{target}");
+    if asset.bytes <= 1 {
+        return Err(ReleaseError::SpecInvalid(format!(
+            "asset '{label}' has placeholder byte size ({}); populate verified upstream size",
+            asset.bytes
+        )));
+    }
+    if is_placeholder_sha256(&asset.sha256) {
+        return Err(ReleaseError::SpecInvalid(format!(
+            "asset '{label}' has placeholder SHA-256 digest; populate verified upstream hash"
+        )));
+    }
+    reject_apple_artifact_url(&label, &asset.url)?;
+    if let Some(zsync) = &asset.zsync {
+        reject_apple_artifact_url(&format!("{label}.zsync"), zsync)?;
+    }
+    if let Some(sig) = &asset.sig {
+        reject_apple_artifact_url(&format!("{label}.sig"), sig)?;
+    }
+    Ok(())
+}
+
+fn is_placeholder_sha256(digest: &str) -> bool {
+    let mut zero_prefix = 0usize;
+    for byte in digest.bytes().take(PLACEHOLDER_ZERO_PREFIX_LEN) {
+        if byte == b'0' {
+            zero_prefix += 1;
+        } else {
+            break;
+        }
+    }
+    zero_prefix >= PLACEHOLDER_ZERO_PREFIX_LEN
+}
+
 fn reject_apple_artifact_url(target: &str, url: &str) -> Result<(), ReleaseError> {
-    let without_query = url.split('?').next().unwrap_or(url);
-    let path = Path::new(without_query);
+    let clean = url.split(['?', '#']).next().unwrap_or(url);
+    let path = Path::new(clean);
     if path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("xip") || ext.eq_ignore_ascii_case("dmg"))
@@ -1164,17 +1319,17 @@ fn reject_apple_artifact_url(target: &str, url: &str) -> Result<(), ReleaseError
 fn load_unencrypted_secret_key(
     source: &SecretKeySource,
 ) -> Result<RedactedSecretKey, ReleaseError> {
-    let raw_text: Zeroizing<String> = match source {
+    match source {
         SecretKeySource::File(path) => {
             refuse_symlink_if_present(path, "secret key file")?;
             let bytes = Zeroizing::new(read_bounded(path, SECRET_KEY_BYTES_MAX)?);
-            let text = String::from_utf8(bytes.to_vec()).map_err(|_| {
+            let text = std::str::from_utf8(&bytes).map_err(|_| {
                 ReleaseError::Crypto(format!(
                     "secret key file '{}' is not valid UTF-8",
                     path.display()
                 ))
             })?;
-            Zeroizing::new(text)
+            parse_unencrypted_secret_key(text)
         }
         SecretKeySource::EnvVar(name) => {
             if name.trim().is_empty() {
@@ -1182,20 +1337,17 @@ fn load_unencrypted_secret_key(
                     "secret key environment variable name must not be empty",
                 )));
             }
-            let val = std::env::var(name).map_err(|_| {
+            let val = Zeroizing::new(std::env::var(name).map_err(|_| {
                 ReleaseError::Crypto(format!(
                     "secret key environment variable '{name}' is not set"
                 ))
-            })?;
-            Zeroizing::new(val)
+            })?);
+            parse_unencrypted_secret_key(&val)
         }
-    };
-    parse_unencrypted_secret_key(&raw_text)
+    }
 }
 
-fn parse_unencrypted_secret_key(
-    raw_text: &Zeroizing<String>,
-) -> Result<RedactedSecretKey, ReleaseError> {
+fn parse_unencrypted_secret_key(raw_text: &str) -> Result<RedactedSecretKey, ReleaseError> {
     let trimmed = raw_text.trim();
     if trimmed.is_empty() {
         return Err(ReleaseError::Crypto(String::from(
@@ -1228,10 +1380,16 @@ fn sign_and_verify_manifest(
     channel: Channel,
     version: &str,
     allow_loopback_http: bool,
+    require_production_pubkey: bool,
 ) -> Result<(String, String), ReleaseError> {
     let pk = PublicKey::from_secret_key(&secret_key.0)
         .map_err(|err| ReleaseError::Crypto(format!("derive public key: {err}")))?;
     let pubkey_b64 = pk.to_base64();
+    if require_production_pubkey && pubkey_b64 != PRODUCTION_MINISIGN_PUBKEY {
+        return Err(ReleaseError::Crypto(String::from(
+            "signing key public key does not match compiled-in PRODUCTION_MINISIGN_PUBKEY",
+        )));
+    }
     let trusted_comment = format!("xtoolbox:{}:{version}", channel.as_str());
     let sig_box = minisign::sign(
         Some(&pk),
@@ -1244,8 +1402,13 @@ fn sign_and_verify_manifest(
     let sig_text = sig_box.to_string();
 
     // Dual-path verification before writing any output files.
+    let verify_key = if require_production_pubkey {
+        PRODUCTION_MINISIGN_PUBKEY
+    } else {
+        &pubkey_b64
+    };
     let parsed =
-        verify_and_parse_manifest(manifest_bytes, &sig_text, &pubkey_b64, allow_loopback_http)?;
+        verify_and_parse_manifest(manifest_bytes, &sig_text, verify_key, allow_loopback_http)?;
     assert_eq!(parsed.channel, channel);
     assert_eq!(parsed.xtoolbox.version, version);
     Ok((sig_text, pubkey_b64))
@@ -1262,10 +1425,9 @@ fn write_release_outputs(
     ensure_dir(&options.out_dir)?;
     let manifest_path = options.out_dir.join("manifest.json");
     let signature_path = options.out_dir.join("manifest.json.minisig");
-    let latest_path = options
-        .out_dir
-        .join(options.channel.as_str())
-        .join("latest");
+    let channel_dir = options.out_dir.join(options.channel.as_str());
+    refuse_symlink_if_present(&channel_dir, "channel directory")?;
+    let latest_path = channel_dir.join("latest");
     refuse_symlink_if_present(&manifest_path, "manifest.json")?;
     refuse_symlink_if_present(&signature_path, "manifest.json.minisig")?;
     refuse_symlink_if_present(&latest_path, "latest pointer")?;
@@ -1315,10 +1477,10 @@ fn copy_artifact_if_needed(source: &Path, dest: &Path) -> Result<(), ReleaseErro
         }
     }
     let parent = parent_dir(dest)?;
-    let temp_path = sibling_temp_path(parent, dest, "copy.tmp");
+    let mut temp_guard = TempFileGuard::new(sibling_temp_path(parent, dest, "copy.tmp"));
     let mut reader =
         File::open(source).map_err(|err| ReleaseError::io("open artifact", source, &err))?;
-    let mut writer = open_new_temp_file(&temp_path, false)?;
+    let mut writer = open_new_temp_file(temp_guard.path(), false)?;
     let mut buffer = vec![0u8; IO_BUFFER_BYTES];
     loop {
         let count = reader
@@ -1328,22 +1490,17 @@ fn copy_artifact_if_needed(source: &Path, dest: &Path) -> Result<(), ReleaseErro
             break;
         }
         let slice = buffer.get(..count).unwrap_or(&[]);
-        if let Err(err) = writer.write_all(slice) {
-            drop(writer);
-            let _ = fs::remove_file(&temp_path);
-            return Err(ReleaseError::io("write artifact copy", &temp_path, &err));
-        }
+        writer
+            .write_all(slice)
+            .map_err(|err| ReleaseError::io("write artifact copy", temp_guard.path(), &err))?;
     }
-    if let Err(err) = writer.sync_all() {
-        drop(writer);
-        let _ = fs::remove_file(&temp_path);
-        return Err(ReleaseError::io("sync artifact copy", &temp_path, &err));
-    }
+    writer
+        .sync_all()
+        .map_err(|err| ReleaseError::io("sync artifact copy", temp_guard.path(), &err))?;
     drop(writer);
-    if let Err(err) = fs::rename(&temp_path, dest) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(ReleaseError::io("rename artifact copy", dest, &err));
-    }
+    fs::rename(temp_guard.path(), dest)
+        .map_err(|err| ReleaseError::io("rename artifact copy", dest, &err))?;
+    temp_guard.disarm();
     sync_dir(parent);
     Ok(())
 }
@@ -1353,7 +1510,9 @@ fn verify_latest_pointer(
     channel: Channel,
     expected_version: &str,
 ) -> Result<(), ReleaseError> {
-    let latest_path = release_dir.join(channel.as_str()).join("latest");
+    let channel_dir = release_dir.join(channel.as_str());
+    refuse_symlink_if_present(&channel_dir, "channel directory")?;
+    let latest_path = channel_dir.join("latest");
     refuse_symlink_if_present(&latest_path, "latest pointer")?;
     let bytes = read_bounded(&latest_path, LATEST_FILE_BYTES_MAX)?;
     let text = String::from_utf8(bytes).map_err(|err| {
@@ -1416,13 +1575,13 @@ fn read_and_parse_sha256sums(path: &Path) -> Result<BTreeMap<String, String>, Re
 }
 
 fn verify_tarballs_against_manifest(
-    release_dir: &Path,
+    options: &VerifyReleaseOptions,
     manifest: &SignedManifest,
     sums: &BTreeMap<String, String>,
+    dir_tarballs: &BTreeSet<String>,
 ) -> Result<Vec<String>, ReleaseError> {
-    let dir_tarballs = list_release_dir_tarballs(release_dir)?;
     let sum_names: BTreeSet<String> = sums.keys().cloned().collect();
-    if dir_tarballs != sum_names {
+    if *dir_tarballs != sum_names {
         return Err(ReleaseError::VerificationFailed(format!(
             "tarballs on disk ({dir_tarballs:?}) do not match SHA256SUMS ({sum_names:?})"
         )));
@@ -1438,26 +1597,7 @@ fn verify_tarballs_against_manifest(
                 "SHA256SUMS lists '{filename}' but manifest.xtoolbox.assets lacks '{target}'"
             ))
         })?;
-        let tarball_path = release_dir.join(filename);
-        refuse_symlink_if_present(&tarball_path, filename)?;
-        let (actual_sha, actual_bytes) = verify_packaged_tarball(&tarball_path, release_dir, None)?;
-        if actual_sha != *expected_sum {
-            return Err(ReleaseError::VerificationFailed(format!(
-                "SHA256SUMS mismatch for '{filename}': expected {expected_sum}, got {actual_sha}"
-            )));
-        }
-        if actual_sha != asset.sha256 {
-            return Err(ReleaseError::VerificationFailed(format!(
-                "manifest sha256 mismatch for '{target}': expected {}, got {actual_sha}",
-                asset.sha256
-            )));
-        }
-        if actual_bytes != asset.bytes {
-            return Err(ReleaseError::VerificationFailed(format!(
-                "manifest byte-size mismatch for '{target}': expected {}, got {actual_bytes}",
-                asset.bytes
-            )));
-        }
+        verify_single_release_tarball(options, filename, target, expected_sum, asset)?;
         verified_targets.push(target.to_string());
     }
 
@@ -1470,7 +1610,58 @@ fn verify_tarballs_against_manifest(
     Ok(verified_targets)
 }
 
-fn list_release_dir_tarballs(release_dir: &Path) -> Result<BTreeSet<String>, ReleaseError> {
+fn verify_single_release_tarball(
+    options: &VerifyReleaseOptions,
+    filename: &str,
+    target: &str,
+    expected_sum: &str,
+    asset: &AssetSpec,
+) -> Result<(), ReleaseError> {
+    let tarball_path = options.dir.join(filename);
+    refuse_symlink_if_present(&tarball_path, filename)?;
+
+    // Verify compressed size and SHA-256 BEFORE decompressing or extracting any tarball.
+    let (actual_sha, actual_bytes) = hash_file_streaming(&tarball_path, RELEASE_TARBALL_BYTES_MAX)?;
+    if actual_bytes == 0 {
+        return Err(ReleaseError::ArchiveInvalid {
+            path: tarball_path,
+            message: String::from("tarball is empty"),
+        });
+    }
+    if actual_bytes != asset.bytes {
+        return Err(ReleaseError::VerificationFailed(format!(
+            "manifest byte-size mismatch for '{target}': expected {}, got {actual_bytes}",
+            asset.bytes
+        )));
+    }
+    if actual_sha != expected_sum {
+        return Err(ReleaseError::VerificationFailed(format!(
+            "SHA256SUMS mismatch for '{filename}': expected {expected_sum}, got {actual_sha}"
+        )));
+    }
+    if actual_sha != asset.sha256 {
+        return Err(ReleaseError::VerificationFailed(format!(
+            "manifest sha256 mismatch for '{target}': expected {}, got {actual_sha}",
+            asset.sha256
+        )));
+    }
+
+    let format_check = if options.verify_binary_format || options.require_static_linux {
+        Some(BinaryFormatCheck {
+            target,
+            verify_binary_format: options.verify_binary_format,
+            require_static_linux: options.require_static_linux,
+        })
+    } else {
+        None
+    };
+    extract_and_verify_tarball(&tarball_path, None, format_check.as_ref())
+}
+
+fn verify_release_dir_entries(
+    release_dir: &Path,
+    channel: Channel,
+) -> Result<BTreeSet<String>, ReleaseError> {
     let entries = fs::read_dir(release_dir)
         .map_err(|err| ReleaseError::io("list release dir", release_dir, &err))?;
     let mut found = BTreeSet::new();
@@ -1482,14 +1673,334 @@ fn list_release_dir_tarballs(release_dir: &Path) -> Result<BTreeSet<String>, Rel
         }
         let entry =
             entry_res.map_err(|err| ReleaseError::io("read release entry", release_dir, &err))?;
-        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-            continue;
-        };
-        if name.starts_with("xtoolbox-") && name.ends_with(".tar.gz") {
-            found.insert(name);
+        let file_type = entry
+            .file_type()
+            .map_err(|err| ReleaseError::io("stat release entry", entry.path(), &err))?;
+        if file_type.is_symlink() {
+            return Err(ReleaseError::PathUnsafe {
+                path: entry.path(),
+                reason: String::from("refusing symlink inside release directory"),
+            });
         }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            return Err(ReleaseError::VerificationFailed(String::from(
+                "release directory contains non-UTF-8 entry name",
+            )));
+        };
+        classify_release_entry(release_dir, &name, file_type, channel, &mut found)?;
     }
     Ok(found)
+}
+
+fn classify_release_entry(
+    release_dir: &Path,
+    name: &str,
+    file_type: fs::FileType,
+    channel: Channel,
+    found_tarballs: &mut BTreeSet<String>,
+) -> Result<(), ReleaseError> {
+    match name {
+        "manifest.json" | "manifest.json.minisig" | "SHA256SUMS" => {
+            if !file_type.is_file() {
+                return Err(ReleaseError::VerificationFailed(format!(
+                    "expected '{name}' in '{}' to be a regular file",
+                    release_dir.display()
+                )));
+            }
+            Ok(())
+        }
+        other if other == channel.as_str() => {
+            if !file_type.is_dir() {
+                return Err(ReleaseError::VerificationFailed(format!(
+                    "expected channel entry '{other}' in '{}' to be a directory",
+                    release_dir.display()
+                )));
+            }
+            Ok(())
+        }
+        other if target_from_archive_filename(other).is_some() => {
+            if !file_type.is_file() {
+                return Err(ReleaseError::VerificationFailed(format!(
+                    "expected tarball '{other}' in '{}' to be a regular file",
+                    release_dir.display()
+                )));
+            }
+            found_tarballs.insert(other.to_string());
+            Ok(())
+        }
+        unexpected => Err(ReleaseError::VerificationFailed(format!(
+            "unexpected entry '{unexpected}' in release directory '{}'",
+            release_dir.display()
+        ))),
+    }
+}
+
+fn verify_extracted_binary_format(
+    bin_path: &Path,
+    target: &str,
+    verify_binary_format: bool,
+    require_static_linux: bool,
+) -> Result<(), ReleaseError> {
+    match target {
+        "linux-x86_64" => {
+            if verify_binary_format || require_static_linux {
+                verify_elf64_binary(bin_path, target, ELF_MACHINE_X86_64, require_static_linux)?;
+            }
+            Ok(())
+        }
+        "linux-aarch64" => {
+            if verify_binary_format || require_static_linux {
+                verify_elf64_binary(bin_path, target, ELF_MACHINE_AARCH64, require_static_linux)?;
+            }
+            Ok(())
+        }
+        "macos-x86_64" => {
+            if verify_binary_format {
+                verify_macho_binary(bin_path, target, MACHO_CPU_TYPE_X86_64)?;
+            }
+            Ok(())
+        }
+        "macos-aarch64" => {
+            if verify_binary_format {
+                verify_macho_binary(bin_path, target, MACHO_CPU_TYPE_ARM64)?;
+            }
+            Ok(())
+        }
+        other => Err(ReleaseError::VerificationFailed(format!(
+            "unsupported target '{other}' for binary format verification"
+        ))),
+    }
+}
+
+fn verify_elf64_binary(
+    bin_path: &Path,
+    target: &str,
+    expected_machine: u16,
+    require_static_linux: bool,
+) -> Result<(), ReleaseError> {
+    let mut file = File::open(bin_path)
+        .map_err(|err| ReleaseError::io("open extracted bin", bin_path, &err))?;
+    let file_len = file
+        .metadata()
+        .map_err(|err| ReleaseError::io("stat extracted bin", bin_path, &err))?
+        .len();
+    let mut header = [0u8; ELF_HEADER_BYTES];
+    file.read_exact(&mut header).map_err(|_| {
+        ReleaseError::VerificationFailed(format!(
+            "binary for '{target}' is smaller than 64-byte ELF64 header"
+        ))
+    })?;
+    if header.get(0..4) != Some(&[0x7f, b'E', b'L', b'F'])
+        || header.get(4) != Some(&2)
+        || header.get(5) != Some(&1)
+    {
+        return Err(ReleaseError::VerificationFailed(format!(
+            "binary for '{target}' is not a 64-bit little-endian ELF executable"
+        )));
+    }
+    let machine = read_u16_le(&header, 18, target)?;
+    if machine != expected_machine {
+        return Err(ReleaseError::VerificationFailed(format!(
+            "ELF e_machine mismatch for '{target}': expected {expected_machine}, got {machine}"
+        )));
+    }
+    if require_static_linux {
+        verify_elf64_no_pt_interp(&mut file, file_len, &header, target)?;
+    }
+    Ok(())
+}
+
+fn verify_elf64_no_pt_interp(
+    file: &mut File,
+    file_len: u64,
+    header: &[u8; ELF_HEADER_BYTES],
+    target: &str,
+) -> Result<(), ReleaseError> {
+    let phoff = read_u64_le(header, 32, target)?;
+    let phentsize = read_u16_le(header, 54, target)?;
+    let phnum = read_u16_le(header, 56, target)?;
+    if phnum == 0 || phnum > ELF_PHDR_COUNT_MAX || phentsize < ELF_PHDR_ENTRY_BYTES_MIN {
+        return Err(ReleaseError::VerificationFailed(format!(
+            "invalid ELF64 program header metadata for '{target}' (phnum={phnum}, phentsize={phentsize})"
+        )));
+    }
+    let table_bytes_u64 = u64::from(phnum)
+        .checked_mul(u64::from(phentsize))
+        .ok_or_else(|| {
+            ReleaseError::VerificationFailed(format!("ELF64 phdr size overflow for '{target}'"))
+        })?;
+    let table_end = phoff.checked_add(table_bytes_u64).ok_or_else(|| {
+        ReleaseError::VerificationFailed(format!("ELF64 phdr offset overflow for '{target}'"))
+    })?;
+    let table_bytes = usize::try_from(table_bytes_u64).unwrap_or(usize::MAX);
+    if phoff < ELF_HEADER_BYTES as u64
+        || table_bytes > ELF_PHDR_TABLE_BYTES_MAX
+        || table_end > file_len
+    {
+        return Err(ReleaseError::VerificationFailed(format!(
+            "ELF64 program header table out of bounds for '{target}'"
+        )));
+    }
+    file.seek(SeekFrom::Start(phoff)).map_err(|err| {
+        ReleaseError::VerificationFailed(format!("seek ELF64 phdr table for '{target}': {err}"))
+    })?;
+    let mut table = vec![0u8; table_bytes];
+    file.read_exact(&mut table).map_err(|err| {
+        ReleaseError::VerificationFailed(format!("read ELF64 phdr table for '{target}': {err}"))
+    })?;
+    let stride = usize::from(phentsize);
+    for idx in 0..usize::from(phnum) {
+        let p_type = read_u32_le(&table, idx.saturating_mul(stride), target)?;
+        if p_type == ELF_PT_INTERP {
+            return Err(ReleaseError::VerificationFailed(format!(
+                "Linux binary for '{target}' is dynamically linked (contains PT_INTERP)"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn verify_macho_binary(
+    bin_path: &Path,
+    target: &str,
+    expected_cputype: u32,
+) -> Result<(), ReleaseError> {
+    let mut file = File::open(bin_path)
+        .map_err(|err| ReleaseError::io("open extracted bin", bin_path, &err))?;
+    let file_len = file
+        .metadata()
+        .map_err(|err| ReleaseError::io("stat extracted bin", bin_path, &err))?
+        .len();
+    let mut header = [0u8; 8];
+    file.read_exact(&mut header).map_err(|_| {
+        ReleaseError::VerificationFailed(format!(
+            "binary for '{target}' is smaller than 8-byte Mach-O header"
+        ))
+    })?;
+    match header.get(0..4) {
+        Some(&[0xcf, 0xfa, 0xed, 0xfe]) => {
+            let cpu = read_u32_le(&header, 4, target)?;
+            verify_macho_cputype(target, cpu, expected_cputype)
+        }
+        Some(&[0xfe, 0xed, 0xfa, 0xcf]) => {
+            let cpu = read_u32_be(&header, 4, target)?;
+            verify_macho_cputype(target, cpu, expected_cputype)
+        }
+        Some(&[0xca, 0xfe, 0xba, 0xbe]) => {
+            let nfat = read_u32_be(&header, 4, target)?;
+            verify_macho_fat_binary(&mut file, file_len, nfat, 20, target, expected_cputype)
+        }
+        Some(&[0xca, 0xfe, 0xba, 0xbf]) => {
+            let nfat = read_u32_be(&header, 4, target)?;
+            verify_macho_fat_binary(&mut file, file_len, nfat, 32, target, expected_cputype)
+        }
+        _ => Err(ReleaseError::VerificationFailed(format!(
+            "binary for '{target}' is not a valid 64-bit or fat Mach-O executable"
+        ))),
+    }
+}
+
+fn verify_macho_cputype(target: &str, actual: u32, expected: u32) -> Result<(), ReleaseError> {
+    if actual != expected {
+        return Err(ReleaseError::VerificationFailed(format!(
+            "Mach-O cputype mismatch for '{target}': expected 0x{expected:08x}, got 0x{actual:08x}"
+        )));
+    }
+    Ok(())
+}
+
+fn verify_macho_fat_binary(
+    file: &mut File,
+    file_len: u64,
+    nfat: u32,
+    entry_size: usize,
+    target: &str,
+    expected_cputype: u32,
+) -> Result<(), ReleaseError> {
+    if nfat == 0 || nfat > MACHO_FAT_ARCH_MAX {
+        return Err(ReleaseError::VerificationFailed(format!(
+            "invalid fat Mach-O architecture count ({nfat}) for '{target}'"
+        )));
+    }
+    let count = usize::try_from(nfat).unwrap_or(0);
+    let table_bytes = count.checked_mul(entry_size).ok_or_else(|| {
+        ReleaseError::VerificationFailed(format!("fat Mach-O header overflow for '{target}'"))
+    })?;
+    let required_len = 8u64.checked_add(table_bytes as u64).ok_or_else(|| {
+        ReleaseError::VerificationFailed(format!("fat Mach-O length overflow for '{target}'"))
+    })?;
+    if required_len > file_len {
+        return Err(ReleaseError::VerificationFailed(format!(
+            "fat Mach-O header truncated for '{target}'"
+        )));
+    }
+    let mut table = vec![0u8; table_bytes];
+    file.read_exact(&mut table).map_err(|err| {
+        ReleaseError::VerificationFailed(format!(
+            "read fat Mach-O arch table for '{target}': {err}"
+        ))
+    })?;
+    for idx in 0..count {
+        let cpu = read_u32_be(&table, idx.saturating_mul(entry_size), target)?;
+        if cpu == expected_cputype {
+            return Ok(());
+        }
+    }
+    Err(ReleaseError::VerificationFailed(format!(
+        "fat Mach-O binary for '{target}' does not contain expected cputype 0x{expected_cputype:08x}"
+    )))
+}
+
+fn read_u16_le(buf: &[u8], offset: usize, target: &str) -> Result<u16, ReleaseError> {
+    let end = offset.checked_add(2).ok_or_else(|| {
+        ReleaseError::VerificationFailed(format!("binary header offset overflow for '{target}'"))
+    })?;
+    let bytes: [u8; 2] = buf
+        .get(offset..end)
+        .and_then(|slice| slice.try_into().ok())
+        .ok_or_else(|| {
+            ReleaseError::VerificationFailed(format!("truncated binary header for '{target}'"))
+        })?;
+    Ok(u16::from_le_bytes(bytes))
+}
+
+fn read_u32_le(buf: &[u8], offset: usize, target: &str) -> Result<u32, ReleaseError> {
+    let end = offset.checked_add(4).ok_or_else(|| {
+        ReleaseError::VerificationFailed(format!("binary header offset overflow for '{target}'"))
+    })?;
+    let bytes: [u8; 4] = buf
+        .get(offset..end)
+        .and_then(|slice| slice.try_into().ok())
+        .ok_or_else(|| {
+            ReleaseError::VerificationFailed(format!("truncated binary header for '{target}'"))
+        })?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+fn read_u32_be(buf: &[u8], offset: usize, target: &str) -> Result<u32, ReleaseError> {
+    let end = offset.checked_add(4).ok_or_else(|| {
+        ReleaseError::VerificationFailed(format!("binary header offset overflow for '{target}'"))
+    })?;
+    let bytes: [u8; 4] = buf
+        .get(offset..end)
+        .and_then(|slice| slice.try_into().ok())
+        .ok_or_else(|| {
+            ReleaseError::VerificationFailed(format!("truncated binary header for '{target}'"))
+        })?;
+    Ok(u32::from_be_bytes(bytes))
+}
+
+fn read_u64_le(buf: &[u8], offset: usize, target: &str) -> Result<u64, ReleaseError> {
+    let end = offset.checked_add(8).ok_or_else(|| {
+        ReleaseError::VerificationFailed(format!("binary header offset overflow for '{target}'"))
+    })?;
+    let bytes: [u8; 8] = buf
+        .get(offset..end)
+        .and_then(|slice| slice.try_into().ok())
+        .ok_or_else(|| {
+            ReleaseError::VerificationFailed(format!("truncated binary header for '{target}'"))
+        })?;
+    Ok(u64::from_le_bytes(bytes))
 }
 
 fn target_from_archive_filename(filename: &str) -> Option<&'static str> {
@@ -1552,8 +2063,8 @@ mod tests {
                     "assets": {
                         "linux-x86_64": {
                             "url": "https://github.com/xtool-org/xtool/releases/download/1.22.2/xtool-x86_64.AppImage",
-                            "sha256": "b".repeat(64),
-                            "bytes": 4096
+                            "sha256": "b1c2d3e4f5061728394a5b6c7d8e9f01a2b3c4d5e6f708192a3b4c5d6e7f8091",
+                            "bytes": 4_194_304
                         }
                     }
                 },
@@ -1563,8 +2074,8 @@ mod tests {
                     "assets": {
                         "linux-x86_64": {
                             "url": "https://download.swift.org/swiftly/linux/swiftly-x86_64.tar.gz",
-                            "sha256": "c".repeat(64),
-                            "bytes": 2048
+                            "sha256": "c2d3e4f5061728394a5b6c7d8e9f01a2b3c4d5e6f708192a3b4c5d6e7f8091a2",
+                            "bytes": 8_388_608
                         }
                     }
                 },
@@ -1591,6 +2102,16 @@ mod tests {
         assert_eq!(format_rfc3339_utc(1_709_164_800), "2024-02-29T00:00:00Z");
         assert_eq!(format_rfc3339_utc(1_709_251_200), "2024-03-01T00:00:00Z");
         assert!(is_valid_rfc3339_utc("2026-12-03T12:34:56Z"));
+        assert!(is_valid_rfc3339_utc("2024-02-29T23:59:59Z"));
+        assert!(is_valid_rfc3339_utc("2000-02-29T00:00:00Z"));
+        assert!(is_valid_rfc3339_utc("2026-04-30T23:59:59Z"));
+        assert!(!is_valid_rfc3339_utc("2025-02-29T00:00:00Z"));
+        assert!(!is_valid_rfc3339_utc("1900-02-29T00:00:00Z"));
+        assert!(!is_valid_rfc3339_utc("2026-04-31T00:00:00Z"));
+        assert!(!is_valid_rfc3339_utc("2026-06-31T00:00:00Z"));
+        assert!(!is_valid_rfc3339_utc("2026-12-31T23:59:60Z"));
+        assert!(!is_valid_rfc3339_utc("2026-00-10T00:00:00Z"));
+        assert!(!is_valid_rfc3339_utc("2026-01-00T00:00:00Z"));
         assert!(!is_valid_rfc3339_utc("2026-12-03 12:34:56Z"));
         assert!(!is_valid_rfc3339_utc("2026-13-03T12:34:56Z"));
         assert!(!is_valid_rfc3339_utc("not-a-timestamp"));
@@ -1729,9 +2250,21 @@ mod tests {
             artifacts_dir: Some(artifacts),
             secret_key: SecretKeySource::File(keys.secret_key_path.clone()),
             allow_loopback_http: false,
+            require_production_pubkey: false,
         })
         .unwrap();
         (keys, out_dir)
+    }
+
+    fn verify_opts(dir: PathBuf, pubkey: String) -> VerifyReleaseOptions {
+        VerifyReleaseOptions {
+            dir,
+            channel: Channel::Stable,
+            pubkey,
+            allow_loopback_http: false,
+            verify_binary_format: false,
+            require_static_linux: false,
+        }
     }
 
     #[test]
@@ -1739,12 +2272,10 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let (keys, out_dir) = build_synthetic_release(dir.path());
 
-        let verified = run_verify_release(&VerifyReleaseOptions {
-            dir: out_dir.clone(),
-            channel: Channel::Stable,
-            pubkey: keys.public_key_base64.clone(),
-            allow_loopback_http: false,
-        })
+        let verified = run_verify_release(&verify_opts(
+            out_dir.clone(),
+            keys.public_key_base64.clone(),
+        ))
         .unwrap();
         assert!(verified.ok);
         assert_eq!(verified.version, "1.2.3");
@@ -1760,13 +2291,7 @@ mod tests {
         })
         .unwrap();
         assert!(
-            run_verify_release(&VerifyReleaseOptions {
-                dir: out_dir.clone(),
-                channel: Channel::Stable,
-                pubkey: other.public_key_base64,
-                allow_loopback_http: false,
-            })
-            .is_err()
+            run_verify_release(&verify_opts(out_dir.clone(), other.public_key_base64)).is_err()
         );
 
         // Tampered SHA256SUMS fails.
@@ -1776,12 +2301,10 @@ mod tests {
         tampered_sums.replace_range(0..1, if orig_sums.starts_with('0') { "1" } else { "0" });
         fs::write(&sums_path, &tampered_sums).unwrap();
         assert!(
-            run_verify_release(&VerifyReleaseOptions {
-                dir: out_dir.clone(),
-                channel: Channel::Stable,
-                pubkey: keys.public_key_base64.clone(),
-                allow_loopback_http: false,
-            })
+            run_verify_release(&verify_opts(
+                out_dir.clone(),
+                keys.public_key_base64.clone()
+            ))
             .is_err()
         );
         fs::write(&sums_path, &orig_sums).unwrap();
@@ -1790,12 +2313,10 @@ mod tests {
         let latest_path = out_dir.join("stable/latest");
         fs::write(&latest_path, "9.9.9\n").unwrap();
         assert!(
-            run_verify_release(&VerifyReleaseOptions {
-                dir: out_dir.clone(),
-                channel: Channel::Stable,
-                pubkey: keys.public_key_base64.clone(),
-                allow_loopback_http: false,
-            })
+            run_verify_release(&verify_opts(
+                out_dir.clone(),
+                keys.public_key_base64.clone()
+            ))
             .is_err()
         );
         fs::write(&latest_path, "1.2.3\n").unwrap();
@@ -1805,15 +2326,7 @@ mod tests {
         let mut manifest_bytes = fs::read(&manifest_path).unwrap();
         manifest_bytes.push(b' ');
         fs::write(&manifest_path, manifest_bytes).unwrap();
-        assert!(
-            run_verify_release(&VerifyReleaseOptions {
-                dir: out_dir,
-                channel: Channel::Stable,
-                pubkey: keys.public_key_base64,
-                allow_loopback_http: false,
-            })
-            .is_err()
-        );
+        assert!(run_verify_release(&verify_opts(out_dir, keys.public_key_base64)).is_err());
     }
 
     #[test]
@@ -1846,6 +2359,7 @@ mod tests {
                 artifacts_dir: Some(artifacts.clone()),
                 secret_key: SecretKeySource::File(keys.secret_key_path.clone()),
                 allow_loopback_http: false,
+                require_production_pubkey: false,
             }),
             Err(ReleaseError::SpecInvalid(_))
         ));
@@ -1863,6 +2377,7 @@ mod tests {
                 artifacts_dir: Some(artifacts),
                 secret_key: SecretKeySource::File(keys.secret_key_path),
                 allow_loopback_http: false,
+                require_production_pubkey: false,
             }),
             Err(ReleaseError::SpecInvalid(_))
         ));
@@ -1938,6 +2453,7 @@ mod tests {
             artifacts_dir: Some(release_dir.clone()),
             secret_key: SecretKeySource::File(keys.secret_key_path.clone()),
             allow_loopback_http: true,
+            require_production_pubkey: false,
         })
         .unwrap();
         run_verify_release(&VerifyReleaseOptions {
@@ -1945,6 +2461,8 @@ mod tests {
             channel: Channel::Stable,
             pubkey: keys.public_key_base64.clone(),
             allow_loopback_http: true,
+            verify_binary_format: false,
+            require_static_linux: false,
         })
         .unwrap();
         (archive_name, release_dir, keys)
@@ -2013,8 +2531,8 @@ mod tests {
         })
         .unwrap();
         let full_key = fs::read_to_string(&keys.secret_key_path).unwrap();
-        let b64_line = Zeroizing::new(full_key.lines().nth(1).unwrap().to_string());
-        let parsed = parse_unencrypted_secret_key(&b64_line).unwrap();
+        let b64_line = full_key.lines().nth(1).unwrap();
+        let parsed = parse_unencrypted_secret_key(b64_line).unwrap();
         assert_eq!(format!("{parsed:?}"), "RedactedSecretKey(<redacted>)");
 
         // Craft a tarball containing a symlink at bin/xtoolbox and confirm verification rejects it.
@@ -2031,22 +2549,460 @@ mod tests {
             .unwrap();
         builder.into_inner().unwrap().finish().unwrap();
         assert!(matches!(
-            verify_packaged_tarball(&bad_tar, dir.path(), None),
+            verify_packaged_tarball(&bad_tar, None),
             Err(ReleaseError::ArchiveInvalid { .. })
         ));
     }
 
     #[test]
-    fn component_template_file_deserializes_as_valid_release_spec() {
+    fn component_template_deserializes_but_is_rejected_by_manifest_policy() {
+        let dir = TempDir::new().unwrap();
         let template_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../release/components.template.json");
         let bytes = read_bounded(&template_path, RELEASE_SPEC_BYTES_MAX).unwrap();
         let spec: ReleaseSpec = serde_json::from_slice(&bytes).unwrap();
         validate_release_spec(&spec, false).unwrap();
         assert!(spec.components.xtool.is_some());
-        assert!(spec.components.swift.is_some());
+        let swift = spec.components.swift.as_ref().unwrap();
+        assert!(swift.assets.contains_key("linux-x86_64"));
+        assert!(swift.assets.contains_key("linux-aarch64"));
+        assert!(!swift.assets.contains_key("macos-x86_64"));
+        assert!(!swift.assets.contains_key("macos-aarch64"));
         if let Some(xsim) = &spec.components.xsim {
             assert_eq!(xsim.status, ComponentStatus::Preview);
+            assert!(xsim.assets.is_empty());
         }
+
+        // Building a manifest directly from the template must fail due to placeholder pins.
+        let keys = run_keygen(&KeygenOptions {
+            out_dir: dir.path().join("keys"),
+            force: false,
+        })
+        .unwrap();
+        let artifacts = dir.path().join("artifacts");
+        fs::create_dir_all(&artifacts).unwrap();
+        let bin = dir.path().join("bin");
+        write_fake_binary(&bin, b"#!/bin/sh\necho ok\n");
+        for target in RELEASE_TARGETS {
+            run_package_tarball(&PackageTarballOptions {
+                bin_path: bin.clone(),
+                out_path: artifacts.join(format!("xtoolbox-{target}.tar.gz")),
+            })
+            .unwrap();
+        }
+        let err = run_build_manifest(&BuildManifestOptions {
+            spec_path: template_path,
+            channel: Channel::Nightly,
+            out_dir: dir.path().join("out"),
+            artifacts_dir: Some(artifacts),
+            secret_key: SecretKeySource::File(keys.secret_key_path),
+            allow_loopback_http: false,
+            require_production_pubkey: false,
+        })
+        .unwrap_err();
+        assert!(matches!(err, ReleaseError::SpecInvalid(_)), "{err}");
+    }
+
+    fn assert_specs_rejected(cases: &[serde_json::Value]) {
+        let dir = TempDir::new().unwrap();
+        let keys = run_keygen(&KeygenOptions {
+            out_dir: dir.path().join("keys"),
+            force: false,
+        })
+        .unwrap();
+        let artifacts = dir.path().join("artifacts");
+        fs::create_dir_all(&artifacts).unwrap();
+        let bin = dir.path().join("bin");
+        write_fake_binary(&bin, b"#!/bin/sh\necho ok\n");
+        run_package_tarball(&PackageTarballOptions {
+            bin_path: bin,
+            out_path: artifacts.join("xtoolbox-linux-x86_64.tar.gz"),
+        })
+        .unwrap();
+
+        for (idx, spec) in cases.iter().enumerate() {
+            let spec_path = dir.path().join(format!("bad-{idx}.json"));
+            fs::write(&spec_path, serde_json::to_vec(spec).unwrap()).unwrap();
+            let res = run_build_manifest(&BuildManifestOptions {
+                spec_path,
+                channel: Channel::Stable,
+                out_dir: dir.path().join(format!("out-{idx}")),
+                artifacts_dir: Some(artifacts.clone()),
+                secret_key: SecretKeySource::File(keys.secret_key_path.clone()),
+                allow_loopback_http: false,
+                require_production_pubkey: false,
+            });
+            assert!(
+                matches!(res, Err(ReleaseError::SpecInvalid(_))),
+                "case {idx} should fail SpecInvalid, got {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn enforces_placeholder_pin_boundaries() {
+        let mut small_bytes = sample_spec_json("https://xtoolbox.dev/releases", &["linux-x86_64"]);
+        small_bytes["components"]["xtool"]["assets"]["linux-x86_64"]["bytes"] =
+            serde_json::json!(1);
+
+        let mut zero_hash = sample_spec_json("https://xtoolbox.dev/releases", &["linux-x86_64"]);
+        zero_hash["components"]["xtool"]["assets"]["linux-x86_64"]["sha256"] =
+            serde_json::json!(format!("{}{}", "0".repeat(48), "a".repeat(16)));
+
+        assert_specs_rejected(&[small_bytes, zero_hash]);
+        assert!(!is_placeholder_sha256(&format!(
+            "{}{}",
+            "0".repeat(47),
+            "1".repeat(17)
+        )));
+        assert!(is_placeholder_sha256(&format!(
+            "{}{}",
+            "0".repeat(48),
+            "1".repeat(16)
+        )));
+    }
+
+    #[test]
+    fn rejects_xsim_assets_and_apple_urls_in_zsync_sig_and_fragments() {
+        let mut xsim_assets = sample_spec_json("https://xtoolbox.dev/releases", &["linux-x86_64"]);
+        xsim_assets["components"]["xsim"]["assets"] = serde_json::json!({
+            "linux-x86_64": {
+                "url": "https://xtoolbox.dev/xsim.tar.gz",
+                "sha256": "d".repeat(64),
+                "bytes": 4096
+            }
+        });
+
+        let mut frag_xip = sample_spec_json("https://xtoolbox.dev/releases", &["linux-x86_64"]);
+        frag_xip["components"]["xtool"]["assets"]["linux-x86_64"]["url"] =
+            serde_json::json!("https://example.invalid/Xcode.xip#download");
+
+        let mut zsync_dmg = sample_spec_json("https://xtoolbox.dev/releases", &["linux-x86_64"]);
+        zsync_dmg["components"]["xtool"]["assets"]["linux-x86_64"]["zsync"] =
+            serde_json::json!("https://example.invalid/runtime.dmg?token=1#frag");
+
+        let mut sig_xip = sample_spec_json("https://xtoolbox.dev/releases", &["linux-x86_64"]);
+        sig_xip["components"]["swift"]["assets"]["linux-x86_64"]["sig"] =
+            serde_json::json!("https://example.invalid/Xcode.xip#sig");
+
+        assert_specs_rejected(&[xsim_assets, frag_xip, zsync_dmg, sig_xip]);
+    }
+
+    #[test]
+    fn inspect_tarball_rejects_oversized_entry_header() {
+        let dir = TempDir::new().unwrap();
+        let bad_tar = dir.path().join("oversized.tar.gz");
+        let mut header = Header::new_ustar();
+        header.set_entry_type(EntryType::Regular);
+        header.set_path(RELEASE_ARCHIVE_ENTRY_PATH).unwrap();
+        header.set_size(RELEASE_BIN_BYTES_MAX + 1);
+        header.set_mode(0o755);
+        header.set_cksum();
+
+        let file = File::create(&bad_tar).unwrap();
+        let mut gz = GzBuilder::new().write(file, Compression::fast());
+        gz.write_all(header.as_bytes()).unwrap();
+        gz.write_all(&[0u8; 1024]).unwrap();
+        gz.finish().unwrap();
+
+        let err = inspect_single_binary_tarball(&bad_tar).unwrap_err();
+        assert!(matches!(err, ReleaseError::ArchiveInvalid { .. }), "{err}");
+    }
+
+    #[test]
+    fn require_production_pubkey_rejects_non_production_signing_key() {
+        let dir = TempDir::new().unwrap();
+        let keys = run_keygen(&KeygenOptions {
+            out_dir: dir.path().join("keys"),
+            force: false,
+        })
+        .unwrap();
+        let artifacts = dir.path().join("artifacts");
+        fs::create_dir_all(&artifacts).unwrap();
+        let bin = dir.path().join("bin");
+        write_fake_binary(&bin, b"#!/bin/sh\necho ok\n");
+        run_package_tarball(&PackageTarballOptions {
+            bin_path: bin,
+            out_path: artifacts.join("xtoolbox-linux-x86_64.tar.gz"),
+        })
+        .unwrap();
+
+        let spec_path = dir.path().join("spec.json");
+        let spec = sample_spec_json("https://xtoolbox.dev/releases", &["linux-x86_64"]);
+        fs::write(&spec_path, serde_json::to_vec(&spec).unwrap()).unwrap();
+        let out_dir = dir.path().join("out");
+        let err = run_build_manifest(&BuildManifestOptions {
+            spec_path,
+            channel: Channel::Stable,
+            out_dir: out_dir.clone(),
+            artifacts_dir: Some(artifacts),
+            secret_key: SecretKeySource::File(keys.secret_key_path),
+            allow_loopback_http: false,
+            require_production_pubkey: true,
+        })
+        .unwrap_err();
+        assert!(matches!(err, ReleaseError::Crypto(_)), "{err}");
+        assert!(!out_dir.join("manifest.json").exists());
+    }
+
+    #[test]
+    fn verify_rejects_stray_entries_checks_hash_before_gunzip_and_handles_readonly_dir() {
+        let dir = TempDir::new().unwrap();
+        let (keys, out_dir) = build_synthetic_release(dir.path());
+
+        // Stray file in release_dir is rejected.
+        let stray = out_dir.join("unexpected.txt");
+        fs::write(&stray, b"stray").unwrap();
+        let err = run_verify_release(&verify_opts(
+            out_dir.clone(),
+            keys.public_key_base64.clone(),
+        ))
+        .unwrap_err();
+        assert!(matches!(err, ReleaseError::VerificationFailed(_)), "{err}");
+        fs::remove_file(&stray).unwrap();
+
+        // Corrupt tarball with wrong size fails with VerificationFailed before decompression.
+        let tar_path = out_dir.join("xtoolbox-linux-x86_64.tar.gz");
+        let orig_tar = fs::read(&tar_path).unwrap();
+        fs::write(&tar_path, b"not-gzip-at-all").unwrap();
+        let err = run_verify_release(&verify_opts(
+            out_dir.clone(),
+            keys.public_key_base64.clone(),
+        ))
+        .unwrap_err();
+        assert!(matches!(err, ReleaseError::VerificationFailed(_)), "{err}");
+
+        // Same byte length as manifest, corrupt content -> SHA-256 mismatch before decompression.
+        fs::write(&tar_path, vec![0x55u8; orig_tar.len()]).unwrap();
+        let err = run_verify_release(&verify_opts(
+            out_dir.clone(),
+            keys.public_key_base64.clone(),
+        ))
+        .unwrap_err();
+        assert!(
+            matches!(err, ReleaseError::VerificationFailed(ref msg) if msg.contains("SHA256SUMS mismatch")),
+            "{err}"
+        );
+        fs::write(&tar_path, &orig_tar).unwrap();
+
+        // Read-only release directory still verifies because extraction uses temp_dir().
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&out_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            let verified = run_verify_release(&verify_opts(
+                out_dir.clone(),
+                keys.public_key_base64.clone(),
+            ));
+            fs::set_permissions(&out_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(verified.unwrap().ok);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlinked_channel_directory_on_write_and_verify() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new().unwrap();
+        let (keys, out_dir) = build_synthetic_release(dir.path());
+
+        let real_channel = dir.path().join("real-stable");
+        fs::create_dir_all(&real_channel).unwrap();
+        fs::copy(out_dir.join("stable/latest"), real_channel.join("latest")).unwrap();
+        fs::remove_dir_all(out_dir.join("stable")).unwrap();
+        symlink(&real_channel, out_dir.join("stable")).unwrap();
+
+        let err =
+            run_verify_release(&verify_opts(out_dir.clone(), keys.public_key_base64)).unwrap_err();
+        assert!(matches!(err, ReleaseError::PathUnsafe { .. }), "{err}");
+
+        // Also refused during build-manifest output writing.
+        let spec_path = dir.path().join("spec.json");
+        let spec = sample_spec_json("https://xtoolbox.dev/releases", &["linux-x86_64"]);
+        fs::write(&spec_path, serde_json::to_vec(&spec).unwrap()).unwrap();
+        let build_out = dir.path().join("build-out");
+        fs::create_dir_all(&build_out).unwrap();
+        symlink(&real_channel, build_out.join("stable")).unwrap();
+        let err = run_build_manifest(&BuildManifestOptions {
+            spec_path,
+            channel: Channel::Stable,
+            out_dir: build_out,
+            artifacts_dir: Some(out_dir),
+            secret_key: SecretKeySource::File(keys.secret_key_path),
+            allow_loopback_http: false,
+            require_production_pubkey: false,
+        })
+        .unwrap_err();
+        assert!(matches!(err, ReleaseError::PathUnsafe { .. }), "{err}");
+    }
+
+    fn synthetic_elf64(machine: u16, include_pt_interp: bool) -> Vec<u8> {
+        let phnum: u16 = if include_pt_interp { 2 } else { 1 };
+        let mut buf = vec![0u8; ELF_HEADER_BYTES + usize::from(phnum) * 56];
+        buf[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        buf[4] = 2; // ELFCLASS64
+        buf[5] = 1; // ELFDATA2LSB
+        buf[18..20].copy_from_slice(&machine.to_le_bytes());
+        buf[32..40].copy_from_slice(&(ELF_HEADER_BYTES as u64).to_le_bytes());
+        buf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        buf[56..58].copy_from_slice(&phnum.to_le_bytes());
+        // First program header: PT_LOAD (1).
+        buf[64..68].copy_from_slice(&1u32.to_le_bytes());
+        if include_pt_interp {
+            // Second program header: PT_INTERP (3).
+            buf[120..124].copy_from_slice(&ELF_PT_INTERP.to_le_bytes());
+        }
+        buf
+    }
+
+    fn synthetic_macho64(cputype: u32) -> Vec<u8> {
+        let mut buf = vec![0u8; 32];
+        buf[0..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
+        buf[4..8].copy_from_slice(&cputype.to_le_bytes());
+        buf
+    }
+
+    fn synthetic_macho_fat(cputypes: &[u32]) -> Vec<u8> {
+        let mut buf = vec![0u8; 8 + cputypes.len() * 20];
+        buf[0..4].copy_from_slice(&[0xca, 0xfe, 0xba, 0xbe]);
+        let count = u32::try_from(cputypes.len()).unwrap();
+        buf[4..8].copy_from_slice(&count.to_be_bytes());
+        for (idx, cpu) in cputypes.iter().enumerate() {
+            let off = 8 + idx * 20;
+            buf[off..off + 4].copy_from_slice(&cpu.to_be_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn verifies_static_elf_and_macho_binary_formats_and_rejects_mismatches() {
+        let dir = TempDir::new().unwrap();
+        let keys = run_keygen(&KeygenOptions {
+            out_dir: dir.path().join("keys"),
+            force: false,
+        })
+        .unwrap();
+        let artifacts = dir.path().join("artifacts");
+        fs::create_dir_all(&artifacts).unwrap();
+
+        let bins: [(&str, Vec<u8>); 4] = [
+            ("linux-x86_64", synthetic_elf64(ELF_MACHINE_X86_64, false)),
+            ("linux-aarch64", synthetic_elf64(ELF_MACHINE_AARCH64, false)),
+            ("macos-x86_64", synthetic_macho64(MACHO_CPU_TYPE_X86_64)),
+            (
+                "macos-aarch64",
+                synthetic_macho_fat(&[MACHO_CPU_TYPE_X86_64, MACHO_CPU_TYPE_ARM64]),
+            ),
+        ];
+        for (target, bytes) in &bins {
+            let bin = dir.path().join(format!("bin-{target}"));
+            write_fake_binary(&bin, bytes);
+            run_package_tarball(&PackageTarballOptions {
+                bin_path: bin,
+                out_path: artifacts.join(format!("xtoolbox-{target}.tar.gz")),
+            })
+            .unwrap();
+        }
+        let spec_path = dir.path().join("spec.json");
+        fs::write(
+            &spec_path,
+            serde_json::to_vec(&sample_spec_json(
+                "https://xtoolbox.dev/releases",
+                &RELEASE_TARGETS,
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let out_dir = dir.path().join("release");
+        run_build_manifest(&BuildManifestOptions {
+            spec_path,
+            channel: Channel::Stable,
+            out_dir: out_dir.clone(),
+            artifacts_dir: Some(artifacts),
+            secret_key: SecretKeySource::File(keys.secret_key_path),
+            allow_loopback_http: false,
+            require_production_pubkey: false,
+        })
+        .unwrap();
+
+        let report = run_verify_release(&VerifyReleaseOptions {
+            dir: out_dir,
+            channel: Channel::Stable,
+            pubkey: keys.public_key_base64,
+            allow_loopback_http: false,
+            verify_binary_format: true,
+            require_static_linux: true,
+        })
+        .unwrap();
+        assert!(report.ok);
+        assert_eq!(report.verified_targets.len(), 4);
+    }
+
+    #[test]
+    fn binary_format_checks_reject_dynamic_elf_and_wrong_arch_binaries() {
+        let dir = TempDir::new().unwrap();
+        let dyn_elf = dir.path().join("dyn-elf");
+        write_fake_binary(&dyn_elf, &synthetic_elf64(ELF_MACHINE_X86_64, true));
+        assert!(matches!(
+            verify_extracted_binary_format(&dyn_elf, "linux-x86_64", true, true),
+            Err(ReleaseError::VerificationFailed(msg)) if msg.contains("PT_INTERP")
+        ));
+
+        let wrong_elf = dir.path().join("wrong-elf");
+        write_fake_binary(&wrong_elf, &synthetic_elf64(ELF_MACHINE_AARCH64, false));
+        assert!(matches!(
+            verify_extracted_binary_format(&wrong_elf, "linux-x86_64", true, true),
+            Err(ReleaseError::VerificationFailed(msg)) if msg.contains("e_machine")
+        ));
+
+        let wrong_macho = dir.path().join("wrong-macho");
+        write_fake_binary(&wrong_macho, &synthetic_macho64(MACHO_CPU_TYPE_X86_64));
+        assert!(matches!(
+            verify_extracted_binary_format(&wrong_macho, "macos-aarch64", true, false),
+            Err(ReleaseError::VerificationFailed(msg)) if msg.contains("cputype")
+        ));
+
+        let wrong_fat = dir.path().join("wrong-fat");
+        write_fake_binary(&wrong_fat, &synthetic_macho_fat(&[MACHO_CPU_TYPE_X86_64]));
+        assert!(matches!(
+            verify_extracted_binary_format(&wrong_fat, "macos-aarch64", true, false),
+            Err(ReleaseError::VerificationFailed(_))
+        ));
+
+        let script = dir.path().join("script");
+        write_fake_binary(&script, b"#!/bin/sh\necho hi\n");
+        assert!(verify_extracted_binary_format(&script, "macos-x86_64", true, false).is_err());
+        assert!(verify_extracted_binary_format(&script, "linux-x86_64", false, true).is_err());
+    }
+
+    #[test]
+    fn keygen_cleans_up_on_commit_failure_and_rejects_non_utf8_secret() {
+        let dir = TempDir::new().unwrap();
+        let keys_dir = dir.path().join("keys-fail");
+        fs::create_dir_all(keys_dir.join("release.key")).unwrap();
+
+        // Directory at release.key causes atomic rename to fail even with --force;
+        // public files written beforehand and any temp files must be cleaned up.
+        let err = run_keygen(&KeygenOptions {
+            out_dir: keys_dir.clone(),
+            force: true,
+        })
+        .unwrap_err();
+        assert!(matches!(err, ReleaseError::Io { .. }), "{err}");
+        assert!(!keys_dir.join("release.pub").exists());
+        assert!(!keys_dir.join("release.pubkey.txt").exists());
+        let leftover_tmps: Vec<_> = fs::read_dir(&keys_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftover_tmps.is_empty());
+
+        // Non-UTF-8 secret key file fails cleanly without panic.
+        let bad_sk = dir.path().join("bad.key");
+        fs::write(&bad_sk, [0xffu8, 0xfe, 0x00, 0x80]).unwrap();
+        let err = load_unencrypted_secret_key(&SecretKeySource::File(bad_sk)).unwrap_err();
+        assert!(matches!(err, ReleaseError::Crypto(_)), "{err}");
     }
 }

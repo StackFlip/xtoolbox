@@ -90,8 +90,8 @@ See [docs/roadmap.md](docs/roadmap.md) for per-substage details, operator checkl
 | Stage | Status | Scope | Gate |
 | --- | --- | --- | --- |
 | **Stage 0** | **Done** | Repo bootstrap, `docs/STYLE.md`, ADR-001..003, minimal Rust workspace | Complete |
-| **Stage 1 (1.1–1.4)** | **Done (code & CI)** | Static core, XDG/`XTOOLBOX_HOME` layout, atomic swaps/rollback, signed manifests, `xtool` + isolated `swiftly`, `tools/xtoolbox-release`, CI/release workflows | Operator keygen & upstream hash pins before first tag |
-| **Stage 2.1** | **Done (offline verified)** | Apple Artifact Store, OS keyring, shared IDMSA auth, parallel downloader, catalogs/SDK install, non-`xsim` `doctor`/`setup` | Live Apple Account smoke checks optional |
+| **Stage 1 (1.1–1.4)** | **Done (locally validated)** | Static core, XDG/`XTOOLBOX_HOME` layout, atomic swaps/rollback, signed manifests, `xtool` + isolated `swiftly`, `tools/xtoolbox-release`, CI/release workflows | Operator keygen, upstream hash pins & hosted CI execution before first tag |
+| **Stage 2.1** | **Done (fixture-tested)** | Apple Artifact Store, OS keyring, shared IDMSA auth, parallel downloader, catalogs/SDK install, non-`xsim` `doctor`/`setup` | Live Apple IDMSA/SRP, real OS keyrings & `mobileAsset` runtimes await live Apple Account verification |
 | **Stage 2.2** | **Spike ready** | Standalone ASC `ASSET`-only upload spike (`spikes/asc-upload-spike/`) | Apple Developer account + throwaway `.ipa` |
 | **Stage 2.3** | **Pending** | Native `xtoolbox upload` (`Transporter.app` UX, IPA preflight, 3-tier auth, chunked upload, TestFlight polling) | Gated on Stage 2.2 empirical findings |
 | **Stage 3 (3.1–3.2)** | **Gated on `xsim`** | Refreshed `xsim` release contract, GPU/container `doctor`, Linux `simctl` shim wiring, runtime extraction | Gated on `xsim` Metal Step 2+ & clean self-boot |

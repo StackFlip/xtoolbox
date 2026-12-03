@@ -26,12 +26,12 @@ File locks (`STATE/locks/<component>.lock`) and Unix `exec` use Rust's standard
 library (`std::fs::File::lock`, `std::os::unix::process::CommandExt::exec`) with
 zero external crates and zero `unsafe`.
 
-## Build and test only
+## Build and test only (root workspace)
 
 | Crate | Pulled in by | Why |
 | --- | --- | --- |
 | `tempfile` `=3.27.0` | `xtoolbox-core`, `xtoolbox` | Isolated temporary `XTOOLBOX_HOME` directories for offline unit and integration tests. |
-| `minisign` `=0.10.0` | `xtoolbox-core`, `xtoolbox` | Generating real Ed25519 minisign keypairs and signed manifest fixtures in offline tests; never linked into shipped binaries. |
+| `minisign` `=0.10.0` | `xtoolbox-core`, `xtoolbox` (dev-only) | Generating real Ed25519 minisign keypairs and signed manifest fixtures in offline tests. **Never linked into the shipped `xtoolbox` binary** (which only verifies signatures via `minisign-verify`); used as a runtime dependency only inside the standalone operator/CI tool `tools/xtoolbox-release`. |
 
 ## Planned candidates (not yet added)
 
@@ -46,7 +46,8 @@ These are expected in Stage 2.3 and will be evaluated and pinned individually be
 
 > **Note (`tools/xtoolbox-release/`):** The standalone Stage 1.4 release &
 > minisign signing CLI (`xtoolbox-release`) is excluded from root workspace
-> `members` and pins its dependencies (reusing cached workspace crates including
-> `xtoolbox-core`, `minisign`, `flate2`, `tar`, `sha2`, `serde`, `serde_json`,
-> `zeroize`, and `tempfile`) inside
+> `members` and is never shipped to end users. It uses `minisign` `=0.10.0` at
+> runtime for operator key generation and CI manifest signing, alongside cached
+> workspace crates (`xtoolbox-core`, `flate2`, `tar`, `sha2`, `serde`,
+> `serde_json`, `zeroize`, and `tempfile`) pinned inside
 > [tools/xtoolbox-release/Cargo.toml](../tools/xtoolbox-release/Cargo.toml).

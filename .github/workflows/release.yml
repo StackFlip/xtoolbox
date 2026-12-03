@@ -26,14 +26,109 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  prepare:
+    name: Prepare & Validate Release Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      channel: ${{ steps.meta.outputs.channel }}
+      version: ${{ steps.meta.outputs.version }}
+      spec_path: ${{ steps.meta.outputs.spec_path }}
+      enforce_version: ${{ steps.meta.outputs.enforce_version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve and validate release metadata
+        id: meta
+        env:
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_SPEC_PATH: ${{ inputs.spec_path }}
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+          import sys
+          import tomllib
+
+          event_name = os.environ["GITHUB_EVENT_NAME"]
+          github_ref = os.environ.get("GITHUB_REF", "")
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          run_number = os.environ.get("GITHUB_RUN_NUMBER", "0")
+
+          if event_name == "workflow_dispatch":
+              channel = os.environ.get("INPUT_CHANNEL", "")
+              spec_path = os.environ.get("INPUT_SPEC_PATH", "")
+              raw_version = os.environ.get("INPUT_VERSION", "")
+              version = raw_version if raw_version else f"0.1.0-nightly.{run_number}"
+              enforce_version = "false"
+          else:
+              if not github_ref.startswith("refs/tags/v"):
+                  sys.exit(f"unexpected ref for release workflow: {github_ref!r}")
+              version = ref_name[1:] if ref_name.startswith("v") else ref_name
+              spec_path = "release/components.template.json"
+              channel = "nightly" if "-" in version else "stable"
+              enforce_version = "true"
+
+          if channel not in ("stable", "nightly"):
+              sys.exit(f"invalid release channel: {channel!r}")
+
+          semver_re = re.compile(r"\A[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?\Z")
+          if (
+              any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in version)
+              or not semver_re.match(version)
+          ):
+              sys.exit(f"invalid release version (expected single-line SemVer): {version!r}")
+
+          if (
+              not spec_path
+              or any(ord(ch) < 0x20 or ch in ("\n", "\r") for ch in spec_path)
+          ):
+              sys.exit(f"invalid spec_path: {spec_path!r}")
+
+          repo_root = pathlib.Path.cwd().resolve()
+          spec_candidate = pathlib.Path(spec_path)
+          if spec_candidate.is_absolute() or spec_candidate.is_symlink():
+              sys.exit(f"spec_path must be a relative non-symlink file: {spec_path!r}")
+          resolved_spec = (repo_root / spec_candidate).resolve()
+          try:
+              resolved_spec.relative_to(repo_root)
+          except ValueError:
+              sys.exit(f"spec_path escapes repository root: {spec_path!r}")
+          if not resolved_spec.is_file():
+              sys.exit(f"spec_path does not exist: {spec_path!r}")
+
+          if github_ref.startswith("refs/tags/v"):
+              with open(repo_root / "Cargo.toml", "rb") as fh:
+                  cargo_toml = tomllib.load(fh)
+              workspace_version = cargo_toml["workspace"]["package"]["version"]
+              if workspace_version != version:
+                  sys.exit(
+                      f"tag version '{version}' does not match Cargo.toml "
+                      f"[workspace.package].version '{workspace_version}'"
+                  )
+
+          out_path = os.environ["GITHUB_OUTPUT"]
+          with open(out_path, "a", encoding="utf-8") as fh:
+              fh.write(f"channel={channel}\n")
+              fh.write(f"version={version}\n")
+              fh.write(f"spec_path={spec_path}\n")
+              fh.write(f"enforce_version={enforce_version}\n")
+          PY
+
   build:
     name: Build (${{ matrix.target }})
+    needs: prepare
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -42,45 +137,53 @@ jobs:
           - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
             asset_key: linux-x86_64
-            cross_aarch64: false
           - target: aarch64-unknown-linux-musl
-            os: ubuntu-latest
+            os: ubuntu-24.04-arm
             asset_key: linux-aarch64
-            cross_aarch64: true
           - target: x86_64-apple-darwin
             os: macos-latest
             asset_key: macos-x86_64
-            cross_aarch64: false
           - target: aarch64-apple-darwin
             os: macos-latest
             asset_key: macos-aarch64
-            cross_aarch64: false
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install Linux musl build tools
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          if [ "${{ matrix.cross_aarch64 }}" = "true" ]; then
-            sudo apt-get install -y --no-install-recommends musl-tools gcc-aarch64-linux-gnu file
-          else
-            sudo apt-get install -y --no-install-recommends musl-tools file
-          fi
+          sudo apt-get install -y --no-install-recommends musl-tools file
 
       - name: Install Rust toolchain and target
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.96.0"
           targets: ${{ matrix.target }}
 
       - name: Build and package release tarball
         env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
-          CC_aarch64_unknown_linux_musl: aarch64-linux-gnu-gcc
-          RUSTFLAGS: ${{ matrix.cross_aarch64 && '-C target-feature=+crt-static' || '' }}
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: "-C target-feature=+crt-static"
+          TARGET: ${{ matrix.target }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          ENFORCE_VERSION: ${{ needs.prepare.outputs.enforce_version }}
         run: |
-          ./scripts/build-release.sh --target "${{ matrix.target }}" --out-dir dist
+          set -eu
+          if [ "${ENFORCE_VERSION}" = "true" ]; then
+            ./scripts/build-release.sh \
+              --target "${TARGET}" \
+              --out-dir dist \
+              --expected-version "${RELEASE_VERSION}"
+          else
+            ./scripts/build-release.sh \
+              --target "${TARGET}" \
+              --out-dir dist
+          fi
 
       - name: Upload target tarball
         uses: actions/upload-artifact@v4
@@ -89,16 +192,22 @@ jobs:
           path: dist/xtoolbox-${{ matrix.asset_key }}.tar.gz
           if-no-files-found: error
 
-  manifest-and-publish:
-    name: Sign Manifest & Publish Release
-    needs: build
+  sign-and-verify:
+    name: Sign Manifest & Verify Release
+    needs: [prepare, build]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.96.0"
 
       - name: Download built tarballs
         uses: actions/download-artifact@v4
@@ -107,35 +216,21 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Resolve release version, channel, and spec
-        id: meta
+      - name: Build xtoolbox-release signer without signing secret
+        run: |
+          cargo build --manifest-path tools/xtoolbox-release/Cargo.toml --release --locked
+
+      - name: Materialize release spec JSON
         env:
-          INPUT_CHANNEL: ${{ inputs.channel }}
-          INPUT_VERSION: ${{ inputs.version }}
-          INPUT_SPEC_PATH: ${{ inputs.spec_path }}
+          SPEC_PATH: ${{ needs.prepare.outputs.spec_path }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -eu
-          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
-            channel="${INPUT_CHANNEL}"
-            spec_path="${INPUT_SPEC_PATH}"
-            if [ -n "${INPUT_VERSION}" ]; then
-              version="${INPUT_VERSION}"
-            else
-              version="0.1.0-nightly.${GITHUB_RUN_NUMBER}"
-            fi
-          else
-            tag="${GITHUB_REF_NAME}"
-            version="${tag#v}"
-            spec_path="release/components.template.json"
-            case "${version}" in
-              *-*) channel="nightly" ;;
-              *) channel="stable" ;;
-            esac
-          fi
-
           mkdir -p build-meta
-          python3 - "${spec_path}" "build-meta/spec.json" "${version}" <<'PY'
-          import json, sys
+          python3 - "${SPEC_PATH}" "build-meta/spec.json" "${RELEASE_VERSION}" <<'PY'
+          import json
+          import sys
+
           src, dst, ver = sys.argv[1], sys.argv[2], sys.argv[3]
           with open(src, "r", encoding="utf-8") as fh:
               data = json.load(fh)
@@ -145,13 +240,10 @@ jobs:
               fh.write("\n")
           PY
 
-          printf 'channel=%s\n' "${channel}" >> "${GITHUB_OUTPUT}"
-          printf 'version=%s\n' "${version}" >> "${GITHUB_OUTPUT}"
-
-      - name: Build, sign, and verify release manifest
+      - name: Build, sign, and verify release manifest against compiled-in production pubkey
         env:
           XTOOLBOX_MINISIGN_SECRET_KEY: ${{ secrets.XTOOLBOX_MINISIGN_SECRET_KEY }}
-          CHANNEL: ${{ steps.meta.outputs.channel }}
+          CHANNEL: ${{ needs.prepare.outputs.channel }}
         run: |
           set -eu
           if [ -z "${XTOOLBOX_MINISIGN_SECRET_KEY}" ]; then
@@ -159,23 +251,22 @@ jobs:
             exit 1
           fi
 
-          report_json=$(cargo run --manifest-path tools/xtoolbox-release/Cargo.toml --locked --quiet -- \
-            build-manifest \
-              --spec build-meta/spec.json \
-              --channel "${CHANNEL}" \
-              --out-dir release-out \
-              --artifacts-dir artifacts \
-              --secret-key-env XTOOLBOX_MINISIGN_SECRET_KEY \
-              --json)
+          ./tools/xtoolbox-release/target/release/xtoolbox-release build-manifest \
+            --spec build-meta/spec.json \
+            --channel "${CHANNEL}" \
+            --out-dir release-out \
+            --artifacts-dir artifacts \
+            --secret-key-env XTOOLBOX_MINISIGN_SECRET_KEY \
+            --require-production-pubkey \
+            --json
 
-          pubkey=$(printf '%s' "${report_json}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["public_key_base64"])')
-
-          cargo run --manifest-path tools/xtoolbox-release/Cargo.toml --locked --quiet -- \
-            verify-release \
-              --dir release-out \
-              --channel "${CHANNEL}" \
-              --pubkey "${pubkey}" \
-              --json
+          ./tools/xtoolbox-release/target/release/xtoolbox-release verify-release \
+            --dir release-out \
+            --channel "${CHANNEL}" \
+            --use-production-pubkey \
+            --verify-binary-format \
+            --require-static-linux \
+            --json
 
           # ADR-002 guardrail: never bundle Apple .xip or .dmg artifacts in release assets.
           if find release-out -type f \( -iname '*.xip' -o -iname '*.dmg' \) | grep -q .; then
@@ -186,16 +277,29 @@ jobs:
       - name: Upload verified release bundle artifact
         uses: actions/upload-artifact@v4
         with:
-          name: release-bundle-${{ steps.meta.outputs.channel }}-${{ steps.meta.outputs.version }}
+          name: release-bundle-${{ needs.prepare.outputs.channel }}-${{ needs.prepare.outputs.version }}
           path: release-out/
           if-no-files-found: error
 
+  publish:
+    name: Publish GitHub Release
+    needs: [prepare, sign-and-verify]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: release-bundle-${{ needs.prepare.outputs.channel }}-${{ needs.prepare.outputs.version }}
+          path: release-out
+
       - name: Publish GitHub Release on tag push
-        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
-          CHANNEL: ${{ steps.meta.outputs.channel }}
-          VERSION: ${{ steps.meta.outputs.version }}
+          CHANNEL: ${{ needs.prepare.outputs.channel }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -eu
           prerelease_flag=""
@@ -203,6 +307,7 @@ jobs:
             prerelease_flag="--prerelease"
           fi
           gh release create "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
             release-out/xtoolbox-linux-x86_64.tar.gz \
             release-out/xtoolbox-linux-aarch64.tar.gz \
             release-out/xtoolbox-macos-x86_64.tar.gz \

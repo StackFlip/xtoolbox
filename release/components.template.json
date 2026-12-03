@@ -39,16 +39,6 @@
           "url": "https://download.swift.org/swiftly/linux/swiftly-aarch64.tar.gz",
           "sha256": "0000000000000000000000000000000000000000000000000000000000000004",
           "bytes": 1
-        },
-        "macos-x86_64": {
-          "url": "https://download.swift.org/swiftly/darwin/swiftly-x86_64.tar.gz",
-          "sha256": "0000000000000000000000000000000000000000000000000000000000000005",
-          "bytes": 1
-        },
-        "macos-aarch64": {
-          "url": "https://download.swift.org/swiftly/darwin/swiftly-aarch64.tar.gz",
-          "sha256": "0000000000000000000000000000000000000000000000000000000000000006",
-          "bytes": 1
         }
       }
     },
