@@ -3,19 +3,20 @@
 A single-binary iOS development toolbox manager for Linux (with macOS passthrough),
 built in Rust by [StackFlip](https://stackflip.dev) (`xtoolbox.dev`).
 
-> **Status:** Stage 0 (repository bootstrap, TigerStyle engineering discipline,
-> Architecture Decision Records, and minimal Rust workspace scaffold). Public v1.0
-> is a joint release with `xsim` once Metal-backed simulator rendering and the
-> refreshed `xsim` release contract are locked.
+> **Status:** Stage 1 (core store, locks, atomic activation/rollback, signed
+> manifests, resumable HTTP Range installer, and prefixed CLI subcommands).
+> Public v1.0 is a Linux-first joint release with `xsim` once Metal-backed
+> simulator rendering and the refreshed `xsim` release contract are locked.
 
 ## Goal
 
 - **One static binary, zero runtime friction:** a static musl Rust binary on Linux
   (no FUSE requirement, no glibc version pinning) managing versioned installs,
   minisign-verified manifests, atomic activation swaps, and offline rollback.
-- **Pinned, tested combinations:** manages `xtool`, the Swift toolchain (managed or
-  system-first), and—once Stage 3 lands—`xsim` as one tested release set with
-  per-component pins and compatibility checks.
+- **Pinned, tested combinations:** manages `xtool`, the Swift toolchain (always
+  managed via isolated `swiftly` in v1 behind a swappable internal interface),
+  and—once Stage 3 lands—`xsim` as one tested release set with per-component
+  pins and compatibility checks.
 - **Content-addressed Apple Artifact Store:** imports user-supplied `Xcode.xip` and
   iOS simulator runtime DMGs once, shares them safely across tools without ever
   downloading from Apple or modifying Apple files.
@@ -23,10 +24,12 @@ built in Rust by [StackFlip](https://stackflip.dev) (`xtoolbox.dev`).
   UX in pure Rust (zero JVM, zero Ruby/fastlane, zero `iTMSTransporter`): Sign in
   with Apple Account, select team/app, pre-flight the `.ipa`, upload, and watch
   TestFlight processing.
-- **Apple `simctl` interface parity:** we do not invent a custom simulator CLI.
-  `xtoolbox simctl` (and the `simctl` symlink shim) matches Apple's `xcrun simctl`
-  inputs and outputs, passing straight through to Apple's real `xcrun simctl` on
-  macOS and dispatching to `xsim` on Linux once Stage 3 is wired.
+- **Prefixed CLI first with Apple `simctl` parity:** default `PATH` installs only
+  `xtoolbox` (`xtoolbox xtool ...`, `xtoolbox swift ...`, `xtoolbox simctl ...`,
+  `xtoolbox xsim ...`), while `xtoolbox-core` retains `argv[0]` symlink dispatch
+  for optional bare shims. `simctl` matches Apple's `xcrun simctl` inputs and
+  outputs, passing straight through to Apple's real `xcrun simctl` on macOS and
+  dispatching to `xsim` on Linux once Stage 3 is wired.
 - **CLI first, GUI second:** every command supports `--json`; the post-v1 Tauri GUI
   is a thin client over `xtoolbox serve` with zero logic absent from the CLI.
 

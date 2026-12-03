@@ -1,7 +1,7 @@
 ---
-status: proposed
-date: 2026-12-02
-owner-approved: false
+status: accepted
+date: 2026-12-03
+owner-approved: true
 ---
 
 # Single static Rust binary, XDG layout, minisign-signed manifests, atomic swaps, `xtool` and Swift management, and Apple Artifact Store
@@ -13,8 +13,8 @@ toolchain management, and content-addressed Apple Artifact Store.
 ## Context
 
 `xtoolbox` manages components that are themselves heavy or runtime-sensitive:
-AppImages (`xtool`), distro-specific compiler tarballs (Swift), tens of gigabytes
-of user-supplied Apple archives (`Xcode.xip`, iOS simulator runtime DMGs), and
+AppImages (`xtool`), compiler toolchains (Swift), tens of gigabytes of
+user-supplied Apple archives (`Xcode.xip`, iOS simulator runtime DMGs), and
 later an `xsim` host package plus OCI runtime image. If the manager itself depends
 on FUSE, a specific host glibc version, or a Swift/JVM runtime, installation fails
 before the user even runs `xtoolbox doctor`.
@@ -61,18 +61,21 @@ DATA    ($XTOOLBOX_DATA_DIR | ~/.local/share/xtoolbox/)
   current -> versions/<ver>/          active xtoolbox symlink
   versions/<ver>/bin/xtoolbox         versioned xtoolbox binary (keep 2)
   bin/                                placed on PATH
-    xtoolbox -> ../current/bin/xtoolbox
-    xtool    -> ../current/bin/xtoolbox
-    simctl   -> ../current/bin/xtoolbox
-    swift    -> ../current/bin/xtoolbox   (only in managed-swift mode)
+    xtoolbox -> ../current/bin/xtoolbox   (default PATH entry in v1)
+    xtool    -> ../current/bin/xtoolbox   (optional bare Shim)
+    swift    -> ../current/bin/xtoolbox   (optional bare Shim)
+    simctl   -> ../current/bin/xtoolbox   (optional bare Shim)
   tools/
     xtool/<ver>/xtool.AppImage
     xtool/<ver>/.install-complete.json
     xtool/active.json                 {"version": "..."}
     xtool/previous.json               {"version": "..."}
-    swift/<ver>/usr/bin/swift ...
-    swift/active.json
-    swift/previous.json
+    swift/                            isolated swiftly root (SWIFTLY_HOME_DIR / SWIFTLY_BIN_DIR)
+      home/
+      bin/
+      <ver>/...                       (or native Swift versions if backend swaps later)
+      active.json
+      previous.json
     xsim/<ver>/...                    (reserved for Stage 3)
   apple/
     blobs/sha256/<sha256>             user-supplied Xcode.xip & runtime DMGs
@@ -88,7 +91,7 @@ CACHE   ($XTOOLBOX_CACHE_DIR | ~/.cache/xtoolbox/)
   manifest.json.minisig               detached minisign signature
 
 CONFIG  ($XTOOLBOX_CONFIG_DIR | ~/.config/xtoolbox/)
-  config.toml                         channel, pins, swift mode, upload settings
+  config.toml                         channel, pins, shim mode, upload settings
   env, env.fish                       shell environment snippets
 
 STATE   ($XTOOLBOX_STATE_DIR | ~/.local/state/xtoolbox/)
@@ -103,22 +106,29 @@ Tool-owned state stays where upstream tools already put it (`~/.config/xtool`,
 `~/.swiftpm`). `xtoolbox` never relocates or duplicates those directories;
 `xtoolbox doctor` inspects them read-only.
 
-### 3. `argv[0]` Shims and loop safety
+### 3. Prefixed dispatch and optional `argv[0]` Shims
 
-Every entry in `DATA/bin/` symlinks to `DATA/current/bin/xtoolbox`. At startup,
-`xtoolbox` inspects the basename of `argv[0]`:
+Default v1 `PATH` setup installs only `DATA/bin/xtoolbox`, and wrapped tools run
+via prefixed subcommands:
 
-- `xtoolbox`: normal CLI.
-- `xtool`: resolves active `xtool` version (or future project pin), prepends the
-  managed Swift toolchain's `bin/` to `PATH` when active, sets
-  `APPIMAGE_EXTRACT_AND_RUN=1` if `/dev/fuse` is unavailable, and `exec`s the
-  AppImage with all arguments unchanged.
-- `swift`: present only in `managed` Swift mode; `exec`s the active managed
-  `swift` binary. Absent in `system-first` mode so system Swift runs directly.
-- `simctl`: macOS passthrough to `xcrun simctl`; Linux Stage 3 `xsim` dispatch
-  (exporting `XSIM_APPLE_STORE`, `XSIM_RUNTIMES_DIR`, `XSIM_STATE_DIR`).
+- `xtoolbox xtool ...`: resolves active `xtool` version, prepends `xtoolbox`'s
+  managed Swift bin directory to `PATH`, sets `APPIMAGE_EXTRACT_AND_RUN=1` if
+  `/dev/fuse` is unavailable, and `exec`s the active `xtool` AppImage with all
+  arguments unchanged.
+- `xtoolbox swift ...`: dispatches directly to `xtoolbox`'s isolated managed
+  Swift toolchain (`SWIFTLY_HOME_DIR` / `SWIFTLY_BIN_DIR` in v1) with all
+  arguments unchanged.
+- `xtoolbox simctl ...`: macOS passthrough to `xcrun simctl`; Linux Stage 3
+  `xsim` dispatch exporting `XSIM_APPLE_STORE`, `XSIM_RUNTIMES_DIR`, and
+  `XSIM_STATE_DIR`.
+- `xtoolbox xsim ...`: reserved for future `xsim`-specific maintenance commands
+  (gated on Stage 3).
 
-**Shim invariants:**
+`xtoolbox-core` retains full `argv[0]` symlink dispatch (`xtool`, `swift`,
+`simctl`) so bare Shims in `DATA/bin/` can be toggled on later without
+rewriting dispatch logic.
+
+**Dispatch invariants:**
 - Stdout belongs exclusively to the wrapped tool. Any `xtoolbox` diagnostic or
   update notice writes to stderr.
 - `XTOOLBOX_BYPASS=<comma-separated-names>` (for example `XTOOLBOX_BYPASS=xtool`)
@@ -156,17 +166,17 @@ procedure:
 1. Acquire the per-Component advisory lock under `STATE/locks/<component>.lock`;
    re-check whether the target version is already installed and valid.
 2. Download to a `.part` file in `CACHE/downloads/` (or staging on the same
-   filesystem as `DATA` for atomic move) with HTTP Range resume, streaming
-   SHA-256 hashing, and immediate abort if received bytes exceed the Manifest's
-   declared `bytes`. For `xtool`, use `.zsync` delta transfer against the active
-   AppImage when available.
-3. Verify SHA-256 and exact byte count against the signed Manifest. For Swift,
-   also verify the `swift.org` `.sig` PGP signature against a vendored keyring.
-   Delete on mismatch and retry up to 3 times with backoff; fail immediately on
+   filesystem as `DATA` for atomic move) using **resumable HTTP Range** requests
+   with streaming SHA-256 hashing and immediate abort if received bytes exceed
+   the Manifest's declared `bytes`. (`.zsync` delta transfers for `xtool` will
+   be layered later on top of resumable HTTP Range downloads.)
+3. Verify SHA-256 and exact byte count against the signed Manifest. Delete on
+   mismatch and retry up to 3 times with bounded backoff; fail immediately on
    HTTP 404.
 4. Before extracting any archive, inspect entries and reject absolute paths,
    `..` traversal components, symlink escapes outside the staging root, and
-   excessive entry/byte counts. Extract into `tools/<comp>/.staging-<ver>-<pid>/`.
+   excessive entry/byte counts. Extract into `tools/<comp>/.staging-<ver>-<pid>/`
+   (or `versions/.staging-<ver>-<pid>/` for `xtoolbox`).
 5. Run a bounded smoke check (`<tool> --version`) and require an exact version
    match.
 6. Write `.install-complete.json` (version, SHA-256, bytes, source URL, timestamp)
@@ -178,46 +188,59 @@ procedure:
    symlink and rename over `current`. The running binary is never overwritten.
 9. Record the displaced version in `previous.json` and prune older versions to
    the configured retention count (default: keep 2).
-10. Run post-install hooks: regenerate Shims and `CONFIG/env*`; after an `xtool`
-    or `swift` change, inspect `xtool sdk status` and surface an actionable
-    prompt if the Darwin SDK needs updating.
+10. Run post-install hooks: refresh `CONFIG/env*` (and any enabled Shims); after
+    an `xtool` or `swift` change, inspect `xtool sdk status` and surface an
+    actionable prompt if the Darwin SDK needs updating.
 
 - **Rollback (`xtoolbox rollback <component>`):** swaps the active pointer back
   to `previous.json` offline without downloading anything.
 - **Package-manager guard:** if `xtoolbox` detects it is owned by Homebrew, Nix,
   or a distro package manager, it refuses self-update and prints the package
   manager's upgrade command.
-- **Thin `install.sh`:** only downloads and verifies the Manifest and `xtoolbox`
-  binary (using `curl`/`wget` and `sha256sum`/`shasum` + bundled public key check),
-  places `versions/<ver>/bin/xtoolbox`, and hands off to
-  `xtoolbox setup --from-installer`.
+- **Thin `install.sh` trust boundary (locked):** `install.sh` verifies the
+  downloaded `xtoolbox` tarball against `SHA256SUMS` (using only POSIX
+  `curl`/`wget` + `sha256sum`/`shasum`), places `versions/<ver>/bin/xtoolbox`,
+  and immediately hands off to `xtoolbox setup --from-installer`, where the
+  binary enforces full minisign verification on `manifest.json` before
+  installing any Component.
 - **Background update check:** detached `xtoolbox update --check --background`
   runs at most once per 24 hours; notices print to stderr only on an interactive
   TTY after the user's command exits, and are disabled in CI or when
   `XTOOLBOX_NO_UPDATE_CHECK=1`.
 
-### 6. `xtool` and Swift toolchain management
+### 6. `xtool` and Swift toolchain management (locked)
 
-- **`xtool`:** downloads pinned `xtool-x86_64.AppImage` / `xtool-aarch64.AppImage`,
-  verifies the Manifest SHA-256, and delegates Apple Developer login and Darwin
-  SDK installation directly to `xtool auth` and `xtool sdk install <xip-path>`.
-- **Swift:** installs pinned `swift.org` tarballs verified via Manifest SHA-256
-  and vendored `swift.org` PGP keys. Supports two modes in `config.toml`:
-  - `managed` (default when no compatible system Swift is found): creates
-    `DATA/bin/swift` and prepends managed Swift on `xtool` invocations.
-  - `system-first`: omits `DATA/bin/swift` and uses the host's Swift when it
-    satisfies the Manifest's `compat` entry.
+- **`xtool`:** downloads pinned `xtool-x86_64.AppImage` / `xtool-aarch64.AppImage`
+  via resumable HTTP Range transfer (`.zsync` delta optimization deferred past
+  Stage 1.3 MVP), verifies the Manifest SHA-256, and delegates Apple Developer
+  login and Darwin SDK installation directly to `xtool auth` and
+  `xtool sdk install <xip-path>`.
+- **Swift in v1 — always managed via isolated `swiftly` (locked):**
+  - `xtoolbox` does **not** check for or defer to a host/system Swift in v1.
+  - `xtoolbox` installs/bundles Apple's official `swiftly` binary isolated inside
+    `DATA/tools/swift/` by pinning `SWIFTLY_HOME_DIR` and `SWIFTLY_BIN_DIR` under
+    `XTOOLBOX_DATA_DIR`, so Swift "just works" across Ubuntu, Debian, Fedora, and
+    other supported Linux distros with zero per-distro tarball table maintenance.
+  - `swiftly` stays strictly behind an internal `SwiftProvider` trait/module so
+    it can be replaced with a native Rust downloader later without changing the
+    CLI UX (`xtoolbox swift ...`, `xtoolbox pin swift <ver>`,
+    `xtoolbox rollback swift`).
 
-### 7. Content-addressed Apple Artifact Store
+### 7. Content-addressed Apple Artifact Store (locked)
 
 - `xtoolbox` **never downloads Apple files** (`Xcode.xip`, iOS simulator runtime
   DMGs) and **never modifies them**.
-- `xtoolbox apple import <path> [--copy]` performs a disk-space floor check,
-  streams the file to compute its SHA-256 while inspecting the XIP table of
-  contents or DMG header to detect artifact kind and version, moves the file
-  (default, because archives are 10–60 GiB; `--copy` preserves the source) into
-  `DATA/apple/blobs/sha256/<sha256>`, and atomically updates
-  `DATA/apple/index.json`.
+- `xtoolbox apple import <path> [--copy] [--yes]` performs a disk-space floor
+  check, streams the file to compute its SHA-256 while inspecting the XIP table
+  of contents or DMG header to detect artifact kind and version, and places it
+  at `DATA/apple/blobs/sha256/<sha256>`, atomically updating
+  `DATA/apple/index.json`:
+  - **Same filesystem (default):** atomic `rename(2)` move (or stream-copy when
+    `--copy` is passed).
+  - **Cross-filesystem (`EXDEV`, locked):** stream-copy to a sibling `.part`
+    file in `DATA/apple/blobs/sha256/`, verify SHA-256, `sync_all`, atomically
+    rename into place, then delete the source only after explicit confirmation
+    (or immediately when `--yes` is passed; preserved when `--copy` is passed).
 - `xtoolbox apple list` reports kind, version, hash prefix, size, and active
   references; `xtoolbox apple remove <hash>` refuses deletion while any installed
   runtime or tool record still references the blob.
@@ -229,31 +252,11 @@ procedure:
 
 - Every install, update, and self-update is crash-safe and reversible offline.
 - Static musl binaries eliminate Linux distro library drift for `xtoolbox` itself
-  while keeping the binary small and fast to start (`argv[0]` Shim overhead stays
-  sub-millisecond).
-- Moving large Apple Artifacts on import avoids doubling 15–30 GiB files on disk,
-  and honoring `XTOOLBOX_DATA_DIR` keeps large blobs off constrained root
-  partitions.
-- Maintaining `xtool` asset hashes and Swift distro tarballs requires an
-  automated release-manifest CI workflow in this repository before Stage 1 ships.
-
-## Open architect questions
-
-1. **Swift on non-Ubuntu Linux distros:** `swift.org` publishes distro-specific
-   Linux tarballs (`ubuntu24.04`, `debian12`, `fedora39`, `rhel9`, plus static
-   Linux SDKs). Should Stage 1.3 ship a curated distro-mapping table in the
-   Manifest with automatic fallback to `system-first` (or optional `swiftly`
-   delegation) on unmapped distros such as Arch?
-2. **Stage 1.3 `zsync` scope:** Should Stage 1.3 implement a minimal pure-Rust
-   `.zsync` range client right away, or land HTTP Range resumable downloads first
-   and add `.zsync` delta transfers as an optimization once the updater works?
-3. **Cross-filesystem `apple import` move:** When `~/Downloads/Xcode.xip` is on
-   a different mount from `XTOOLBOX_DATA_DIR`, `rename(2)` returns `EXDEV`.
-   Should default `apple import` stream-copy + verify SHA-256 + delete source
-   only after `sync_all` succeeds (confirming unless `--yes`), or keep the
-   source and print a hint when crossing filesystems?
-4. **Minisign verification in `install.sh`:** Pure POSIX `install.sh` cannot
-   verify Ed25519 minisign signatures without `minisign` or `openssl` present on
-   the host. Should `install.sh` verify `SHA256SUMS` + optionally verify minisign
-   when available, then immediately let the downloaded `xtoolbox` binary self-
-   verify the signed Manifest during `xtoolbox setup --from-installer`?
+  while keeping dispatch overhead sub-millisecond.
+- Isolated `swiftly` eliminates distro-specific Swift tarball maintenance in v1
+  while the `SwiftProvider` abstraction keeps future native replacement low-risk.
+- Cross-filesystem `apple import` never risks losing a 15–30 GiB user download:
+  source deletion happens strictly after verified SHA-256 + `sync_all` and user
+  confirmation (or `--yes`).
+- Maintaining `xtool` and `swiftly` asset hashes requires a manifest release CI
+  workflow before Stage 1 ships.

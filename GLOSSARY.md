@@ -31,8 +31,11 @@ version instead of following the Channel's Manifest.
 _Avoid_: lock, freeze, override
 
 **Shim**:
-A symlink inside `DATA/bin` pointing to the active `xtoolbox` binary that dispatches
-behavior by inspecting `argv[0]` (`xtool`, `swift`, `simctl`).
+An optional symlink inside `DATA/bin` pointing to the active `xtoolbox` binary
+that dispatches behavior by inspecting `argv[0]` (`xtool`, `swift`, `simctl`).
+In v1, default `PATH` setup installs only `xtoolbox` and runs tools prefixed
+(`xtoolbox xtool`, `xtoolbox swift`, `xtoolbox simctl`), while `argv[0]` Shim
+dispatch stays supported in core.
 _Avoid_: proxy, alias, stub (when the active dispatcher is meant)
 
 **Activation**:

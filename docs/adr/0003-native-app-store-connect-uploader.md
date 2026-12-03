@@ -1,7 +1,7 @@
 ---
-status: proposed
-date: 2026-12-02
-owner-approved: false
+status: accepted
+date: 2026-12-03
+owner-approved: true
 ---
 
 # Native Rust App Store Connect uploader (`xtoolbox upload`)
@@ -61,31 +61,42 @@ P-256 crates, and `xtool` already defines a clean `ASCKey` model (`id`,
    printing Apple's structured diagnostics (`infos`, `warnings`, `errors`).
    Support `--no-wait` to exit as soon as upload commit succeeds.
 
-### 2. Three-tier authentication strategy (zero Anisette spoofing)
+### 2. Three-tier authentication strategy (zero Anisette spoofing, locked)
 
 `xtoolbox upload` supports three authentication paths, selecting the strongest
 official API path automatically:
 
 | Tier | User / Environment | Auth mechanism | Upload endpoint | 2FA frequency |
 | --- | --- | --- | --- | --- |
-| **1. Interactive Admin (primary)** | Interactive developer with Admin / Account Holder role | Apple Account web IDMSA login + 2FA → auto-mint scoped `.p8` ASC Key in OS keyring | Public `https://api.appstoreconnect.apple.com/v1/buildUploads` (ES256 JWT) | Once (at key mint) |
+| **1. Interactive Admin (primary)** | Interactive developer with Admin / Account Holder role | Apple Account web IDMSA login + 2FA → auto-mint scoped `APP_MANAGER` `.p8` ASC Key named `xtoolbox (<hostname>)` in OS keyring | Public `https://api.appstoreconnect.apple.com/v1/buildUploads` (ES256 JWT) | Once (at key mint) |
 | **2. Interactive Non-Admin (fallback)** | Interactive developer with Developer / App Manager role (cannot mint keys) | Apple Account web IDMSA login + 2FA → `myacinfo` session cookie in OS keyring | Web `https://appstoreconnect.apple.com/iris/v1/...` (`myacinfo` cookie) | Only when session expires |
 | **3. Headless / CI** | CI runners or users with an existing `.p8` key | Explicit `.p8` key via flags or env (`ASC_KEY_ID`, `ASC_ISSUER_ID`, `ASC_PRIVATE_KEY_PATH`) | Public `https://api.appstoreconnect.apple.com/v1/buildUploads` (ES256 JWT) | Never |
 
-Key design properties:
+Locked security and credential rules:
 
+- **Minimum role & auditable key name:** auto-minted Admin `.p8` keys request the
+  minimum **`APP_MANAGER`** role (never full `ADMIN`) and are named
+  **`xtoolbox (<hostname>)`** so they are trivially auditable and revocable in
+  App Store Connect.
 - **Zero Anisette spoofing:** web IDMSA login uses Apple's standard browser
   sign-in and 2FA flow to obtain `myacinfo`—no fake macOS hardware headers or
   remote Anisette servers.
-- **Full `xtool` `ASCKey` compatibility:** auto-minted and user-supplied `.p8`
-  keys follow Apple's standard `AuthKey_<KEYID>.p8` PKCS#8 EC P-256 PEM format
-  with 10-character Key ID (`kid`) and UUID Issuer ID (`iss`), generating ES256
-  JWTs (`alg: "ES256"`, `typ: "JWT"`, `aud: "appstoreconnect-v1"`, 15-minute TTL
-  with 2-minute renewal margin), matching `xtool`'s `ASCKey.swift`.
-- **Credential security:** passwords and 2FA codes are never stored on disk;
-  minted `.p8` keys and `myacinfo` session cookies live in the OS keyring
-  (Linux D-Bus Secret Service / macOS Keychain). Credentials, cookies, JWTs, and
-  presigned upload URLs/headers are redacted from all logs and `--json` output.
+- **Isolated keyring entry (locked):** `xtoolbox` stores its minted `.p8` key and
+  `myacinfo` session isolated in its own OS keyring entry (Linux D-Bus Secret
+  Service / macOS Keychain). It never silently mutates `~/.config/xtool`; an
+  explicit opt-in export/link helper for `xtool` may be added later. Keys still
+  follow Apple's standard `AuthKey_<KEYID>.p8` PKCS#8 EC P-256 PEM format
+  (10-character Key ID `kid`, UUID Issuer ID `iss`, ES256 JWTs with
+  `aud: "appstoreconnect-v1"`, 15-minute TTL and 2-minute renewal margin),
+  matching `xtool`'s `ASCKey.swift`.
+- **Headless Linux without Secret Service (locked):** on SSH/container hosts with
+  no running D-Bus Secret Service daemon, `xtoolbox upload` refuses to persist
+  interactive sessions by default and instructs the user to supply explicit CI
+  `.p8` flags/environment variables. (An opt-in chmod-`0600` encrypted file
+  fallback may be added later only if real usage demands it.)
+- **Zero secret leakage:** passwords, 2FA codes, cookies (`myacinfo`, `itctx`),
+  `.p8` private keys, JWTs, and presigned upload URLs/headers are never written
+  to logs or `--json` output.
 
 ### 3. Upload protocol and HTTP transport discipline
 
@@ -109,11 +120,13 @@ must not inject unexpected `Content-Encoding` or alter signed headers; API JSON
 requests must explicitly handle gzip/`Accept-Encoding` cleanly so responses are
 neither double-decoded nor rejected by Apple's edge proxies.
 
-### 4. Stage 2.2 early validation spike (throwaway build on work repo)
+### 4. Stage 2.2 early validation spike (throwaway build on work repo, locked)
 
 Before investing in the full Stage 2.3 interactive UX, IDMSA state machine, and
-keyring storage, we run a tiny, isolated Rust spike (Stage 2.2) that the owner
-will test against a throwaway build number on their work repository once built.
+keyring storage, we run a tiny, isolated Rust spike under
+**`spikes/asc-upload-spike/`** (excluded from Cargo workspace members, matching
+Voyager7's `spikes/` convention) that the owner will test against a throwaway
+build number on their work repository once built.
 
 The spike must empirically verify four unknowns:
 
@@ -142,30 +155,9 @@ any user-facing code ships.
   (`.p8` env/flags).
 - The core upload engine exposes a clean progress/event interface that the
   post-v1 Tauri GUI can reuse verbatim for drag-and-drop uploads.
-- Auto-minting a `.p8` key for Admin accounts avoids repeated 2FA interruptions
-  and shifts routine uploads onto Apple's documented public v1 API rather than
-  private web endpoints.
+- Auto-minting an `APP_MANAGER` `.p8` key (`xtoolbox (<hostname>)`) for Admin
+  accounts avoids repeated 2FA interruptions while keeping privileges narrow and
+  isolated from `~/.config/xtool`.
 - Non-Admin accounts remain supported via the `myacinfo` `iris` fallback, though
   `iris` is an undocumented Apple web API and must carry clear error diagnostics
   if Apple alters web auth or endpoints.
-
-## Open architect questions
-
-1. **Auto-minted `.p8` key role & name:** When an Admin signs in interactively,
-   what minimum App Store Connect role should the auto-minted key request
-   (`APP_MANAGER` is sufficient for build uploads and avoids full `ADMIN`
-   privilege), and should its display name follow a recognizable pattern such as
-   `xtoolbox (<hostname>)` so it is easy to audit or revoke in App Store Connect?
-2. **Sharing the `.p8` key with `xtool`:** Since the minted `.p8` key matches
-   `xtool`'s `ASCKey` format, should `xtoolbox` keep its upload key isolated in
-   its own keyring entry by default and only offer an explicit opt-in command to
-   export/link it for `xtool`, or share automatically?
-3. **Headless Linux without a Secret Service daemon:** On SSH/container hosts
-   with no D-Bus keyring running, should `xtoolbox upload` refuse to persist
-   `myacinfo` / minted `.p8` keys (requiring explicit CI `.p8` env/flags or
-   re-login per invocation), or offer an opt-in chmod-`0600` encrypted file
-   store?
-4. **Throwaway-build spike location:** Should the Stage 2.2 spike live under
-   `spikes/asc-upload-spike/` (excluded from workspace default members, matching
-   Voyager7's `spikes/` convention) and be deleted or archived once Stage 2.3
-   absorbs the verified findings?

@@ -1,7 +1,7 @@
 ---
-status: proposed
-date: 2026-12-02
-owner-approved: false
+status: accepted
+date: 2026-12-03
+owner-approved: true
 ---
 
 # Product scope, Hard Boundary with `xsim`, joint v1.0 release, and Apple `simctl` interface parity
@@ -46,8 +46,11 @@ parallel without destabilizing or coupling to `xsim-linux`.
    without ever downloading from Apple or mutating Apple files.
 3. **Native App Store Connect upload (`xtoolbox upload`):** Transporter.app-style
    `.ipa` submission in pure Rust (ADR-003).
-4. **Unified developer shims:** `argv[0]` symlink dispatch for `xtool`, `swift`
-   (when managed), and `simctl`.
+4. **Unified developer dispatch:** prefixed subcommands by default in v1
+   (`xtoolbox xtool ...`, `xtoolbox swift ...`, `xtoolbox simctl ...`, and
+   `xtoolbox xsim ...` for future simulator maintenance), backed by `argv[0]`
+   symlink Shim support kept in `xtoolbox-core` so optional bare shims (`xtool`,
+   `swift`, `simctl`) can be toggled later without rewriting.
 5. **Diagnostics and setup:** a fast (`< 2 s`) `xtoolbox doctor --json` and an
    idempotent, resumable `xtoolbox setup` wizard.
 
@@ -65,7 +68,7 @@ contract (Stage 3), `xtoolbox` enforces a **Hard Boundary** against `xsim-linux`
 - **No speculative `xsim` host checks** in `xtoolbox doctor` (such as Vulkan,
   lavapipe, `/dev/fuse`, or rootless Podman probes) until Stage 3 locks §10.
 - **Exactly three narrow seams are reserved in Stages 0–2:**
-  1. The `simctl` Shim interface (`argv[0] = simctl` and `xtoolbox simctl`),
+  1. The `simctl` Shim interface (`xtoolbox simctl` and `argv[0] = simctl`),
      implemented on macOS as a transparent passthrough to `xcrun simctl` and on
      Linux as an explicit, truthful Stage 3 placeholder returning a non-zero exit
      code without faking simulator output.
@@ -78,59 +81,56 @@ contract (Stage 3), `xtoolbox` enforces a **Hard Boundary** against `xsim-linux`
 
 Stages 1 (`xtool` + Swift updater) and 2 (Apple Artifact Store + `xtoolbox upload`)
 produce real, testable internal checkpoints with zero `xsim` dependency. However,
-StackFlip's first public **v1.0** release ships `xtoolbox` and `xsim` together:
+StackFlip's first public **v1.0** release ships `xtoolbox` and `xsim` together,
+**Linux-first**:
 
 - One installation gives Linux iOS developers the complete loop: Swift + `xtool`
   (build/device) → `xsim` via `simctl` (Metal-backed simulator) → `xtoolbox upload`
   (TestFlight / App Store Connect), all pinned, signed, and rollback-safe.
 - Software-only simulator rendering is **not** acceptable for v1.0 (locked
   2026-11-20); `xtoolbox` v1.0 waits for Metal-backed `xsim`.
+- **macOS packaging follows immediately after Linux Joint v1.0**, while keeping
+  the `xcrun simctl` passthrough seam compiled into `xtoolbox` from Stage 0.
 
-### 4. Apple `simctl` interface parity (locked 2026-11-12)
+### 4. Apple `simctl` interface parity and prefixed CLI default (locked)
 
 We do not design our own simulator CLI:
 
 - Apple's `xcrun simctl` is the specification for subcommands, flags, exit codes,
   and stdout/stderr formats (`list devices --json`, `boot`, `shutdown`, `spawn`,
   `push`, `io`, device settings, and related commands).
-- `xtoolbox simctl ...` and an invoked symlink `simctl ...` (`argv[0]` dispatch)
-  must accept the same input and emit the same output as Apple's `simctl`.
+- **Prefixed subcommands first for v1:** default `PATH` setup installs only
+  `xtoolbox` in `DATA/bin`. Wrapped tools run prefixed: `xtoolbox xtool ...`,
+  `xtoolbox swift ...`, `xtoolbox simctl ...`, and (for future simulator
+  maintenance) `xtoolbox xsim ...`.
+- **Optional bare Shims retained in core:** `xtoolbox-core` retains full
+  `argv[0]` symlink dispatch (`xtool`, `swift`, `simctl`) so users or future
+  releases can toggle bare `PATH` symlinks without rewriting dispatch logic.
 - On **macOS**, `simctl` passes straight through to Apple's real `xcrun simctl`.
 - On **Linux**, `simctl` dispatches to the active `xsim` backend once Stage 3 is
   wired, exporting `XSIM_APPLE_STORE`, `XSIM_RUNTIMES_DIR`, and `XSIM_STATE_DIR`.
 - Real outputs from a Mac are recorded as fixtures and tested in CI so tools
   such as T3 Code and `agent-device` work unchanged.
 
-**Scope note on live screen and input:** T3 Code's Device panel uses `simctl` for
-device lifecycle and settings (`list devices --json`, `shutdown`, `spawn`, `push`,
-`io`), while live video and touch/pointer input run over `serve-sim`'s wire
-formats (AVCC H.264 over HTTP, binary WebSocket input, MJPEG fallback) through a
-`DeviceHost` seam. `simctl` parity in `xtoolbox` covers the CLI surface; live
-display streaming remains on the `xsim` side of the Hard Boundary until Stage 3
-decides how `xtoolbox` surfaces it.
+### 5. `serve-sim` wire parity stays in `xsim` (locked)
+
+T3 Code's Device panel uses `simctl` for device lifecycle and settings, while
+live video and touch/pointer input run over `serve-sim`'s wire formats (AVCC
+H.264 over HTTP, binary WebSocket input, MJPEG fallback) through a `DeviceHost`
+seam. **`serve-sim` wire parity belongs exclusively in the future clean `xsim`
+repo's ADR**, not in `xtoolbox`, preserving the Hard Boundary.
 
 ## Consequences
 
-- Stages 1 and 2 can proceed in parallel with `xsim` Metal work without churn,
+- Default `PATH` stays clean (only `xtoolbox` installed by default) with zero
+  risk of colliding with a user's existing `swift` or `xtool` binaries while
+  keeping bare symlink shims a clean toggle away.
+- Stages 1 and 2 proceed in parallel with `xsim` Metal work without churn,
   disk contention on `/mnt/DATA`, or breaking refactors when `xsim`'s container
   and Vulkan host architecture settles.
-- Legacy Draft 1 §10 (`xsim` release contract) is explicitly superseded and will
-  be replaced by a new Stage 3 ADR once `xsim` Metal Step 2+ locks the host
-  service, GPU passthrough, and rootless Podman rules.
+- Legacy Draft 1 §10 (`xsim` release contract) is superseded and will be
+  replaced by a Stage 3 ADR once `xsim` Metal Step 2+ locks the host service,
+  GPU passthrough, and rootless Podman rules.
 - `xtoolbox` remains MIT-licensed with zero GPL-3.0 Darling code linked into its
   binary; `xsim`'s patched Darling runtime stays cleanly separated across process
   and container boundaries with its own published GPL-3.0 source.
-
-## Open architect questions
-
-1. **Legacy `xsim` symlink alongside `simctl`:** Should `DATA/bin` expose only
-   `simctl` (strict Apple parity) or also an `xsim` Shim for `xsim`-specific
-   maintenance commands (for example `xsim doctor` or prefix reset), or should
-   maintenance live under `xtoolbox xsim ...`?
-2. **`serve-sim` wire parity ownership:** Should `serve-sim` wire compatibility
-   (for T3 Code's Device panel on Linux) be specified exclusively in the clean
-   `xsim` repo's ADR, or should `xtoolbox` reserve a subcommand/port-discovery
-   seam for it in Stage 3?
-3. **macOS v1.0 distribution:** Is macOS `xtoolbox` (with `xcrun simctl`
-   passthrough and native `xtoolbox upload`) a Day-1 Joint v1.0 artifact, or
-   Linux-first at v1.0 with macOS packaged immediately after?
