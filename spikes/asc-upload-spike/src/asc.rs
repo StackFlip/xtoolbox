@@ -18,8 +18,11 @@ use serde::{Deserialize, Serialize};
 use ureq::SendBody;
 use ureq::config::AutoHeaderValue;
 
-use crate::auth::{ApiMode, AuthError, AuthMode, RedactedAuthSummary};
-use crate::ipa::{FileChecksums, IpaMetadata, STREAM_BUFFER_BYTES};
+use crate::auth::{ApiMode, AuthError, AuthMode, RedactedAuthSummary, SecretString};
+use crate::ipa::{
+    FileChecksums, FileIdentity, IpaMetadata, STREAM_BUFFER_BYTES, capture_metadata_identity,
+    metadata_matches_identity,
+};
 
 /// Default parallel worker count for presigned chunk `PUT` uploads.
 pub const DEFAULT_CONCURRENCY: usize = 4;
@@ -367,10 +370,19 @@ impl fmt::Display for AscError {
 
 impl std::error::Error for AscError {}
 
-#[derive(Clone, Deserialize)]
+fn deserialize_secret_string<'de, D>(deserializer: D) -> Result<SecretString, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    Ok(SecretString::new(raw))
+}
+
+#[derive(Deserialize)]
 struct UploadHeader {
     name: String,
-    value: String,
+    #[serde(deserialize_with = "deserialize_secret_string")]
+    value: SecretString,
 }
 
 impl fmt::Debug for UploadHeader {
@@ -382,11 +394,12 @@ impl fmt::Debug for UploadHeader {
     }
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UploadOperation {
     method: String,
-    url: String,
+    #[serde(deserialize_with = "deserialize_secret_string")]
+    url: SecretString,
     offset: u64,
     length: u64,
     #[serde(default)]
@@ -480,6 +493,7 @@ impl AscClient {
         options: &UploadOptions,
         stderr: &mut dyn Write,
     ) -> Result<UploadReport, AscError> {
+        let file_identity = resolve_live_file_identity(ipa_path, ipa)?;
         let app_id = self.resolve_app_id(auth, &ipa.bundle_id, options, stderr)?;
         let _ = writeln!(stderr, "Creating buildUpload for app {app_id}...");
         let build_upload_id = self.create_build_upload(auth, &app_id, ipa)?;
@@ -493,7 +507,7 @@ impl AscClient {
         self.validate_upload_operations(&ops, ipa.file_size)?;
 
         let (chunks_uploaded, bytes_uploaded) =
-            self.execute_upload_operations(ipa_path, &ops, stderr)?;
+            self.execute_upload_operations(ipa_path, file_identity, &ops, stderr)?;
         let _ = writeln!(
             stderr,
             "Committing buildUploadFile {file_id} ({})...",
@@ -733,9 +747,9 @@ impl AscClient {
                 message: String::from("missing data.attributes.uploadOperations"),
             })?;
         let ops: Vec<UploadOperation> =
-            serde_json::from_value(ops_val).map_err(|err| AscError::InvalidResponse {
+            serde_json::from_value(ops_val).map_err(|_| AscError::InvalidResponse {
                 operation: "reserve buildUploadFile",
-                message: format!("malformed uploadOperations: {err}"),
+                message: String::from("malformed uploadOperations entry structure"),
             })?;
         Ok((file_id, ops))
     }
@@ -758,41 +772,54 @@ impl AscClient {
                 ),
             });
         }
+        let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(ops.len());
         for (idx, op) in ops.iter().enumerate() {
-            if !op.method.eq_ignore_ascii_case("PUT") {
-                return Err(AscError::InvalidUploadOperation {
-                    message: format!(
-                        "uploadOperation #{idx} uses unsupported method '{}'",
-                        op.method
-                    ),
-                });
-            }
-            if op.length == 0 {
-                return Err(AscError::InvalidUploadOperation {
-                    message: format!("uploadOperation #{idx} has zero length"),
-                });
-            }
-            let end = op.offset.checked_add(op.length).ok_or_else(|| {
-                AscError::InvalidUploadOperation {
-                    message: format!("uploadOperation #{idx} offset + length overflows u64"),
-                }
-            })?;
-            if end > file_size {
-                return Err(AscError::InvalidUploadOperation {
-                    message: format!(
-                        "uploadOperation #{idx} range [{}..{end}) exceeds file size {file_size}",
-                        op.offset
-                    ),
-                });
-            }
-            validate_presigned_url(&op.url, self.allow_loopback_http)?;
+            ranges.push(self.validate_single_upload_op(idx, op, file_size)?);
         }
-        Ok(())
+        verify_contiguous_coverage(&mut ranges, file_size)
+    }
+
+    fn validate_single_upload_op(
+        &self,
+        idx: usize,
+        op: &UploadOperation,
+        file_size: u64,
+    ) -> Result<(u64, u64), AscError> {
+        if !op.method.eq_ignore_ascii_case("PUT") {
+            return Err(AscError::InvalidUploadOperation {
+                message: format!(
+                    "uploadOperation #{idx} uses unsupported method '{}'",
+                    op.method
+                ),
+            });
+        }
+        if op.length == 0 {
+            return Err(AscError::InvalidUploadOperation {
+                message: format!("uploadOperation #{idx} has zero length"),
+            });
+        }
+        let end =
+            op.offset
+                .checked_add(op.length)
+                .ok_or_else(|| AscError::InvalidUploadOperation {
+                    message: format!("uploadOperation #{idx} offset + length overflows u64"),
+                })?;
+        if end > file_size {
+            return Err(AscError::InvalidUploadOperation {
+                message: format!(
+                    "uploadOperation #{idx} range [{}..{end}) exceeds file size {file_size}",
+                    op.offset
+                ),
+            });
+        }
+        validate_presigned_url(op.url.expose(), self.allow_loopback_http)?;
+        Ok((op.offset, end))
     }
 
     fn execute_upload_operations(
         &self,
         ipa_path: &Path,
+        file_identity: FileIdentity,
         ops: &[UploadOperation],
         stderr: &mut dyn Write,
     ) -> Result<(u64, u64), AscError> {
@@ -813,6 +840,7 @@ impl AscClient {
                 let ctx = ChunkWorkerCtx {
                     client: self,
                     ipa_path,
+                    file_identity,
                     ops,
                     next_idx: &next_idx,
                     abort_flag: &abort_flag,
@@ -845,6 +873,7 @@ impl AscClient {
     fn upload_single_chunk_with_retries(
         &self,
         ipa_path: &Path,
+        file_identity: FileIdentity,
         chunk_index: usize,
         total_chunks: usize,
         op: &UploadOperation,
@@ -852,7 +881,7 @@ impl AscClient {
     ) -> Result<(), AscError> {
         let mut last_err: Option<AscError> = None;
         for attempt in 1..=self.config.chunk_retries_max {
-            match self.send_single_chunk_put(ipa_path, op) {
+            match self.send_single_chunk_put(ipa_path, file_identity, op) {
                 Ok(()) => {
                     let _ = log_tx.send(format!(
                         "Uploaded chunk {}/{total_chunks} (offset={}, bytes={})",
@@ -887,6 +916,7 @@ impl AscClient {
     fn send_single_chunk_put(
         &self,
         ipa_path: &Path,
+        file_identity: FileIdentity,
         op: &UploadOperation,
     ) -> Result<(), ChunkAttemptError> {
         let mut file = File::open(ipa_path).map_err(|err| {
@@ -895,6 +925,18 @@ impl AscClient {
                 message: err.to_string(),
             })
         })?;
+        let meta = file.metadata().map_err(|err| {
+            ChunkAttemptError::Fatal(AscError::Io {
+                operation: "stat .ipa for chunk PUT",
+                message: err.to_string(),
+            })
+        })?;
+        if !metadata_matches_identity(&meta, file_identity) {
+            return Err(ChunkAttemptError::Fatal(AscError::Io {
+                operation: "verify .ipa identity",
+                message: String::from(".ipa file changed or was replaced during upload"),
+            }));
+        }
         file.seek(SeekFrom::Start(op.offset)).map_err(|err| {
             ChunkAttemptError::Fatal(AscError::Io {
                 operation: "seek .ipa for chunk PUT",
@@ -902,7 +944,7 @@ impl AscClient {
             })
         })?;
 
-        let req = apply_presigned_headers(self.put_agent.put(&op.url), op)?;
+        let req = apply_presigned_headers(self.put_agent.put(op.url.expose()), op)?;
         let mut reader = FixedChunkReader {
             file,
             remaining: op.length,
@@ -965,9 +1007,11 @@ impl AscClient {
         stderr: &mut dyn Write,
     ) -> Result<BuildUploadStatus, AscError> {
         let url = format!("{}/buildUploads/{build_upload_id}", self.config.base_url);
+        let mut last_status: Option<BuildUploadStatus> = None;
         for attempt in 1..=max_attempts {
             let value = self.send_api_json(auth, ApiMethod::Get, &url, None, "poll buildUpload")?;
-            let status = parse_build_upload_status(build_upload_id, &value, attempt)?;
+            let secrets = auth.secret_fragments();
+            let status = parse_build_upload_status(build_upload_id, &value, attempt, &secrets)?;
             let _ = writeln!(
                 stderr,
                 "Poll {attempt}/{max_attempts}: state={} (infos={}, warnings={}, errors={})",
@@ -979,12 +1023,15 @@ impl AscClient {
             if status.state == "COMPLETE" || status.state == "FAILED" || status.state == "INVALID" {
                 return Ok(status);
             }
+            last_status = Some(status);
             if attempt < max_attempts && interval_secs > 0 {
                 thread::sleep(Duration::from_secs(interval_secs));
             }
         }
-        let last = self.send_api_json(auth, ApiMethod::Get, &url, None, "poll buildUpload")?;
-        parse_build_upload_status(build_upload_id, &last, max_attempts)
+        last_status.ok_or_else(|| AscError::InvalidResponse {
+            operation: "poll buildUpload",
+            message: String::from("poll loop completed with no status response"),
+        })
     }
 
     fn send_api_json(
@@ -1081,10 +1128,21 @@ impl AscClient {
             return Ok(parsed);
         }
 
+        if (300..400).contains(&status) {
+            return Err(ApiAttemptError::Fatal(AscError::ApiRejected {
+                operation,
+                status,
+                detail: String::from(
+                    "unexpected HTTP redirect (check endpoint URL or expired iris session)",
+                ),
+            }));
+        }
+
+        let secrets = auth.secret_fragments();
         let err = AscError::ApiRejected {
             operation,
             status,
-            detail: format_api_error(&bytes),
+            detail: format_api_error(&bytes, &secrets),
         };
         if method.is_idempotent() && is_retryable_status(status) {
             Err(ApiAttemptError::Retryable(err))
@@ -1120,6 +1178,7 @@ enum ApiAttemptError {
 struct ChunkWorkerCtx<'a> {
     client: &'a AscClient,
     ipa_path: &'a Path,
+    file_identity: FileIdentity,
     ops: &'a [UploadOperation],
     next_idx: &'a AtomicUsize,
     abort_flag: &'a AtomicBool,
@@ -1140,6 +1199,7 @@ fn run_chunk_worker(ctx: &ChunkWorkerCtx<'_>) {
         };
         if let Err(err) = ctx.client.upload_single_chunk_with_retries(
             ctx.ipa_path,
+            ctx.file_identity,
             idx,
             ctx.ops.len(),
             op,
@@ -1183,12 +1243,80 @@ impl Read for FixedChunkReader {
     }
 }
 
+fn resolve_live_file_identity(
+    ipa_path: &Path,
+    ipa: &IpaMetadata,
+) -> Result<FileIdentity, AscError> {
+    let file = File::open(ipa_path).map_err(|err| AscError::Io {
+        operation: "open .ipa for upload",
+        message: err.to_string(),
+    })?;
+    let meta = file.metadata().map_err(|err| AscError::Io {
+        operation: "stat .ipa for upload",
+        message: err.to_string(),
+    })?;
+    if let Some(expected) = ipa.file_identity {
+        if !metadata_matches_identity(&meta, expected) {
+            return Err(AscError::Io {
+                operation: "verify .ipa identity",
+                message: String::from(".ipa file changed or was replaced after preflight"),
+            });
+        }
+        return Ok(expected);
+    }
+    if !meta.is_file() || meta.len() != ipa.file_size {
+        return Err(AscError::Io {
+            operation: "verify .ipa size",
+            message: String::from(".ipa size changed or path is not a regular file"),
+        });
+    }
+    Ok(capture_metadata_identity(&meta))
+}
+
+fn verify_contiguous_coverage(ranges: &mut [(u64, u64)], file_size: u64) -> Result<(), AscError> {
+    ranges.sort_unstable();
+    let Some(&(first_start, mut cursor)) = ranges.first() else {
+        return Err(AscError::InvalidUploadOperation {
+            message: String::from("Apple returned zero uploadOperations"),
+        });
+    };
+    if first_start != 0 {
+        return Err(AscError::InvalidUploadOperation {
+            message: format!("uploadOperations leave leading gap [0..{first_start})"),
+        });
+    }
+    for &(start, end) in ranges.iter().skip(1) {
+        if start < cursor {
+            return Err(AscError::InvalidUploadOperation {
+                message: format!(
+                    "uploadOperations overlap at byte offset {start} (previous end {cursor})"
+                ),
+            });
+        }
+        if start > cursor {
+            return Err(AscError::InvalidUploadOperation {
+                message: format!("uploadOperations leave byte gap [{cursor}..{start})"),
+            });
+        }
+        cursor = end;
+    }
+    if cursor != file_size {
+        return Err(AscError::InvalidUploadOperation {
+            message: format!(
+                "uploadOperations cover [0..{cursor}), leaving missing tail [{cursor}..{file_size})"
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn build_api_agent(config: &AscClientConfig, allow_loopback_http: bool) -> ureq::Agent {
     let agent_config = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(config.connect_timeout_secs)))
         .timeout_recv_response(Some(Duration::from_secs(config.recv_timeout_secs)))
         .timeout_recv_body(Some(Duration::from_secs(config.recv_timeout_secs)))
-        .max_redirects(HTTP_REDIRECTS_MAX)
+        .max_redirects(0)
+        .max_redirects_will_error(false)
         .http_status_as_error(false)
         .https_only(!allow_loopback_http)
         .user_agent(format!("xtoolbox-asc-spike/{}", env!("CARGO_PKG_VERSION")))
@@ -1216,30 +1344,89 @@ fn build_put_agent(config: &AscClientConfig, allow_loopback_http: bool) -> ureq:
     ureq::Agent::new_with_config(agent_config)
 }
 
-/// Returns `true` only when `url` is a plain `http://` loopback address.
+/// Returns `true` only when `url` is a valid `http://` loopback authority without userinfo.
 #[must_use]
 pub fn is_loopback_http_url(url: &str) -> bool {
-    let lower = url.to_ascii_lowercase();
-    lower.starts_with("http://127.0.0.1:")
-        || lower.starts_with("http://127.0.0.1/")
-        || lower.starts_with("http://localhost:")
-        || lower.starts_with("http://localhost/")
-        || lower.starts_with("http://[::1]:")
-        || lower.starts_with("http://[::1]/")
+    if url
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return false;
+    }
+    let Some(rest) = strip_prefix_ascii_ci(url, "http://") else {
+        return false;
+    };
+    let Some(host) = extract_authority_host(rest) else {
+        return false;
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]"
+}
+
+fn strip_prefix_ascii_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = input.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        input.get(prefix.len()..)
+    } else {
+        None
+    }
+}
+
+fn extract_authority_host(after_scheme: &str) -> Option<&str> {
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = after_scheme.get(..authority_end)?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    if let Some(bracket_end) = authority.find(']') {
+        if !authority.starts_with('[') {
+            return None;
+        }
+        let host = authority.get(..=bracket_end)?;
+        let trailing = authority.get(bracket_end.saturating_add(1)..)?;
+        if trailing.is_empty() || is_valid_port_suffix(trailing) {
+            return Some(host);
+        }
+        return None;
+    }
+    match authority.split_once(':') {
+        Some((host, port))
+            if !host.is_empty() && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            Some(host)
+        }
+        Some(_) => None,
+        None => Some(authority),
+    }
+}
+
+fn is_valid_port_suffix(suffix: &str) -> bool {
+    let Some(port) = suffix.strip_prefix(':') else {
+        return false;
+    };
+    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn normalize_base_url(raw: &str) -> Result<(String, bool), AscError> {
     let trimmed = raw.trim().trim_end_matches('/');
-    let allow_loopback = is_loopback_http_url(trimmed);
-    if trimmed.to_ascii_lowercase().starts_with("https://") {
-        if trimmed.len() <= "https://".len() {
+    if trimmed
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err(AscError::InvalidConfig {
+            message: String::from("base URL contains whitespace or control characters"),
+        });
+    }
+    if let Some(rest) = strip_prefix_ascii_ci(trimmed, "https://") {
+        if extract_authority_host(rest).is_none() {
             return Err(AscError::InvalidConfig {
-                message: String::from("base URL host is empty"),
+                message: String::from("base URL host is empty or invalid"),
             });
         }
         return Ok((trimmed.to_string(), false));
     }
-    if allow_loopback {
+    if is_loopback_http_url(trimmed) {
         return Ok((trimmed.to_string(), true));
     }
     Err(AscError::InsecureUrl {
@@ -1248,8 +1435,19 @@ fn normalize_base_url(raw: &str) -> Result<(String, bool), AscError> {
 }
 
 fn validate_presigned_url(url: &str, allow_loopback_http: bool) -> Result<(), AscError> {
-    let lower = url.to_ascii_lowercase();
-    if lower.starts_with("https://") {
+    if url
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err(AscError::InsecureUrl {
+            message: String::from(
+                "presigned upload URL contains disallowed whitespace/control chars",
+            ),
+        });
+    }
+    if let Some(rest) = strip_prefix_ascii_ci(url, "https://")
+        && extract_authority_host(rest).is_some()
+    {
         return Ok(());
     }
     if allow_loopback_http && is_loopback_http_url(url) {
@@ -1292,12 +1490,15 @@ fn apply_presigned_headers(
     for header in &op.request_headers {
         let name = header.name.trim();
         let lower = name.to_ascii_lowercase();
-        if lower == "content-encoding" || lower == "transfer-encoding" || lower == "accept-encoding"
-        {
-            continue;
+        if lower == "transfer-encoding" {
+            return Err(ChunkAttemptError::Fatal(AscError::InvalidUploadOperation {
+                message: String::from(
+                    "presigned uploadOperation contains unsupported Transfer-Encoding header",
+                ),
+            }));
         }
         if lower == "content-length" {
-            let declared = header.value.trim().parse::<u64>().map_err(|_| {
+            let declared = header.value.expose().trim().parse::<u64>().map_err(|_| {
                 ChunkAttemptError::Fatal(AscError::InvalidUploadOperation {
                     message: String::from("presigned Content-Length header is invalid"),
                 })
@@ -1312,7 +1513,7 @@ fn apply_presigned_headers(
             }
             has_content_length = true;
         }
-        req = req.header(name, header.value.as_str());
+        req = req.header(name, header.value.expose());
     }
     if !has_content_length {
         req = req.header("Content-Length", op.length.to_string());
@@ -1451,6 +1652,7 @@ fn parse_build_upload_status(
     build_upload_id: &str,
     value: &serde_json::Value,
     polls_executed: u32,
+    secrets: &[String],
 ) -> Result<BuildUploadStatus, AscError> {
     let attrs = value
         .get("data")
@@ -1489,22 +1691,27 @@ fn parse_build_upload_status(
     Ok(BuildUploadStatus {
         build_upload_id: build_upload_id.to_string(),
         state,
-        infos: parse_state_details(detail_container.get("infos").or_else(|| attrs.get("infos"))),
+        infos: parse_state_details(
+            detail_container.get("infos").or_else(|| attrs.get("infos")),
+            secrets,
+        ),
         warnings: parse_state_details(
             detail_container
                 .get("warnings")
                 .or_else(|| attrs.get("warnings")),
+            secrets,
         ),
         errors: parse_state_details(
             detail_container
                 .get("errors")
                 .or_else(|| attrs.get("errors")),
+            secrets,
         ),
         polls_executed,
     })
 }
 
-fn parse_state_details(raw: Option<&serde_json::Value>) -> Vec<StateDetail> {
+fn parse_state_details(raw: Option<&serde_json::Value>, secrets: &[String]) -> Vec<StateDetail> {
     let Some(items) = raw.and_then(serde_json::Value::as_array) else {
         return Vec::new();
     };
@@ -1513,13 +1720,13 @@ fn parse_state_details(raw: Option<&serde_json::Value>) -> Vec<StateDetail> {
         let code = item
             .get("code")
             .and_then(serde_json::Value::as_str)
-            .map(str::to_string);
+            .map(|s| sanitize_diagnostic_text(s, secrets));
         let description = item
             .get("description")
             .or_else(|| item.get("detail"))
             .or_else(|| item.get("title"))
             .and_then(serde_json::Value::as_str)
-            .map(str::to_string);
+            .map(|s| sanitize_diagnostic_text(s, secrets));
         out.push(StateDetail { code, description });
     }
     out
@@ -1538,7 +1745,7 @@ fn read_bounded_bytes<R: Read>(reader: R, max_bytes: u64) -> Result<Vec<u8>, Str
     Ok(out)
 }
 
-fn format_api_error(bytes: &[u8]) -> String {
+fn format_api_error(bytes: &[u8], secrets: &[String]) -> String {
     if bytes.is_empty() {
         return String::from("empty error response");
     }
@@ -1551,20 +1758,58 @@ fn format_api_error(bytes: &[u8]) -> String {
             let code = err
                 .get("code")
                 .and_then(serde_json::Value::as_str)
-                .unwrap_or("UNKNOWN");
+                .map_or_else(
+                    || String::from("UNKNOWN"),
+                    |s| sanitize_diagnostic_text(s, secrets),
+                );
             let title = err
                 .get("title")
                 .and_then(serde_json::Value::as_str)
-                .unwrap_or("");
+                .map_or_else(String::new, |s| sanitize_diagnostic_text(s, secrets));
             let detail = err
                 .get("detail")
                 .and_then(serde_json::Value::as_str)
-                .unwrap_or("");
+                .map_or_else(String::new, |s| sanitize_diagnostic_text(s, secrets));
             parts.push(format!("[{code}] {title}: {detail}"));
         }
         return parts.join("; ");
     }
     String::from("non-JSON API error response")
+}
+
+fn sanitize_diagnostic_text(raw: &str, secrets: &[String]) -> String {
+    let mut cleaned: String = raw
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    for secret in secrets {
+        if !secret.is_empty() {
+            cleaned = cleaned.replace(secret.as_str(), "[REDACTED]");
+        }
+    }
+    for prefix in [
+        "Bearer ",
+        "myacinfo=",
+        "itctx=",
+        "Authorization:",
+        "Cookie:",
+    ] {
+        cleaned = redact_token_after_prefix(&cleaned, prefix);
+    }
+    cleaned.chars().take(240).collect()
+}
+
+fn redact_token_after_prefix(input: &str, prefix: &str) -> String {
+    let Some(pos) = input.find(prefix) else {
+        return input.to_string();
+    };
+    let head = input.get(..pos).unwrap_or("");
+    let after = input.get(pos.saturating_add(prefix.len())..).unwrap_or("");
+    let rest_idx = after
+        .find(|c: char| c.is_whitespace() || c == ';')
+        .unwrap_or(after.len());
+    let tail = after.get(rest_idx..).unwrap_or("");
+    format!("{head}{prefix}[REDACTED]{tail}")
 }
 
 fn map_chunk_transport_error(err: &ureq::Error) -> ChunkAttemptError {
@@ -1605,7 +1850,13 @@ fn classify_ureq_error(err: &ureq::Error, include_bad_uri: bool) -> (bool, Strin
             }
         }
         ureq::Error::Tls(msg) => (false, format!("TLS error: {msg}")),
-        other => (false, format!("HTTP transport error ({other:?})")),
+        other => {
+            if include_bad_uri {
+                (false, format!("HTTP transport error ({other:?})"))
+            } else {
+                (false, String::from("HTTP transport error (redacted)"))
+            }
+        }
     }
 }
 
@@ -2255,5 +2506,295 @@ mod tests {
         assert!(msg.contains("ENTITY_ERROR"));
         assert!(!msg.contains(&pem));
         assert!(!msg.contains("eyJ"));
+    }
+
+    #[test]
+    fn rejects_gapped_and_overlapping_upload_operations() {
+        let client = AscClient::new(AscClientConfig::default()).unwrap();
+        let mk_op = |offset: u64, length: u64| UploadOperation {
+            method: String::from("PUT"),
+            url: SecretString::new(String::from("https://upload.example.com/part")),
+            offset,
+            length,
+            request_headers: Vec::new(),
+        };
+        let gapped = vec![mk_op(0, 50), mk_op(60, 40)];
+        assert!(matches!(
+            client.validate_upload_operations(&gapped, 100),
+            Err(AscError::InvalidUploadOperation { .. })
+        ));
+
+        let overlapping = vec![mk_op(0, 60), mk_op(50, 50)];
+        assert!(matches!(
+            client.validate_upload_operations(&overlapping, 100),
+            Err(AscError::InvalidUploadOperation { .. })
+        ));
+
+        let truncated = vec![mk_op(0, 50), mk_op(50, 40)];
+        assert!(matches!(
+            client.validate_upload_operations(&truncated, 100),
+            Err(AscError::InvalidUploadOperation { .. })
+        ));
+
+        let exact = vec![mk_op(50, 50), mk_op(0, 50)];
+        assert!(client.validate_upload_operations(&exact, 100).is_ok());
+    }
+
+    #[test]
+    fn rejects_userinfo_at_sign_in_loopback_and_base_urls() {
+        assert!(!is_loopback_http_url("http://127.0.0.1@evil.com/v1"));
+        assert!(!is_loopback_http_url("http://user@127.0.0.1:8080/v1"));
+        assert!(is_loopback_http_url("http://127.0.0.1:8080/v1"));
+
+        let spoofed = AscClient::new(AscClientConfig {
+            base_url: String::from("http://127.0.0.1@evil.com/v1"),
+            ..AscClientConfig::default()
+        })
+        .unwrap_err();
+        assert!(matches!(spoofed, AscError::InsecureUrl { .. }));
+    }
+
+    #[test]
+    fn redacts_echoed_myacinfo_and_invalid_json_body() {
+        let dir = TempDir::new().unwrap();
+        let ipa_path = build_large_test_ipa(&dir);
+        let ipa = inspect_ipa(&ipa_path, SignaturePolicy::RequireSigned).unwrap();
+        let cookie_val = "secret_myacinfo_token_value";
+        let iris = IrisSession::new(
+            &SecretString::new(String::from(cookie_val)),
+            Some(&SecretString::new(String::from("csrf-tok"))),
+        )
+        .unwrap();
+        let (srv_url, _rec, handle) = spawn_loopback_server(2, move |req| {
+            if req.target == "/iris/v1/buildUploads" {
+                MockResponse::json(
+                    201,
+                    &serde_json::json!({"data": {"type": "buildUploads", "id": "bu-iris"}}),
+                )
+            } else {
+                MockResponse {
+                    status: 201,
+                    headers: vec![(
+                        String::from("Content-Type"),
+                        String::from("application/json"),
+                    )],
+                    body: format!("not json {cookie_val}").into_bytes(),
+                }
+            }
+        });
+        let client = AscClient::new(AscClientConfig {
+            base_url: format!("{srv_url}/iris/v1"),
+            ..AscClientConfig::default()
+        })
+        .unwrap();
+        let mut auth = AuthMode::Iris(iris);
+        let opts = UploadOptions {
+            app_id_override: Some(String::from("123")),
+            checksum_algo: ChecksumAlgorithm::Sha256,
+            poll: PollMode::Disabled,
+            execution: ExecutionMode::Live,
+        };
+        let err = client
+            .upload_ipa(&ipa_path, &ipa, &mut auth, &opts, &mut Vec::new())
+            .unwrap_err();
+        handle.join().unwrap();
+        let msg = err.to_string();
+        assert!(!msg.contains(cookie_val));
+        assert!(!msg.contains("not json"));
+    }
+
+    #[test]
+    fn rejects_transfer_encoding_header_on_put_op() {
+        let te_op = UploadOperation {
+            method: String::from("PUT"),
+            url: SecretString::new(String::from("https://upload.example.com/part")),
+            offset: 0,
+            length: 10,
+            request_headers: vec![UploadHeader {
+                name: String::from("Transfer-Encoding"),
+                value: SecretString::new(String::from("chunked")),
+            }],
+        };
+        let req = ureq::put("https://upload.example.com/part");
+        assert!(matches!(
+            apply_presigned_headers(req, &te_op),
+            Err(ChunkAttemptError::Fatal(
+                AscError::InvalidUploadOperation { .. }
+            ))
+        ));
+    }
+
+    #[test]
+    fn preserves_content_and_accept_encoding_headers_on_put() {
+        let dir = TempDir::new().unwrap();
+        let ipa_path = build_large_test_ipa(&dir);
+        let ipa = inspect_ipa(&ipa_path, SignaturePolicy::RequireSigned).unwrap();
+        let (_pem, jwt_gen, _) = test_v1_auth();
+        let (base, rec, handle) = spawn_loopback_server(4, move |req| {
+            if req.method == "PUT" {
+                return MockResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                };
+            }
+            match req.target.as_str() {
+                "/v1/buildUploads" => MockResponse::json(
+                    201,
+                    &serde_json::json!({"data": {"type": "buildUploads", "id": "bu-enc"}}),
+                ),
+                "/v1/buildUploadFiles" => MockResponse::json(
+                    201,
+                    &serde_json::json!({
+                        "data": {"type": "buildUploadFiles", "id": "buf-enc", "attributes": {"uploadOperations": [{
+                            "method": "PUT",
+                            "url": format!("http://{}/put/0", req.headers.get("host").unwrap()),
+                            "offset": 0,
+                            "length": ipa.file_size,
+                            "requestHeaders": [
+                                {"name": "Content-Encoding", "value": "identity"},
+                                {"name": "Accept-Encoding", "value": "identity"}
+                            ]
+                        }]}}
+                    }),
+                ),
+                "/v1/buildUploadFiles/buf-enc" => {
+                    MockResponse::json(200, &serde_json::json!({"data": {"id": "buf-enc"}}))
+                }
+                _ => MockResponse::json(404, &serde_json::json!({})),
+            }
+        });
+        let client = AscClient::new(AscClientConfig {
+            base_url: format!("{base}/v1"),
+            ..AscClientConfig::default()
+        })
+        .unwrap();
+        let mut auth = AuthMode::PublicV1(jwt_gen);
+        let opts = UploadOptions {
+            app_id_override: Some(String::from("123")),
+            checksum_algo: ChecksumAlgorithm::Sha256,
+            poll: PollMode::Disabled,
+            execution: ExecutionMode::Live,
+        };
+        client
+            .upload_ipa(&ipa_path, &ipa, &mut auth, &opts, &mut Vec::new())
+            .unwrap();
+        handle.join().unwrap();
+        let reqs = rec.lock().unwrap();
+        let put_req = reqs.iter().find(|r| r.method == "PUT").unwrap();
+        assert_eq!(
+            put_req.headers.get("content-encoding").map(String::as_str),
+            Some("identity")
+        );
+        assert_eq!(
+            put_req.headers.get("accept-encoding").map(String::as_str),
+            Some("identity")
+        );
+    }
+
+    #[test]
+    fn poll_max_one_performs_single_get_without_extra_poll() {
+        let dir = TempDir::new().unwrap();
+        let ipa_path = build_large_test_ipa(&dir);
+        let ipa = inspect_ipa(&ipa_path, SignaturePolicy::RequireSigned).unwrap();
+        let (_pem, jwt_gen, _) = test_v1_auth();
+        let poll_hits = Arc::new(AtomicUsize::new(0));
+        let poll_hits_srv = Arc::clone(&poll_hits);
+        let (base, _rec, handle) = spawn_loopback_server(5, move |req| {
+            if req.method == "PUT" {
+                return MockResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                };
+            }
+            match (req.method.as_str(), req.target.as_str()) {
+                ("POST", "/v1/buildUploads") => MockResponse::json(
+                    201,
+                    &serde_json::json!({"data": {"type": "buildUploads", "id": "bu-p1"}}),
+                ),
+                ("POST", "/v1/buildUploadFiles") => MockResponse::json(
+                    201,
+                    &serde_json::json!({
+                        "data": {"type": "buildUploadFiles", "id": "buf-p1", "attributes": {"uploadOperations": [{
+                            "method": "PUT",
+                            "url": format!("http://{}/put/0", req.headers.get("host").unwrap()),
+                            "offset": 0,
+                            "length": ipa.file_size,
+                            "requestHeaders": []
+                        }]}}
+                    }),
+                ),
+                ("PATCH", "/v1/buildUploadFiles/buf-p1") => {
+                    MockResponse::json(200, &serde_json::json!({"data": {"id": "buf-p1"}}))
+                }
+                ("GET", "/v1/buildUploads/bu-p1") => {
+                    poll_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    MockResponse::json(
+                        200,
+                        &serde_json::json!({"data": {"id": "bu-p1", "attributes": {"state": {"state": "AWAITING_UPLOAD", "infos": [], "warnings": [], "errors": []}}}}),
+                    )
+                }
+                _ => MockResponse::json(404, &serde_json::json!({})),
+            }
+        });
+        let client = AscClient::new(AscClientConfig {
+            base_url: format!("{base}/v1"),
+            ..AscClientConfig::default()
+        })
+        .unwrap();
+        let mut auth = AuthMode::PublicV1(jwt_gen);
+        let opts = UploadOptions {
+            app_id_override: Some(String::from("123")),
+            checksum_algo: ChecksumAlgorithm::Sha256,
+            poll: PollMode::Enabled {
+                max_attempts: 1,
+                interval_secs: 1,
+            },
+            execution: ExecutionMode::Live,
+        };
+        let report = client
+            .upload_ipa(&ipa_path, &ipa, &mut auth, &opts, &mut Vec::new())
+            .unwrap();
+        handle.join().unwrap();
+        assert_eq!(poll_hits.load(Ordering::SeqCst), 1);
+        let status = report.final_status.as_ref().unwrap();
+        assert_eq!(status.polls_executed, 1);
+        assert_eq!(status.state, "AWAITING_UPLOAD");
+    }
+
+    #[test]
+    fn rejects_302_redirect_without_following() {
+        let dir = TempDir::new().unwrap();
+        let ipa_path = build_large_test_ipa(&dir);
+        let ipa = inspect_ipa(&ipa_path, SignaturePolicy::RequireSigned).unwrap();
+        let (_pem, jwt_gen, _) = test_v1_auth();
+        let (redir_base, redir_rec, redir_handle) = spawn_loopback_server(1, |_| MockResponse {
+            status: 302,
+            headers: vec![(
+                String::from("Location"),
+                String::from("http://127.0.0.1:9/stolen"),
+            )],
+            body: Vec::new(),
+        });
+        let client = AscClient::new(AscClientConfig {
+            base_url: format!("{redir_base}/v1"),
+            ..AscClientConfig::default()
+        })
+        .unwrap();
+        let mut auth = AuthMode::PublicV1(jwt_gen);
+        let opts = UploadOptions {
+            app_id_override: Some(String::from("123")),
+            checksum_algo: ChecksumAlgorithm::Sha256,
+            poll: PollMode::Disabled,
+            execution: ExecutionMode::Live,
+        };
+        assert!(
+            client
+                .upload_ipa(&ipa_path, &ipa, &mut auth, &opts, &mut Vec::new())
+                .is_err()
+        );
+        redir_handle.join().unwrap();
+        assert_eq!(redir_rec.lock().unwrap().len(), 1);
     }
 }

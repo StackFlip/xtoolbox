@@ -202,7 +202,7 @@ fn emit_report(
     let failed_status = report
         .final_status
         .as_ref()
-        .filter(|s| s.state == "FAILED" || s.state == "INVALID");
+        .filter(|s| s.state == "FAILED" || s.state == "INVALID" || s.state == "AWAITING_UPLOAD");
 
     match output {
         OutputFormat::Json => {
@@ -679,5 +679,41 @@ mod tests {
                 .contains("Final status: FAILED")
         );
         assert!(String::from_utf8(stderr_text).unwrap().contains("BAD_SIG"));
+    }
+
+    #[test]
+    fn emit_report_returns_failure_for_awaiting_upload_after_wait() {
+        let dir = TempDir::new().unwrap();
+        let ipa_path = create_signed_fixture_ipa(&dir);
+        let ipa = inspect_ipa(&ipa_path, SignaturePolicy::RequireSigned).unwrap();
+        let tok = SecretString::new(String::from("tok"));
+        let iris = IrisSession::new(&tok, None).unwrap();
+        let report = UploadReport {
+            dry_run: false,
+            mode: ApiMode::Iris,
+            base_url: String::from("https://appstoreconnect.apple.com/iris/v1"),
+            auth: AuthMode::Iris(iris).redacted_summary(),
+            ipa,
+            checksum_algo: ChecksumAlgorithm::Sha256,
+            app_id: Some(String::from("123")),
+            build_upload_id: Some(String::from("bu-wait")),
+            build_upload_file_id: Some(String::from("buf-wait")),
+            chunks_uploaded: 1,
+            bytes_uploaded: 100,
+            final_status: Some(BuildUploadStatus {
+                build_upload_id: String::from("bu-wait"),
+                state: String::from("AWAITING_UPLOAD"),
+                infos: Vec::new(),
+                warnings: Vec::new(),
+                errors: Vec::new(),
+                polls_executed: 1,
+            }),
+            planned_requests: Vec::new(),
+        };
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = emit_report(&report, OutputFormat::Json, &mut stdout, &mut stderr);
+        assert_eq!(code, ExitCode::FAILURE);
     }
 }

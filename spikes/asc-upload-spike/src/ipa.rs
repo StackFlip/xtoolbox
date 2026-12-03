@@ -6,7 +6,7 @@
 
 use std::fmt::{self, Write as _};
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use md5::Md5;
@@ -17,6 +17,9 @@ use zip::ZipArchive;
 /// Maximum ZIP archive entries inspected in a single `.ipa`.
 pub const IPA_ENTRIES_MAX: usize = 65_536;
 
+/// Maximum ZIP central directory byte size permitted before parsing (64 MiB).
+pub const ZIP_CENTRAL_DIR_BYTES_MAX: u64 = 64 * 1024 * 1024;
+
 /// Maximum `Info.plist` size permitted when inspecting an `.ipa` (1 MiB).
 pub const INFO_PLIST_BYTES_MAX: u64 = 1_048_576;
 
@@ -25,6 +28,17 @@ pub const STREAM_BUFFER_BYTES: usize = 65_536;
 
 /// Maximum directory nesting depth permitted for `.ipa` archive entries.
 pub const PATH_DEPTH_MAX: usize = 64;
+
+const ZIP_EOCD_MIN_LEN: usize = 22;
+const ZIP_EOCD_SCAN_BYTES_MAX: u64 = 65_557;
+const ZIP_EOCD_SIGNATURE: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
+
+/// File identity captured during `.ipa` preflight to detect mid-upload mutation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileIdentity {
+    pub file_size: u64,
+    pub unix_dev_ino: Option<(u64, u64)>,
+}
 
 /// Target Apple platform mapped to App Store Connect API `platform` enum values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -111,6 +125,9 @@ pub struct IpaMetadata {
     pub entry_count: u64,
     /// Single-pass streaming MD5 and SHA-256 checksums.
     pub checksums: FileChecksums,
+    /// Captured file size and Unix `(dev, ino)` used to detect mid-upload mutation.
+    #[serde(skip)]
+    pub(crate) file_identity: Option<FileIdentity>,
 }
 
 /// Errors returned while inspecting or hashing an `.ipa` archive.
@@ -269,24 +286,24 @@ struct ArchiveScan {
 }
 
 /// Inspects an `.ipa` archive, parses `Info.plist`, checks signature presence,
-/// and computes streaming MD5 + SHA-256 digests.
+/// and computes streaming MD5 + SHA-256 digests from the same opened file handle.
 ///
 /// # Errors
 ///
 /// Returns [`IpaError`] if the archive is unreadable, malformed, contains path
-/// traversal entries, exceeds metadata caps, lacks required `Info.plist` fields,
-/// or fails [`SignaturePolicy::RequireSigned`].
-///
-/// # Panics
-///
-/// Panics only if an internal size invariant between metadata and streaming hashing
-/// is violated.
+/// traversal entries, exceeds metadata or central-directory caps, mutates during
+/// hashing, lacks required `Info.plist` fields, or fails [`SignaturePolicy::RequireSigned`].
 pub fn inspect_ipa(
     path: &Path,
     signature_policy: SignaturePolicy,
 ) -> Result<IpaMetadata, IpaError> {
-    let (file_name, file_size) = validate_ipa_file_metadata(path)?;
-    let file = File::open(path).map_err(|err| io_err("open .ipa", path, &err))?;
+    let mut file = File::open(path).map_err(|err| io_err("open .ipa", path, &err))?;
+    let (file_name, identity) = validate_open_ipa_file(&file, path)?;
+    validate_zip_central_dir_size(&mut file, identity.file_size, path)?;
+
+    let mut hash_file = file
+        .try_clone()
+        .map_err(|err| io_err("clone .ipa handle", path, &err))?;
     let mut archive = ZipArchive::new(file).map_err(|err| IpaError::InvalidArchive {
         path: path.to_path_buf(),
         message: err.to_string(),
@@ -300,13 +317,17 @@ pub fn inspect_ipa(
         scan.has_code_signature,
         scan.has_mobileprovision,
     )?;
+    drop(archive);
 
-    let checksums = compute_file_checksums(path)?;
-    assert_eq!(checksums.file_size, file_size);
+    hash_file
+        .seek(SeekFrom::Start(0))
+        .map_err(|err| io_err("rewind .ipa for checksums", path, &err))?;
+    let checksums = compute_reader_checksums(&mut hash_file, path)?;
+    verify_file_unchanged(&hash_file, path, identity, checksums.file_size)?;
 
     Ok(IpaMetadata {
         file_name,
-        file_size,
+        file_size: identity.file_size,
         app_bundle_dir: format!("Payload/{}", scan.app_bundle_name),
         bundle_id: parsed.bundle_id,
         short_version: parsed.short_version,
@@ -316,6 +337,7 @@ pub fn inspect_ipa(
         has_mobileprovision: scan.has_mobileprovision,
         entry_count: scan.entry_count,
         checksums,
+        file_identity: Some(identity),
     })
 }
 
@@ -330,13 +352,20 @@ pub fn inspect_ipa(
 /// Panics only if the internal MD5 (32 hex) or SHA-256 (64 hex) digest length invariant fails.
 pub fn compute_file_checksums(path: &Path) -> Result<FileChecksums, IpaError> {
     let mut file = File::open(path).map_err(|err| io_err("open .ipa for checksums", path, &err))?;
+    compute_reader_checksums(&mut file, path)
+}
+
+fn compute_reader_checksums<R: Read>(
+    reader: &mut R,
+    path: &Path,
+) -> Result<FileChecksums, IpaError> {
     let mut md5_hasher = Md5::new();
     let mut sha256_hasher = Sha256::new();
     let mut buffer = vec![0u8; STREAM_BUFFER_BYTES];
     let mut total_bytes: u64 = 0;
 
     loop {
-        let count = file
+        let count = reader
             .read(&mut buffer)
             .map_err(|err| io_err("read .ipa for checksums", path, &err))?;
         if count == 0 {
@@ -378,16 +407,44 @@ pub(crate) fn encode_lower_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn validate_ipa_file_metadata(path: &Path) -> Result<(String, u64), IpaError> {
-    let meta = fs::metadata(path).map_err(|err| io_err("stat .ipa", path, &err))?;
+pub(crate) fn capture_metadata_identity(meta: &fs::Metadata) -> FileIdentity {
+    #[cfg(unix)]
+    let unix_dev_ino = {
+        use std::os::unix::fs::MetadataExt as _;
+        Some((meta.dev(), meta.ino()))
+    };
+    #[cfg(not(unix))]
+    let unix_dev_ino = None;
+
+    FileIdentity {
+        file_size: meta.len(),
+        unix_dev_ino,
+    }
+}
+
+pub(crate) fn metadata_matches_identity(meta: &fs::Metadata, expected: FileIdentity) -> bool {
+    if !meta.is_file() || meta.len() != expected.file_size {
+        return false;
+    }
+    let current = capture_metadata_identity(meta);
+    match (expected.unix_dev_ino, current.unix_dev_ino) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
+}
+
+fn validate_open_ipa_file(file: &File, path: &Path) -> Result<(String, FileIdentity), IpaError> {
+    let meta = file
+        .metadata()
+        .map_err(|err| io_err("stat .ipa", path, &err))?;
     if !meta.is_file() {
         return Err(IpaError::InvalidArchive {
             path: path.to_path_buf(),
             message: String::from("path is not a regular file"),
         });
     }
-    let file_size = meta.len();
-    if file_size == 0 {
+    let identity = capture_metadata_identity(&meta);
+    if identity.file_size == 0 {
         return Err(IpaError::InvalidArchive {
             path: path.to_path_buf(),
             message: String::from("file is empty"),
@@ -402,7 +459,99 @@ fn validate_ipa_file_metadata(path: &Path) -> Result<(String, u64), IpaError> {
             path: path.to_path_buf(),
             message: String::from("path lacks a valid UTF-8 file name"),
         })?;
-    Ok((file_name, file_size))
+    Ok((file_name, identity))
+}
+
+fn verify_file_unchanged(
+    file: &File,
+    path: &Path,
+    expected: FileIdentity,
+    hashed_bytes: u64,
+) -> Result<(), IpaError> {
+    if hashed_bytes != expected.file_size {
+        return Err(IpaError::InvalidArchive {
+            path: path.to_path_buf(),
+            message: format!(
+                ".ipa size changed during inspection (expected {}, hashed {hashed_bytes})",
+                expected.file_size
+            ),
+        });
+    }
+    let meta = file
+        .metadata()
+        .map_err(|err| io_err("stat .ipa", path, &err))?;
+    if !metadata_matches_identity(&meta, expected) {
+        return Err(IpaError::InvalidArchive {
+            path: path.to_path_buf(),
+            message: String::from(".ipa file changed or was replaced during inspection"),
+        });
+    }
+    Ok(())
+}
+
+fn validate_zip_central_dir_size(
+    file: &mut File,
+    file_size: u64,
+    path: &Path,
+) -> Result<(), IpaError> {
+    if file_size < ZIP_EOCD_MIN_LEN as u64 {
+        return Err(IpaError::InvalidArchive {
+            path: path.to_path_buf(),
+            message: String::from("file is smaller than minimum ZIP EOCD record"),
+        });
+    }
+    let scan_len = file_size.min(ZIP_EOCD_SCAN_BYTES_MAX);
+    let scan_start = file_size.saturating_sub(scan_len);
+    file.seek(SeekFrom::Start(scan_start))
+        .map_err(|err| io_err("seek ZIP EOCD", path, &err))?;
+    let mut tail = Vec::new();
+    file.take(scan_len)
+        .read_to_end(&mut tail)
+        .map_err(|err| io_err("read ZIP EOCD", path, &err))?;
+    file.seek(SeekFrom::Start(0))
+        .map_err(|err| io_err("rewind ZIP after EOCD", path, &err))?;
+
+    if let Some(cd_bytes) = find_eocd_central_dir_bytes(&tail)
+        && cd_bytes > ZIP_CENTRAL_DIR_BYTES_MAX
+    {
+        return Err(IpaError::InvalidArchive {
+            path: path.to_path_buf(),
+            message: format!(
+                "ZIP central directory size {cd_bytes} bytes exceeds {ZIP_CENTRAL_DIR_BYTES_MAX}-byte cap"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn find_eocd_central_dir_bytes(tail: &[u8]) -> Option<u64> {
+    let max_offset = tail.len().checked_sub(ZIP_EOCD_MIN_LEN)?;
+    for pos in (0..=max_offset).rev() {
+        let sig = tail.get(pos..pos.saturating_add(4))?;
+        if sig != ZIP_EOCD_SIGNATURE {
+            continue;
+        }
+        let c0 = *tail.get(pos.saturating_add(20))?;
+        let c1 = *tail.get(pos.saturating_add(21))?;
+        let comment_len = usize::from(u16::from_le_bytes([c0, c1]));
+        if pos
+            .saturating_add(ZIP_EOCD_MIN_LEN)
+            .saturating_add(comment_len)
+            != tail.len()
+        {
+            continue;
+        }
+        let s0 = *tail.get(pos.saturating_add(12))?;
+        let s1 = *tail.get(pos.saturating_add(13))?;
+        let s2 = *tail.get(pos.saturating_add(14))?;
+        let s3 = *tail.get(pos.saturating_add(15))?;
+        let cd_size = u32::from_le_bytes([s0, s1, s2, s3]);
+        if cd_size != u32::MAX {
+            return Some(u64::from(cd_size));
+        }
+        return None;
+    }
+    None
 }
 
 fn scan_archive_entries(
@@ -429,6 +578,7 @@ fn scan_archive_entries(
                 path: path.to_path_buf(),
                 message: format!("failed reading ZIP entry #{idx}: {err}"),
             })?;
+        let is_non_empty_file = !entry.is_dir() && entry.size() > 0;
         let segments = validate_zip_entry_path(entry.name(), entry.enclosed_name().as_deref())?;
         if segments.first().map(String::as_str) != Some("Payload") {
             continue;
@@ -440,13 +590,20 @@ fn scan_archive_entries(
             continue;
         }
         record_app_bundle(&mut app_bundle_name, bundle)?;
-        if segments.len() == 3 && segments.get(2).map(String::as_str) == Some("Info.plist") {
+        if is_non_empty_file
+            && segments.len() == 3
+            && segments.get(2).map(String::as_str) == Some("Info.plist")
+        {
             info_plist_index = Some(idx);
         }
-        if segments.len() >= 3 && segments.get(2).map(String::as_str) == Some("_CodeSignature") {
+        if is_non_empty_file
+            && segments.len() >= 4
+            && segments.get(2).map(String::as_str) == Some("_CodeSignature")
+        {
             has_code_signature = true;
         }
-        if segments.len() == 3
+        if is_non_empty_file
+            && segments.len() == 3
             && segments.get(2).map(String::as_str) == Some("embedded.mobileprovision")
         {
             has_mobileprovision = true;
@@ -860,5 +1017,51 @@ mod tests {
 
         let err = inspect_ipa(&ipa_path, SignaturePolicy::AllowUnsigned).unwrap_err();
         assert!(matches!(err, IpaError::InfoPlistTooLarge { .. }));
+    }
+
+    #[test]
+    fn rejects_empty_signing_dirs_zero_byte_files_oversized_cd_and_size_drift() {
+        let dir = TempDir::new().unwrap();
+        let plist_bytes = encode_xml_plist(&sample_plist_dict(Some("iphoneos"), None));
+        let empty_dir_ipa = dir.path().join("empty_dirs.ipa");
+        {
+            let file = File::create(&empty_dir_ipa).unwrap();
+            let mut writer = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+            writer
+                .start_file("Payload/Demo.app/Info.plist", opts)
+                .unwrap();
+            writer.write_all(&plist_bytes).unwrap();
+            writer
+                .add_directory("Payload/Demo.app/_CodeSignature/", opts)
+                .unwrap();
+            writer
+                .add_directory("Payload/Demo.app/embedded.mobileprovision/", opts)
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        let err = inspect_ipa(&empty_dir_ipa, SignaturePolicy::RequireSigned).unwrap_err();
+        assert_eq!(
+            err,
+            IpaError::UnsignedArchive {
+                has_code_signature: false,
+                has_mobileprovision: false,
+            }
+        );
+
+        let mut eocd = [0u8; 22];
+        eocd[..4].copy_from_slice(&ZIP_EOCD_SIGNATURE);
+        let huge_cd = u32::try_from(ZIP_CENTRAL_DIR_BYTES_MAX + 1).unwrap();
+        eocd[12..16].copy_from_slice(&huge_cd.to_le_bytes());
+        let big_cd_path = dir.path().join("huge_cd.ipa");
+        fs::write(&big_cd_path, eocd).unwrap();
+        let cd_err = inspect_ipa(&big_cd_path, SignaturePolicy::AllowUnsigned).unwrap_err();
+        assert!(matches!(cd_err, IpaError::InvalidArchive { .. }));
+
+        let f = File::open(&empty_dir_ipa).unwrap();
+        let id = capture_metadata_identity(&f.metadata().unwrap());
+        let drift_err =
+            verify_file_unchanged(&f, &empty_dir_ipa, id, id.file_size + 1).unwrap_err();
+        assert!(matches!(drift_err, IpaError::InvalidArchive { .. }));
     }
 }

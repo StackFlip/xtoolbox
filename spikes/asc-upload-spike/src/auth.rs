@@ -494,6 +494,32 @@ impl AuthMode {
         }
     }
 
+    /// Returns a best-effort secret fragment list for diagnostic sanitization.
+    #[must_use]
+    pub(crate) fn secret_fragments(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        match self {
+            Self::PublicV1(generator) => {
+                if let Some(cached) = generator.cached.as_ref()
+                    && !cached.token.is_empty()
+                {
+                    out.push(cached.token.expose().to_string());
+                }
+            }
+            Self::Iris(session) => {
+                if !session.myacinfo.is_empty() {
+                    out.push(session.myacinfo.expose().to_string());
+                }
+                if let Some(itctx) = session.itctx.as_ref()
+                    && !itctx.is_empty()
+                {
+                    out.push(itctx.expose().to_string());
+                }
+            }
+        }
+        out
+    }
+
     /// Returns a strictly redacted summary suitable for `--json` output.
     #[must_use]
     pub fn redacted_summary(&self) -> RedactedAuthSummary {
@@ -701,6 +727,14 @@ fn sanitize_cookie_value(raw: &str, field: &'static str) -> Result<SecretString,
     Ok(SecretString::new(stripped.to_string()))
 }
 
+struct ZeroizingBuf(Vec<u8>);
+
+impl Drop for ZeroizingBuf {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
 fn read_secret_file_bounded(
     path: &Path,
     max_bytes: u64,
@@ -712,24 +746,24 @@ fn read_secret_file_bounded(
         message: err.to_string(),
     })?;
 
-    let mut raw = Vec::new();
+    let mut buf = ZeroizingBuf(Vec::new());
     file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut raw)
+        .read_to_end(&mut buf.0)
         .map_err(|err| AuthError::Io {
             operation: "read secret file",
             path: path.to_path_buf(),
             message: err.to_string(),
         })?;
 
-    let actual_len = u64::try_from(raw.len()).unwrap_or(u64::MAX);
+    let actual_len = u64::try_from(buf.0.len()).unwrap_or(u64::MAX);
     if actual_len > max_bytes {
-        raw.zeroize();
         return Err(AuthError::SecretFileTooLarge {
             path: path.to_path_buf(),
             max_bytes,
         });
     }
 
+    let raw = std::mem::take(&mut buf.0);
     let text = String::from_utf8(raw).map_err(|err| {
         let mut bytes = err.into_bytes();
         bytes.zeroize();
