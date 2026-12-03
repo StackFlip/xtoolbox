@@ -27,9 +27,12 @@ updates and rollback, and—once Stage 3 unlocks—`xsim` orchestration behind A
 2. **Never push.** This repository stays local and private until the owner pushes.
    Never run `git push`, create remote branches, or publish artifacts without an
    explicit request from the owner.
-3. **Never download or modify Apple files.** `xtoolbox` never fetches `Xcode.xip` or
-   iOS simulator runtime DMGs from Apple and never patches, re-signs, or mutates
-   user-supplied Apple artifacts.
+3. **Never host, redistribute, or modify Apple files.** `xtoolbox` never hosts
+   or mirrors `Xcode.xip` or iOS simulator runtime DMGs and never patches,
+   re-signs, or mutates Apple artifacts. In Stage 2.1+, user-authenticated
+   direct downloads from Apple's official CDN (`download.developer.apple.com` /
+   `updates.cdn-apple.com`, `xcodes` model) are permitted alongside manual
+   `xtoolbox apple import` (ADR-002).
 4. **Never invent custom simulator interfaces.** Apple's `xcrun simctl` is the CLI
    specification (ADR-001). Match real macOS inputs, flags, exit codes, and JSON
    outputs recorded as fixtures.
@@ -38,8 +41,8 @@ updates and rollback, and—once Stage 3 unlocks—`xsim` orchestration behind A
    including negative-space tests. Never add `unwrap()`, `expect()`, `panic!()`, or
    unchecked slice indexing in production code.
 6. **Protect credentials and secrets.** Never log, print in `--json`, or commit Apple
-   passwords, 2FA codes, `myacinfo` / `itctx` cookies, `.p8` private keys, or
-   presigned upload URLs/headers.
+   passwords, 2FA codes, `myacinfo` / `itctx` / `ADCDownloadAuth` cookies, `.p8`
+   private keys, or presigned upload URLs/headers.
 7. **Keep stdout clean.** In shim invocations, stdout belongs exclusively to the
    wrapped tool; `xtoolbox` diagnostics go to stderr. In `--json` commands, stdout
    emits only valid JSON.

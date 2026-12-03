@@ -123,9 +123,11 @@ multi-gigabyte archives whose sizes are known only at invocation time.
   `config.toml`, `setup.json`) atomically: write sibling temporary file, flush and
   `sync_all`, then atomic rename.
 - Never log, print, or serialize secrets (Apple passwords, 2FA codes, `myacinfo` /
-  `itctx` cookies, `.p8` PEM keys, presigned upload URLs or authorization headers).
-- Never download Apple Artifacts from Apple and never modify user-supplied Apple
-  Artifacts.
+  `itctx` / `ADCDownloadAuth` cookies, `.p8` PEM keys, presigned upload URLs or
+  authorization headers).
+- Never host, redistribute, or modify Apple Artifacts; direct downloads from
+  Apple's official CDN occur only with the user's own authenticated session
+  (ADR-002).
 
 ## Naming
 

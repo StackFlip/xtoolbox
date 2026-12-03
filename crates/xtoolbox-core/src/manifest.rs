@@ -29,7 +29,7 @@ pub const MINISIG_BYTES_MAX: u64 = 4_096;
 /// Maximum asset download size accepted from a manifest (2 GiB).
 ///
 /// Toolchain tarballs and `xtool` `AppImage` binaries stay well below 2 GiB;
-/// user-supplied Apple artifacts are imported locally and never downloaded.
+/// large Apple artifacts are handled separately in Stage 2.1 (not in release manifests).
 pub const ASSET_BYTES_MAX: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Maximum compatibility matrix rules permitted in a single manifest.

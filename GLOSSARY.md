@@ -49,9 +49,11 @@ downloading anything.
 _Avoid_: downgrade, revert, undo
 
 **Apple Artifact**:
-A user-supplied Apple archive—specifically `Xcode.xip` or an iOS simulator runtime
-DMG—imported into `xtoolbox`. Never downloaded by `xtoolbox`, never modified.
-_Avoid_: SDK bundle, Apple download, image (when ambiguous with OCI images)
+An official Apple archive—specifically `Xcode.xip` or an iOS simulator runtime
+DMG—acquired either via user-authenticated direct download from Apple's official
+CDN (`xcodes` model) or manual `apple import`. Never hosted/redistributed by
+`xtoolbox`, never modified.
+_Avoid_: SDK bundle, hosted Apple mirror, image (when ambiguous with OCI images)
 
 **Apple Artifact Store**:
 The content-addressed directory tree (`DATA/apple/blobs/sha256/<hash>` plus

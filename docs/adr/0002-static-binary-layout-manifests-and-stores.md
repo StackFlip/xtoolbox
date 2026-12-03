@@ -226,14 +226,45 @@ procedure:
     CLI UX (`xtoolbox swift ...`, `xtoolbox pin swift <ver>`,
     `xtoolbox rollback swift`).
 
-### 7. Content-addressed Apple Artifact Store (locked)
+### 7. Content-addressed Apple Artifact Store & Seamless Onboarding (Stage 2.1, amended 2026-12-03)
 
-- `xtoolbox` **never downloads Apple files** (`Xcode.xip`, iOS simulator runtime
-  DMGs) and **never modifies them**.
-- `xtoolbox apple import <path> [--copy] [--yes]` performs a disk-space floor
-  check, streams the file to compute its SHA-256 while inspecting the XIP table
-  of contents or DMG header to detect artifact kind and version, and places it
-  at `DATA/apple/blobs/sha256/<sha256>`, atomically updating
+- **No redistribution, never modified:** `xtoolbox` **never** hosts, mirrors, or
+  redistributes Apple files (`Xcode.xip`, iOS simulator runtime DMGs) and
+  **never** patches, re-signs, or modifies them.
+- **Seamless user-authenticated direct download (`XcodesOrg/xcodes` model):**
+  During `xtoolbox setup` (and the future optional GUI onboarding flow), after
+  the user signs in with their own Apple Account—reusing the shared IDMSA
+  authentication module specified in ADR-003—`xtoolbox` can download required
+  Apple Artifacts directly from Apple's official servers using the user's own
+  session:
+  - `Xcode.xip` via authenticated Apple Developer session (`ADCDownloadAuth`
+    against `download.developer.apple.com`).
+  - `iOS Simulator.dmg` via Apple's official `dvtdownloadableindex` /
+    `updates.cdn-apple.com` CDN.
+  - `ADCDownloadAuth` cookies follow the same secret-handling rules as
+    `myacinfo` / `itctx` (never logged, never printed in `--json`, never
+    persisted on headless hosts without a Secret Service keyring).
+- **Fast parallel multi-connection downloads & CDN edge selection:** To bring
+  10–15+ GB Apple downloads from multi-hour single-stream transfers down to
+  ~15–20 minutes, Stage 2.1 places large Apple downloads behind a clean internal
+  `ArtifactDownloader` trait/module supporting:
+  - Multi-connection parallel HTTP Range transfers—via `aria2c` (bundled or
+    managed as an optional/default accelerator, as in `xcodes`) or a native Rust
+    multi-connection Range engine behind the same trait.
+  - Official Apple CDN edge / mirror latency probing to pick the fastest edge.
+  - Disk-space floor checks before starting, resumable staging, and streaming
+    SHA-256 verification before committing into `DATA/apple/blobs/sha256/<sha256>`.
+- **CLI-first, GUI-ready core:** All authentication prompts, CDN edge/mirror
+  selection, and download progress events live in `xtoolbox-core` and emit
+  structured events / `--json`, so both CLI `xtoolbox setup` and the post-v1
+  GUI onboarding screen share the exact same implementation with zero duplicated
+  logic.
+- **Manual / offline import preserved (`xtoolbox apple import`):**
+  `xtoolbox apple import <path> [--copy] [--yes]` remains first-class for users
+  who already have local Apple archives or work offline. It runs a disk-space
+  floor check, streams the file to compute SHA-256 while inspecting the XIP
+  table of contents or DMG header to detect artifact kind and version, places it
+  at `DATA/apple/blobs/sha256/<sha256>`, and atomically updates
   `DATA/apple/index.json`:
   - **Same filesystem (default):** atomic `rename(2)` move (or stream-copy when
     `--copy` is passed).
@@ -244,9 +275,9 @@ procedure:
 - `xtoolbox apple list` reports kind, version, hash prefix, size, and active
   references; `xtoolbox apple remove <hash>` refuses deletion while any installed
   runtime or tool record still references the blob.
-- `xtoolbox` feeds imported `Xcode.xip` blobs to `xtool sdk install <blob-path>`
-  and reserves `XSIM_APPLE_STORE`, `XSIM_RUNTIMES_DIR`, and `XSIM_STATE_DIR` for
-  Stage 3 `xsim` extraction.
+- `xtoolbox` feeds imported or directly downloaded `Xcode.xip` blobs to
+  `xtool sdk install <blob-path>` and reserves `XSIM_APPLE_STORE`,
+  `XSIM_RUNTIMES_DIR`, and `XSIM_STATE_DIR` for Stage 3 `xsim` extraction.
 
 ## Consequences
 
@@ -255,6 +286,13 @@ procedure:
   while keeping dispatch overhead sub-millisecond.
 - Isolated `swiftly` eliminates distro-specific Swift tarball maintenance in v1
   while the `SwiftProvider` abstraction keeps future native replacement low-risk.
+- Onboarding becomes single-flow (`xtoolbox setup` signs in once and pulls
+  `Xcode.xip` + `iOS Simulator.dmg` directly from Apple's CDN at multi-connection
+  speed) while keeping zero Apple redistribution risk and full offline
+  `apple import` support.
+- Sharing the IDMSA authentication module between Stage 2.1 Apple Artifact
+  downloads and Stage 2.3 `xtoolbox upload` avoids duplicating Apple sign-in
+  and 2FA code.
 - Cross-filesystem `apple import` never risks losing a 15–30 GiB user download:
   source deletion happens strictly after verified SHA-256 + `sync_all` and user
   confirmation (or `--yes`).

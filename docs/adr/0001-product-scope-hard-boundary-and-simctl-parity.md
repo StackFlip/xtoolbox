@@ -41,9 +41,11 @@ parallel without destabilizing or coupling to `xsim-linux`.
 1. **Component lifecycle:** installing, verifying, activating, updating, pinning,
    and rolling back `xtoolbox`, `xtool`, `swift`, and—once Stage 3 unlocks—`xsim`
    from a single minisign-signed Manifest.
-2. **Apple Artifact Store:** importing user-supplied `Xcode.xip` and iOS
-   simulator runtime DMGs once into a content-addressed store shared across tools
-   without ever downloading from Apple or mutating Apple files.
+2. **Apple Artifact Store & Onboarding:** acquires `Xcode.xip` and iOS
+   simulator runtime DMGs via user-authenticated direct download from Apple's
+   official CDN (`XcodesOrg/xcodes` model) or manual `apple import`, stores them
+   once content-addressed, and shares them across tools without ever hosting,
+   redistributing, or mutating Apple files (ADR-002).
 3. **Native App Store Connect upload (`xtoolbox upload`):** Transporter.app-style
    `.ipa` submission in pure Rust (ADR-003).
 4. **Unified developer dispatch:** prefixed subcommands by default in v1

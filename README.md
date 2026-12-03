@@ -17,9 +17,12 @@ built in Rust by [StackFlip](https://stackflip.dev) (`xtoolbox.dev`).
   managed via isolated `swiftly` in v1 behind a swappable internal interface),
   and—once Stage 3 lands—`xsim` as one tested release set with per-component
   pins and compatibility checks.
-- **Content-addressed Apple Artifact Store:** imports user-supplied `Xcode.xip` and
-  iOS simulator runtime DMGs once, shares them safely across tools without ever
-  downloading from Apple or modifying Apple files.
+- **Content-addressed Apple Artifact Store & seamless onboarding:** acquires
+  `Xcode.xip` and iOS simulator runtime DMGs directly from Apple's official CDN
+  using the user's own Apple Account session (`xcodes` model, with parallel
+  multi-connection Range acceleration) or via manual `apple import`, and shares
+  them safely across tools without ever hosting, redistributing, or modifying
+  Apple files.
 - **Native App Store Connect upload (`xtoolbox upload`):** Transporter.app-grade
   UX in pure Rust (zero JVM, zero Ruby/fastlane, zero `iTMSTransporter`): Sign in
   with Apple Account, select team/app, pre-flight the `.ipa`, upload, and watch

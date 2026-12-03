@@ -78,9 +78,11 @@ Locked security and credential rules:
   minimum **`APP_MANAGER`** role (never full `ADMIN`) and are named
   **`xtoolbox (<hostname>)`** so they are trivially auditable and revocable in
   App Store Connect.
-- **Zero Anisette spoofing:** web IDMSA login uses Apple's standard browser
-  sign-in and 2FA flow to obtain `myacinfo`—no fake macOS hardware headers or
-  remote Anisette servers.
+- **Zero Anisette spoofing & shared IDMSA module:** web IDMSA login uses Apple's
+  standard browser sign-in and 2FA flow to obtain `myacinfo`—no fake macOS
+  hardware headers or remote Anisette servers. This same IDMSA authentication
+  module in `xtoolbox-core` is reused by Stage 2.1 Apple Artifact onboarding
+  (ADR-002) for `ADCDownloadAuth` downloads.
 - **Isolated keyring entry (locked):** `xtoolbox` stores its minted `.p8` key and
   `myacinfo` session isolated in its own OS keyring entry (Linux D-Bus Secret
   Service / macOS Keychain). It never silently mutates `~/.config/xtool`; an
