@@ -1,0 +1,249 @@
+#![forbid(unsafe_code)]
+
+#[cfg(test)]
+mod stage2_cli_tests {
+    use std::fs;
+    use std::io::Write as _;
+    use std::path::Path;
+    use std::process::{Command, Output};
+
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+    use tempfile::TempDir;
+    use xtoolbox_core::apple_store::{add_reference, remove_reference};
+    use xtoolbox_core::paths::{EnvSnapshot, ToolboxPaths};
+
+    fn bin_path() -> &'static str {
+        env!("CARGO_BIN_EXE_xtoolbox")
+    }
+
+    fn run_cli_isolated(toolbox_home: &Path, fake_home: &Path, args: &[&str]) -> Output {
+        Command::new(bin_path())
+            .env("XTOOLBOX_HOME", toolbox_home)
+            .env("HOME", fake_home)
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .env_remove("XDG_RUNTIME_DIR")
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn synthetic_xip(version: &str, body: &[u8]) -> Vec<u8> {
+        let toc = format!("<xar><toc><version>{version}</version></toc></xar>");
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(toc.as_bytes()).unwrap();
+        let comp = enc.finish().unwrap();
+
+        let mut out = Vec::with_capacity(28 + comp.len() + body.len());
+        out.extend_from_slice(b"xar!");
+        out.extend_from_slice(&28u16.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&(comp.len() as u64).to_be_bytes());
+        out.extend_from_slice(&(toc.len() as u64).to_be_bytes());
+        out.extend_from_slice(&1u32.to_be_bytes());
+        out.extend_from_slice(&comp);
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn synthetic_dmg(version: &str, body: &[u8]) -> Vec<u8> {
+        let plist = format!(
+            "<plist><dict><key>CFBundleShortVersionString</key><string>{version}</string></dict></plist>"
+        );
+        let mut trailer = [0u8; 512];
+        trailer[0..4].copy_from_slice(b"koly");
+        trailer[4..8].copy_from_slice(&4u32.to_be_bytes());
+        trailer[8..12].copy_from_slice(&512u32.to_be_bytes());
+        trailer[216..224].copy_from_slice(&(body.len() as u64).to_be_bytes());
+        trailer[224..232].copy_from_slice(&(plist.len() as u64).to_be_bytes());
+
+        let mut out = Vec::with_capacity(body.len() + plist.len() + 512);
+        out.extend_from_slice(body);
+        out.extend_from_slice(plist.as_bytes());
+        out.extend_from_slice(&trailer);
+        out
+    }
+
+    #[test]
+    fn cli_apple_import_copy_move_list_and_remove() {
+        let dir = TempDir::new().unwrap();
+        let tb_home = dir.path().join("tb");
+        let fake_home = dir.path().join("home");
+        fs::create_dir_all(&fake_home).unwrap();
+
+        let xip = dir.path().join("Xcode_16.2.xip");
+        let dmg = dir.path().join("iOS_18.2_Simulator_Runtime.dmg");
+        let bad = dir.path().join("broken.bin");
+        fs::write(&xip, synthetic_xip("16.2", b"cli-xip-body")).unwrap();
+        fs::write(&dmg, synthetic_dmg("18.2", b"cli-dmg-body")).unwrap();
+        fs::write(&bad, b"not-an-apple-artifact").unwrap();
+
+        let copy_out = run_cli_isolated(
+            &tb_home,
+            &fake_home,
+            &["apple", "import", xip.to_str().unwrap(), "--copy", "--json"],
+        );
+        assert!(copy_out.status.success());
+        assert!(copy_out.stderr.is_empty());
+        assert!(xip.exists());
+        let copy_json: serde_json::Value = serde_json::from_slice(&copy_out.stdout).unwrap();
+        assert_eq!(copy_json["mode"], "copy");
+
+        let move_out = run_cli_isolated(
+            &tb_home,
+            &fake_home,
+            &["apple", "import", dmg.to_str().unwrap(), "--json"],
+        );
+        assert!(move_out.status.success());
+        assert!(!dmg.exists());
+        let move_json: serde_json::Value = serde_json::from_slice(&move_out.stdout).unwrap();
+        let dmg_sha = move_json["record"]["sha256"].as_str().unwrap();
+
+        let bad_out = run_cli_isolated(
+            &tb_home,
+            &fake_home,
+            &["apple", "import", bad.to_str().unwrap(), "--json"],
+        );
+        assert!(!bad_out.status.success());
+        assert!(bad_out.stdout.is_empty());
+
+        let list_out = run_cli_isolated(&tb_home, &fake_home, &["apple", "list", "--json"]);
+        assert!(list_out.status.success());
+        let list_json: serde_json::Value = serde_json::from_slice(&list_out.stdout).unwrap();
+        assert_eq!(list_json["artifacts"].as_array().unwrap().len(), 2);
+
+        let rm_out = run_cli_isolated(
+            &tb_home,
+            &fake_home,
+            &["apple", "remove", &dmg_sha[..10], "--json"],
+        );
+        assert!(rm_out.status.success());
+        let list_after = run_cli_isolated(&tb_home, &fake_home, &["apple", "list", "--json"]);
+        let after_json: serde_json::Value = serde_json::from_slice(&list_after.stdout).unwrap();
+        assert_eq!(after_json["artifacts"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn cli_apple_remove_refuses_referenced_artifact() {
+        let dir = TempDir::new().unwrap();
+        let tb_home = dir.path().join("tb");
+        let fake_home = dir.path().join("home");
+        fs::create_dir_all(&fake_home).unwrap();
+
+        let xip = dir.path().join("Xcode_16.3.xip");
+        fs::write(&xip, synthetic_xip("16.3", b"ref-protected")).unwrap();
+        let imp = run_cli_isolated(
+            &tb_home,
+            &fake_home,
+            &["apple", "import", xip.to_str().unwrap(), "--json"],
+        );
+        assert!(imp.status.success());
+        let imp_json: serde_json::Value = serde_json::from_slice(&imp.stdout).unwrap();
+        let prefix = &imp_json["record"]["sha256"].as_str().unwrap()[..8];
+
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(tb_home.clone()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        add_reference(&paths, prefix, "xtool-sdk-16.3").unwrap();
+
+        let refused =
+            run_cli_isolated(&tb_home, &fake_home, &["apple", "remove", prefix, "--json"]);
+        assert!(!refused.status.success());
+        assert!(refused.stdout.is_empty());
+        assert!(
+            String::from_utf8(refused.stderr)
+                .unwrap()
+                .contains("xtool-sdk-16.3")
+        );
+
+        remove_reference(&paths, prefix, "xtool-sdk-16.3").unwrap();
+        let ok = run_cli_isolated(&tb_home, &fake_home, &["apple", "remove", prefix, "--json"]);
+        assert!(ok.status.success());
+    }
+
+    #[test]
+    fn cli_doctor_json_enforces_hard_boundary_and_stays_read_only() {
+        let dir = TempDir::new().unwrap();
+        let tb_home = dir.path().join("tb");
+        let fake_home = dir.path().join("home");
+        fs::create_dir_all(&fake_home).unwrap();
+
+        let out = run_cli_isolated(&tb_home, &fake_home, &["doctor", "--json"]);
+        assert!(out.status.success());
+        assert!(out.stderr.is_empty());
+
+        let raw = String::from_utf8(out.stdout.clone()).unwrap();
+        let lower = raw.to_ascii_lowercase();
+        for forbidden in [
+            "podman",
+            "docker",
+            "vulkan",
+            "lavapipe",
+            "darling",
+            "/mnt/data",
+        ] {
+            assert!(
+                !lower.contains(forbidden),
+                "unexpected {forbidden} in doctor output"
+            );
+        }
+
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["checks"].as_array().unwrap().len(), 9);
+        assert!(!fake_home.join(".config/xtool").exists());
+        assert!(!fake_home.join(".swiftpm").exists());
+    }
+
+    #[test]
+    fn cli_setup_from_installer_resumes_idempotently_and_redoes_step() {
+        let dir = TempDir::new().unwrap();
+        let tb_home = dir.path().join("tb");
+        let fake_home = dir.path().join("home");
+        fs::create_dir_all(&fake_home).unwrap();
+
+        let first = run_cli_isolated(
+            &tb_home,
+            &fake_home,
+            &["setup", "--from-installer", "--json"],
+        );
+        assert!(first.status.success());
+        assert!(first.stderr.is_empty());
+        let first_json: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+        assert_eq!(first_json["ok"], true);
+        assert_eq!(first_json["from_installer"], true);
+        assert!(tb_home.join("config/env").is_file());
+        assert!(tb_home.join("config/env.fish").is_file());
+        assert!(tb_home.join("state/setup.json").is_file());
+
+        let second = run_cli_isolated(&tb_home, &fake_home, &["setup", "--json"]);
+        assert!(second.status.success());
+        let second_json: serde_json::Value = serde_json::from_slice(&second.stdout).unwrap();
+        let skipped_doctor = second_json["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["event"] == "step_skipped" && e["step"] == "doctor");
+        assert!(skipped_doctor);
+
+        let redo = run_cli_isolated(
+            &tb_home,
+            &fake_home,
+            &["setup", "--redo", "shell", "--json"],
+        );
+        assert!(redo.status.success());
+        let redo_json: serde_json::Value = serde_json::from_slice(&redo.stdout).unwrap();
+        let completed_shell = redo_json["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["event"] == "step_completed" && e["step"] == "shell");
+        assert!(completed_shell);
+
+        let bad_redo = run_cli_isolated(&tb_home, &fake_home, &["setup", "--redo", "bogus"]);
+        assert!(!bad_redo.status.success());
+        assert!(bad_redo.stdout.is_empty());
+    }
+}

@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 flate2.workspace = true
 minisign-verify.workspace = true
+rustix.workspace = true
 semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -19,6 +20,7 @@ sha2.workspace = true
 tar.workspace = true
 toml.workspace = true
 ureq.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 minisign.workspace = true

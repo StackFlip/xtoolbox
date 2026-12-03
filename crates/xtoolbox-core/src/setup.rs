@@ -1,0 +1,707 @@
+//! Idempotent, resumable `xtoolbox setup` wizard and `STATE/setup.json` runner (ADR-002).
+//!
+//! Emits structured [`SetupEvent`] notifications for both CLI output and future
+//! GUI consumers, supports `--redo <step>` and `--from-installer`, and persists
+//! step state atomically after every step.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::apple_auth::{KeyringProbeEnv, probe_keyring_availability};
+use crate::apple_store::{AppleArtifactKind, list_artifacts};
+use crate::atomic::{read_bounded, write_atomic};
+use crate::doctor::{DoctorContext, run_doctor};
+use crate::manifest::{ComponentId, PRODUCTION_MINISIGN_PUBKEY, load_cached_manifest};
+use crate::paths::ToolboxPaths;
+use crate::store::ComponentStore;
+use crate::{CoreError, unix_timestamp_secs};
+
+/// Schema version for `STATE/setup.json`.
+pub const SETUP_STATE_SCHEMA_VERSION: u32 = 1;
+
+/// Maximum accepted `STATE/setup.json` size in bytes (64 KiB).
+pub const SETUP_STATE_BYTES_MAX: u64 = 65_536;
+
+/// Ordered onboarding steps executed by `xtoolbox setup`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SetupStep {
+    /// Non-`xsim` host diagnostics.
+    Doctor,
+    /// Managed `xtool` and Swift component verification.
+    Components,
+    /// Atomic `CONFIG/env` and `CONFIG/env.fish` shell snippet generation.
+    Shell,
+    /// Apple Artifact Store (`Xcode.xip`) availability check.
+    Apple,
+    /// Optional Apple Account IDMSA / keyring readiness check.
+    AppleLogin,
+    /// Final verification of required onboarding state.
+    Verify,
+}
+
+/// Canonical ordered list of setup steps.
+pub const ALL_SETUP_STEPS: [SetupStep; 6] = [
+    SetupStep::Doctor,
+    SetupStep::Components,
+    SetupStep::Shell,
+    SetupStep::Apple,
+    SetupStep::AppleLogin,
+    SetupStep::Verify,
+];
+
+impl SetupStep {
+    /// Canonical lowercase identifier used on disk and in `--redo <step>`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Doctor => "doctor",
+            Self::Components => "components",
+            Self::Shell => "shell",
+            Self::Apple => "apple",
+            Self::AppleLogin => "apple_login",
+            Self::Verify => "verify",
+        }
+    }
+
+    /// Parses a setup step name (accepting both `apple_login` and `apple-login`).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "doctor" => Some(Self::Doctor),
+            "components" => Some(Self::Components),
+            "shell" => Some(Self::Shell),
+            "apple" => Some(Self::Apple),
+            "apple_login" | "apple-login" => Some(Self::AppleLogin),
+            "verify" => Some(Self::Verify),
+            _ => None,
+        }
+    }
+}
+
+/// Completion state of a single [`SetupStep`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepStatus {
+    /// Not yet evaluated.
+    Pending,
+    /// Completed and skipped on subsequent runs unless `--redo` is passed.
+    Completed,
+    /// Requires user input or follow-up command (non-fatal).
+    ActionRequired,
+    /// Failed due to a blocking host or verification error.
+    Failed,
+}
+
+/// Recorded execution state for one [`SetupStep`] inside `STATE/setup.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepRecord {
+    /// Current status of the step.
+    pub status: StepStatus,
+    /// UNIX timestamp in seconds when this step last ran.
+    pub updated_at_unix: u64,
+    /// Human-readable status summary or remediation instruction.
+    pub detail: String,
+}
+
+/// Persistent setup progress stored at `STATE/setup.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupState {
+    /// Schema version (must equal [`SETUP_STATE_SCHEMA_VERSION`]).
+    pub schema: u32,
+    /// Records whether setup was initiated from `install.sh --from-installer`.
+    #[serde(default)]
+    pub from_installer: bool,
+    /// Per-step status map.
+    #[serde(default)]
+    pub steps: BTreeMap<SetupStep, StepRecord>,
+}
+
+impl Default for SetupState {
+    fn default() -> Self {
+        Self {
+            schema: SETUP_STATE_SCHEMA_VERSION,
+            from_installer: false,
+            steps: BTreeMap::new(),
+        }
+    }
+}
+
+/// Structured lifecycle events emitted during [`run_setup`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum SetupEvent {
+    /// Step execution began.
+    StepStarted {
+        /// Step identifier.
+        step: SetupStep,
+    },
+    /// Step was already completed and skipped on resume.
+    StepSkipped {
+        /// Step identifier.
+        step: SetupStep,
+        /// Reason for skipping.
+        reason: String,
+    },
+    /// Step finished successfully.
+    StepCompleted {
+        /// Step identifier.
+        step: SetupStep,
+        /// Summary detail.
+        detail: String,
+    },
+    /// Step failed with a blocking error.
+    StepFailed {
+        /// Step identifier.
+        step: SetupStep,
+        /// Error detail.
+        message: String,
+    },
+    /// Step requires user action before full readiness is reached.
+    ActionRequired {
+        /// Step identifier.
+        step: SetupStep,
+        /// Actionable user instruction.
+        instruction: String,
+    },
+}
+
+/// Options controlling [`run_setup`].
+#[derive(Debug, Clone, Default)]
+pub struct SetupOptions {
+    /// Force re-execution of a single step even if previously completed.
+    pub redo: Option<SetupStep>,
+    /// Marks this run as handed off from `install.sh` (`--from-installer`).
+    pub from_installer: bool,
+    /// Optional injectable [`DoctorContext`] for offline deterministic tests.
+    pub doctor_context: Option<DoctorContext>,
+    /// Optional injectable [`KeyringProbeEnv`] for offline keyring availability checks.
+    pub keyring_probe_env: Option<KeyringProbeEnv>,
+}
+
+/// Summary returned by [`run_setup`] for `--json` and text rendering.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupReport {
+    /// `true` when zero steps ended in [`StepStatus::Failed`].
+    pub ok: bool,
+    /// Whether this setup state includes an `--from-installer` handoff.
+    pub from_installer: bool,
+    /// Persisted `STATE/setup.json` snapshot.
+    pub state: SetupState,
+    /// Ordered events emitted during this run.
+    pub events: Vec<SetupEvent>,
+}
+
+/// Loads and validates `STATE/setup.json` (returning default state when missing).
+///
+/// # Errors
+///
+/// Returns [`CoreError::FileTooLarge`], [`CoreError::Io`], [`CoreError::Json`],
+/// or [`CoreError::SetupStepFailed`] if the stored schema version is unsupported.
+pub fn load_setup_state(paths: &ToolboxPaths) -> Result<SetupState, CoreError> {
+    let path = paths.setup_state_path();
+    if !path.is_file() {
+        return Ok(SetupState::default());
+    }
+    let bytes = read_bounded(&path, SETUP_STATE_BYTES_MAX)?;
+    let state: SetupState = serde_json::from_slice(&bytes).map_err(|err| CoreError::Json {
+        context: "parse STATE/setup.json",
+        message: err.to_string(),
+    })?;
+    if state.schema != SETUP_STATE_SCHEMA_VERSION {
+        return Err(CoreError::SetupStepFailed {
+            step: "load_state",
+            message: format!(
+                "unsupported setup state schema {}; expected {SETUP_STATE_SCHEMA_VERSION}",
+                state.schema
+            ),
+        });
+    }
+    Ok(state)
+}
+
+/// Atomically persists `STATE/setup.json`.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Json`] or [`CoreError::Io`] on encoding or write failure.
+///
+/// # Panics
+///
+/// Panics only if `state.schema != SETUP_STATE_SCHEMA_VERSION`.
+pub fn save_setup_state(paths: &ToolboxPaths, state: &SetupState) -> Result<(), CoreError> {
+    assert_eq!(state.schema, SETUP_STATE_SCHEMA_VERSION);
+    let bytes = serde_json::to_vec_pretty(state).map_err(|err| CoreError::Json {
+        context: "encode STATE/setup.json",
+        message: err.to_string(),
+    })?;
+    write_atomic(&paths.setup_state_path(), &bytes)
+}
+
+/// Executes the idempotent, resumable setup sequence and persists `STATE/setup.json`.
+///
+/// # Errors
+///
+/// Returns [`CoreError`] when loading/saving `STATE/setup.json` or writing
+/// atomic shell snippets fails fatally.
+pub fn run_setup<F>(
+    paths: &ToolboxPaths,
+    options: &SetupOptions,
+    mut on_event: F,
+) -> Result<SetupReport, CoreError>
+where
+    F: FnMut(&SetupEvent),
+{
+    let mut state = load_setup_state(paths)?;
+    if options.from_installer {
+        state.from_installer = true;
+    }
+    if let Some(target) = options.redo {
+        state.steps.remove(&target);
+    }
+
+    let mut events = Vec::new();
+    for step in ALL_SETUP_STEPS {
+        if options.redo != Some(step)
+            && let Some(existing) = state.steps.get(&step)
+            && existing.status == StepStatus::Completed
+        {
+            let event = SetupEvent::StepSkipped {
+                step,
+                reason: String::from("already completed"),
+            };
+            on_event(&event);
+            events.push(event);
+            continue;
+        }
+
+        let start_event = SetupEvent::StepStarted { step };
+        on_event(&start_event);
+        events.push(start_event);
+
+        let (status, detail) = execute_step(paths, options, &state, step)?;
+        state.steps.insert(
+            step,
+            StepRecord {
+                status,
+                updated_at_unix: unix_timestamp_secs(),
+                detail: detail.clone(),
+            },
+        );
+        save_setup_state(paths, &state)?;
+
+        let outcome_event = event_for_status(step, status, detail);
+        on_event(&outcome_event);
+        events.push(outcome_event);
+    }
+
+    let ok = state
+        .steps
+        .values()
+        .all(|record| record.status != StepStatus::Failed);
+    Ok(SetupReport {
+        ok,
+        from_installer: state.from_installer,
+        state,
+        events,
+    })
+}
+
+fn event_for_status(step: SetupStep, status: StepStatus, detail: String) -> SetupEvent {
+    match status {
+        StepStatus::Completed => SetupEvent::StepCompleted { step, detail },
+        StepStatus::ActionRequired => SetupEvent::ActionRequired {
+            step,
+            instruction: detail,
+        },
+        StepStatus::Failed => SetupEvent::StepFailed {
+            step,
+            message: detail,
+        },
+        StepStatus::Pending => SetupEvent::StepSkipped {
+            step,
+            reason: detail,
+        },
+    }
+}
+
+fn execute_step(
+    paths: &ToolboxPaths,
+    options: &SetupOptions,
+    state: &SetupState,
+    step: SetupStep,
+) -> Result<(StepStatus, String), CoreError> {
+    match step {
+        SetupStep::Doctor => Ok(run_doctor_step(paths, options)),
+        SetupStep::Components => Ok(run_components_step(paths, options)),
+        SetupStep::Shell => run_shell_step(paths),
+        SetupStep::Apple => Ok(run_apple_step(paths)),
+        SetupStep::AppleLogin => Ok(run_apple_login_step(paths, options)),
+        SetupStep::Verify => Ok(run_verify_step(state)),
+    }
+}
+
+fn run_doctor_step(paths: &ToolboxPaths, options: &SetupOptions) -> (StepStatus, String) {
+    let ctx = options
+        .doctor_context
+        .clone()
+        .unwrap_or_else(|| DoctorContext::from_process(paths.clone()));
+    let report = run_doctor(&ctx);
+    if report.ok {
+        return (
+            StepStatus::Completed,
+            format!("all {} host checks passed", report.checks.len()),
+        );
+    }
+    let failed_ids: Vec<&str> = report
+        .checks
+        .iter()
+        .filter(|check| check.status == crate::doctor::CheckStatus::Fail)
+        .map(|check| check.id.as_str())
+        .collect();
+    (
+        StepStatus::Failed,
+        format!("doctor checks failed: {}", failed_ids.join(", ")),
+    )
+}
+
+fn run_components_step(paths: &ToolboxPaths, options: &SetupOptions) -> (StepStatus, String) {
+    let pubkey = options
+        .doctor_context
+        .as_ref()
+        .map_or(PRODUCTION_MINISIGN_PUBKEY, |ctx| {
+            ctx.manifest_pubkey.as_str()
+        });
+    let allow_loopback = options
+        .doctor_context
+        .as_ref()
+        .is_some_and(|ctx| ctx.allow_loopback_http);
+
+    if let Err(err) = load_cached_manifest(paths, pubkey, allow_loopback) {
+        return (
+            StepStatus::Failed,
+            format!("cached manifest verification failed: {err}"),
+        );
+    }
+
+    let store = ComponentStore::new(paths);
+    let xtool = store.active_version(ComponentId::Xtool).ok().flatten();
+    let swift = store.active_version(ComponentId::Swift).ok().flatten();
+    match (xtool, swift) {
+        (Some(x_ver), Some(s_ver)) => (
+            StepStatus::Completed,
+            format!("active tools ready (xtool {x_ver}, swift {s_ver})"),
+        ),
+        (x_opt, s_opt) => {
+            let mut missing = Vec::new();
+            if x_opt.is_none() {
+                missing.push("xtool");
+            }
+            if s_opt.is_none() {
+                missing.push("swift");
+            }
+            (
+                StepStatus::ActionRequired,
+                format!(
+                    "install missing component(s) ({}) via 'xtoolbox install <component>'",
+                    missing.join(", ")
+                ),
+            )
+        }
+    }
+}
+
+fn run_shell_step(paths: &ToolboxPaths) -> Result<(StepStatus, String), CoreError> {
+    let outcome = crate::env_setup::setup_env(
+        paths,
+        &crate::env_setup::EnvSetupOptions {
+            refresh: true,
+            ..crate::env_setup::EnvSetupOptions::default()
+        },
+    )?;
+    Ok((
+        StepStatus::Completed,
+        format!(
+            "wrote {} and {}",
+            outcome.snippets.posix_env.display(),
+            outcome.snippets.fish_env.display()
+        ),
+    ))
+}
+
+fn run_apple_step(paths: &ToolboxPaths) -> (StepStatus, String) {
+    let records = match list_artifacts(paths) {
+        Ok(list) => list,
+        Err(err) => {
+            return (
+                StepStatus::Failed,
+                format!("failed reading Apple Artifact Store: {err}"),
+            );
+        }
+    };
+    let blobs_dir = paths.apple_blobs_dir();
+    if let Some(xip) = records.iter().find(|rec| {
+        rec.kind == AppleArtifactKind::XcodeXip && blobs_dir.join(&rec.sha256).is_file()
+    }) {
+        let prefix = xip.sha256.get(..12).unwrap_or(&xip.sha256);
+        return (
+            StepStatus::Completed,
+            format!("Xcode.xip present in store ({prefix})"),
+        );
+    }
+    (
+        StepStatus::ActionRequired,
+        String::from("import Xcode.xip via 'xtoolbox apple import <path>' or run Apple onboarding"),
+    )
+}
+
+fn run_apple_login_step(paths: &ToolboxPaths, options: &SetupOptions) -> (StepStatus, String) {
+    let env = options
+        .keyring_probe_env
+        .clone()
+        .unwrap_or_else(KeyringProbeEnv::from_process);
+    let availability = probe_keyring_availability(&env);
+    let has_xip = has_ready_xcode_xip(paths);
+
+    if has_xip {
+        return (
+            StepStatus::Completed,
+            String::from("offline Xcode.xip already available; Apple Account login optional"),
+        );
+    }
+    if !availability.available {
+        return (
+            StepStatus::ActionRequired,
+            format!(
+                "{}; use 'xtoolbox apple import <path>' for offline onboarding",
+                availability.reason
+            ),
+        );
+    }
+    (
+        StepStatus::ActionRequired,
+        String::from(
+            "sign in with your Apple Account to download Xcode.xip / runtime DMGs, or run 'xtoolbox apple import <path>'",
+        ),
+    )
+}
+
+fn has_ready_xcode_xip(paths: &ToolboxPaths) -> bool {
+    let Ok(records) = list_artifacts(paths) else {
+        return false;
+    };
+    let blobs_dir = paths.apple_blobs_dir();
+    records
+        .iter()
+        .any(|rec| rec.kind == AppleArtifactKind::XcodeXip && blobs_dir.join(&rec.sha256).is_file())
+}
+
+fn run_verify_step(state: &SetupState) -> (StepStatus, String) {
+    let required = [
+        SetupStep::Doctor,
+        SetupStep::Components,
+        SetupStep::Shell,
+        SetupStep::Apple,
+    ];
+    let mut pending = Vec::new();
+    for step in required {
+        let ok = state
+            .steps
+            .get(&step)
+            .is_some_and(|rec| rec.status == StepStatus::Completed);
+        if !ok {
+            pending.push(step.as_str());
+        }
+    }
+    if pending.is_empty() {
+        (
+            StepStatus::Completed,
+            String::from("all setup steps verified"),
+        )
+    } else {
+        (
+            StepStatus::ActionRequired,
+            format!("pending setup steps: {}", pending.join(", ")),
+        )
+    }
+}
+
+/// Checks whether a shell environment file exists at `path`.
+#[must_use]
+pub fn has_shell_snippet(path: &Path) -> bool {
+    path.is_file()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::fs;
+    use std::io::Write as _;
+
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::apple_store::{ImportOptions, import_artifact};
+    use crate::atomic::ensure_dir;
+    use crate::paths::EnvSnapshot;
+    use crate::store::InstallSentinel;
+
+    fn make_isolated_setup_options(dir: &TempDir) -> (ToolboxPaths, SetupOptions) {
+        let home = dir.path().join("fake-home");
+        fs::create_dir_all(&home).unwrap();
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(dir.path().join("toolbox-home")),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        let doctor_ctx = DoctorContext {
+            paths: paths.clone(),
+            user_home: Some(home),
+            path_env: Some(OsString::new()),
+            fuse_device_path: dir.path().join("no-fuse"),
+            usbmuxd_socket_paths: Vec::new(),
+            disk_space_floor_bytes: 1_024,
+            manifest_pubkey: PRODUCTION_MINISIGN_PUBKEY.to_string(),
+            allow_loopback_http: false,
+            os: String::from("linux"),
+            arch: String::from("x86_64"),
+        };
+        let keyring_env = KeyringProbeEnv {
+            os: String::from("linux"),
+            dbus_session_bus_address: None,
+            xdg_runtime_dir: None,
+        };
+        let options = SetupOptions {
+            redo: None,
+            from_installer: true,
+            doctor_context: Some(doctor_ctx),
+            keyring_probe_env: Some(keyring_env),
+        };
+        (paths, options)
+    }
+
+    fn stage_active_component(paths: &ToolboxPaths, component: ComponentId, version: &str) {
+        let store = ComponentStore::new(paths);
+        let lock = store.acquire_lock(component).unwrap();
+        let staging = paths
+            .component_staging_dir(component, version, 1, 1)
+            .unwrap();
+        ensure_dir(&staging).unwrap();
+        write_atomic(&staging.join("xtool.AppImage"), b"dummy").unwrap();
+        let sentinel = InstallSentinel {
+            version: version.to_string(),
+            sha256: "a".repeat(64),
+            bytes: 5,
+            source_url: String::from("https://example.invalid/tool"),
+            installed_at_unix: 100,
+        };
+        store
+            .commit_staged_dir(&lock, component, &staging, &sentinel)
+            .unwrap();
+        store.activate(&lock, component, version, 2, false).unwrap();
+    }
+
+    fn build_xip_bytes() -> Vec<u8> {
+        let toc = b"<xar><toc><version>16.2</version></toc></xar>";
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(toc).unwrap();
+        let comp = enc.finish().unwrap();
+        let mut out = Vec::new();
+        out.extend_from_slice(b"xar!");
+        out.extend_from_slice(&28u16.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&(comp.len() as u64).to_be_bytes());
+        out.extend_from_slice(&(toc.len() as u64).to_be_bytes());
+        out.extend_from_slice(&1u32.to_be_bytes());
+        out.extend_from_slice(&comp);
+        out.extend_from_slice(b"payload");
+        out
+    }
+
+    #[test]
+    fn setup_is_resumable_idempotent_and_supports_redo() {
+        let dir = TempDir::new().unwrap();
+        let (paths, options) = make_isolated_setup_options(&dir);
+
+        let first = run_setup(&paths, &options, |_| {}).unwrap();
+        assert!(first.ok);
+        assert!(first.from_installer);
+        assert!(has_shell_snippet(&paths.env_sh_path()));
+        assert!(has_shell_snippet(&paths.env_fish_path()));
+        assert_eq!(
+            first.state.steps[&SetupStep::Doctor].status,
+            StepStatus::Completed
+        );
+        assert_eq!(
+            first.state.steps[&SetupStep::Components].status,
+            StepStatus::ActionRequired
+        );
+
+        let second = run_setup(&paths, &options, |_| {}).unwrap();
+        assert!(second.events.iter().any(|ev| {
+            matches!(
+                ev,
+                SetupEvent::StepSkipped {
+                    step: SetupStep::Doctor,
+                    ..
+                }
+            )
+        }));
+        assert!(second.events.iter().any(|ev| {
+            matches!(
+                ev,
+                SetupEvent::StepSkipped {
+                    step: SetupStep::Shell,
+                    ..
+                }
+            )
+        }));
+
+        let redo_opts = SetupOptions {
+            redo: Some(SetupStep::Shell),
+            from_installer: false,
+            ..options.clone()
+        };
+        let third = run_setup(&paths, &redo_opts, |_| {}).unwrap();
+        assert!(third.from_installer);
+        assert!(third.events.iter().any(|ev| {
+            matches!(
+                ev,
+                SetupEvent::StepCompleted {
+                    step: SetupStep::Shell,
+                    ..
+                }
+            )
+        }));
+    }
+
+    #[test]
+    fn setup_completes_all_steps_once_components_and_xcode_xip_exist() {
+        let dir = TempDir::new().unwrap();
+        let (paths, options) = make_isolated_setup_options(&dir);
+        stage_active_component(&paths, ComponentId::Xtool, "1.22.2");
+        stage_active_component(&paths, ComponentId::Swift, "6.4.0");
+
+        let xip = dir.path().join("Xcode_16.2.xip");
+        fs::write(&xip, build_xip_bytes()).unwrap();
+        import_artifact(
+            &paths,
+            &xip,
+            &ImportOptions {
+                disk_space_floor_bytes: 1_024,
+                ..ImportOptions::default()
+            },
+        )
+        .unwrap();
+
+        let report = run_setup(&paths, &options, |_| {}).unwrap();
+        assert!(report.ok);
+        for step in ALL_SETUP_STEPS {
+            assert_eq!(report.state.steps[&step].status, StepStatus::Completed);
+        }
+    }
+}

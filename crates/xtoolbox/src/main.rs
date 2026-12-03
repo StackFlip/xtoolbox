@@ -8,6 +8,7 @@
 //! `update`) and retained `argv[0]` Shim dispatch (ADR-001 & ADR-002).
 
 mod cmd_stage1;
+mod cmd_stage2;
 mod commands;
 mod dispatch;
 
@@ -136,11 +137,14 @@ fn run_toolbox(
         "update" => commands::cmd_update(tail, paths, stdout, stderr),
         "env" => cmd_stage1::cmd_env(tail, paths, stdout, stderr),
         "implode" => cmd_stage1::cmd_implode(tail, paths, stdout, stderr),
+        "apple" => cmd_stage2::cmd_apple(tail, paths, stdout, stderr),
+        "doctor" => cmd_stage2::cmd_doctor(tail, paths, stdout, stderr),
+        "setup" => cmd_stage2::cmd_setup(tail, paths, stdout, stderr),
         other => {
             let _ = writeln!(
                 stderr,
                 "{PRODUCT_NAME}: unknown or unimplemented subcommand '{other}' \
-                 (run '{PRODUCT_NAME} --help' for available Stage 1 commands)."
+                 (run '{PRODUCT_NAME} --help' for available commands)."
             );
             ExitCode::from(EXIT_UNAVAILABLE)
         }
@@ -206,6 +210,9 @@ fn help_text() -> String {
          \x20   unpin <component> [--json]          Remove a component version pin\n\
          \x20   env <setup|on|off> [--json]         Configure shell PATH snippets and bare shims\n\
          \x20   implode [-y|--yes] [--json]         Remove xtoolbox directories cleanly\n\
+         \x20   doctor [--json]                     Run fast non-xsim host and toolbox checks\n\
+         \x20   setup [--redo <step>] [--json]      Run idempotent resumable onboarding\n\
+         \x20   apple <import|list|remove>          Manage content-addressed Apple artifacts\n\
          \n\
          GLOBAL FLAGS:\n\
          \x20   -h, --help              Show this help message\n\

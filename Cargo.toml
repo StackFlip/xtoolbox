@@ -31,6 +31,7 @@ too_many_lines = "deny"
 flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
 minisign = "=0.10.0"
 minisign-verify = "=0.3.0"
+rustix = { version = "=1.1.6", default-features = false, features = ["fs"] }
 semver = "=1.0.28"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
@@ -39,6 +40,7 @@ tar = { version = "=0.4.46", default-features = false }
 tempfile = "=3.27.0"
 toml = "=1.1.2"
 ureq = { version = "=3.4.0", default-features = false, features = ["rustls", "gzip"] }
+zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
 
 [profile.dev]
 panic = "abort"

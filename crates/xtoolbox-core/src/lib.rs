@@ -8,14 +8,19 @@
 //! `simctl` dispatch seam, `XSIM_*` environment contract, and hidden `preview`
 //! `xsim` manifest slot exist before Stage 3.
 
+pub mod apple_auth;
+pub mod apple_store;
 pub mod archive;
+pub mod artifact_downloader;
 pub mod atomic;
 pub mod config;
+pub mod doctor;
 pub mod downloader;
 pub mod env_setup;
 pub mod installer;
 pub mod manifest;
 pub mod paths;
+pub mod setup;
 pub mod shim;
 pub mod store;
 pub mod swift;
@@ -217,6 +222,60 @@ pub enum CoreError {
         /// Failure detail.
         message: String,
     },
+    /// An Apple Artifact file failed magic, header, or archive validation.
+    ArtifactInvalid {
+        /// Path to the invalid artifact file.
+        path: PathBuf,
+        /// Explanation of why validation failed.
+        message: String,
+    },
+    /// No Apple Artifact matched the requested hash or prefix.
+    ArtifactNotFound {
+        /// Requested SHA-256 hash or prefix.
+        query: String,
+    },
+    /// An Apple Artifact hash prefix matched multiple stored blobs.
+    ArtifactAmbiguous {
+        /// Ambiguous hash prefix supplied by the caller.
+        prefix: String,
+        /// Number of matching artifacts found in `index.json`.
+        match_count: u32,
+    },
+    /// Removing an Apple Artifact was refused because active references remain.
+    ArtifactReferenced {
+        /// Full lowercase hex SHA-256 of the referenced artifact.
+        sha256: String,
+        /// Active reference identifiers holding the artifact.
+        references: Vec<String>,
+    },
+    /// Available disk space is below the required artifact size plus safety floor.
+    InsufficientDiskSpace {
+        /// Target path inspected for filesystem capacity.
+        path: PathBuf,
+        /// Available bytes reported by the filesystem.
+        available_bytes: u64,
+        /// Required bytes (`incoming + floor`).
+        required_bytes: u64,
+    },
+    /// OS keyring / Secret Service is unavailable on this host.
+    KeyringUnavailable {
+        /// Explanation of why session persistence is unavailable.
+        reason: String,
+    },
+    /// Apple Account IDMSA authentication failed or received an invalid challenge state.
+    AppleAuthFailed {
+        /// Auth stage where failure occurred (for example `signin` or `2fa`).
+        stage: &'static str,
+        /// Redacted diagnostic failure reason.
+        message: String,
+    },
+    /// A `xtoolbox setup` step failed during execution.
+    SetupStepFailed {
+        /// Canonical step name.
+        step: &'static str,
+        /// Failure detail.
+        message: String,
+    },
 }
 
 impl CoreError {
@@ -244,6 +303,9 @@ fn write_error(err: &CoreError, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     if write_stage1_error(err, f)? {
         return Ok(());
     }
+    if write_stage2_error(err, f)? {
+        return Ok(());
+    }
     write_install_error(err, f)
 }
 
@@ -254,6 +316,52 @@ fn write_stage1_error(err: &CoreError, f: &mut fmt::Formatter<'_>) -> Result<boo
         }
         CoreError::SwiftProvisionFailed { message } => {
             write!(f, "isolated Swift provisioning failed: {message}")?;
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn write_stage2_error(err: &CoreError, f: &mut fmt::Formatter<'_>) -> Result<bool, fmt::Error> {
+    match err {
+        CoreError::ArtifactInvalid { path, message } => {
+            write!(f, "invalid Apple artifact '{}': {message}", path.display())?;
+        }
+        CoreError::ArtifactNotFound { query } => {
+            write!(f, "Apple artifact not found for '{query}'")?;
+        }
+        CoreError::ArtifactAmbiguous {
+            prefix,
+            match_count,
+        } => {
+            write!(
+                f,
+                "artifact hash prefix '{prefix}' is ambiguous ({match_count} matches)"
+            )?;
+        }
+        CoreError::ArtifactReferenced { sha256, references } => write!(
+            f,
+            "cannot remove Apple artifact {sha256}: still referenced by {}",
+            references.join(", ")
+        )?,
+        CoreError::InsufficientDiskSpace {
+            path,
+            available_bytes,
+            required_bytes,
+        } => write!(
+            f,
+            "insufficient disk space at '{}': {available_bytes} bytes available, \
+             {required_bytes} bytes required",
+            path.display()
+        )?,
+        CoreError::KeyringUnavailable { reason } => {
+            write!(f, "OS keyring unavailable: {reason}")?;
+        }
+        CoreError::AppleAuthFailed { stage, message } => {
+            write!(f, "Apple authentication failed at {stage}: {message}")?;
+        }
+        CoreError::SetupStepFailed { step, message } => {
+            write!(f, "setup step '{step}' failed: {message}")?;
         }
         _ => return Ok(false),
     }

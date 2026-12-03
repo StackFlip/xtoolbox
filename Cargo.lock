@@ -861,6 +861,7 @@ dependencies = [
  "flate2",
  "minisign",
  "minisign-verify",
+ "rustix",
  "semver",
  "serde",
  "serde_json",
@@ -869,6 +870,7 @@ dependencies = [
  "tempfile",
  "toml",
  "ureq",
+ "zeroize",
 ]
 
 [[package]]

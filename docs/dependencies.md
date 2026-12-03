@@ -16,8 +16,10 @@ Rust TLS and crypto over OpenSSL/C toolchains).
 | `sha2` `=0.10.9` | `xtoolbox-core` | Pure-Rust streaming SHA-256 verification for downloads and staged files. |
 | `minisign-verify` `=0.3.0` | `xtoolbox-core` | Zero-dependency pure-Rust Ed25519 minisign signature verification for signed manifests. |
 | `ureq` `=3.4.0` (`rustls`, `gzip`, no default features) | `xtoolbox-core` | Synchronous, `#![forbid(unsafe_code)]` HTTP/HTTPS client using `rustls` + `ring` + `webpki-roots` for manifests and resumable HTTP Range downloads without an async runtime. |
-| `flate2` `=1.1.11` (`rust_backend`, no default features) | `xtoolbox-core` | Pure-Rust gzip decompression (`miniz_oxide`) for `.tar.gz` component archives. |
+| `flate2` `=1.1.11` (`rust_backend`, no default features) | `xtoolbox-core` | Pure-Rust gzip decompression (`miniz_oxide`) for `.tar.gz` component archives and zlib XIP TOC inspection. |
 | `tar` `=0.4.46` (no default features) | `xtoolbox-core` | Pure-Rust tar extraction with bounded path-traversal and symlink-escape validation. |
+| `rustix` `=1.1.6` (`fs`, no default features) | `xtoolbox-core` | Safe `statvfs` filesystem capacity inspection for Apple Artifact Store and `doctor` disk-space checks without `unsafe` in workspace crates (already locked via `tempfile`). |
+| `zeroize` `=1.9.2` (`alloc`, no default features) | `xtoolbox-core` | Securely wiping Apple Account passwords, 2FA codes, and session cookies (`myacinfo`, `itctx`, `ADCDownloadAuth`) in memory on drop (already locked via `ring`/`scrypt`). |
 
 File locks (`STATE/locks/<component>.lock`) and Unix `exec` use Rust's standard
 library (`std::fs::File::lock`, `std::os::unix::process::CommandExt::exec`) with
@@ -32,10 +34,14 @@ zero external crates and zero `unsafe`.
 
 ## Planned candidates (not yet added)
 
-These are expected in Stage 2 and will be evaluated and pinned individually when
-Stage 2 begins:
+These are expected in Stage 2.3 and will be evaluated and pinned individually before adding to the workspace:
 
-- **Stage 2 (Apple store & `xtoolbox upload`):** ZIP/plist inspection (`zip`,
+- **Stage 2.3 (`xtoolbox upload`):** ZIP/plist inspection (`zip`,
   `plist`), ECDSA P-256 JWT signing (`p256`, `pkcs8`, `base64`), MD5 (`md-5` if
-  required by Apple's `sourceFileChecksums`), secret zeroization (`zeroize`), OS
+  required by Apple's `sourceFileChecksums`), OS
   keyring integration (`keyring` or direct D-Bus Secret Service).
+
+> **Note (`spikes/asc-upload-spike/`):** The Stage 2.2 `ASSET`-only upload spike
+> is excluded from root workspace `members` and pins its own pure-Rust evaluation
+> dependencies (`zip`, `plist`, `p256`, `base64`, `md-5`, `ureq`, `sha2`, `zeroize`)
+> inside [spikes/asc-upload-spike/Cargo.toml](../spikes/asc-upload-spike/Cargo.toml).
