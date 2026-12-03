@@ -29,8 +29,11 @@ pub const ENV_SWIFTLY_BIN_DIR: &str = "SWIFTLY_BIN_DIR";
 /// Timeout in seconds for `swiftly` bootstrap and `use` / smoke-check subprocesses.
 pub const SUBPROCESS_TIMEOUT_SECS: u64 = 60;
 
-/// Timeout in seconds for `swiftly install` toolchain downloads and unpacking.
-pub const SWIFT_INSTALL_TIMEOUT_SECS: u64 = 1_800;
+/// Timeout in seconds for `swiftly install` toolchain downloads and unpacking (2 hours).
+pub const SWIFT_INSTALL_TIMEOUT_SECS: u64 = 7_200;
+
+/// Maximum bytes read from `/etc/os-release` or `/usr/lib/os-release`.
+const OS_RELEASE_BYTES_MAX: u64 = 65_536;
 
 /// Maximum binary size accepted when copying `swiftly` into `DATA/tools/swift/bin` (128 MiB).
 pub const SWIFTLY_BINARY_BYTES_MAX: u64 = 128 * 1024 * 1024;
@@ -175,18 +178,50 @@ impl IsolatedSwiftlyProvider {
         copy_executable_atomic(staged_swiftly_binary, &dest)?;
 
         if !Self::swiftly_config_path(paths).is_file() {
-            self.run_swiftly(
+            let fallback = detect_host_swiftly_platform_fallback();
+            self.init_swiftly_with_fallback(paths, fallback)?;
+        }
+        Ok(dest)
+    }
+
+    fn init_swiftly_with_fallback(
+        self,
+        paths: &ToolboxPaths,
+        fallback_platform: Option<&str>,
+    ) -> Result<(), CoreError> {
+        let Err(err) = self.run_swiftly(
+            paths,
+            &[
+                "init",
+                "--assume-yes",
+                "--no-modify-profile",
+                "--skip-install",
+            ],
+            SUBPROCESS_TIMEOUT_SECS,
+        ) else {
+            return Ok(());
+        };
+        if let Some(platform) = fallback_platform
+            && let CoreError::SwiftProvisionFailed { ref message } = err
+            && message
+                .to_ascii_lowercase()
+                .contains("unsupported linux platform")
+        {
+            let _ = self.run_swiftly(
                 paths,
                 &[
                     "init",
+                    "--platform",
+                    platform,
                     "--assume-yes",
                     "--no-modify-profile",
                     "--skip-install",
                 ],
                 SUBPROCESS_TIMEOUT_SECS,
             )?;
+            return Ok(());
         }
-        Ok(dest)
+        Err(err)
     }
 
     /// Runs isolated `swiftly install <version> --assume-yes` without altering the active toolchain.
@@ -325,6 +360,143 @@ fn ensure_swiftly_present(paths: &ToolboxPaths) -> Result<(), CoreError> {
         });
     }
     Ok(())
+}
+
+#[derive(Default)]
+struct OsReleaseFields {
+    id_like: String,
+    version_id: String,
+    ubuntu_codename: String,
+    debian_codename: String,
+    version_codename: String,
+}
+
+fn detect_host_swiftly_platform_fallback() -> Option<&'static str> {
+    #[cfg(target_os = "linux")]
+    {
+        for path in ["/etc/os-release", "/usr/lib/os-release"] {
+            if let Ok(file) = File::open(path) {
+                let mut bytes = Vec::new();
+                if file
+                    .take(OS_RELEASE_BYTES_MAX)
+                    .read_to_end(&mut bytes)
+                    .is_ok()
+                {
+                    let text = String::from_utf8_lossy(&bytes);
+                    return parse_swiftly_platform_fallback(&text);
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+pub(crate) fn parse_swiftly_platform_fallback(os_release: &str) -> Option<&'static str> {
+    let fields = extract_os_release_fields(os_release);
+    if let Some(ubuntu) = map_ubuntu_codename(&fields.ubuntu_codename) {
+        return Some(ubuntu);
+    }
+    if has_os_like_token(&fields.id_like, "ubuntu") {
+        if let Some(ubuntu) = map_ubuntu_codename(&fields.version_codename) {
+            return Some(ubuntu);
+        }
+        if let Some(ubuntu) = map_ubuntu_version(&fields.version_id) {
+            return Some(ubuntu);
+        }
+    }
+    if let Some(debian) = map_debian_codename(&fields.debian_codename) {
+        return Some(debian);
+    }
+    if has_os_like_token(&fields.id_like, "debian")
+        && let Some(debian) = map_debian_codename(&fields.version_codename)
+    {
+        return Some(debian);
+    }
+    if has_os_like_token(&fields.id_like, "rhel")
+        && (fields.version_id == "9" || fields.version_id.starts_with("9."))
+    {
+        return Some("ubi9");
+    }
+    if has_os_like_token(&fields.id_like, "fedora") {
+        return match fields.version_id.as_str() {
+            "41" => Some("fedora41"),
+            "39" => Some("fedora39"),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn extract_os_release_fields(os_release: &str) -> OsReleaseFields {
+    let mut fields = OsReleaseFields::default();
+    for line in os_release.lines().take(256) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((raw_key, raw_val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let value = strip_os_release_quotes(raw_val.trim())
+            .trim()
+            .to_ascii_lowercase();
+        match raw_key.trim() {
+            "ID_LIKE" => fields.id_like = value,
+            "VERSION_ID" => fields.version_id = value,
+            "UBUNTU_CODENAME" => fields.ubuntu_codename = value,
+            "DEBIAN_CODENAME" => fields.debian_codename = value,
+            "VERSION_CODENAME" => fields.version_codename = value,
+            _ => {}
+        }
+    }
+    fields
+}
+
+fn strip_os_release_quotes(raw: &str) -> &str {
+    for quote in ['"', '\''] {
+        if let Some(inner) = raw.strip_prefix(quote).and_then(|s| s.strip_suffix(quote)) {
+            return inner;
+        }
+    }
+    raw
+}
+
+fn has_os_like_token(id_like: &str, needle: &str) -> bool {
+    id_like.split_whitespace().any(|tok| tok == needle)
+}
+
+fn map_ubuntu_codename(codename: &str) -> Option<&'static str> {
+    match codename {
+        "resolute" => Some("ubuntu26.04"),
+        "noble" => Some("ubuntu24.04"),
+        "jammy" => Some("ubuntu22.04"),
+        "focal" => Some("ubuntu20.04"),
+        "bionic" => Some("ubuntu18.04"),
+        _ => None,
+    }
+}
+
+fn map_ubuntu_version(version_id: &str) -> Option<&'static str> {
+    match version_id {
+        "26.04" => Some("ubuntu26.04"),
+        "24.04" => Some("ubuntu24.04"),
+        "22.04" => Some("ubuntu22.04"),
+        "20.04" => Some("ubuntu20.04"),
+        "18.04" => Some("ubuntu18.04"),
+        _ => None,
+    }
+}
+
+fn map_debian_codename(codename: &str) -> Option<&'static str> {
+    match codename {
+        "trixie" => Some("debian13"),
+        "bookworm" => Some("debian12"),
+        _ => None,
+    }
 }
 
 fn spawn_with_etxtbsy_retry(command: &mut Command, program: &str) -> Result<Child, CoreError> {
@@ -697,5 +869,106 @@ esac
         let out = run_command_bounded(&mut slow, 1).unwrap();
         assert!(out.timed_out);
         assert!(!out.success);
+    }
+
+    #[test]
+    fn parses_swiftly_platform_fallback_for_linux_derivatives() {
+        let pop =
+            "ID=pop\nID_LIKE=\"ubuntu debian\"\nVERSION_ID=\"24.04\"\nUBUNTU_CODENAME=noble\n";
+        assert_eq!(parse_swiftly_platform_fallback(pop), Some("ubuntu24.04"));
+
+        let mint = "ID=linuxmint\nID_LIKE=\"ubuntu debian\"\nVERSION_ID=\"22\"\nVERSION_CODENAME=wilma\nUBUNTU_CODENAME=noble\n";
+        assert_eq!(parse_swiftly_platform_fallback(mint), Some("ubuntu24.04"));
+
+        let ubuntu_ver_only = "ID=elementary\nID_LIKE=ubuntu\nVERSION_ID=\"22.04\"\n";
+        assert_eq!(
+            parse_swiftly_platform_fallback(ubuntu_ver_only),
+            Some("ubuntu22.04")
+        );
+
+        let debian12 = "ID=lmde\nID_LIKE=debian\nDEBIAN_CODENAME=bookworm\n";
+        assert_eq!(parse_swiftly_platform_fallback(debian12), Some("debian12"));
+
+        let debian13 = "ID=custom\nID_LIKE=\"debian\"\nVERSION_CODENAME=trixie\n";
+        assert_eq!(parse_swiftly_platform_fallback(debian13), Some("debian13"));
+
+        let rocky9 = "ID=rocky\nID_LIKE=\"rhel centos fedora\"\nVERSION_ID=\"9.4\"\n";
+        assert_eq!(parse_swiftly_platform_fallback(rocky9), Some("ubi9"));
+
+        let fedora_deriv = "ID=nobara\nID_LIKE=fedora\nVERSION_ID=41\n";
+        assert_eq!(
+            parse_swiftly_platform_fallback(fedora_deriv),
+            Some("fedora41")
+        );
+
+        let arch = "ID=arch\nID_LIKE=arch\n";
+        assert_eq!(parse_swiftly_platform_fallback(arch), None);
+        assert_eq!(parse_swiftly_platform_fallback(""), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bootstrap_retries_init_with_platform_fallback_on_unsupported_linux_platform() {
+        let dir = TempDir::new().unwrap();
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(dir.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        let script = r#"#!/bin/sh
+set -eu
+mkdir -p "${SWIFTLY_HOME_DIR}"
+printf '%s\n' "$*" >> "${SWIFTLY_HOME_DIR}/calls.log"
+if [ "${1:-}" = "init" ] && [ "${2:-}" = "--platform" ]; then
+  printf '{"platform":"%s"}\n' "$3" > "${SWIFTLY_HOME_DIR}/config.json"
+  exit 0
+fi
+if [ "${1:-}" = "init" ]; then
+  echo "Error: Unsupported Linux platform" >&2
+  exit 1
+fi
+exit 1
+"#;
+        let swiftly_bin = IsolatedSwiftlyProvider::swiftly_binary_path(&paths);
+        fs::create_dir_all(swiftly_bin.parent().unwrap()).unwrap();
+        fs::write(&swiftly_bin, script).unwrap();
+        set_executable_mode(&swiftly_bin).unwrap();
+
+        let provider = IsolatedSwiftlyProvider;
+        provider
+            .init_swiftly_with_fallback(&paths, Some("ubuntu24.04"))
+            .unwrap();
+        assert!(IsolatedSwiftlyProvider::swiftly_config_path(&paths).is_file());
+        let log = fs::read_to_string(paths.swiftly_home_dir().join("calls.log")).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                "init --assume-yes --no-modify-profile --skip-install",
+                "init --platform ubuntu24.04 --assume-yes --no-modify-profile --skip-install",
+            ]
+        );
+
+        // Without fallback platform, unsupported OS fails without retrying.
+        let _ = fs::remove_file(paths.swiftly_home_dir().join("calls.log"));
+        assert!(matches!(
+            provider.init_swiftly_with_fallback(&paths, None),
+            Err(CoreError::SwiftProvisionFailed { .. })
+        ));
+        let log_no_fallback =
+            fs::read_to_string(paths.swiftly_home_dir().join("calls.log")).unwrap();
+        assert_eq!(log_no_fallback.lines().count(), 1);
+
+        // Unrelated failure must not trigger --platform retry even when fallback exists.
+        let err_script = "#!/bin/sh\nmkdir -p \"$SWIFTLY_HOME_DIR\"\necho \"$*\" >> \"$SWIFTLY_HOME_DIR/calls.log\"\necho 'permission denied' >&2\nexit 1\n";
+        fs::write(&swiftly_bin, err_script).unwrap();
+        set_executable_mode(&swiftly_bin).unwrap();
+        let _ = fs::remove_file(paths.swiftly_home_dir().join("calls.log"));
+        assert!(matches!(
+            provider.init_swiftly_with_fallback(&paths, Some("ubuntu24.04")),
+            Err(CoreError::SwiftProvisionFailed { .. })
+        ));
+        let log_other = fs::read_to_string(paths.swiftly_home_dir().join("calls.log")).unwrap();
+        assert_eq!(log_other.lines().count(), 1);
     }
 }

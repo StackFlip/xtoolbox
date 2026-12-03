@@ -67,7 +67,31 @@ impl Default for DownloadConfig {
 #[derive(Debug, Clone)]
 pub struct DownloadClient {
     agent: ureq::Agent,
+    stream_agent: ureq::Agent,
     config: DownloadConfig,
+}
+
+fn build_http_agent(config: &DownloadConfig, streaming: bool) -> ureq::Agent {
+    let connect = Duration::from_secs(config.connect_timeout_secs);
+    let recv = Duration::from_secs(config.recv_timeout_secs);
+    let mut builder = ureq::Agent::config_builder()
+        .timeout_connect(Some(connect))
+        .max_redirects(HTTP_REDIRECTS_MAX)
+        .http_status_as_error(false)
+        .user_agent(format!("{PRODUCT_NAME}/{TOOLBOX_VERSION}"));
+    builder = if streaming {
+        // ureq's `RecvBody` inherits `RecvResponse` from header completion, so
+        // cap header wait via `SendRequest` and keep `recv_body` as per-read idle.
+        builder
+            .timeout_send_request(Some(recv))
+            .timeout_recv_response(None)
+            .timeout_recv_body(Some(recv))
+    } else {
+        builder
+            .timeout_recv_response(Some(recv))
+            .timeout_recv_body(Some(recv))
+    };
+    ureq::Agent::new_with_config(builder.build())
 }
 
 impl DownloadClient {
@@ -79,16 +103,11 @@ impl DownloadClient {
     #[must_use]
     pub fn new(config: DownloadConfig) -> Self {
         assert!(config.retries_max >= 1);
-        let agent_config = ureq::Agent::config_builder()
-            .timeout_connect(Some(Duration::from_secs(config.connect_timeout_secs)))
-            .timeout_recv_response(Some(Duration::from_secs(config.recv_timeout_secs)))
-            .timeout_recv_body(Some(Duration::from_secs(config.recv_timeout_secs)))
-            .max_redirects(HTTP_REDIRECTS_MAX)
-            .http_status_as_error(false)
-            .user_agent(format!("{PRODUCT_NAME}/{TOOLBOX_VERSION}"))
-            .build();
+        let agent = build_http_agent(&config, false);
+        let stream_agent = build_http_agent(&config, true);
         Self {
-            agent: ureq::Agent::new_with_config(agent_config),
+            agent,
+            stream_agent,
             config,
         }
     }
@@ -253,7 +272,7 @@ impl DownloadClient {
             existing_bytes = 0;
         }
 
-        let mut request = self.agent.get(&asset.url);
+        let mut request = self.stream_agent.get(&asset.url);
         if existing_bytes > 0 {
             request = request.header("Range", &format!("bytes={existing_bytes}-"));
         }
@@ -775,5 +794,98 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(cached, fetched);
+    }
+
+    fn write_slow_chunks(
+        stream: &mut std::net::TcpStream,
+        total_len: usize,
+        chunks: &[&[u8]],
+        pause: Duration,
+    ) {
+        let header =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {total_len}\r\nConnection: close\r\n\r\n");
+        if stream.write_all(header.as_bytes()).is_err() || stream.flush().is_err() {
+            return;
+        }
+        for chunk in chunks {
+            thread::sleep(pause);
+            if stream.write_all(chunk).is_err() || stream.flush().is_err() {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_download_allows_body_longer_than_recv_timeout_while_metadata_enforces_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let slow_chunks = [&b"aaa"[..], b"bbb", b"ccc", b"ddd"];
+            let stall_chunks = [&b"aaa"[..], b"bbb"];
+            let cases: [(&[&[u8]], usize, u64); 3] = [
+                (&slow_chunks, 12, 400),
+                (&stall_chunks, 6, 1_300),
+                (&slow_chunks, 12, 400),
+            ];
+            for (chunks, total_len, pause_ms) in cases {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                write_slow_chunks(
+                    &mut stream,
+                    total_len,
+                    chunks,
+                    Duration::from_millis(pause_ms),
+                );
+            }
+        });
+
+        let dir = TempDir::new().unwrap();
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(dir.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        let client = DownloadClient::new(DownloadConfig {
+            allow_loopback_http: true,
+            retries_max: 1,
+            retry_backoff_ms: 1,
+            connect_timeout_secs: 2,
+            recv_timeout_secs: 1,
+        });
+        let url = format!("http://{addr}/slow.bin");
+        let slow_asset = AssetSpec {
+            url: url.clone(),
+            sha256: sha256_bytes(b"aaabbbcccddd"),
+            bytes: 12,
+            zsync: None,
+            sig: None,
+        };
+        let part = client
+            .download_asset_resumable(&paths, ComponentId::Xtool, "1.24.0", &slow_asset)
+            .unwrap();
+        assert_eq!(fs::read(&part).unwrap(), b"aaabbbcccddd");
+
+        let stall_asset = AssetSpec {
+            url: url.clone(),
+            sha256: sha256_bytes(b"aaabbb"),
+            bytes: 6,
+            zsync: None,
+            sig: None,
+        };
+        let stall_err = client
+            .download_asset_resumable(&paths, ComponentId::Xtool, "1.24.1", &stall_asset)
+            .unwrap_err();
+        assert!(matches!(stall_err, CoreError::DownloadFailed { .. }));
+
+        let meta_err = client.fetch_bytes_bounded(&url, 1024).unwrap_err();
+        assert!(matches!(meta_err, CoreError::DownloadFailed { .. }));
+        handle.join().unwrap();
     }
 }

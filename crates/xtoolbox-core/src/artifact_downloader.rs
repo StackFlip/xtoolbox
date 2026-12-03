@@ -1477,8 +1477,9 @@ fn build_probe_agent(timeout_secs: u64) -> ureq::Agent {
 fn build_stream_agent(timeout_secs: u64) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(timeout_secs)))
-        .timeout_recv_response(Some(Duration::from_secs(timeout_secs)))
-        .timeout_recv_body(None)
+        .timeout_send_request(Some(Duration::from_secs(timeout_secs)))
+        .timeout_recv_response(None)
+        .timeout_recv_body(Some(Duration::from_secs(timeout_secs)))
         .max_redirects(0)
         .http_status_as_error(false)
         .user_agent(format!("{PRODUCT_NAME}/{TOOLBOX_VERSION}"))

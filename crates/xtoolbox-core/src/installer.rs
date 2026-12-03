@@ -585,6 +585,37 @@ fn find_staged_swiftly(staging_dir: &Path) -> Option<PathBuf> {
     None
 }
 
+fn verify_swiftly_smoke(
+    provider: IsolatedSwiftlyProvider,
+    paths: &ToolboxPaths,
+    swiftly_bin: &Path,
+) -> Result<(), CoreError> {
+    let mut swiftly_check = Command::new(swiftly_bin);
+    swiftly_check.arg("--version");
+    swiftly_check.current_dir(paths.swiftly_home_dir());
+    for (key, value) in provider.env_pairs(paths) {
+        swiftly_check.env(key, value);
+    }
+    let out = run_command_bounded(&mut swiftly_check, SUBPROCESS_TIMEOUT_SECS).map_err(|err| {
+        CoreError::SmokeCheckFailed {
+            component: ComponentId::Swift,
+            message: format!("failed to execute '{}': {err}", swiftly_bin.display()),
+        }
+    })?;
+    if out.timed_out || !out.success || out.stdout.trim().is_empty() {
+        return Err(CoreError::SmokeCheckFailed {
+            component: ComponentId::Swift,
+            message: format!(
+                "'{} --version' failed (timed_out={}, code={:?})",
+                swiftly_bin.display(),
+                out.timed_out,
+                out.exit_code
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn provision_staged_swift(
     paths: &ToolboxPaths,
     staged_swiftly: &Path,
@@ -592,33 +623,15 @@ fn provision_staged_swift(
     verify_smoke: bool,
 ) -> Result<(), CoreError> {
     let provider = IsolatedSwiftlyProvider;
-    if verify_smoke {
-        let mut swiftly_check = Command::new(staged_swiftly);
-        swiftly_check.arg("--version");
-        for (key, value) in provider.env_pairs(paths) {
-            swiftly_check.env(key, value);
-        }
-        let out =
-            run_command_bounded(&mut swiftly_check, SUBPROCESS_TIMEOUT_SECS).map_err(|err| {
-                CoreError::SmokeCheckFailed {
-                    component: ComponentId::Swift,
-                    message: format!("failed to execute '{}': {err}", staged_swiftly.display()),
-                }
-            })?;
-        if out.timed_out || !out.success {
-            return Err(CoreError::SmokeCheckFailed {
-                component: ComponentId::Swift,
-                message: format!(
-                    "'{} --version' failed (timed_out={}, code={:?})",
-                    staged_swiftly.display(),
-                    out.timed_out,
-                    out.exit_code
-                ),
-            });
-        }
+    let had_config = IsolatedSwiftlyProvider::swiftly_config_path(paths).is_file();
+    if verify_smoke && had_config {
+        verify_swiftly_smoke(provider, paths, staged_swiftly)?;
     }
 
-    let _ = provider.bootstrap_swiftly(paths, staged_swiftly)?;
+    let installed_swiftly = provider.bootstrap_swiftly(paths, staged_swiftly)?;
+    if verify_smoke && !had_config {
+        verify_swiftly_smoke(provider, paths, &installed_swiftly)?;
+    }
     let _ = provider.install_swift_toolchain(paths, swift_version)?;
     Ok(())
 }
@@ -1153,7 +1166,7 @@ mod tests {
             ..EnvSnapshot::default()
         })
         .unwrap();
-        let swiftly_script = "#!/bin/sh\nset -eu\nmkdir -p \"$SWIFTLY_HOME_DIR\" \"$SWIFTLY_BIN_DIR\"\ncase \"${1:-}\" in\n  --version) echo 'swiftly 1.0.0' ;;\n  init) printf '{}' > \"$SWIFTLY_HOME_DIR/config.json\" ;;\n  install) : > \"$SWIFTLY_HOME_DIR/installed-$2\" ;;\n  use) ver=\"\"; for a in \"$@\"; do case \"$a\" in -*|use) ;; *) ver=\"$a\" ;; esac; done; printf '#!/bin/sh\\necho \"Swift version %s\"\\n' \"$ver\" > \"$SWIFTLY_BIN_DIR/swift\" && chmod 0755 \"$SWIFTLY_BIN_DIR/swift\" ;;\n  *) exit 1 ;;\nesac\n";
+        let swiftly_script = "#!/bin/sh\nset -eu\nmkdir -p \"$SWIFTLY_HOME_DIR\" \"$SWIFTLY_BIN_DIR\"\ncase \"${1:-}\" in\n  --version) if [ ! -f \"$SWIFTLY_HOME_DIR/config.json\" ]; then echo \"Could not load swiftly's configuration file\" >&2; exit 1; fi; echo 'swiftly 1.2.0' ;;\n  init) printf '{}' > \"$SWIFTLY_HOME_DIR/config.json\" ;;\n  install) : > \"$SWIFTLY_HOME_DIR/installed-$2\" ;;\n  use) ver=\"\"; for a in \"$@\"; do case \"$a\" in -*|use) ;; *) ver=\"$a\" ;; esac; done; printf '#!/bin/sh\\necho \"Swift version %s\"\\n' \"$ver\" > \"$SWIFTLY_BIN_DIR/swift\" && chmod 0755 \"$SWIFTLY_BIN_DIR/swift\" ;;\n  *) exit 1 ;;\nesac\n";
         let tar = make_tar_gz_raw("bin/swiftly", swiftly_script);
         let (base_url, handle) = serve_files(vec![
             ("/s63.tar.gz", tar.clone()),
@@ -1278,7 +1291,7 @@ mod tests {
             ..EnvSnapshot::default()
         })
         .unwrap();
-        let swiftly_script = "#!/bin/sh\nset -eu\nmkdir -p \"$SWIFTLY_HOME_DIR\" \"$SWIFTLY_BIN_DIR\"\ncase \"${1:-}\" in\n  --version) echo 'swiftly 1.0.0' ;;\n  init) printf '{}' > \"$SWIFTLY_HOME_DIR/config.json\" ;;\n  install) : > \"$SWIFTLY_HOME_DIR/installed-$2\" ;;\n  use) ver=\"\"; for a in \"$@\"; do case \"$a\" in -*|use) ;; *) ver=\"$a\" ;; esac; done; if [ \"$ver\" = \"6.4.0\" ]; then printf '#!/bin/sh\\necho \"Swift broken\"\\n' > \"$SWIFTLY_BIN_DIR/swift\"; else printf '#!/bin/sh\\necho \"Swift version %s\"\\n' \"$ver\" > \"$SWIFTLY_BIN_DIR/swift\"; fi; chmod 0755 \"$SWIFTLY_BIN_DIR/swift\" ;;\n  *) exit 1 ;;\nesac\n";
+        let swiftly_script = "#!/bin/sh\nset -eu\nmkdir -p \"$SWIFTLY_HOME_DIR\" \"$SWIFTLY_BIN_DIR\"\ncase \"${1:-}\" in\n  --version) if [ ! -f \"$SWIFTLY_HOME_DIR/config.json\" ]; then echo \"Could not load swiftly's configuration file\" >&2; exit 1; fi; echo 'swiftly 1.2.0' ;;\n  init) printf '{}' > \"$SWIFTLY_HOME_DIR/config.json\" ;;\n  install) : > \"$SWIFTLY_HOME_DIR/installed-$2\" ;;\n  use) ver=\"\"; for a in \"$@\"; do case \"$a\" in -*|use) ;; *) ver=\"$a\" ;; esac; done; if [ \"$ver\" = \"6.4.0\" ]; then printf '#!/bin/sh\\necho \"Swift broken\"\\n' > \"$SWIFTLY_BIN_DIR/swift\"; else printf '#!/bin/sh\\necho \"Swift version %s\"\\n' \"$ver\" > \"$SWIFTLY_BIN_DIR/swift\"; fi; chmod 0755 \"$SWIFTLY_BIN_DIR/swift\" ;;\n  *) exit 1 ;;\nesac\n";
         let tar = make_tar_gz_raw("bin/swiftly", swiftly_script);
         let (base_url, handle) = serve_files(vec![
             ("/s63.tar.gz?token=a", tar.clone()),
