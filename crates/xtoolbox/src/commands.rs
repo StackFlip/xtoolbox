@@ -11,7 +11,7 @@ use xtoolbox_core::config::ToolboxConfig;
 use xtoolbox_core::downloader::{DownloadClient, DownloadConfig};
 use xtoolbox_core::installer::{
     InstallOptions, InstallOutcome, UpdateCheckEntry, collect_compat_warnings,
-    install_from_manifest, plan_updates,
+    install_from_manifest, plan_updates, rollback_component,
 };
 use xtoolbox_core::manifest::{
     Channel, ComponentId, PRODUCTION_MINISIGN_PUBKEY, SignedManifest, load_cached_manifest,
@@ -19,7 +19,8 @@ use xtoolbox_core::manifest::{
 use xtoolbox_core::paths::ToolboxPaths;
 use xtoolbox_core::store::{ComponentStore, ComponentStoreReport, RollbackResult};
 use xtoolbox_core::swift::{IsolatedSwiftlyProvider, SwiftProvider};
-use xtoolbox_core::{CoreError, PRODUCT_NAME, TOOLBOX_VERSION};
+use xtoolbox_core::update_check::{UpdateCheckEnv, run_background_update_check};
+use xtoolbox_core::{CoreError, PRODUCT_NAME, TOOLBOX_VERSION, unix_timestamp_secs};
 
 use crate::dispatch::EXIT_UNAVAILABLE;
 
@@ -35,6 +36,7 @@ enum UpdateMode {
     #[default]
     Apply,
     CheckOnly,
+    BackgroundCheck,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -414,9 +416,7 @@ fn run_rollback_op(
     component: ComponentId,
 ) -> Result<RollbackResult, CoreError> {
     let config = ToolboxConfig::load(paths)?;
-    let store = ComponentStore::new(paths);
-    let lock = store.acquire_lock(component)?;
-    store.rollback(&lock, component, config.keep_versions, config.bare_shims)
+    rollback_component(paths, &config, component)
 }
 
 fn run_install_op(
@@ -447,6 +447,10 @@ fn run_update_op(
     stderr: &mut dyn Write,
 ) -> Result<(), CoreError> {
     let config = ToolboxConfig::load(paths)?;
+    if flags.update_mode == UpdateMode::BackgroundCheck {
+        return run_background_update_op(paths, &config, flags, stdout, stderr);
+    }
+
     let (client, manifest) = resolve_manifest(paths, &config, flags)?;
     let options = build_install_options(flags);
     manifest.check_min_version(&options.current_toolbox_version)?;
@@ -495,6 +499,55 @@ fn run_update_op(
     };
     emit_update_apply(&summary, json, stdout, stderr);
     Ok(())
+}
+
+fn run_background_update_op(
+    paths: &ToolboxPaths,
+    config: &ToolboxConfig,
+    flags: &ManifestFlags,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> Result<(), CoreError> {
+    let channel = flags
+        .channel
+        .unwrap_or_else(|| config.effective_channel(TOOLBOX_VERSION));
+    let url = flags
+        .manifest_url
+        .clone()
+        .unwrap_or_else(|| config.manifest_url_for(channel));
+    let pubkey = flags
+        .pubkey
+        .as_deref()
+        .unwrap_or(PRODUCTION_MINISIGN_PUBKEY);
+    let client = DownloadClient::new(DownloadConfig {
+        allow_loopback_http: flags.allow_loopback_http,
+        retries_max: 1,
+        ..DownloadConfig::default()
+    });
+    let json = flags.output == OutputFormat::Json;
+    let env_vars = UpdateCheckEnv::from_process();
+    match run_background_update_check(
+        paths,
+        &client,
+        &url,
+        pubkey,
+        &env_vars,
+        unix_timestamp_secs(),
+    ) {
+        Ok(outcome) => {
+            if json {
+                let _ = emit_json(&outcome, stdout, stderr);
+            }
+            Ok(())
+        }
+        Err(err) => {
+            if json {
+                Err(err)
+            } else {
+                Ok(())
+            }
+        }
+    }
 }
 
 fn resolve_manifest(
@@ -547,17 +600,20 @@ fn parse_manifest_command_args(
         verify_smoke: true,
         ..ManifestFlags::default()
     };
+    let mut check = false;
+    let mut background = false;
     let mut positionals = Vec::new();
     let mut idx: usize = 0;
 
     while let Some(arg) = args.get(idx).map(String::as_str) {
         match arg {
             "--json" => flags.output = OutputFormat::Json,
-            "--check" => flags.update_mode = UpdateMode::CheckOnly,
+            "--check" => check = true,
             "--preview" => flags.allow_preview = true,
             "--allow-loopback-http" => flags.allow_loopback_http = true,
             "--no-smoke" => flags.verify_smoke = false,
             "--offline" => flags.source = ManifestSource::Offline,
+            "--background" => background = true,
             "-y" | "--yes" => {}
             "--channel" => {
                 idx = idx.saturating_add(1);
@@ -589,6 +645,18 @@ fn parse_manifest_command_args(
             other => positionals.push(other.to_string()),
         }
         idx = idx.saturating_add(1);
+    }
+
+    if background {
+        if command_name != "update" {
+            return Err(String::from("--background is only supported for update"));
+        }
+        if !check {
+            return Err(String::from("--background requires --check"));
+        }
+        flags.update_mode = UpdateMode::BackgroundCheck;
+    } else if check {
+        flags.update_mode = UpdateMode::CheckOnly;
     }
 
     Ok((flags, positionals))
@@ -703,6 +771,9 @@ fn emit_install(
     for warning in &outcome.compat_warnings {
         let _ = writeln!(stderr, "{PRODUCT_NAME}: warning: {warning}");
     }
+    if let Some(notice) = &outcome.sdk_status_notice {
+        let _ = writeln!(stderr, "{PRODUCT_NAME}: note: {notice}");
+    }
     ExitCode::SUCCESS
 }
 
@@ -778,6 +849,14 @@ fn emit_update_apply(
             "{PRODUCT_NAME}: skipped pinned component '{}'",
             pinned.as_str()
         );
+    }
+    for item in &summary.applied {
+        for warning in &item.compat_warnings {
+            let _ = writeln!(stderr, "{PRODUCT_NAME}: warning: {warning}");
+        }
+        if let Some(notice) = &item.sdk_status_notice {
+            let _ = writeln!(stderr, "{PRODUCT_NAME}: note: {notice}");
+        }
     }
 }
 

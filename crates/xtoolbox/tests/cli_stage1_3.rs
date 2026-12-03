@@ -1,0 +1,647 @@
+#![forbid(unsafe_code)]
+
+#[cfg(test)]
+mod stage1_3_tests {
+    use std::fs;
+    use std::io::{BufRead, BufReader, Cursor, Write};
+    use std::net::TcpListener;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Output};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
+
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use sha2::{Digest, Sha256};
+    use tar::{Builder, Header};
+    use tempfile::TempDir;
+
+    fn bin_path() -> &'static str {
+        env!("CARGO_BIN_EXE_xtoolbox")
+    }
+
+    fn repo_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .canonicalize()
+            .unwrap()
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        for b in Sha256::digest(bytes) {
+            let _ = write!(out, "{b:02x}");
+        }
+        out
+    }
+
+    fn build_tar_gz_script(rel_path: &str, script_body: &str) -> Vec<u8> {
+        let encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        let mut builder = Builder::new(encoder);
+        let mut header = Header::new_gnu();
+        header.set_size(script_body.len() as u64);
+        header.set_mode(0o755);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, rel_path, script_body.as_bytes())
+            .unwrap();
+        builder.into_inner().unwrap().finish().unwrap()
+    }
+
+    fn spawn_server(
+        listener: TcpListener,
+        routes: Vec<(String, Vec<u8>)>,
+        expected_requests: usize,
+    ) -> (Arc<AtomicUsize>, thread::JoinHandle<()>) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let handle = thread::spawn(move || {
+            for _ in 0..expected_requests {
+                let (mut stream, _) = listener.accept().unwrap();
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                if let Some((_, body)) = routes.iter().find(|(p, _)| p == path) {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(body);
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+                let _ = stream.flush();
+            }
+        });
+        (hits, handle)
+    }
+
+    fn sign_manifest_json(
+        kp: &minisign::KeyPair,
+        payload: &serde_json::Value,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let raw = serde_json::to_vec(payload).unwrap();
+        let sig = minisign::sign(Some(&kp.pk), &kp.sk, Cursor::new(&raw), None, None)
+            .unwrap()
+            .to_string()
+            .into_bytes();
+        (raw, sig)
+    }
+
+    fn run_cli(home: &Path, args: &[&str]) -> Output {
+        Command::new(bin_path())
+            .env("XTOOLBOX_HOME", home)
+            .env_remove("CI")
+            .env_remove("XTOOLBOX_NO_UPDATE_CHECK")
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn build_swift_and_xtool_manifest(
+        kp: &minisign::KeyPair,
+        server_url: &str,
+        swift_ver: &str,
+        swift_tar: &[u8],
+        swift_path: &str,
+        xtool_tar: &[u8],
+    ) -> (Vec<u8>, Vec<u8>) {
+        let key = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+        let json = serde_json::json!({
+            "schema": 1,
+            "channel": "stable",
+            "published_at": "2026-12-03T00:00:00Z",
+            "xtoolbox": { "version": "0.1.0-dev", "min_version_to_apply": "0.1.0-dev", "assets": {} },
+            "components": {
+                "xtool": {
+                    "version": "1.22.2",
+                    "status": "stable",
+                    "assets": {
+                        key.clone(): {
+                            "url": format!("{server_url}/xtool.tar.gz"),
+                            "sha256": sha256_hex(xtool_tar),
+                            "bytes": xtool_tar.len()
+                        }
+                    }
+                },
+                "swift": {
+                    "version": swift_ver,
+                    "status": "stable",
+                    "assets": {
+                        key: {
+                            "url": format!("{server_url}{swift_path}"),
+                            "sha256": sha256_hex(swift_tar),
+                            "bytes": swift_tar.len()
+                        }
+                    }
+                }
+            },
+            "compat": []
+        });
+        sign_manifest_json(kp, &json)
+    }
+
+    fn run_manifest_cli(
+        home: &Path,
+        prefix: &[&str],
+        url: &str,
+        pubkey: &str,
+        json: bool,
+    ) -> Output {
+        let mut args: Vec<&str> = prefix.to_vec();
+        args.extend([
+            "--manifest-url",
+            url,
+            "--manifest-pubkey",
+            pubkey,
+            "--allow-loopback-http",
+        ]);
+        if json {
+            args.push("--json");
+        }
+        run_cli(home, &args)
+    }
+
+    fn start_swift_and_xtool_server(kp: &minisign::KeyPair) -> (String, thread::JoinHandle<()>) {
+        let swiftly_script = "#!/bin/sh\nset -eu\nmkdir -p \"$SWIFTLY_HOME_DIR\" \"$SWIFTLY_BIN_DIR\"\nprintf '%s|%s\\n' \"$SWIFTLY_HOME_DIR\" \"$*\" >> \"$SWIFTLY_HOME_DIR/calls.log\"\ncase \"${1:-}\" in\n  --version) echo 'swiftly 1.0.0' ;;\n  init) printf '{}' > \"$SWIFTLY_HOME_DIR/config.json\" ;;\n  install|use) printf '#!/bin/sh\\necho \"Swift %s:$SWIFTLY_HOME_DIR\"\\n' \"$2\" > \"$SWIFTLY_BIN_DIR/swift\" && chmod 0755 \"$SWIFTLY_BIN_DIR/swift\" ;;\n  *) exit 1 ;;\nesac\n";
+        let xtool_script = "#!/bin/sh\nif [ \"${1:-}\" = \"--version\" ]; then echo 'xtool 1.22.2'; exit 0; fi\nif [ \"${1:-} ${2:-}\" = \"sdk status\" ]; then echo 'No Darwin SDK installed' >&2; exit 1; fi\n";
+        let swift_tar = build_tar_gz_script("bin/swiftly", swiftly_script);
+        let xtool_tar = build_tar_gz_script("xtool.AppImage", xtool_script);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server_url = format!("http://{}", listener.local_addr().unwrap());
+        let (m1, s1) = build_swift_and_xtool_manifest(
+            kp,
+            &server_url,
+            "6.3.0",
+            &swift_tar,
+            "/s63.tgz",
+            &xtool_tar,
+        );
+        let (m2, s2) = build_swift_and_xtool_manifest(
+            kp,
+            &server_url,
+            "6.4.0",
+            &swift_tar,
+            "/s64.tgz",
+            &xtool_tar,
+        );
+        let (_hits, handle) = spawn_server(
+            listener,
+            vec![
+                ("/m1.json".into(), m1),
+                ("/m1.json.minisig".into(), s1),
+                ("/m2.json".into(), m2),
+                ("/m2.json.minisig".into(), s2),
+                ("/xtool.tar.gz".into(), xtool_tar),
+                ("/s63.tgz".into(), swift_tar.clone()),
+                ("/s64.tgz".into(), swift_tar),
+            ],
+            9,
+        );
+        (server_url, handle)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_swift_xtool_hook_notice_and_swift_rollback() {
+        let dir = TempDir::new().unwrap();
+        let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let pubkey = kp.pk.to_base64();
+        let (server_url, handle) = start_swift_and_xtool_server(&kp);
+        let m1_url = format!("{server_url}/m1.json");
+        let m2_url = format!("{server_url}/m2.json");
+
+        let xt = run_manifest_cli(dir.path(), &["install", "xtool"], &m1_url, &pubkey, false);
+        assert!(xt.status.success());
+        assert!(
+            String::from_utf8(xt.stderr)
+                .unwrap()
+                .contains("No Darwin SDK installed")
+        );
+
+        let sw1 = run_manifest_cli(dir.path(), &["install", "swift"], &m1_url, &pubkey, true);
+        assert!(sw1.status.success());
+        let sw1_json: serde_json::Value = serde_json::from_slice(&sw1.stdout).unwrap();
+        assert!(sw1_json["sdk_status_notice"].as_str().is_some());
+
+        let sw2 = run_manifest_cli(dir.path(), &["install", "swift"], &m2_url, &pubkey, true);
+        assert!(sw2.status.success());
+        handle.join().unwrap();
+
+        let swift_out = run_cli(dir.path(), &["swift", "--version"]);
+        assert!(
+            String::from_utf8(swift_out.stdout)
+                .unwrap()
+                .contains("Swift 6.4.0")
+        );
+
+        let rb = run_cli(dir.path(), &["rollback", "swift", "--json"]);
+        assert!(rb.status.success());
+        let after_rb = run_cli(dir.path(), &["swift", "--version"]);
+        assert!(
+            String::from_utf8(after_rb.stdout)
+                .unwrap()
+                .contains("Swift 6.3.0")
+        );
+        assert!(dir.path().join("config/env").is_file());
+        assert!(dir.path().join("config/env.fish").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_setup_refresh_and_on_off_cli_commands() {
+        let dir = TempDir::new().unwrap();
+        let xt_home = dir.path().join("xtoolbox's dir");
+        let profile = dir.path().join("profile.sh");
+        fs::write(&profile, "export FOO=bar\n").unwrap();
+        let profile_str = profile.to_str().unwrap();
+
+        let setup1 = run_cli(
+            &xt_home,
+            &["env", "setup", "--profile", profile_str, "--json"],
+        );
+        assert!(setup1.status.success());
+        let p1: serde_json::Value = serde_json::from_slice(&setup1.stdout).unwrap();
+        assert_eq!(p1["shims_synced"], false);
+        let once = fs::read_to_string(&profile).unwrap();
+
+        let setup2 = run_cli(
+            &xt_home,
+            &["env", "setup", "--profile", profile_str, "--json"],
+        );
+        assert!(setup2.status.success());
+        assert_eq!(fs::read_to_string(&profile).unwrap(), once);
+
+        let env_sh = xt_home.join("config/env");
+        let shell_out = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "PATH=/bin; . \"$1\"; . \"$1\"; printf '%s' \"$PATH\"",
+                "sh",
+            ])
+            .arg(&env_sh)
+            .output()
+            .unwrap();
+        assert!(shell_out.status.success());
+        assert_eq!(
+            String::from_utf8(shell_out.stdout).unwrap(),
+            format!("{}:/bin", xt_home.join("data/bin").display())
+        );
+
+        let on = run_cli(&xt_home, &["env", "on", "--json"]);
+        assert!(on.status.success());
+        assert!(xt_home.join("data/bin/xtool").is_symlink());
+        assert!(xt_home.join("data/bin/swift").is_symlink());
+        assert!(xt_home.join("data/bin/simctl").is_symlink());
+
+        let refresh = run_cli(&xt_home, &["env", "setup", "--refresh", "--json"]);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&refresh.stdout).unwrap()["shims_synced"],
+            true
+        );
+
+        let off = run_cli(&xt_home, &["env", "off", "--json"]);
+        assert!(off.status.success());
+        assert!(xt_home.join("data/bin/xtoolbox").is_symlink());
+        assert!(!xt_home.join("data/bin/xtool").exists());
+    }
+
+    #[test]
+    fn implode_requires_yes_and_leaves_xtool_and_swiftpm_untouched() {
+        let dir = TempDir::new().unwrap();
+        let fake_home = dir.path().join("home");
+        let xt_home = fake_home.join("xt");
+        let profile = fake_home.join(".bashrc");
+        fs::create_dir_all(fake_home.join(".config/xtool")).unwrap();
+        fs::create_dir_all(fake_home.join(".swiftpm")).unwrap();
+        fs::write(fake_home.join(".config/xtool/auth.json"), "{}").unwrap();
+        fs::write(fake_home.join(".swiftpm/prefs"), "keep").unwrap();
+        fs::write(&profile, "export USER_KEEP=1\n").unwrap();
+
+        let setup = Command::new(bin_path())
+            .env("HOME", &fake_home)
+            .env("XTOOLBOX_HOME", &xt_home)
+            .args(["env", "setup", "--profile", profile.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(setup.status.success());
+        fs::create_dir_all(xt_home.join("data")).unwrap();
+        fs::create_dir_all(xt_home.join("cache")).unwrap();
+        fs::create_dir_all(xt_home.join("state")).unwrap();
+
+        let refused = Command::new(bin_path())
+            .env("HOME", &fake_home)
+            .env("XTOOLBOX_HOME", &xt_home)
+            .args(["implode"])
+            .output()
+            .unwrap();
+        assert!(!refused.status.success());
+        assert!(refused.stdout.is_empty());
+        assert!(
+            String::from_utf8(refused.stderr)
+                .unwrap()
+                .contains("implode refused")
+        );
+        assert!(xt_home.join("config").exists());
+
+        let yes = Command::new(bin_path())
+            .env("HOME", &fake_home)
+            .env("XTOOLBOX_HOME", &xt_home)
+            .args([
+                "implode",
+                "-y",
+                "--profile",
+                profile.to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(yes.status.success());
+        assert!(!xt_home.join("data").exists());
+        assert!(!xt_home.join("config").exists());
+        assert_eq!(
+            fs::read_to_string(&profile).unwrap(),
+            "export USER_KEEP=1\n"
+        );
+        assert_eq!(
+            fs::read_to_string(fake_home.join(".config/xtool/auth.json")).unwrap(),
+            "{}"
+        );
+        assert_eq!(
+            fs::read_to_string(fake_home.join(".swiftpm/prefs")).unwrap(),
+            "keep"
+        );
+    }
+
+    fn run_bg_with_env(home: &Path, url: &str, pubkey: &str, key: &str, val: &str) -> String {
+        let out = Command::new(bin_path())
+            .env("XTOOLBOX_HOME", home)
+            .env_remove("CI")
+            .env_remove("XTOOLBOX_NO_UPDATE_CHECK")
+            .env(key, val)
+            .args([
+                "update",
+                "--check",
+                "--background",
+                "--manifest-url",
+                url,
+                "--manifest-pubkey",
+                pubkey,
+                "--allow-loopback-http",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()["status"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn background_update_check_cadence_suppression_and_non_tty_silence() {
+        let dir = TempDir::new().unwrap();
+        let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let pubkey = kp.pk.to_base64();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server_url = format!("http://{}", listener.local_addr().unwrap());
+        let (raw, sig) = sign_manifest_json(
+            &kp,
+            &serde_json::json!({
+                "schema": 1,
+                "channel": "stable",
+                "published_at": "2026-12-03T00:00:00Z",
+                "xtoolbox": { "version": "9.9.9", "min_version_to_apply": "0.1.0-dev", "assets": {} },
+                "components": {},
+                "compat": []
+            }),
+        );
+        let (hits, handle) = spawn_server(
+            listener,
+            vec![
+                ("/manifest.json".into(), raw),
+                ("/manifest.json.minisig".into(), sig),
+            ],
+            2,
+        );
+        let url = format!("{server_url}/manifest.json");
+
+        let checked = run_manifest_cli(
+            dir.path(),
+            &["update", "--check", "--background"],
+            &url,
+            &pubkey,
+            true,
+        );
+        assert!(checked.status.success());
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&checked.stdout).unwrap()["status"],
+            "checked"
+        );
+        handle.join().unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        let throttled = run_manifest_cli(
+            dir.path(),
+            &["update", "--check", "--background"],
+            &url,
+            &pubkey,
+            true,
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&throttled.stdout).unwrap()["status"],
+            "throttled"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        assert_eq!(
+            run_bg_with_env(dir.path(), &url, &pubkey, "XTOOLBOX_NO_UPDATE_CHECK", "1"),
+            "suppressed"
+        );
+        assert_eq!(
+            run_bg_with_env(dir.path(), &url, &pubkey, "CI", "true"),
+            "suppressed"
+        );
+
+        let status = run_cli(dir.path(), &["status"]);
+        assert!(status.status.success());
+        assert!(status.stderr.is_empty());
+    }
+
+    #[cfg(unix)]
+    fn run_install_sh(
+        install_sh: &Path,
+        home: &Path,
+        tmp: &Path,
+        base_url: &str,
+        extra_env: &[(&str, &str)],
+    ) -> Output {
+        let mut cmd = Command::new("sh");
+        cmd.arg(install_sh)
+            .env("XTOOLBOX_HOME", home)
+            .env("XTOOLBOX_RELEASE_BASE_URL", base_url)
+            .env("TMPDIR", tmp)
+            .env_remove("XTOOLBOX_DATA_DIR")
+            .env_remove("XTOOLBOX_VERSION");
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        cmd.output().unwrap()
+    }
+
+    #[cfg(unix)]
+    fn start_install_sh_server() -> (String, thread::JoinHandle<()>) {
+        let archive_name = format!(
+            "xtoolbox-{}-{}.tar.gz",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        );
+        let t1 = build_tar_gz_script("bin/xtoolbox", "#!/bin/sh\necho 'xtoolbox 1.2.3'\n");
+        let t2 = build_tar_gz_script(
+            "bin/xtoolbox",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"${XTOOLBOX_HOME}/handoff.log\"\n",
+        );
+        let sums1 = format!("{}  {archive_name}\n", sha256_hex(&t1));
+        let sums2 = format!("{}  {archive_name}\n", sha256_hex(&t2));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let (_hits, handle) = spawn_server(
+            listener,
+            vec![
+                ("/stable/latest".into(), b"1.2.3\n".to_vec()),
+                ("/1.2.3/SHA256SUMS".into(), sums1.into_bytes()),
+                (format!("/1.2.3/{archive_name}"), t1),
+                ("/1.2.4/SHA256SUMS".into(), sums2.into_bytes()),
+                (format!("/1.2.4/{archive_name}"), t2),
+            ],
+            5,
+        );
+        (base_url, handle)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_sh_verifies_sha256_swaps_atomically_and_hands_off_setup() {
+        let install_sh = repo_root().join("install.sh");
+        assert!(
+            Command::new("sh")
+                .args(["-n", install_sh.to_str().unwrap()])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let (base_url, handle) = start_install_sh_server();
+        let dir = TempDir::new().unwrap();
+        let tmp = dir.path().join("tmp");
+        let extra_bin = dir.path().join("user-bin");
+        fs::create_dir_all(&tmp).unwrap();
+
+        let first = run_install_sh(
+            &install_sh,
+            dir.path(),
+            &tmp,
+            &base_url,
+            &[
+                ("XTOOLBOX_INSTALL_BIN_DIR", extra_bin.to_str().unwrap()),
+                ("XTOOLBOX_SKIP_SETUP", "1"),
+            ],
+        );
+        assert!(first.status.success());
+        assert_eq!(
+            fs::read_link(dir.path().join("data/current")).unwrap(),
+            Path::new("versions/1.2.3")
+        );
+        assert!(
+            dir.path()
+                .join("data/versions/1.2.3/.install-complete.json")
+                .is_file()
+        );
+        assert!(extra_bin.join("xtoolbox").is_symlink());
+        assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0);
+
+        let second = run_install_sh(
+            &install_sh,
+            dir.path(),
+            &tmp,
+            &base_url,
+            &[("XTOOLBOX_VERSION", "1.2.4"), ("XTOOLBOX_SKIP_SETUP", "0")],
+        );
+        assert!(second.status.success());
+        handle.join().unwrap();
+        assert_eq!(
+            fs::read_link(dir.path().join("data/current")).unwrap(),
+            Path::new("versions/1.2.4")
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("handoff.log"))
+                .unwrap()
+                .trim(),
+            "setup --from-installer"
+        );
+        assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_sh_fails_hard_on_checksum_mismatch_and_cleans_temp_dir() {
+        let install_sh = repo_root().join("install.sh");
+        let archive_name = format!(
+            "xtoolbox-{}-{}.tar.gz",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        );
+        let tar = build_tar_gz_script("bin/xtoolbox", "#!/bin/sh\necho bad\n");
+        let bad_sums = format!("{}  {archive_name}\n", "0".repeat(64));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let (_hits, handle) = spawn_server(
+            listener,
+            vec![
+                ("/1.0.0/SHA256SUMS".into(), bad_sums.into_bytes()),
+                (format!("/1.0.0/{archive_name}"), tar),
+            ],
+            2,
+        );
+
+        let dir = TempDir::new().unwrap();
+        let tmp = dir.path().join("tmp");
+        fs::create_dir_all(&tmp).unwrap();
+        let out = Command::new("sh")
+            .arg(&install_sh)
+            .env("XTOOLBOX_HOME", dir.path())
+            .env("XTOOLBOX_VERSION", "1.0.0")
+            .env("XTOOLBOX_RELEASE_BASE_URL", &base_url)
+            .env("XTOOLBOX_SKIP_SETUP", "1")
+            .env("TMPDIR", &tmp)
+            .env_remove("XTOOLBOX_DATA_DIR")
+            .output()
+            .unwrap();
+        handle.join().unwrap();
+
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8(out.stderr)
+                .unwrap()
+                .contains("SHA-256 mismatch")
+        );
+        assert!(!dir.path().join("data/current").exists());
+        assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0);
+    }
+}

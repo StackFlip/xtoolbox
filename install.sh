@@ -1,0 +1,290 @@
+#!/bin/sh
+set -eu
+
+# Thin POSIX installer for xtoolbox (ADR-002).
+# Verifies release tarball SHA-256 against SHA256SUMS, places the versioned
+# binary atomically under DATA/versions/<ver>, swaps DATA/current and
+# DATA/bin/xtoolbox, and hands off to `xtoolbox setup --from-installer`
+# (which enforces full minisign verification on manifest.json).
+
+TMP_DIR=""
+STAGING_DIR=""
+
+cleanup() {
+    if [ -n "${TMP_DIR}" ] && [ -d "${TMP_DIR}" ]; then
+        rm -rf "${TMP_DIR}"
+    fi
+    if [ -n "${STAGING_DIR}" ] && [ -d "${STAGING_DIR}" ]; then
+        rm -rf "${STAGING_DIR}"
+    fi
+}
+trap cleanup EXIT HUP INT TERM
+
+die() {
+    printf 'xtoolbox install.sh: %s\n' "$1" >&2
+    exit 1
+}
+
+validate_channel() {
+    case "$1" in
+        stable|nightly) ;;
+        *) die "invalid XTOOLBOX_CHANNEL '$1' (expected stable or nightly)" ;;
+    esac
+}
+
+validate_version() {
+    ver="$1"
+    [ -n "${ver}" ] || die "version must not be empty"
+    [ "${#ver}" -le 64 ] || die "version exceeds 64 characters"
+    case "${ver}" in
+        .*) die "invalid version '${ver}' (starts with '.')" ;;
+        *..*) die "invalid version '${ver}' (contains '..')" ;;
+    esac
+    bad_chars=$(printf '%s' "${ver}" | tr -d 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._+-')
+    [ -z "${bad_chars}" ] || die "invalid version '${ver}' (disallowed character)"
+}
+
+validate_base_url() {
+    url="$1"
+    case "${url}" in
+        https://*) ;;
+        http://127.0.0.1:*|http://localhost:*|"http://[::1]:"*) ;;
+        *) die "disallowed XTOOLBOX_RELEASE_BASE_URL '${url}' (must use https:// or loopback http://)" ;;
+    esac
+    case "${url}" in
+        *\"*|*\\*) die "invalid characters in XTOOLBOX_RELEASE_BASE_URL" ;;
+    esac
+}
+
+detect_os() {
+    raw_os=$(uname -s)
+    case "${raw_os}" in
+        Linux) printf 'linux' ;;
+        Darwin) printf 'macos' ;;
+        *) die "unsupported OS '${raw_os}'" ;;
+    esac
+}
+
+detect_arch() {
+    raw_arch=$(uname -m)
+    case "${raw_arch}" in
+        x86_64|amd64) printf 'x86_64' ;;
+        aarch64|arm64) printf 'aarch64' ;;
+        *) die "unsupported architecture '${raw_arch}'" ;;
+    esac
+}
+
+resolve_data_dir() {
+    if [ "${XTOOLBOX_DATA_DIR+set}" = "set" ]; then
+        [ -n "${XTOOLBOX_DATA_DIR}" ] || die "XTOOLBOX_DATA_DIR is set but empty"
+        case "${XTOOLBOX_DATA_DIR}" in
+            /*) printf '%s' "${XTOOLBOX_DATA_DIR%/}" ;;
+            *) die "XTOOLBOX_DATA_DIR must be an absolute path" ;;
+        esac
+        return 0
+    fi
+    if [ "${XTOOLBOX_HOME+set}" = "set" ]; then
+        [ -n "${XTOOLBOX_HOME}" ] || die "XTOOLBOX_HOME is set but empty"
+        case "${XTOOLBOX_HOME}" in
+            /*) printf '%s/data' "${XTOOLBOX_HOME%/}" ;;
+            *) die "XTOOLBOX_HOME must be an absolute path" ;;
+        esac
+        return 0
+    fi
+    if [ -n "${XDG_DATA_HOME:-}" ]; then
+        case "${XDG_DATA_HOME}" in
+            /*)
+                printf '%s/xtoolbox' "${XDG_DATA_HOME%/}"
+                return 0
+                ;;
+        esac
+    fi
+    [ -n "${HOME:-}" ] || die "cannot determine data directory: HOME is unset"
+    case "${HOME}" in
+        /*) printf '%s/.local/share/xtoolbox' "${HOME%/}" ;;
+        *) die "HOME must be an absolute path" ;;
+    esac
+}
+
+fetch_file() {
+    url="$1"
+    dest="$2"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --max-time 120 -o "${dest}" "${url}" || die "download failed: ${url}"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q -T 120 -O "${dest}" "${url}" || die "download failed: ${url}"
+    else
+        die "neither curl nor wget is installed"
+    fi
+}
+
+compute_sha256() {
+    file="$1"
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "${file}" | awk '{print $1}' | tr 'A-Z' 'a-z'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "${file}" | awk '{print $1}' | tr 'A-Z' 'a-z'
+    else
+        die "neither sha256sum nor shasum is installed"
+    fi
+}
+
+extract_expected_sha256() {
+    sums_file="$1"
+    target_name="$2"
+    awk -v target="${target_name}" '
+        NF >= 2 {
+            name = $2
+            sub(/^\*/, "", name)
+            sub(/^\.\//, "", name)
+            if (name == target) {
+                print $1
+                exit
+            }
+        }
+    ' "${sums_file}" | tr 'A-Z' 'a-z'
+}
+
+swap_symlink() {
+    target="$1"
+    link_path="$2"
+    link_dir=$(dirname "${link_path}")
+    link_base=$(basename "${link_path}")
+    mkdir -p "${link_dir}"
+    tmp_link="${link_dir}/.${link_base}.new.$$"
+    rm -f "${tmp_link}"
+    ln -s "${target}" "${tmp_link}"
+    if mv -T -f "${tmp_link}" "${link_path}" 2>/dev/null; then
+        return 0
+    fi
+    rm -f "${tmp_link}"
+    ln -sfn "${target}" "${link_path}"
+}
+
+main() {
+    channel="${XTOOLBOX_CHANNEL:-stable}"
+    validate_channel "${channel}"
+
+    base_url="${XTOOLBOX_RELEASE_BASE_URL:-https://xtoolbox.dev/releases}"
+    base_url="${base_url%/}"
+    validate_base_url "${base_url}"
+
+    data_dir=$(resolve_data_dir)
+    os=$(detect_os)
+    arch=$(detect_arch)
+    archive_name="xtoolbox-${os}-${arch}.tar.gz"
+
+    if [ -n "${XTOOLBOX_INSTALL_BIN_DIR:-}" ]; then
+        case "${XTOOLBOX_INSTALL_BIN_DIR}" in
+            /*) ;;
+            *) die "XTOOLBOX_INSTALL_BIN_DIR must be an absolute path" ;;
+        esac
+    fi
+
+    TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/xtoolbox-install.XXXXXX")
+
+    version="${XTOOLBOX_VERSION:-latest}"
+    if [ "${version}" = "latest" ]; then
+        latest_file="${TMP_DIR}/latest"
+        fetch_file "${base_url}/${channel}/latest" "${latest_file}"
+        version=$(tr -d ' \t\r\n' < "${latest_file}")
+    fi
+    validate_version "${version}"
+
+    sums_url="${base_url}/${version}/SHA256SUMS"
+    archive_url="${base_url}/${version}/${archive_name}"
+    sums_file="${TMP_DIR}/SHA256SUMS"
+    archive_file="${TMP_DIR}/${archive_name}"
+
+    fetch_file "${sums_url}" "${sums_file}"
+    fetch_file "${archive_url}" "${archive_file}"
+
+    expected_sha=$(extract_expected_sha256 "${sums_file}" "${archive_name}")
+    bad_hex=$(printf '%s' "${expected_sha}" | tr -d '0123456789abcdef')
+    if [ "${#expected_sha}" -ne 64 ] || [ -n "${bad_hex}" ]; then
+        die "missing or invalid SHA256SUMS entry for '${archive_name}'"
+    fi
+
+    actual_sha=$(compute_sha256 "${archive_file}")
+    if [ "${actual_sha}" != "${expected_sha}" ]; then
+        die "SHA-256 mismatch for '${archive_name}': expected ${expected_sha}, got ${actual_sha}"
+    fi
+
+    archive_bytes=$(wc -c < "${archive_file}" | tr -d ' \t\r\n')
+
+    tar_list="${TMP_DIR}/tar.list"
+    tar -tzf "${archive_file}" > "${tar_list}"
+    while IFS= read -r entry; do
+        case "${entry}" in
+            /*) die "unsafe absolute path in '${archive_name}': ${entry}" ;;
+            ..|../*|*/..|*/../*) die "unsafe traversal path in '${archive_name}': ${entry}" ;;
+        esac
+    done < "${tar_list}"
+
+    extract_dir="${TMP_DIR}/extract"
+    mkdir -p "${extract_dir}"
+    tar -xzf "${archive_file}" -C "${extract_dir}"
+
+    if [ -f "${extract_dir}/bin/xtoolbox" ]; then
+        extracted_bin="${extract_dir}/bin/xtoolbox"
+    elif [ -f "${extract_dir}/xtoolbox" ]; then
+        extracted_bin="${extract_dir}/xtoolbox"
+    else
+        die "archive '${archive_name}' does not contain bin/xtoolbox"
+    fi
+
+    versions_dir="${data_dir}/versions"
+    target_dir="${versions_dir}/${version}"
+    STAGING_DIR="${versions_dir}/.staging-${version}-$$"
+    rm -rf "${STAGING_DIR}"
+    mkdir -p "${STAGING_DIR}/bin"
+    cp "${extracted_bin}" "${STAGING_DIR}/bin/xtoolbox"
+    chmod 0755 "${STAGING_DIR}/bin/xtoolbox"
+
+    now_unix=$(date -u +%s 2>/dev/null || printf '0')
+    cat > "${STAGING_DIR}/.install-complete.json" <<EOF
+{
+  "version": "${version}",
+  "sha256": "${actual_sha}",
+  "bytes": ${archive_bytes},
+  "source_url": "${archive_url}",
+  "installed_at_unix": ${now_unix}
+}
+EOF
+
+    backup_dir=""
+    if [ -e "${target_dir}" ] || [ -L "${target_dir}" ]; then
+        backup_dir="${versions_dir}/.old-${version}-$$"
+        rm -rf "${backup_dir}"
+        mv "${target_dir}" "${backup_dir}"
+    fi
+    if ! mv "${STAGING_DIR}" "${target_dir}"; then
+        if [ -n "${backup_dir}" ] && [ -e "${backup_dir}" ]; then
+            mv "${backup_dir}" "${target_dir}" || true
+        fi
+        die "failed to activate version directory '${target_dir}'"
+    fi
+    STAGING_DIR=""
+    if [ -n "${backup_dir}" ] && [ -e "${backup_dir}" ]; then
+        rm -rf "${backup_dir}"
+    fi
+
+    active_tmp="${versions_dir}/.active.json.tmp.$$"
+    printf '{\n  "version": "%s"\n}\n' "${version}" > "${active_tmp}"
+    mv -f "${active_tmp}" "${versions_dir}/active.json"
+
+    swap_symlink "versions/${version}" "${data_dir}/current"
+    swap_symlink "../current/bin/xtoolbox" "${data_dir}/bin/xtoolbox"
+
+    if [ -n "${XTOOLBOX_INSTALL_BIN_DIR:-}" ]; then
+        swap_symlink "${data_dir}/bin/xtoolbox" "${XTOOLBOX_INSTALL_BIN_DIR%/}/xtoolbox"
+    fi
+
+    printf 'Installed xtoolbox %s to %s/bin/xtoolbox\n' "${version}" "${data_dir}" >&2
+
+    if [ "${XTOOLBOX_SKIP_SETUP:-0}" != "1" ]; then
+        "${data_dir}/bin/xtoolbox" setup --from-installer
+    fi
+}
+
+main "$@"

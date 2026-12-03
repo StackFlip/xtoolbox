@@ -7,11 +7,12 @@
 //! lifecycle commands (`status`, `which`, `pin`, `unpin`, `rollback`, `install`,
 //! `update`) and retained `argv[0]` Shim dispatch (ADR-001 & ADR-002).
 
+mod cmd_stage1;
 mod commands;
 mod dispatch;
 
 use std::env;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 
 use xtoolbox_core::paths::{EnvSnapshot, ToolboxPaths};
@@ -19,9 +20,18 @@ use xtoolbox_core::shim::{
     BypassPolicy, ENV_XTOOLBOX_BYPASS, InvocationMode, resolve_invocation,
     resolve_prefixed_subcommand,
 };
-use xtoolbox_core::{DOMAIN, ORG_NAME, PRODUCT_NAME, TOOLBOX_VERSION};
+use xtoolbox_core::update_check::{
+    UpdateCheckEnv, format_tty_notice, is_update_check_suppressed, load_update_check_record,
+    mark_notice_prompted,
+};
+use xtoolbox_core::{DOMAIN, ORG_NAME, PRODUCT_NAME, TOOLBOX_VERSION, unix_timestamp_secs};
 
 use crate::dispatch::EXIT_UNAVAILABLE;
+
+struct RunContext {
+    is_stderr_tty: bool,
+    update_env: UpdateCheckEnv,
+}
 
 fn main() -> ExitCode {
     let mut raw_args = env::args();
@@ -29,6 +39,10 @@ fn main() -> ExitCode {
     let args: Vec<String> = raw_args.collect();
     let bypass_raw = env::var(ENV_XTOOLBOX_BYPASS).ok();
     let env_snapshot = EnvSnapshot::from_process();
+    let ctx = RunContext {
+        is_stderr_tty: io::stderr().is_terminal(),
+        update_env: UpdateCheckEnv::from_process(),
+    };
 
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
@@ -37,6 +51,7 @@ fn main() -> ExitCode {
         &args,
         bypass_raw.as_deref(),
         &env_snapshot,
+        &ctx,
         &mut stdout,
         &mut stderr,
     )
@@ -47,6 +62,7 @@ fn run(
     args: &[String],
     bypass_raw: Option<&str>,
     env_snapshot: &EnvSnapshot,
+    ctx: &RunContext,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> ExitCode {
@@ -75,7 +91,7 @@ fn run(
 
     match mode {
         InvocationMode::Shim(tool) => dispatch::run_shim(tool, args, bypass, &paths, stderr),
-        InvocationMode::Toolbox => run_toolbox(args, &paths, stdout, stderr),
+        InvocationMode::Toolbox => run_toolbox(args, &paths, ctx, stdout, stderr),
     }
 }
 
@@ -96,6 +112,7 @@ fn handle_stateless_toolbox_flags(args: &[String], stdout: &mut dyn Write) -> Op
 fn run_toolbox(
     args: &[String],
     paths: &ToolboxPaths,
+    ctx: &RunContext,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> ExitCode {
@@ -109,7 +126,7 @@ fn run_toolbox(
         return dispatch::run_prefixed(tool, tail, paths, stderr);
     }
 
-    match subcommand {
+    let exit = match subcommand {
         "status" => commands::cmd_status(tail, paths, stdout, stderr),
         "which" => commands::cmd_which(tail, paths, stdout, stderr),
         "pin" => commands::cmd_pin(tail, paths, stdout, stderr),
@@ -117,6 +134,8 @@ fn run_toolbox(
         "rollback" => commands::cmd_rollback(tail, paths, stdout, stderr),
         "install" => commands::cmd_install(tail, paths, stdout, stderr),
         "update" => commands::cmd_update(tail, paths, stdout, stderr),
+        "env" => cmd_stage1::cmd_env(tail, paths, stdout, stderr),
+        "implode" => cmd_stage1::cmd_implode(tail, paths, stdout, stderr),
         other => {
             let _ = writeln!(
                 stderr,
@@ -125,6 +144,41 @@ fn run_toolbox(
             );
             ExitCode::from(EXIT_UNAVAILABLE)
         }
+    };
+
+    if exit == ExitCode::SUCCESS && should_emit_update_notice(subcommand, tail) {
+        maybe_emit_cached_update_notice(paths, ctx, stderr);
+    }
+    exit
+}
+
+fn should_emit_update_notice(subcommand: &str, tail: &[String]) -> bool {
+    if subcommand == "implode" {
+        return false;
+    }
+    if tail.iter().any(|arg| arg == "--json") {
+        return false;
+    }
+    !(subcommand == "update" && tail.iter().any(|arg| arg == "--background"))
+}
+
+fn maybe_emit_cached_update_notice(paths: &ToolboxPaths, ctx: &RunContext, stderr: &mut dyn Write) {
+    if !ctx.is_stderr_tty || is_update_check_suppressed(&ctx.update_env) {
+        return;
+    }
+    let Ok(Some(record)) = load_update_check_record(paths) else {
+        return;
+    };
+    let now = unix_timestamp_secs();
+    if let Some(notice) = format_tty_notice(
+        &record,
+        TOOLBOX_VERSION,
+        ctx.is_stderr_tty,
+        &ctx.update_env,
+        now,
+    ) {
+        let _ = writeln!(stderr, "{PRODUCT_NAME}: {notice}");
+        let _ = mark_notice_prompted(paths, &record, now);
     }
 }
 
@@ -150,6 +204,8 @@ fn help_text() -> String {
          \x20   rollback <component> [--json]       Roll back offline to previous.json\n\
          \x20   pin <component> <version|--unset>   Hold a component at a pinned version\n\
          \x20   unpin <component> [--json]          Remove a component version pin\n\
+         \x20   env <setup|on|off> [--json]         Configure shell PATH snippets and bare shims\n\
+         \x20   implode [-y|--yes] [--json]         Remove xtoolbox directories cleanly\n\
          \n\
          GLOBAL FLAGS:\n\
          \x20   -h, --help              Show this help message\n\

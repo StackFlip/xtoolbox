@@ -9,9 +9,14 @@ use serde::{Deserialize, Serialize};
 use crate::archive::{extract_tar_gz_safe, stage_single_executable};
 use crate::config::ToolboxConfig;
 use crate::downloader::DownloadClient;
+use crate::env_setup::write_env_snippets;
 use crate::manifest::{AssetSpec, CompatEvaluation, ComponentId, SignedManifest, host_asset_key};
 use crate::paths::ToolboxPaths;
-use crate::store::{ActivationResult, ComponentStore, InstallSentinel};
+use crate::store::{ActivationResult, ComponentStore, InstallSentinel, RollbackResult};
+use crate::swift::{
+    IsolatedSwiftlyProvider, POST_INSTALL_HOOK_TIMEOUT_SECS, SUBPROCESS_TIMEOUT_SECS,
+    SwiftProvider, build_isolated_path, run_command_bounded,
+};
 use crate::{CoreError, TOOLBOX_VERSION, unix_timestamp_secs, validate_version_str};
 
 /// Detected external package manager owning the running `xtoolbox` binary.
@@ -112,6 +117,9 @@ pub struct InstallOutcome {
     pub activation: ActivationResult,
     /// Non-fatal compatibility warnings from the manifest's `compat` matrix.
     pub compat_warnings: Vec<String>,
+    /// Non-fatal actionable notice from the post-install `xtool sdk status` hook.
+    #[serde(default)]
+    pub sdk_status_notice: Option<String>,
 }
 
 /// Dry-run update check report for one component.
@@ -173,7 +181,11 @@ pub fn install_from_manifest(
     let lock = store.acquire_lock(component)?;
 
     let already_installed = store.is_version_installed(component, manifest_version)?;
-    if !already_installed {
+    if already_installed {
+        if component == ComponentId::Swift {
+            activate_existing_swift(paths, store, manifest_version, options.verify_smoke)?;
+        }
+    } else {
         let stage_req = StageRequest {
             paths,
             store,
@@ -195,6 +207,7 @@ pub fn install_from_manifest(
         config.bare_shims,
     )?;
     let compat_warnings = collect_compat_warnings(store, manifest)?;
+    let sdk_status_notice = run_post_install_hooks(paths, component)?;
 
     Ok(InstallOutcome {
         component,
@@ -202,7 +215,80 @@ pub fn install_from_manifest(
         already_installed,
         activation,
         compat_warnings,
+        sdk_status_notice,
     })
+}
+
+/// Performs an offline rollback of `component`, switching `swiftly` when rolling back `swift`,
+/// and refreshes `CONFIG/env*` snippets.
+///
+/// # Errors
+///
+/// Returns [`CoreError::NoRollbackTarget`], [`CoreError::ComponentNotInstalled`],
+/// [`CoreError::SwiftProvisionFailed`], or [`CoreError::Io`] on failure.
+pub fn rollback_component(
+    paths: &ToolboxPaths,
+    config: &ToolboxConfig,
+    component: ComponentId,
+) -> Result<RollbackResult, CoreError> {
+    let store = ComponentStore::new(paths);
+    let lock = store.acquire_lock(component)?;
+    let Some(target) = store.previous_version(component)? else {
+        return Err(CoreError::NoRollbackTarget { component });
+    };
+    if !store.is_version_installed(component, &target)? {
+        return Err(CoreError::ComponentNotInstalled {
+            component,
+            version: target,
+        });
+    }
+    if component == ComponentId::Swift
+        && IsolatedSwiftlyProvider::swiftly_binary_path(paths).is_file()
+    {
+        IsolatedSwiftlyProvider.use_swift_toolchain(paths, &target)?;
+    }
+    let result = store.rollback(&lock, component, config.keep_versions, config.bare_shims)?;
+    let _ = write_env_snippets(paths)?;
+    Ok(result)
+}
+
+/// Runs the bounded non-fatal post-install `xtool sdk status` hook (ADR-002 step 10).
+///
+/// Never fails an installation or update; returns an actionable notice when
+/// `xtool sdk status` fails, times out, or reports missing/outdated Darwin SDK state.
+#[must_use]
+pub fn check_xtool_sdk_status(paths: &ToolboxPaths) -> Option<String> {
+    let store = ComponentStore::new(paths);
+    let provider = IsolatedSwiftlyProvider;
+    let xtool_bin = store
+        .active_executable_path(ComponentId::Xtool, &provider)
+        .ok()
+        .flatten()?;
+
+    let mut command = Command::new(&xtool_bin);
+    command.args(["sdk", "status"]);
+    command.env(
+        "PATH",
+        build_isolated_path(
+            &provider.path_prepend_dir(paths),
+            std::env::var_os("PATH").as_deref(),
+        ),
+    );
+    for (key, value) in provider.env_pairs(paths) {
+        command.env(key, value);
+    }
+    #[cfg(target_os = "linux")]
+    if !Path::new("/dev/fuse").exists() && std::env::var_os("APPIMAGE_EXTRACT_AND_RUN").is_none() {
+        command.env("APPIMAGE_EXTRACT_AND_RUN", "1");
+    }
+
+    match run_command_bounded(&mut command, POST_INSTALL_HOOK_TIMEOUT_SECS) {
+        Ok(out) => evaluate_sdk_status_output(&out),
+        Err(err) => Some(format!(
+            "could not inspect Darwin SDK via 'xtool sdk status' ({err}); \
+             run 'xtoolbox xtool sdk status' to verify your SDK."
+        )),
+    }
 }
 
 /// Computes what `xtoolbox update --check` would update without modifying disk.
@@ -350,9 +436,20 @@ fn download_stage_and_commit(req: &StageRequest<'_>) -> Result<(), CoreError> {
         return Err(err);
     }
 
-    if req.verify_smoke
-        && let Err(err) = run_version_smoke_check(&staging_dir, req.component, req.version)
-    {
+    let hook_res = if req.component == ComponentId::Swift {
+        if let Some(staged_swiftly) = find_staged_swiftly(&staging_dir) {
+            provision_staged_swift(req.paths, &staged_swiftly, req.version, req.verify_smoke)
+        } else if req.verify_smoke {
+            run_version_smoke_check(&staging_dir, req.component, req.version)
+        } else {
+            Ok(())
+        }
+    } else if req.verify_smoke {
+        run_version_smoke_check(&staging_dir, req.component, req.version)
+    } else {
+        Ok(())
+    };
+    if let Err(err) = hook_res {
         let _ = fs::remove_dir_all(&staging_dir);
         return Err(err);
     }
@@ -407,36 +504,229 @@ fn run_version_smoke_check(
         });
     };
 
-    let output = Command::new(&binary)
-        .arg("--version")
-        .output()
-        .map_err(|err| CoreError::SmokeCheckFailed {
+    let mut command = Command::new(&binary);
+    command.arg("--version");
+    let output = run_command_bounded(&mut command, SUBPROCESS_TIMEOUT_SECS).map_err(|err| {
+        CoreError::SmokeCheckFailed {
             component,
             message: format!("failed to execute '{}': {err}", binary.display()),
-        })?;
-    if !output.status.success() {
+        }
+    })?;
+    if output.timed_out {
         return Err(CoreError::SmokeCheckFailed {
             component,
             message: format!(
-                "'{} --version' exited with {}",
+                "'{} --version' timed out after {SUBPROCESS_TIMEOUT_SECS}s",
+                binary.display()
+            ),
+        });
+    }
+    if !output.success {
+        return Err(CoreError::SmokeCheckFailed {
+            component,
+            message: format!(
+                "'{} --version' exited with {:?}",
                 binary.display(),
-                output.status
+                output.exit_code
             ),
         });
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if !stdout.contains(expected_version) && !stderr.contains(expected_version) {
+    if !output.stdout.contains(expected_version) && !output.stderr.contains(expected_version) {
         return Err(CoreError::SmokeCheckFailed {
             component,
             message: format!(
                 "version output did not contain expected '{expected_version}' (stdout: '{}')",
-                stdout.trim()
+                output.stdout.trim()
             ),
         });
     }
     Ok(())
+}
+
+fn find_staged_swiftly(staging_dir: &Path) -> Option<PathBuf> {
+    for rel in ["bin/swiftly", "swiftly"] {
+        let candidate = staging_dir.join(rel);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn provision_staged_swift(
+    paths: &ToolboxPaths,
+    staged_swiftly: &Path,
+    swift_version: &str,
+    verify_smoke: bool,
+) -> Result<(), CoreError> {
+    let provider = IsolatedSwiftlyProvider;
+    if verify_smoke {
+        let mut swiftly_check = Command::new(staged_swiftly);
+        swiftly_check.arg("--version");
+        for (key, value) in provider.env_pairs(paths) {
+            swiftly_check.env(key, value);
+        }
+        let out =
+            run_command_bounded(&mut swiftly_check, SUBPROCESS_TIMEOUT_SECS).map_err(|err| {
+                CoreError::SmokeCheckFailed {
+                    component: ComponentId::Swift,
+                    message: format!("failed to execute '{}': {err}", staged_swiftly.display()),
+                }
+            })?;
+        if out.timed_out || !out.success {
+            return Err(CoreError::SmokeCheckFailed {
+                component: ComponentId::Swift,
+                message: format!(
+                    "'{} --version' failed (timed_out={}, code={:?})",
+                    staged_swiftly.display(),
+                    out.timed_out,
+                    out.exit_code
+                ),
+            });
+        }
+    }
+
+    let _ = provider.bootstrap_swiftly(paths, staged_swiftly)?;
+    let swift_bin = provider.install_swift_toolchain(paths, swift_version)?;
+    if verify_smoke {
+        verify_swift_binary_version(provider, paths, &swift_bin, swift_version)?;
+    }
+    Ok(())
+}
+
+fn verify_swift_binary_version(
+    provider: IsolatedSwiftlyProvider,
+    paths: &ToolboxPaths,
+    swift_bin: &Path,
+    expected_version: &str,
+) -> Result<(), CoreError> {
+    let mut command = Command::new(swift_bin);
+    command.arg("--version");
+    command.env(
+        "PATH",
+        build_isolated_path(
+            &provider.path_prepend_dir(paths),
+            std::env::var_os("PATH").as_deref(),
+        ),
+    );
+    for (key, value) in provider.env_pairs(paths) {
+        command.env(key, value);
+    }
+
+    let out = run_command_bounded(&mut command, SUBPROCESS_TIMEOUT_SECS).map_err(|err| {
+        CoreError::SmokeCheckFailed {
+            component: ComponentId::Swift,
+            message: format!("failed to execute '{}': {err}", swift_bin.display()),
+        }
+    })?;
+    if out.timed_out || !out.success {
+        return Err(CoreError::SmokeCheckFailed {
+            component: ComponentId::Swift,
+            message: format!(
+                "'{} --version' failed (timed_out={}, code={:?})",
+                swift_bin.display(),
+                out.timed_out,
+                out.exit_code
+            ),
+        });
+    }
+    if !out.stdout.contains(expected_version) && !out.stderr.contains(expected_version) {
+        return Err(CoreError::SmokeCheckFailed {
+            component: ComponentId::Swift,
+            message: format!(
+                "managed swift --version did not contain '{expected_version}' (stdout: '{}')",
+                out.stdout.trim()
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn activate_existing_swift(
+    paths: &ToolboxPaths,
+    store: ComponentStore<'_>,
+    version: &str,
+    verify_smoke: bool,
+) -> Result<(), CoreError> {
+    let provider = IsolatedSwiftlyProvider;
+    let active = store.active_version(ComponentId::Swift)?;
+    let swift_exists = provider.swift_binary_path(paths).is_file();
+    if active.as_deref() == Some(version) && swift_exists {
+        return Ok(());
+    }
+
+    if IsolatedSwiftlyProvider::swiftly_binary_path(paths).is_file() {
+        return provider.use_swift_toolchain(paths, version);
+    }
+    let version_dir = paths.component_version_dir(ComponentId::Swift, version)?;
+    if let Some(staged_swiftly) = find_staged_swiftly(&version_dir) {
+        provision_staged_swift(paths, &staged_swiftly, version, verify_smoke)?;
+    }
+    Ok(())
+}
+
+fn run_post_install_hooks(
+    paths: &ToolboxPaths,
+    component: ComponentId,
+) -> Result<Option<String>, CoreError> {
+    let _ = write_env_snippets(paths)?;
+    let notice = if matches!(component, ComponentId::Xtool | ComponentId::Swift) {
+        check_xtool_sdk_status(paths)
+    } else {
+        None
+    };
+    Ok(notice)
+}
+
+fn evaluate_sdk_status_output(output: &crate::swift::BoundedProcessOutput) -> Option<String> {
+    if output.timed_out {
+        return Some(format!(
+            "'xtool sdk status' timed out after {POST_INSTALL_HOOK_TIMEOUT_SECS}s; \
+             run 'xtoolbox xtool sdk status' to verify your Darwin SDK."
+        ));
+    }
+
+    let combined = if output.stderr.trim().is_empty() {
+        output.stdout.trim()
+    } else {
+        output.stderr.trim()
+    };
+    let summary: String = combined.chars().take(160).collect();
+
+    if !output.success {
+        let detail = if summary.is_empty() {
+            format!("exit code {:?}", output.exit_code)
+        } else {
+            summary
+        };
+        return Some(format!(
+            "Darwin SDK check reported an issue ({detail}). \
+             Run 'xtoolbox xtool sdk install <path/to/Xcode.xip>' or 'xtoolbox xtool sdk status'."
+        ));
+    }
+
+    let lower = format!(
+        "{}\n{}",
+        output.stdout.to_ascii_lowercase(),
+        output.stderr.to_ascii_lowercase()
+    );
+    let action_keywords = [
+        "not installed",
+        "no sdk",
+        "missing",
+        "outdated",
+        "incompatible",
+        "needs update",
+        "update required",
+    ];
+    if action_keywords.iter().any(|kw| lower.contains(kw)) {
+        return Some(format!(
+            "Darwin SDK may need updating ({summary}). \
+             Run 'xtoolbox xtool sdk install <path/to/Xcode.xip>'."
+        ));
+    }
+    None
 }
 
 fn find_staged_binary(staging_dir: &Path, component: ComponentId) -> Option<PathBuf> {
@@ -727,5 +1017,180 @@ mod tests {
         assert_eq!(plan.len(), 1);
         assert!(plan[0].skipped_due_to_pin);
         assert!(!plan[0].update_available);
+    }
+
+    fn make_tar_gz_raw(rel_path: &str, script: &str) -> Vec<u8> {
+        let encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        let mut builder = Builder::new(encoder);
+        let mut header = Header::new_gnu();
+        header.set_size(script.len() as u64);
+        header.set_mode(0o755);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, rel_path, script.as_bytes())
+            .unwrap();
+        builder.into_inner().unwrap().finish().unwrap()
+    }
+
+    fn build_component_manifest(
+        kp: &minisign::KeyPair,
+        component: &str,
+        base_url: &str,
+        ver: &str,
+        bytes: &[u8],
+        url_path: &str,
+    ) -> SignedManifest {
+        let pubkey = kp.pk.to_base64();
+        let key = host_asset_key();
+        let raw = serde_json::to_vec(&serde_json::json!({
+            "schema": 1,
+            "channel": "stable",
+            "published_at": "2026-12-03T00:00:00Z",
+            "xtoolbox": { "version": "0.1.0-dev", "min_version_to_apply": "0.1.0-dev", "assets": {} },
+            "components": {
+                component: {
+                    "version": ver,
+                    "status": "stable",
+                    "assets": {
+                        key: {
+                            "url": format!("{base_url}{url_path}"),
+                            "sha256": hex_sha256(bytes),
+                            "bytes": bytes.len()
+                        }
+                    }
+                }
+            },
+            "compat": []
+        }))
+        .unwrap();
+        let sig = minisign::sign(Some(&kp.pk), &kp.sk, Cursor::new(&raw), None, None)
+            .unwrap()
+            .to_string();
+        verify_and_parse_manifest(&raw, &sig, &pubkey, true).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn swift_manifest_install_populates_isolated_swiftly_and_supports_rollback() {
+        let dir = TempDir::new().unwrap();
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(dir.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        let swiftly_script = "#!/bin/sh\nset -eu\nmkdir -p \"$SWIFTLY_HOME_DIR\" \"$SWIFTLY_BIN_DIR\"\ncase \"${1:-}\" in\n  --version) echo 'swiftly 1.0.0' ;;\n  init) printf '{}' > \"$SWIFTLY_HOME_DIR/config.json\" ;;\n  install|use) printf '#!/bin/sh\\necho \"Swift version %s\"\\n' \"$2\" > \"$SWIFTLY_BIN_DIR/swift\" && chmod 0755 \"$SWIFTLY_BIN_DIR/swift\" ;;\n  *) exit 1 ;;\nesac\n";
+        let tar = make_tar_gz_raw("bin/swiftly", swiftly_script);
+        let (base_url, handle) = serve_files(vec![
+            ("/s63.tar.gz", tar.clone()),
+            ("/s64.tar.gz", tar.clone()),
+        ]);
+        let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let m1 = build_component_manifest(&kp, "swift", &base_url, "6.3.0", &tar, "/s63.tar.gz");
+        let m2 = build_component_manifest(&kp, "swift", &base_url, "6.4.0", &tar, "/s64.tar.gz");
+        let opts = InstallOptions {
+            current_exe_path: Some(dir.path().join("bin/xtoolbox")),
+            ..InstallOptions::default()
+        };
+        let config = ToolboxConfig::default();
+        let client = test_client();
+
+        install_from_manifest(
+            &paths,
+            &config,
+            &client,
+            &m1,
+            ComponentId::Swift,
+            None,
+            &opts,
+        )
+        .unwrap();
+        install_from_manifest(
+            &paths,
+            &config,
+            &client,
+            &m2,
+            ComponentId::Swift,
+            None,
+            &opts,
+        )
+        .unwrap();
+        handle.join().unwrap();
+
+        assert!(paths.env_sh_path().is_file());
+        assert!(paths.env_fish_path().is_file());
+        let swift_bin = IsolatedSwiftlyProvider.swift_binary_path(&paths);
+        assert!(
+            String::from_utf8(
+                Command::new(&swift_bin)
+                    .arg("--version")
+                    .output()
+                    .unwrap()
+                    .stdout
+            )
+            .unwrap()
+            .contains("6.4.0")
+        );
+
+        let rb = rollback_component(&paths, &config, ComponentId::Swift).unwrap();
+        assert_eq!(rb.restored_version, "6.3.0");
+        assert!(
+            String::from_utf8(
+                Command::new(&swift_bin)
+                    .arg("--version")
+                    .output()
+                    .unwrap()
+                    .stdout
+            )
+            .unwrap()
+            .contains("6.3.0")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn post_install_xtool_sdk_status_hook_is_non_fatal_and_injects_swift_env() {
+        let dir = TempDir::new().unwrap();
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(dir.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        let xtool_bad = "#!/bin/sh\nif [ \"${1:-}\" = \"--version\" ]; then echo 'xtool 1.0.0'; exit 0; fi\nif [ \"${1:-} ${2:-}\" = \"sdk status\" ]; then echo \"missing SDK env=$SWIFTLY_HOME_DIR\" >&2; exit 1; fi\n";
+        let xtool_ok = "#!/bin/sh\nif [ \"${1:-}\" = \"--version\" ]; then echo 'xtool 1.1.0'; exit 0; fi\nif [ \"${1:-} ${2:-}\" = \"sdk status\" ]; then echo 'Darwin SDK 18.0 installed'; exit 0; fi\n";
+        let t1 = make_tar_gz_raw("xtool.AppImage", xtool_bad);
+        let t2 = make_tar_gz_raw("xtool.AppImage", xtool_ok);
+        let (base_url, handle) =
+            serve_files(vec![("/x1.tar.gz", t1.clone()), ("/x2.tar.gz", t2.clone())]);
+        let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let m1 = build_component_manifest(&kp, "xtool", &base_url, "1.0.0", &t1, "/x1.tar.gz");
+        let m2 = build_component_manifest(&kp, "xtool", &base_url, "1.1.0", &t2, "/x2.tar.gz");
+        let opts = InstallOptions::default();
+
+        let out1 = install_from_manifest(
+            &paths,
+            &ToolboxConfig::default(),
+            &test_client(),
+            &m1,
+            ComponentId::Xtool,
+            None,
+            &opts,
+        )
+        .unwrap();
+        let notice1 = out1.sdk_status_notice.expect("expected SDK notice");
+        assert!(notice1.contains("missing SDK"));
+        assert!(notice1.contains(&paths.swiftly_home_dir().display().to_string()));
+
+        let out2 = install_from_manifest(
+            &paths,
+            &ToolboxConfig::default(),
+            &test_client(),
+            &m2,
+            ComponentId::Xtool,
+            None,
+            &opts,
+        )
+        .unwrap();
+        handle.join().unwrap();
+        assert_eq!(out2.sdk_status_notice, None);
     }
 }

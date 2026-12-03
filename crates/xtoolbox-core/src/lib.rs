@@ -12,12 +12,14 @@ pub mod archive;
 pub mod atomic;
 pub mod config;
 pub mod downloader;
+pub mod env_setup;
 pub mod installer;
 pub mod manifest;
 pub mod paths;
 pub mod shim;
 pub mod store;
 pub mod swift;
+pub mod update_check;
 
 use std::fmt;
 use std::path::PathBuf;
@@ -205,6 +207,16 @@ pub enum CoreError {
         /// Feature name.
         feature: &'static str,
     },
+    /// Destructive `implode` operation was refused for safety or missing confirmation.
+    ImplodeRefused {
+        /// Reason the `implode` request was refused.
+        message: String,
+    },
+    /// Provisioning or invoking the isolated `swiftly` Swift toolchain failed.
+    SwiftProvisionFailed {
+        /// Failure detail.
+        message: String,
+    },
 }
 
 impl CoreError {
@@ -226,10 +238,26 @@ impl fmt::Display for CoreError {
 }
 
 fn write_error(err: &CoreError, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    if !write_local_error(err, f)? {
-        write_install_error(err, f)?;
+    if write_local_error(err, f)? {
+        return Ok(());
     }
-    Ok(())
+    if write_stage1_error(err, f)? {
+        return Ok(());
+    }
+    write_install_error(err, f)
+}
+
+fn write_stage1_error(err: &CoreError, f: &mut fmt::Formatter<'_>) -> Result<bool, fmt::Error> {
+    match err {
+        CoreError::ImplodeRefused { message } => {
+            write!(f, "implode refused: {message}")?;
+        }
+        CoreError::SwiftProvisionFailed { message } => {
+            write!(f, "isolated Swift provisioning failed: {message}")?;
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
 }
 
 fn write_local_error(err: &CoreError, f: &mut fmt::Formatter<'_>) -> Result<bool, fmt::Error> {
@@ -348,7 +376,7 @@ fn write_install_error(err: &CoreError, f: &mut fmt::Formatter<'_>) -> fmt::Resu
             f,
             "'{feature}' is gated on Stage 3 (xsim Metal Step 2+ release contract; see ADR-001)"
         ),
-        _ => unreachable!("local errors already handled by write_local_error"),
+        _ => unreachable!("local and stage1 errors already handled"),
     }
 }
 
