@@ -2555,17 +2555,20 @@ mod tests {
     }
 
     #[test]
-    fn component_template_deserializes_but_is_rejected_by_manifest_policy() {
+    fn component_template_deserializes_and_builds_valid_manifest() {
         let dir = TempDir::new().unwrap();
         let template_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../release/components.template.json");
         let bytes = read_bounded(&template_path, RELEASE_SPEC_BYTES_MAX).unwrap();
         let spec: ReleaseSpec = serde_json::from_slice(&bytes).unwrap();
         validate_release_spec(&spec, false).unwrap();
-        assert!(spec.components.xtool.is_some());
+        let xtool = spec.components.xtool.as_ref().unwrap();
+        assert!(xtool.assets.contains_key("linux-x86_64"));
+        assert!(xtool.assets.contains_key("linux-aarch64"));
         let swift = spec.components.swift.as_ref().unwrap();
         assert!(swift.assets.contains_key("linux-x86_64"));
         assert!(swift.assets.contains_key("linux-aarch64"));
+        assert!(swift.assets["linux-x86_64"].url.contains("swiftly-1.2.0-"));
         assert!(!swift.assets.contains_key("macos-x86_64"));
         assert!(!swift.assets.contains_key("macos-aarch64"));
         if let Some(xsim) = &spec.components.xsim {
@@ -2573,7 +2576,6 @@ mod tests {
             assert!(xsim.assets.is_empty());
         }
 
-        // Building a manifest directly from the template must fail due to placeholder pins.
         let keys = run_keygen(&KeygenOptions {
             out_dir: dir.path().join("keys"),
             force: false,
@@ -2590,17 +2592,26 @@ mod tests {
             })
             .unwrap();
         }
-        let err = run_build_manifest(&BuildManifestOptions {
+        let out_dir = dir.path().join("out");
+        run_build_manifest(&BuildManifestOptions {
             spec_path: template_path,
             channel: Channel::Nightly,
-            out_dir: dir.path().join("out"),
+            out_dir: out_dir.clone(),
             artifacts_dir: Some(artifacts),
             secret_key: SecretKeySource::File(keys.secret_key_path),
             allow_loopback_http: false,
             require_production_pubkey: false,
         })
-        .unwrap_err();
-        assert!(matches!(err, ReleaseError::SpecInvalid(_)), "{err}");
+        .unwrap();
+        run_verify_release(&VerifyReleaseOptions {
+            dir: out_dir,
+            channel: Channel::Nightly,
+            pubkey: keys.public_key_base64,
+            allow_loopback_http: false,
+            verify_binary_format: false,
+            require_static_linux: false,
+        })
+        .unwrap();
     }
 
     fn assert_specs_rejected(cases: &[serde_json::Value]) {

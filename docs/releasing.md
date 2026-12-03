@@ -18,11 +18,11 @@ Every release MUST uphold these non-negotiable invariants (enforced by
    in `manifest.json` MUST remain `"status": "preview"` with an empty `assets`
    map. `xtoolbox-release` rejects any spec that marks `xsim` as `"stable"` or
    populates `xsim.assets`.
-3. **No placeholder component pins:** `release/components.template.json` ships
-   with intentional placeholder hashes (`0000...`, `bytes: 1`). Both
-   `xtoolbox-release build-manifest` and `verify-release` reject any asset with
-   `bytes <= 1` or a SHA-256 starting with 48 or more leading zeros so template
-   placeholders can never ship accidentally.
+3. **No placeholder component pins:** `release/components.template.json` pins
+   verified Linux `xtool` (`1.24.0`) and immutable `swiftly` (`1.2.0` / Swift
+   `6.4.3`) assets. Both `xtoolbox-release build-manifest` and `verify-release`
+   reject any asset with `bytes <= 1` or a SHA-256 starting with 48 or more
+   leading zeros so placeholder digests can never ship accidentally.
 4. **Minisign trust chain & CI secret isolation (ADR-002):**
    - `install.sh` is a minimal POSIX bootstrap: it verifies the downloaded
      `xtoolbox-<os>-<arch>.tar.gz` against `SHA256SUMS`, atomically swaps
@@ -86,10 +86,9 @@ public key, and update `XTOOLBOX_MINISIGN_SECRET_KEY`.
 
 Because `xtool` upstream does not publish checksum files for its Linux
 AppImages, `xtoolbox` pins exact SHA-256 digests and byte lengths in
-`release/components.template.json` (ADR-002). Note that
-`release/components.template.json` intentionally contains placeholder digests
-(`0000...`, `bytes: 1`) that fail `build-manifest` and `verify-release` until
-replaced with verified upstream digests and exact byte lengths.
+`release/components.template.json` (ADR-002). Both `build-manifest` and
+`verify-release` reject placeholder `bytes <= 1` or leading-zero (`0000...`)
+digests before signing.
 
 For each component update (Linux `x86_64` and `aarch64` first; macOS managed
 component pins follow the Linux-first Joint v1.0 release):
@@ -97,8 +96,11 @@ component pins follow the Linux-first Joint v1.0 release):
 1. Download each upstream Linux artifact from its official HTTPS release URL:
    - `xtool`: `https://github.com/xtool-org/xtool/releases/download/<ver>/xtool-x86_64.AppImage`
      and `xtool-aarch64.AppImage`.
-   - `swift` (`swiftly`): `https://download.swift.org/swiftly/linux/swiftly-x86_64.tar.gz`
-     and `https://download.swift.org/swiftly/linux/swiftly-aarch64.tar.gz`.
+   - `swift` (`swiftly`): immutable versioned archives
+     `https://download.swift.org/swiftly/linux/swiftly-<ver>-x86_64.tar.gz` and
+     `https://download.swift.org/swiftly/linux/swiftly-<ver>-aarch64.tar.gz`
+     (avoid floating `swiftly-{arch}.tar.gz` URLs so pinned SHA-256 hashes do
+     not drift when `swiftly` publishes a new release).
 2. Smoke-test each downloaded binary (`<tool> --version`) on a clean host or
    isolated container.
 3. Record exact lowercase hex SHA-256 and byte count:
@@ -262,9 +264,10 @@ XTOOLBOX_SKIP_SETUP=1 \
 
 Promote only commits and component pins that have soaked on `nightly`:
 
-1. Ensure `release/components.template.json` has verified production hashes and
-   exact byte lengths for every `xtool` and `swift` asset (no placeholder
-   `0000...` digests or `bytes: 1` entries, which `build-manifest` rejects).
+1. Ensure `release/components.template.json` has verified production hashes,
+   immutable URLs, and exact byte lengths for every `xtool` and `swift` asset
+   (no placeholder `0000...` digests or `bytes: 1` entries, which
+   `build-manifest` rejects).
 2. Confirm CI (`.github/workflows/ci.yml`) is green on `main`, including the
    `musl-static` job.
 3. Bump `[workspace.package].version` in `Cargo.toml` to match the tag version

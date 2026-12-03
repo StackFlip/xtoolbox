@@ -11,34 +11,34 @@
   ],
   "components": {
     "xtool": {
-      "version": "1.22.2",
+      "version": "1.24.0",
       "status": "stable",
       "assets": {
         "linux-x86_64": {
-          "url": "https://github.com/xtool-org/xtool/releases/download/1.22.2/xtool-x86_64.AppImage",
-          "sha256": "0000000000000000000000000000000000000000000000000000000000000001",
-          "bytes": 1
+          "url": "https://github.com/xtool-org/xtool/releases/download/1.24.0/xtool-x86_64.AppImage",
+          "sha256": "dbfd9d7216f077c84c171b688c4173c37c23ca76bf7fd185d1a9ae8a53dab59f",
+          "bytes": 54135288
         },
         "linux-aarch64": {
-          "url": "https://github.com/xtool-org/xtool/releases/download/1.22.2/xtool-aarch64.AppImage",
-          "sha256": "0000000000000000000000000000000000000000000000000000000000000002",
-          "bytes": 1
+          "url": "https://github.com/xtool-org/xtool/releases/download/1.24.0/xtool-aarch64.AppImage",
+          "sha256": "4bc0515fed71efb86e82564f358efa0c4c6d76bf1bcfd4c5f256727b53ec59c8",
+          "bytes": 52525576
         }
       }
     },
     "swift": {
-      "version": "6.4.0",
+      "version": "6.4.3",
       "status": "stable",
       "assets": {
         "linux-x86_64": {
-          "url": "https://download.swift.org/swiftly/linux/swiftly-x86_64.tar.gz",
-          "sha256": "0000000000000000000000000000000000000000000000000000000000000003",
-          "bytes": 1
+          "url": "https://download.swift.org/swiftly/linux/swiftly-1.2.0-x86_64.tar.gz",
+          "sha256": "0b26b568811404374c7d7f07276b6aad4145db5d1893a45f307de6a94ca8d9c3",
+          "bytes": 29503856
         },
         "linux-aarch64": {
-          "url": "https://download.swift.org/swiftly/linux/swiftly-aarch64.tar.gz",
-          "sha256": "0000000000000000000000000000000000000000000000000000000000000004",
-          "bytes": 1
+          "url": "https://download.swift.org/swiftly/linux/swiftly-1.2.0-aarch64.tar.gz",
+          "sha256": "590d855e03807791f1b84aab77471bf7e31f9e3b22151972526077da296ecf96",
+          "bytes": 28078713
         }
       }
     },
@@ -50,7 +50,7 @@
   },
   "compat": [
     {
-      "xtool": "1.22.x",
+      "xtool": "1.24.x",
       "swift": "6.4.x",
       "status": "supported"
     },
