@@ -17,8 +17,9 @@ Rust TLS and crypto over OpenSSL/C toolchains).
 | `minisign-verify` `=0.3.0` | `xtoolbox-core` | Zero-dependency pure-Rust Ed25519 minisign signature verification for signed manifests. |
 | `ureq` `=3.4.0` (`rustls`, `gzip`, no default features) | `xtoolbox-core` | Synchronous, `#![forbid(unsafe_code)]` HTTP/HTTPS client using `rustls` + `ring` + `webpki-roots` for manifests and resumable HTTP Range downloads without an async runtime. |
 | `flate2` `=1.1.11` (`rust_backend`, no default features) | `xtoolbox-core` | Pure-Rust gzip decompression (`miniz_oxide`) for `.tar.gz` component archives and zlib XIP TOC inspection. |
+| `plist` `=1.10.5` (`serde`, no default features) | `xtoolbox-core` | XML/binary `dvtdownloadableindex` parsing for Apple simulator catalogs. |
 | `tar` `=0.4.46` (no default features) | `xtoolbox-core` | Pure-Rust tar extraction with bounded path-traversal and symlink-escape validation. |
-| `rustix` `=1.1.6` (`fs`, no default features) | `xtoolbox-core` | Safe `statvfs` filesystem capacity inspection for Apple Artifact Store and `doctor` disk-space checks without `unsafe` in workspace crates (already locked via `tempfile`). |
+| `rustix` `=1.1.6` (`fs`, `std`, no default features) | `xtoolbox-core` | Safe `statvfs` filesystem capacity inspection and nonblocking pipe configuration for bounded OS keyring subprocesses (already locked via `tempfile`). |
 | `zeroize` `=1.9.2` (`alloc`, no default features) | `xtoolbox-core` | Securely wiping Apple Account passwords, 2FA codes, and session cookies (`myacinfo`, `itctx`, `ADCDownloadAuth`) in memory on drop (already locked via `ring`/`scrypt`). |
 
 File locks (`STATE/locks/<component>.lock`) and Unix `exec` use Rust's standard
@@ -36,8 +37,7 @@ zero external crates and zero `unsafe`.
 
 These are expected in Stage 2.3 and will be evaluated and pinned individually before adding to the workspace:
 
-- **Stage 2.3 (`xtoolbox upload`):** ZIP/plist inspection (`zip`,
-  `plist`), ECDSA P-256 JWT signing (`p256`, `pkcs8`, `base64`), MD5 (`md-5` if
+- **Stage 2.3 (`xtoolbox upload`):** ZIP inspection (`zip`), ECDSA P-256 JWT signing (`p256`, `pkcs8`, `base64`), MD5 (`md-5` if
   required by Apple's `sourceFileChecksums`), OS
   keyring integration (`keyring` or direct D-Bus Secret Service).
 

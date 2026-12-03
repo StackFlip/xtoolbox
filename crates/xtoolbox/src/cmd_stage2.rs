@@ -1,19 +1,30 @@
-//! Stage 2.1 CLI subcommands: `apple` (`import`, `list`, `remove`), `doctor`, and `setup`.
+//! Stage 2.1 CLI subcommands: `apple`, `doctor`, and `setup`.
 //!
 //! All `--json` invocations emit exclusively valid JSON on stdout; diagnostics
 //! and errors write to stderr.
 
-use std::io::{self, BufRead, IsTerminal, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
 
 use serde::Serialize;
 
 use xtoolbox_core::PRODUCT_NAME;
+use xtoolbox_core::apple_auth::{
+    AppleCredentials, AppleSessionCookies, AuthSessionSummary, CookiePresence,
+    DEFAULT_IDMSA_BASE_URL, IdmsaAuthState, IdmsaAuthStateKind, IdmsaClient, IdmsaConfig,
+    KeyringAvailability, KeyringBackend, OsKeyring, SecretString, read_secret_line,
+};
+use xtoolbox_core::apple_catalog::{
+    CatalogDownloadOutcome, CatalogEntry, DEFAULT_APPLE_DOWNLOADS_URL, DEFAULT_SIMULATOR_INDEX_URL,
+    download_and_import_catalog_entry, fetch_simulator_catalog, fetch_xcode_catalog_with_session,
+    install_xtool_sdk_from_store, select_catalog_entry,
+};
 use xtoolbox_core::apple_store::{
     AppleArtifactRecord, ImportOptions, ImportOutcome, import_artifact_with_confirm,
     list_artifacts, remove_artifact,
 };
+use xtoolbox_core::artifact_downloader::{DownloadEvent, PARALLEL_CONNECTIONS_MAX};
 use xtoolbox_core::doctor::{CheckStatus, DoctorContext, DoctorReport, run_doctor};
 use xtoolbox_core::paths::ToolboxPaths;
 use xtoolbox_core::setup::{SetupEvent, SetupOptions, SetupReport, SetupStep, run_setup};
@@ -40,7 +51,7 @@ struct AppleListOutput {
     artifacts: Vec<AppleArtifactRecord>,
 }
 
-/// Executes `xtoolbox apple <import|list|remove> [options]`.
+/// Executes the Apple Account and Apple Artifact Store commands..
 pub fn cmd_apple(
     args: &[String],
     paths: &ToolboxPaths,
@@ -50,7 +61,7 @@ pub fn cmd_apple(
     let Some(subcommand) = args.first().map(String::as_str) else {
         return fail_msg(
             stderr,
-            "usage: xtoolbox apple <import|list|remove> [options]",
+            "usage: xtoolbox apple <command> [options]; see xtoolbox apple --help",
         );
     };
     let tail = args.get(1..).unwrap_or(&[]);
@@ -58,15 +69,553 @@ pub fn cmd_apple(
         "import" => cmd_apple_import(tail, paths, stdout, stderr),
         "list" => cmd_apple_list(tail, paths, stdout, stderr),
         "remove" => cmd_apple_remove(tail, paths, stdout, stderr),
+        "login" | "logout" | "status" | "catalog" | "download" | "install-sdk" => {
+            cmd_apple_online(subcommand, tail, paths, stdout, stderr)
+        }
         "-h" | "--help" | "help" => {
-            let _ = writeln!(
-                stdout,
-                "usage: {PRODUCT_NAME} apple <import <path> [--copy] [--yes] [--json] | list [--json] | remove <hash> [--json]>"
-            );
+            let _ = write!(stdout, "{APPLE_HELP}");
             ExitCode::SUCCESS
         }
         other => fail_msg(stderr, &format!("unknown apple subcommand '{other}'")),
     }
+}
+
+const APPLE_HELP: &str = "\
+usage: xtoolbox apple <command> [options]
+  import <path> [--copy] [--yes]
+  list
+  remove <hash>
+  login [--account <email>] [--password-stdin] [--code-stdin] [--ephemeral] [--idmsa-url <url>]
+  logout --account <email>
+  status [--account <email>]
+  catalog [--kind simulator|xip|all] [--account <email>]
+  download <version-or-id|latest> [--kind simulator|xip] [--account <email>] [--connections <N>]
+  install-sdk [<hash-prefix>]
+
+All commands accept --json. Catalog and download also accept --index-url <url>
+and --downloads-url <url>. Login, catalog, and download accept --allow-loopback-http.
+";
+
+#[derive(Debug, Default)]
+struct AppleOnlineFlags {
+    account: Option<String>,
+    query: Option<String>,
+    kind: Option<CatalogKind>,
+    index_url: Option<String>,
+    downloads_url: Option<String>,
+    idmsa_url: Option<String>,
+    connections: Option<u32>,
+    login: AppleLoginFlags,
+    allow_loopback_http: bool,
+    json: bool,
+}
+
+#[derive(Debug, Default)]
+struct AppleLoginFlags {
+    password_stdin: bool,
+    code_stdin: bool,
+    ephemeral: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CatalogKind {
+    Simulator,
+    Xip,
+    All,
+}
+
+#[derive(Serialize)]
+struct AppleStatusOutput {
+    keyring: KeyringAvailability,
+    account: Option<String>,
+    has_session: bool,
+    cookies: Option<CookiePresence>,
+}
+
+#[derive(Serialize)]
+struct CatalogOutput {
+    entries: Vec<CatalogEntry>,
+}
+
+fn parse_apple_online_flags(command: &str, args: &[String]) -> Result<AppleOnlineFlags, String> {
+    let mut flags = AppleOnlineFlags::default();
+    let catalog = matches!(command, "catalog" | "download");
+    let login = command == "login";
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        match arg {
+            "--json" => flags.json = true,
+            "--account" if command != "install-sdk" => {
+                flags.account = Some(flag_value(arg, args.next())?.into());
+            }
+            "--index-url" if catalog => {
+                flags.index_url = Some(flag_value(arg, args.next())?.into());
+            }
+            "--downloads-url" if catalog => {
+                flags.downloads_url = Some(flag_value(arg, args.next())?.into());
+            }
+            "--idmsa-url" if login => flags.idmsa_url = Some(flag_value(arg, args.next())?.into()),
+            "--password-stdin" if login => flags.login.password_stdin = true,
+            "--code-stdin" if login => flags.login.code_stdin = true,
+            "--ephemeral" if login => flags.login.ephemeral = true,
+            "--allow-loopback-http" if catalog || login => flags.allow_loopback_http = true,
+            "--kind" if catalog => {
+                flags.kind = Some(match flag_value(arg, args.next())? {
+                    "simulator" => CatalogKind::Simulator,
+                    "xip" => CatalogKind::Xip,
+                    "all" if command == "catalog" => CatalogKind::All,
+                    _ => return Err("invalid catalog kind; see 'xtoolbox apple --help'".into()),
+                });
+            }
+            "--connections" if command == "download" => {
+                flags.connections = Some(flag_value(arg, args.next())?.parse::<u32>().ok()
+                    .filter(|n| (1..=PARALLEL_CONNECTIONS_MAX).contains(n))
+                    .ok_or_else(|| format!("--connections requires an integer from 1 to {PARALLEL_CONNECTIONS_MAX}"))?);
+            }
+            value
+                if !value.starts_with('-')
+                    && flags.query.is_none()
+                    && matches!(command, "download" | "install-sdk") =>
+            {
+                flags.query = Some(value.into());
+            }
+            _ => {
+                return Err(format!(
+                    "invalid argument for 'xtoolbox apple {command}'; see 'xtoolbox apple --help'"
+                ));
+            }
+        }
+    }
+    Ok(flags)
+}
+
+fn flag_value<'a>(name: &str, value: Option<&'a str>) -> Result<&'a str, String> {
+    value
+        .filter(|value| !value.is_empty() && !value.starts_with("--"))
+        .ok_or_else(|| format!("{name} requires a value"))
+}
+
+fn cmd_apple_online(
+    command: &str,
+    args: &[String],
+    paths: &ToolboxPaths,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let flags = match parse_apple_online_flags(command, args) {
+        Ok(flags) => flags,
+        Err(err) => return fail_msg(stderr, &err),
+    };
+    let keyring = OsKeyring::from_process();
+    let result = match command {
+        "login" => apple_login(&flags, &keyring, stderr).map(|summary| {
+            let mode = if summary.persisted_in_keyring {
+                "stored in OS keyring"
+            } else {
+                "ephemeral"
+            };
+            emit_apple_result(
+                &summary,
+                flags.json,
+                stdout,
+                stderr,
+                &format!("Signed in as {} ({mode})", summary.account_name),
+            )
+        }),
+        "logout" => apple_logout(&flags, &keyring).map(|summary| {
+            emit_apple_result(
+                &summary,
+                flags.json,
+                stdout,
+                stderr,
+                "Apple Account session cleared",
+            )
+        }),
+        "status" => apple_status(&flags, &keyring).map(|status| {
+            let session = if status.has_session {
+                "stored session present"
+            } else {
+                "no stored session"
+            };
+            let message = format!("{} ({session})", status.keyring.reason);
+            emit_apple_result(&status, flags.json, stdout, stderr, &message)
+        }),
+        "catalog" => load_apple_catalog(&flags, &keyring, CatalogKind::All)
+            .map(|(entries, _)| emit_catalog(entries, flags.json, stdout, stderr)),
+        "download" => apple_download(&flags, &keyring, paths, stderr).map(|outcome| {
+            if flags.json {
+                emit_json(&outcome, stdout, stderr)
+            } else {
+                emit_apple_import(&outcome.import, false, stdout, stderr)
+            }
+        }),
+        "install-sdk" => install_xtool_sdk_from_store(paths, flags.query.as_deref())
+            .map_err(|err| err.to_string())
+            .map(|outcome| {
+                emit_apple_result(
+                    &outcome,
+                    flags.json,
+                    stdout,
+                    stderr,
+                    &outcome.output_summary,
+                )
+            }),
+        _ => return fail_msg(stderr, "unknown Apple Account command"),
+    };
+    result.unwrap_or_else(|err| fail_msg(stderr, &err))
+}
+
+fn emit_apple_result<T: Serialize>(
+    result: &T,
+    json: bool,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    message: &str,
+) -> ExitCode {
+    if json {
+        return emit_json(result, stdout, stderr);
+    }
+    let _ = writeln!(stdout, "{message}");
+    ExitCode::SUCCESS
+}
+
+fn apple_login(
+    flags: &AppleOnlineFlags,
+    keyring: &OsKeyring,
+    stderr: &mut dyn Write,
+) -> Result<AuthSessionSummary, String> {
+    if !flags.login.ephemeral {
+        let availability = keyring.availability();
+        if !availability.available {
+            return Err(format!(
+                "{}; pass --ephemeral for a session held only during login",
+                availability.reason
+            ));
+        }
+    }
+    let config = IdmsaConfig {
+        base_url: flags
+            .idmsa_url
+            .as_deref()
+            .unwrap_or(DEFAULT_IDMSA_BASE_URL)
+            .into(),
+        allow_loopback_http: flags.allow_loopback_http,
+        ..IdmsaConfig::default()
+    };
+    let client = IdmsaClient::new(config).map_err(|err| err.to_string())?;
+    let stdin = io::stdin();
+    let tty = stdin.is_terminal();
+    let mut input = login_input()?;
+    let account_name = read_login_account(flags.account.as_ref(), tty, &mut input, stderr)?;
+    if !tty && !flags.login.password_stdin {
+        return Err("non-interactive login requires --password-stdin".into());
+    }
+    let credentials = AppleCredentials {
+        account_name,
+        password: read_login_secret(
+            &mut input,
+            stderr,
+            "Apple Account password: ",
+            !flags.login.password_stdin,
+        )?,
+    };
+    let mut state = client
+        .sign_in(&credentials)
+        .map_err(|err| err.to_string())?;
+    drop(credentials);
+    if matches!(state, IdmsaAuthState::AwaitingTwoFactor { .. }) {
+        let code = read_login_secret(
+            &mut input,
+            stderr,
+            "Apple Account security code: ",
+            !(flags.login.password_stdin || flags.login.code_stdin),
+        )?;
+        state = client
+            .submit_two_factor_code(&state, &code)
+            .map_err(|err| err.to_string())?;
+    }
+    let IdmsaAuthState::Authenticated {
+        account_name,
+        cookies,
+    } = &state
+    else {
+        return Err("Apple Account login did not complete".into());
+    };
+    if cookies.is_empty() {
+        return Err("Apple Account login returned no session cookies".into());
+    }
+    if !flags.login.ephemeral {
+        keyring
+            .store_session(account_name, cookies)
+            .map_err(|err| err.to_string())?;
+    }
+    Ok(state.summary(!flags.login.ephemeral))
+}
+
+#[cfg(unix)]
+fn login_input() -> Result<impl Read, String> {
+    use std::os::fd::AsFd as _;
+    let fd = io::stdin()
+        .as_fd()
+        .try_clone_to_owned()
+        .map_err(|_| "could not open Apple Account input")?;
+    Ok(std::fs::File::from(fd))
+}
+
+#[cfg(not(unix))]
+fn login_input() -> Result<impl Read, String> {
+    Ok(io::stdin().lock())
+}
+
+fn read_login_account(
+    account: Option<&String>,
+    tty: bool,
+    input: &mut impl Read,
+    stderr: &mut dyn Write,
+) -> Result<String, String> {
+    let account_name = if let Some(account) = account {
+        account.clone()
+    } else if tty {
+        prompt(stderr, "Apple Account email: ")?;
+        read_secret_line(input)
+            .map_err(|err| err.to_string())?
+            .expose()
+            .trim()
+            .into()
+    } else {
+        return Err("non-interactive login requires --account".into());
+    };
+    if account_name.is_empty()
+        || account_name.len() > 256
+        || account_name
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err("invalid Apple Account email".into());
+    }
+    Ok(account_name)
+}
+
+fn prompt(stderr: &mut dyn Write, message: &str) -> Result<(), String> {
+    write!(stderr, "{message}")
+        .and_then(|()| stderr.flush())
+        .map_err(|_| "could not write the Apple Account prompt".into())
+}
+
+fn read_login_secret(
+    input: &mut impl Read,
+    stderr: &mut dyn Write,
+    message: &str,
+    interactive: bool,
+) -> Result<SecretString, String> {
+    if !interactive {
+        return read_secret_line(input).map_err(|err| err.to_string());
+    }
+    let guard = TerminalEchoGuard::disable()?;
+    prompt(stderr, message)?;
+    let secret = read_secret_line(input);
+    drop(guard);
+    let _ = writeln!(stderr);
+    secret.map_err(|err| err.to_string())
+}
+
+struct TerminalEchoGuard(String);
+
+impl TerminalEchoGuard {
+    fn disable() -> Result<Self, String> {
+        const ERROR: &str = "could not disable terminal echo; use --password-stdin with a pipe";
+        let saved = Command::new("stty")
+            .arg("-g")
+            .stdin(Stdio::inherit())
+            .stderr(Stdio::null())
+            .output()
+            .map_err(|_| ERROR)?;
+        if !saved.status.success() {
+            return Err(ERROR.into());
+        }
+        let mode = std::str::from_utf8(&saved.stdout)
+            .map_err(|_| ERROR)?
+            .trim()
+            .to_string();
+        let guard = Self(mode);
+        if !stty(&["-echo"]) {
+            return Err(ERROR.into());
+        }
+        Ok(guard)
+    }
+}
+
+impl Drop for TerminalEchoGuard {
+    fn drop(&mut self) {
+        let _ = stty(&[&self.0]);
+    }
+}
+
+fn stty(args: &[&str]) -> bool {
+    Command::new("stty")
+        .args(args)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn apple_logout(
+    flags: &AppleOnlineFlags,
+    keyring: &OsKeyring,
+) -> Result<AuthSessionSummary, String> {
+    let account = flags
+        .account
+        .as_deref()
+        .ok_or("apple logout requires --account")?;
+    keyring
+        .clear_session(account)
+        .map_err(|err| err.to_string())?;
+    Ok(AuthSessionSummary {
+        account_name: account.into(),
+        state: IdmsaAuthStateKind::Unauthenticated,
+        cookies: CookiePresence::default(),
+        persisted_in_keyring: false,
+    })
+}
+
+fn apple_status(
+    flags: &AppleOnlineFlags,
+    keyring: &OsKeyring,
+) -> Result<AppleStatusOutput, String> {
+    let availability = keyring.availability();
+    let mut cookies = None;
+    if availability.available
+        && let Some(account) = &flags.account
+    {
+        cookies = keyring
+            .load_session(account)
+            .map_err(|err| err.to_string())?
+            .map(|cookies| cookies.presence());
+    }
+    Ok(AppleStatusOutput {
+        keyring: availability,
+        account: flags.account.clone(),
+        has_session: cookies.is_some(),
+        cookies,
+    })
+}
+
+fn load_apple_catalog(
+    flags: &AppleOnlineFlags,
+    keyring: &OsKeyring,
+    default_kind: CatalogKind,
+) -> Result<(Vec<CatalogEntry>, Option<AppleSessionCookies>), String> {
+    let kind = flags.kind.unwrap_or(default_kind);
+    let mut cookies = if kind != CatalogKind::Simulator
+        && let Some(account) = &flags.account
+    {
+        if kind == CatalogKind::Xip || keyring.availability().available {
+            keyring
+                .load_session(account)
+                .map_err(|err| err.to_string())?
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if kind == CatalogKind::Xip && cookies.is_none() {
+        return Err(
+            "Xcode catalog requires --account with a saved session from 'xtoolbox apple login'"
+                .into(),
+        );
+    }
+    let mut entries = Vec::new();
+    if kind != CatalogKind::Xip {
+        entries = fetch_simulator_catalog(
+            flags
+                .index_url
+                .as_deref()
+                .unwrap_or(DEFAULT_SIMULATOR_INDEX_URL),
+            flags.allow_loopback_http,
+        )
+        .map_err(|err| err.to_string())?;
+    }
+    if let Some(session) = &mut cookies {
+        entries.extend(
+            fetch_xcode_catalog_with_session(
+                flags
+                    .downloads_url
+                    .as_deref()
+                    .unwrap_or(DEFAULT_APPLE_DOWNLOADS_URL),
+                session,
+                flags.allow_loopback_http,
+            )
+            .map_err(|err| err.to_string())?,
+        );
+    }
+    Ok((entries, cookies))
+}
+
+fn apple_download(
+    flags: &AppleOnlineFlags,
+    keyring: &OsKeyring,
+    paths: &ToolboxPaths,
+    stderr: &mut dyn Write,
+) -> Result<CatalogDownloadOutcome, String> {
+    let query = flags
+        .query
+        .as_deref()
+        .ok_or("apple download requires a version, ID, or latest")?;
+    let (entries, mut session) = load_apple_catalog(flags, keyring, CatalogKind::Simulator)?;
+    let entry = select_catalog_entry(&entries, query).map_err(|err| err.to_string())?;
+    if session.is_none()
+        && entry.requires_auth
+        && let Some(account) = &flags.account
+    {
+        session = keyring
+            .load_session(account)
+            .map_err(|err| err.to_string())?;
+    }
+    download_and_import_catalog_entry(
+        paths,
+        entry,
+        session.as_ref(),
+        flags.connections,
+        flags.allow_loopback_http,
+        &mut |event| {
+            if !flags.json
+                && let DownloadEvent::DownloadStarted {
+                    expected_bytes,
+                    connections,
+                    ..
+                } = event
+            {
+                let _ = writeln!(
+                    stderr,
+                    "Downloading {} ({expected_bytes} bytes, {connections} connections)",
+                    entry.filename
+                );
+            }
+        },
+    )
+    .map_err(|err| err.to_string())
+}
+
+fn emit_catalog(
+    entries: Vec<CatalogEntry>,
+    json: bool,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    if json {
+        return emit_json(&CatalogOutput { entries }, stdout, stderr);
+    }
+    for entry in entries {
+        let _ = writeln!(
+            stdout,
+            "{}  {}  {} ({} bytes)",
+            entry.id, entry.version, entry.name, entry.bytes
+        );
+    }
+    ExitCode::SUCCESS
 }
 
 fn cmd_apple_import(

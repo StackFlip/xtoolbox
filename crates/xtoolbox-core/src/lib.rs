@@ -9,6 +9,7 @@
 //! `xsim` manifest slot exist before Stage 3.
 
 pub mod apple_auth;
+pub mod apple_catalog;
 pub mod apple_store;
 pub mod archive;
 pub mod artifact_downloader;

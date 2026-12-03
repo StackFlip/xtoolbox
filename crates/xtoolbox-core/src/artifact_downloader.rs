@@ -60,10 +60,11 @@ pub const CHUNK_STATE_BYTES_MAX: u64 = 262_144;
 pub const CHUNK_RETRIES_MAX: u32 = 3;
 
 /// Official Apple CDN hostnames permitted for direct authenticated downloads (ADR-002).
-pub const OFFICIAL_APPLE_CDN_HOSTS: [&str; 4] = [
+pub const OFFICIAL_APPLE_CDN_HOSTS: [&str; 5] = [
     "download.developer.apple.com",
     "updates.cdn-apple.com",
     "swcdn.apple.com",
+    "devimages-cdn.apple.com",
     "developer.apple.com",
 ];
 
@@ -199,9 +200,10 @@ pub enum DownloadEvent {
 }
 
 /// Latency and HTTP Range capability result for the winning mirror.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MirrorProbeResult {
-    /// Winning mirror URL.
+    /// Winning mirror URL, redacted in diagnostics and serialized output.
+    #[serde(serialize_with = "serialize_public_url")]
     pub url: String,
     /// Observed latency in milliseconds.
     pub latency_ms: u64,
@@ -209,6 +211,24 @@ pub struct MirrorProbeResult {
     pub supports_ranges: bool,
     /// Optional content length reported by the server.
     pub content_length: Option<u64>,
+}
+
+impl fmt::Debug for MirrorProbeResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MirrorProbeResult")
+            .field("url", &redact_url_for_diagnostics(&self.url))
+            .field("latency_ms", &self.latency_ms)
+            .field("supports_ranges", &self.supports_ranges)
+            .field("content_length", &self.content_length)
+            .finish()
+    }
+}
+
+pub(crate) fn serialize_public_url<S: serde::Serializer>(
+    url: &str,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&redact_url_for_diagnostics(url))
 }
 
 /// Parameters describing an Apple Artifact download request.
@@ -220,8 +240,8 @@ pub struct ArtifactDownloadRequest {
     pub destination_dir: PathBuf,
     /// Target filename inside `destination_dir`.
     pub filename: String,
-    /// Expected lowercase 64-character hex SHA-256 digest.
-    pub expected_sha256: String,
+    /// Published lowercase 64-character hex SHA-256 digest, when available.
+    pub expected_sha256: Option<String>,
     /// Expected exact artifact byte size.
     pub expected_bytes: u64,
     /// Desired parallel HTTP Range connection count (`1..=PARALLEL_CONNECTIONS_MAX`).
@@ -241,7 +261,14 @@ pub struct ArtifactDownloadRequest {
 impl fmt::Debug for ArtifactDownloadRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ArtifactDownloadRequest")
-            .field("mirror_urls", &self.mirror_urls)
+            .field(
+                "mirror_urls",
+                &self
+                    .mirror_urls
+                    .iter()
+                    .map(|url| redact_url_for_diagnostics(url))
+                    .collect::<Vec<_>>(),
+            )
             .field("destination_dir", &self.destination_dir)
             .field("filename", &self.filename)
             .field("expected_sha256", &self.expected_sha256)
@@ -379,8 +406,18 @@ fn probe_single_mirror(
         allow_loopback_http,
     )?;
     let status = response.status().as_u16();
+    let selected_url = if cookie_hdr.is_some() {
+        url.to_string()
+    } else {
+        final_url
+    };
     if status == 405 {
-        return probe_via_range_zero(agent, &final_url, cookie_hdr.as_ref(), allow_loopback_http);
+        return probe_via_range_zero(
+            agent,
+            &selected_url,
+            cookie_hdr.as_ref(),
+            allow_loopback_http,
+        );
     }
     if status != 200 && status != 206 {
         return Err(format!("HTTP {status}"));
@@ -398,7 +435,7 @@ fn probe_single_mirror(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u64>().ok());
     Ok(MirrorProbeResult {
-        url: final_url,
+        url: selected_url,
         latency_ms,
         supports_ranges,
         content_length,
@@ -426,7 +463,11 @@ fn probe_via_range_zero(
     }
     let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     Ok(MirrorProbeResult {
-        url: final_url,
+        url: if cookie_hdr.is_some() {
+            url.to_string()
+        } else {
+            final_url
+        },
         latency_ms,
         supports_ranges: status == 206,
         content_length: None,
@@ -546,7 +587,7 @@ struct ChunkRecord {
 struct ChunkPlan {
     url: String,
     expected_bytes: u64,
-    expected_sha256: String,
+    expected_sha256: Option<String>,
     chunks: Vec<ChunkRecord>,
 }
 
@@ -862,9 +903,9 @@ fn copy_bounded_chunk<R: Read>(
         }
         let count = reader
             .read(&mut buffer)
-            .map_err(|err| CoreError::DownloadFailed {
+            .map_err(|_| CoreError::DownloadFailed {
                 url: redact_url_for_diagnostics(url),
-                message: format!("chunk stream read error: {err}"),
+                message: String::from("chunk stream read failed"),
             })?;
         if count == 0 {
             break;
@@ -926,9 +967,9 @@ fn stream_single_attempt(
     loop {
         let count = reader
             .read(&mut buffer)
-            .map_err(|err| CoreError::DownloadFailed {
+            .map_err(|_| CoreError::DownloadFailed {
                 url: redact_url_for_diagnostics(&final_url),
-                message: format!("stream read failed: {err}"),
+                message: "stream read failed".into(),
             })?;
         if count == 0 {
             break;
@@ -963,7 +1004,12 @@ fn load_or_init_chunk_plan(
         && fs::metadata(part_path).is_ok_and(|meta| meta.len() == request.expected_bytes)
         && let Ok(bytes) = read_bounded(state_path, CHUNK_STATE_BYTES_MAX)
         && let Ok(mut existing) = serde_json::from_slice::<ChunkPlan>(&bytes)
-        && validate_chunk_plan(&existing, request.expected_bytes, &request.expected_sha256)
+        && validate_chunk_plan(
+            &existing,
+            request.expected_bytes,
+            request.expected_sha256.as_deref(),
+        )
+        && (request.expected_sha256.is_some() || existing.url == redact_url_for_diagnostics(url))
     {
         existing.url = redact_url_for_diagnostics(url);
         return Ok(existing);
@@ -993,10 +1039,14 @@ fn load_or_init_chunk_plan(
     Ok(plan)
 }
 
-fn validate_chunk_plan(plan: &ChunkPlan, expected_bytes: u64, expected_sha256: &str) -> bool {
+fn validate_chunk_plan(
+    plan: &ChunkPlan,
+    expected_bytes: u64,
+    expected_sha256: Option<&str>,
+) -> bool {
     if plan.expected_bytes != expected_bytes
         || expected_bytes == 0
-        || plan.expected_sha256 != expected_sha256
+        || plan.expected_sha256.as_deref() != expected_sha256
         || plan.chunks.is_empty()
     {
         return false;
@@ -1096,6 +1146,14 @@ impl ArtifactDownloader for Aria2cDownloader {
         on_event: &mut dyn FnMut(&DownloadEvent),
     ) -> Result<ArtifactDownloadResult, CoreError> {
         let part_path = prepare_download_target(request)?;
+        if chunks_state_path(&part_path).exists()
+            || request
+                .mirror_urls
+                .iter()
+                .any(|url| url.contains(['?', '#']))
+        {
+            return NativeRangeDownloader::default().download_artifact(request, on_event);
+        }
         if let Some(reused) = try_reuse_verified_part(request, &part_path, "aria2c", on_event) {
             return Ok(reused);
         }
@@ -1113,6 +1171,9 @@ impl ArtifactDownloader for Aria2cDownloader {
             MIRROR_PROBE_TIMEOUT_SECS,
             on_event,
         )?;
+        if mirror.url.contains(['?', '#']) {
+            return NativeRangeDownloader::default().download_artifact(request, on_event);
+        }
         let connections = clamped_connections(request.connections);
         on_event(&DownloadEvent::DownloadStarted {
             url: redact_url_for_diagnostics(&mirror.url),
@@ -1140,11 +1201,7 @@ impl ArtifactDownloader for Aria2cDownloader {
         if !output.success {
             return Err(CoreError::DownloadFailed {
                 url: redacted,
-                message: format!(
-                    "aria2c exited with status {:?}: {}",
-                    output.exit_code,
-                    output.stderr.trim()
-                ),
+                message: format!("aria2c exited with status {:?}", output.exit_code),
             });
         }
 
@@ -1289,7 +1346,11 @@ fn prepare_download_target(request: &ArtifactDownloadRequest) -> Result<PathBuf,
             message: String::from("download filename is invalid or contains traversal"),
         });
     }
-    if !is_valid_sha256_hex(&request.expected_sha256) {
+    if request
+        .expected_sha256
+        .as_deref()
+        .is_some_and(|sha| !is_valid_sha256_hex(sha))
+    {
         return Err(CoreError::ArtifactInvalid {
             path: request.destination_dir.join(&request.filename),
             message: String::from("expected_sha256 must be 64 lowercase hex characters"),
@@ -1314,12 +1375,13 @@ fn try_reuse_verified_part(
     backend: &'static str,
     on_event: &mut dyn FnMut(&DownloadEvent),
 ) -> Option<ArtifactDownloadResult> {
+    let expected = request.expected_sha256.as_deref()?;
     let meta = fs::metadata(part_path).ok()?;
     if meta.len() != request.expected_bytes {
         return None;
     }
     let (sha, len) = sha256_file_streaming(part_path).ok()?;
-    if sha == request.expected_sha256 && len == request.expected_bytes {
+    if sha == expected && len == request.expected_bytes {
         let url = request.mirror_urls.first().cloned().unwrap_or_default();
         on_event(&DownloadEvent::Completed {
             path: part_path.to_path_buf(),
@@ -1357,13 +1419,15 @@ fn verify_downloaded_file(
             actual: actual_bytes,
         });
     }
-    if actual_sha != request.expected_sha256 {
+    if let Some(expected) = &request.expected_sha256
+        && actual_sha != *expected
+    {
         let _ = fs::remove_file(part_path);
         if let Some(sp) = state_path {
             let _ = fs::remove_file(sp);
         }
         return Err(CoreError::ChecksumMismatch {
-            expected: request.expected_sha256.clone(),
+            expected: expected.clone(),
             actual: actual_sha,
         });
     }
@@ -1435,6 +1499,7 @@ fn execute_with_allowed_redirects(
     allow_loopback_http: bool,
 ) -> Result<(String, ureq::http::Response<ureq::Body>), String> {
     let mut current_url = start_url.to_string();
+    let auth_origin = url_origin(start_url);
     for hop in 0..=DOWNLOAD_REDIRECTS_MAX {
         if !is_allowed_apple_cdn_url(&current_url, allow_loopback_http) {
             return Err(format!(
@@ -1442,8 +1507,11 @@ fn execute_with_allowed_redirects(
                 redact_url_for_diagnostics(&current_url)
             ));
         }
-        let response =
-            send_single_http_request(agent, method, &current_url, range_header, cookie_header)?;
+        let same_origin = url_origin(&current_url)
+            .zip(auth_origin)
+            .is_some_and(|(left, right)| left.eq_ignore_ascii_case(right));
+        let header = if same_origin { cookie_header } else { None };
+        let response = send_single_http_request(agent, method, &current_url, range_header, header)?;
         let status = response.status().as_u16();
         if !matches!(status, 301 | 302 | 303 | 307 | 308) {
             return Ok((current_url, response));
@@ -1469,6 +1537,17 @@ fn execute_with_allowed_redirects(
     Err(format!("exceeded {DOWNLOAD_REDIRECTS_MAX} redirects"))
 }
 
+fn url_origin(url: &str) -> Option<&str> {
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    url.get(
+        ..scheme
+            .len()
+            .saturating_add(3)
+            .saturating_add(authority.len()),
+    )
+}
+
 fn send_single_http_request(
     agent: &ureq::Agent,
     method: RedirectMethod,
@@ -1486,7 +1565,10 @@ fn send_single_http_request(
     if let Some(hdr) = cookie_header {
         req = req.header("Cookie", hdr.expose());
     }
-    req.call().map_err(|err| err.to_string())
+    req.call().map_err(|err| match err {
+        ureq::Error::StatusCode(status) => format!("HTTP {status}"),
+        _ => String::from("Apple CDN request failed"),
+    })
 }
 
 fn resolve_redirect_location(current_url: &str, location: &str) -> Option<String> {
@@ -1698,7 +1780,7 @@ mod tests {
             mirror_urls: vec![format!("{slow_url}/art"), format!("{fast_url}/art")],
             destination_dir: dir.path().to_path_buf(),
             filename: String::from("Xcode_16.xip.part"),
-            expected_sha256: sha.clone(),
+            expected_sha256: Some(sha.clone()),
             expected_bytes: payload.len() as u64,
             connections: 4,
             min_chunk_bytes: 2_048,
@@ -1740,7 +1822,7 @@ mod tests {
             mirror_urls: vec![format!("{url}/x.dmg")],
             destination_dir: dir.path().to_path_buf(),
             filename: String::from("bad.dmg.part"),
-            expected_sha256: "0".repeat(64),
+            expected_sha256: Some("0".repeat(64)),
             expected_bytes: payload.len() as u64,
             connections: 4,
             min_chunk_bytes: 8,
@@ -1810,7 +1892,7 @@ mod tests {
             mirror_urls: vec![format!("{url}/Xcode.xip")],
             destination_dir: dir.path().join("dl"),
             filename: String::from("Xcode.xip.part"),
-            expected_sha256: sha,
+            expected_sha256: Some(sha),
             expected_bytes: payload.len() as u64,
             connections: 4,
             min_chunk_bytes: 1_024,
@@ -1857,7 +1939,7 @@ mod tests {
         let plan = ChunkPlan {
             url: format!("{url}/resumable.xip"),
             expected_bytes: payload.len() as u64,
-            expected_sha256: sha.clone(),
+            expected_sha256: Some(sha.clone()),
             chunks: vec![
                 ChunkRecord {
                     index: 0,
@@ -1879,7 +1961,7 @@ mod tests {
             mirror_urls: vec![format!("{url}/resumable.xip")],
             destination_dir: dir.path().to_path_buf(),
             filename: String::from("resumable.xip.part"),
-            expected_sha256: sha,
+            expected_sha256: Some(sha),
             expected_bytes: payload.len() as u64,
             connections: 2,
             min_chunk_bytes: 2_048,
@@ -1972,7 +2054,7 @@ mod tests {
             &ChunkPlan {
                 url: String::from("https://updates.cdn-apple.com/x"),
                 expected_bytes: 20,
-                expected_sha256: sha.clone(),
+                expected_sha256: Some(sha.clone()),
                 chunks: vec![
                     ChunkRecord {
                         index: 0,
@@ -1989,7 +2071,7 @@ mod tests {
                 ],
             },
             20,
-            &sha,
+            Some(&sha),
         ));
     }
 
@@ -2042,7 +2124,7 @@ mod tests {
             mirror_urls: vec![format!("http://{addr}/fallback.xip?token=secret")],
             destination_dir: dir.path().to_path_buf(),
             filename: String::from("fallback.xip.part"),
-            expected_sha256: sha,
+            expected_sha256: Some(sha),
             expected_bytes: payload.len() as u64,
             connections: 2,
             min_chunk_bytes: 512,

@@ -7,14 +7,27 @@
 //! without an active Secret Service / Keychain backend.
 
 use std::env;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
-use std::io::Read;
+#[cfg(unix)]
+use std::io::ErrorKind;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus};
 use std::time::Duration;
+#[cfg(unix)]
+use std::{
+    process::{Child, Stdio},
+    thread,
+    time::Instant,
+};
 
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::doctor::find_executable_in_os_path;
+use crate::swift::SUBPROCESS_OUTPUT_BYTES_MAX;
 
 use crate::manifest::is_allowed_download_url;
 use crate::{CoreError, PRODUCT_NAME, TOOLBOX_VERSION};
@@ -504,9 +517,9 @@ impl IdmsaClient {
             .send(payload.as_slice());
         payload.zeroize();
 
-        let response = response.map_err(|err| CoreError::AppleAuthFailed {
+        let response = response.map_err(|_| CoreError::AppleAuthFailed {
             stage: "signin",
-            message: format!("IDMSA sign-in request failed: {err}"),
+            message: "IDMSA sign-in request failed".into(),
         })?;
         parse_signin_response(account, response)
     }
@@ -578,9 +591,9 @@ impl IdmsaClient {
         let response = req.send(payload.as_slice());
         payload.zeroize();
 
-        let response = response.map_err(|err| CoreError::AppleAuthFailed {
+        let response = response.map_err(|_| CoreError::AppleAuthFailed {
             stage: "2fa",
-            message: format!("2FA verification request failed: {err}"),
+            message: "2FA verification request failed".into(),
         })?;
         let status = response.status().as_u16();
         if status != 200 && status != 204 {
@@ -610,9 +623,9 @@ impl IdmsaClient {
         if let Some(cookie_hdr) = cookies.to_cookie_header() {
             req = req.header("Cookie", cookie_hdr.expose());
         }
-        let response = req.call().map_err(|err| CoreError::AppleAuthFailed {
+        let response = req.call().map_err(|_| CoreError::AppleAuthFailed {
             stage: "trust",
-            message: format!("2FA trust exchange failed: {err}"),
+            message: "2FA trust exchange failed".into(),
         })?;
         let status = response.status().as_u16();
         if status != 200 && status != 204 {
@@ -899,6 +912,497 @@ pub fn persist_session_if_supported(
         });
     }
     backend.store_session(account, cookies)
+}
+
+/// OS keyring service reserved for Toolbox Apple Account sessions.
+pub const KEYRING_SERVICE_NAME: &str = "xtoolbox-apple-account";
+
+const KEYRING_TIMEOUT_SECS: u64 = 15;
+const KEYRING_POLL_MS: u64 = 10;
+// Apple's interactive security command reads at most a 4096-byte line.
+const KEYCHAIN_COMMAND_BYTES_MAX: usize = 4095;
+const SECRET_LINE_BYTES_MAX: usize = 4096;
+
+/// Reads a bounded credential line and zeroizes the temporary input buffer.
+///
+/// # Errors
+///
+/// Returns an authentication error for unreadable, oversized, or invalid UTF-8 input.
+pub fn read_secret_line(reader: &mut impl Read) -> Result<SecretString, CoreError> {
+    let mut bytes = Zeroizing::new(Vec::with_capacity(SECRET_LINE_BYTES_MAX));
+    let mut next = Zeroizing::new([0u8; 1]);
+    for _ in 0..SECRET_LINE_BYTES_MAX {
+        match reader.read_exact(&mut *next) {
+            Ok(()) if *next != [b'\n'] => bytes.extend_from_slice(&*next),
+            Ok(()) => return decode_secret_line(&bytes),
+            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                return decode_secret_line(&bytes);
+            }
+            Err(_) => return Err(auth_input_error()),
+        }
+    }
+    Err(auth_input_error())
+}
+
+fn decode_secret_line(bytes: &[u8]) -> Result<SecretString, CoreError> {
+    let line = std::str::from_utf8(bytes).map_err(|_| auth_input_error())?;
+    Ok(SecretString::new(line.trim_end_matches('\r')))
+}
+
+fn auth_input_error() -> CoreError {
+    CoreError::AppleAuthFailed {
+        stage: "input",
+        message: "could not read a bounded UTF-8 credential line".into(),
+    }
+}
+
+/// Stores Apple Account sessions using the host's Secret Service or Keychain CLI.
+#[derive(Debug, Clone)]
+pub struct OsKeyring {
+    env: KeyringProbeEnv,
+    path_env: Option<OsString>,
+}
+
+impl OsKeyring {
+    /// Captures keyring and executable discovery settings from the process.
+    #[must_use]
+    pub fn from_process() -> Self {
+        Self::new(KeyringProbeEnv::from_process(), env::var_os("PATH"))
+    }
+
+    /// Constructs an OS keyring over explicit environment settings.
+    #[must_use]
+    pub const fn new(env: KeyringProbeEnv, path_env: Option<OsString>) -> Self {
+        Self { env, path_env }
+    }
+
+    fn executable(&self) -> Option<PathBuf> {
+        let path = self.path_env.as_deref();
+        match self.env.os.as_str() {
+            "linux" => find_executable_in_os_path("secret-tool", path),
+            "macos" => find_executable_in_os_path("security", path)
+                .or_else(|| find_executable_in_os_path("security", Some(OsStr::new("/usr/bin")))),
+            _ => None,
+        }
+    }
+
+    fn command(&self, account: &str, action: &str) -> Result<Command, CoreError> {
+        validate_keyring_account(account)?;
+        let availability = self.availability();
+        if !availability.available {
+            return Err(keyring_error(availability.reason));
+        }
+        let bin = self
+            .executable()
+            .ok_or_else(|| keyring_error("keyring executable disappeared"))?;
+        let mut command = Command::new(bin);
+        if self.env.os == "linux" {
+            command.arg(action);
+            if action == "store" {
+                command.arg("--label=xtoolbox Apple Account");
+            }
+            if account.starts_with('-') {
+                command.arg("--");
+            }
+            command.args(["service", KEYRING_SERVICE_NAME, "account", account]);
+            configure_secret_service(&mut command, &self.env);
+        } else {
+            match action {
+                "store" => {
+                    command.arg("-i");
+                }
+                "lookup" => {
+                    command.args([
+                        "find-generic-password",
+                        "-w",
+                        "-s",
+                        KEYRING_SERVICE_NAME,
+                        "-a",
+                        account,
+                    ]);
+                }
+                _ => {
+                    command.args([
+                        "delete-generic-password",
+                        "-s",
+                        KEYRING_SERVICE_NAME,
+                        "-a",
+                        account,
+                    ]);
+                }
+            }
+        }
+        Ok(command)
+    }
+
+    fn session_missing(&self, status: ExitStatus, output: &[u8]) -> bool {
+        output.is_empty() && status.code() == Some(if self.env.os == "macos" { 44 } else { 1 })
+    }
+}
+
+fn configure_secret_service(command: &mut Command, probe: &KeyringProbeEnv) {
+    command
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .env_remove("XDG_RUNTIME_DIR");
+    if let Some(address) = probe
+        .dbus_session_bus_address
+        .as_deref()
+        .filter(|addr| usable_keyring_bus(addr))
+    {
+        command.env("DBUS_SESSION_BUS_ADDRESS", address);
+    } else if let Some(dir) = &probe.xdg_runtime_dir {
+        command.env("XDG_RUNTIME_DIR", dir);
+    }
+}
+
+fn usable_keyring_bus(address: &str) -> bool {
+    for segment in address.trim().split(';') {
+        if segment.starts_with("unix:path=") && is_usable_dbus_address(segment) {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(name) = segment.strip_prefix("unix:abstract=") {
+            use std::os::linux::net::SocketAddrExt as _;
+            use std::os::unix::net::{SocketAddr, UnixStream};
+            let name = name.split(',').next().unwrap_or("");
+            if SocketAddr::from_abstract_name(name)
+                .is_ok_and(|addr| UnixStream::connect_addr(&addr).is_ok())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+impl KeyringBackend for OsKeyring {
+    fn availability(&self) -> KeyringAvailability {
+        let mut availability = probe_keyring_availability(&self.env);
+        if self.env.os == "linux" && availability.available {
+            let has_bus = self
+                .env
+                .dbus_session_bus_address
+                .as_deref()
+                .is_some_and(usable_keyring_bus)
+                || self
+                    .env
+                    .xdg_runtime_dir
+                    .as_ref()
+                    .is_some_and(|dir| is_unix_socket(&dir.join("bus")));
+            if !has_bus {
+                let mut without_address = self.env.clone();
+                without_address.dbus_session_bus_address = None;
+                return probe_keyring_availability(&without_address);
+            }
+        }
+        if availability.available && self.executable().is_none() {
+            availability.available = false;
+            availability.reason = match self.env.os.as_str() {
+                "linux" => "D-Bus session bus present; install secret-tool (libsecret-tools) to use the OS keyring",
+                _ => "macOS Keychain requires the security executable",
+            }.into();
+        }
+        availability
+    }
+
+    fn store_session(&self, account: &str, cookies: &AppleSessionCookies) -> Result<(), CoreError> {
+        let mut command = self.command(account, "store")?;
+        let mut input = encode_keyring_session(cookies)?;
+        if self.env.os == "macos" {
+            input = keychain_store_input(account, &input)?;
+        }
+        let (status, _) = run_command_with_stdin_bounded(&mut command, input)?;
+        if status.success() {
+            return Ok(());
+        }
+        Err(keyring_error("could not store Apple Account session"))
+    }
+
+    fn load_session(&self, account: &str) -> Result<Option<AppleSessionCookies>, CoreError> {
+        let mut command = self.command(account, "lookup")?;
+        let (status, mut output) =
+            run_command_with_stdin_bounded(&mut command, Zeroizing::new(Vec::new()))?;
+        let result = if status.success() {
+            decode_keyring_session(&output, self.env.os == "macos").map(Some)
+        } else if self.session_missing(status, &output) {
+            Ok(None)
+        } else {
+            Err(keyring_error("could not load Apple Account session"))
+        };
+        output.zeroize();
+        result
+    }
+
+    fn clear_session(&self, account: &str) -> Result<(), CoreError> {
+        let mut command = self.command(account, "clear")?;
+        let (status, output) =
+            run_command_with_stdin_bounded(&mut command, Zeroizing::new(Vec::new()))?;
+        if status.success() || self.session_missing(status, &output) {
+            return Ok(());
+        }
+        Err(keyring_error("could not clear Apple Account session"))
+    }
+}
+
+fn keyring_error(reason: impl Into<String>) -> CoreError {
+    CoreError::KeyringUnavailable {
+        reason: reason.into(),
+    }
+}
+
+fn validate_keyring_account(account: &str) -> Result<(), CoreError> {
+    const ACCOUNT_BYTES_MAX: usize = 256;
+    if account.is_empty()
+        || account.len() > ACCOUNT_BYTES_MAX
+        || account
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(keyring_error(
+            "account must contain 1–256 bytes without whitespace or control characters",
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyringSession<'a> {
+    myacinfo: Option<&'a str>,
+    itctx: Option<&'a str>,
+    adc_download_auth: Option<&'a str>,
+}
+
+impl KeyringSession<'_> {
+    fn validate(&self) -> Result<(), CoreError> {
+        let mut count = 0;
+        for value in [self.myacinfo, self.itctx, self.adc_download_auth]
+            .into_iter()
+            .flatten()
+        {
+            if value.is_empty() || !value.bytes().all(|byte| matches!(byte, b'!' | b'#'..=b'+' | b'-'..=b':' | b'<'..=b'[' | b']'..=b'~')) {
+                return Err(keyring_error("invalid Apple Account session cookie"));
+            }
+            count += 1;
+        }
+        if count == 0 {
+            return Err(keyring_error("Apple Account session contains no cookies"));
+        }
+        Ok(())
+    }
+}
+
+fn encode_keyring_session(cookies: &AppleSessionCookies) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+    let session = KeyringSession {
+        myacinfo: cookies.myacinfo.as_ref().map(SecretString::expose),
+        itctx: cookies.itctx.as_ref().map(SecretString::expose),
+        adc_download_auth: cookies.adc_download_auth.as_ref().map(SecretString::expose),
+    };
+    session.validate()?;
+    let cookie_bytes = [session.myacinfo, session.itctx, session.adc_download_auth]
+        .into_iter()
+        .flatten()
+        .fold(0usize, |len, val| len.saturating_add(val.len()));
+    if cookie_bytes > SUBPROCESS_OUTPUT_BYTES_MAX.saturating_sub(128) {
+        return Err(keyring_error("Apple Account session exceeds storage limit"));
+    }
+    let mut output = Zeroizing::new(Vec::with_capacity(cookie_bytes.saturating_add(128)));
+    serde_json::to_writer(&mut *output, &session)
+        .map_err(|_| keyring_error("could not encode Apple Account session"))?;
+    Ok(output)
+}
+
+fn keychain_store_input(account: &str, payload: &[u8]) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+    let mut prefix = format!("add-generic-password -U -s {KEYRING_SERVICE_NAME} -a \"");
+    for ch in account.chars() {
+        if matches!(ch, '"' | '\\') {
+            prefix.push('\\');
+        }
+        prefix.push(ch);
+    }
+    prefix.push_str("\" -w ");
+    let line_bytes = prefix
+        .len()
+        .saturating_add(payload.len().saturating_mul(2))
+        .saturating_add(1);
+    if line_bytes > KEYCHAIN_COMMAND_BYTES_MAX {
+        return Err(keyring_error(
+            "Apple Account session exceeds Keychain command limit",
+        ));
+    }
+    let mut input = Zeroizing::new(Vec::with_capacity(line_bytes));
+    input.extend_from_slice(prefix.as_bytes());
+    for byte in payload {
+        write!(input, "{byte:02x}")
+            .map_err(|_| keyring_error("could not encode Keychain input"))?;
+    }
+    input.push(b'\n');
+    Ok(input)
+}
+
+fn decode_keyring_session(output: &[u8], macos: bool) -> Result<AppleSessionCookies, CoreError> {
+    let bytes = output.trim_ascii();
+    let decoded;
+    let json = if macos && !bytes.starts_with(b"{") {
+        decoded = decode_keychain_hex(bytes)?;
+        decoded.as_slice()
+    } else {
+        bytes
+    };
+    let session: KeyringSession<'_> =
+        serde_json::from_slice(json).map_err(|_| keyring_error("invalid keyring session data"))?;
+    session.validate()?;
+    Ok(AppleSessionCookies {
+        myacinfo: session.myacinfo.map(SecretString::new),
+        itctx: session.itctx.map(SecretString::new),
+        adc_download_auth: session.adc_download_auth.map(SecretString::new),
+    })
+}
+
+fn decode_keychain_hex(bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+    let mut output = Zeroizing::new(Vec::with_capacity(bytes.len().div_ceil(2)));
+    for pair in bytes.chunks(2) {
+        let decoded = std::str::from_utf8(pair)
+            .ok()
+            .filter(|pair| pair.len() == 2)
+            .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+            .ok_or_else(|| keyring_error("invalid Keychain session data"))?;
+        output.push(decoded);
+    }
+    Ok(output)
+}
+
+#[cfg(unix)]
+fn run_command_with_stdin_bounded(
+    command: &mut Command,
+    input: Zeroizing<Vec<u8>>,
+) -> Result<(ExitStatus, Zeroizing<Vec<u8>>), CoreError> {
+    let deadline = Instant::now() + Duration::from_secs(KEYRING_TIMEOUT_SECS);
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = spawn_keyring(command)?;
+    let result = exchange_keyring_pipes(&mut child, deadline, input);
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
+
+#[cfg(not(unix))]
+fn run_command_with_stdin_bounded(
+    _command: &mut Command,
+    _input: Zeroizing<Vec<u8>>,
+) -> Result<(ExitStatus, Zeroizing<Vec<u8>>), CoreError> {
+    Err(keyring_error("OS keyring subprocesses require Unix"))
+}
+
+#[cfg(unix)]
+fn spawn_keyring(command: &mut Command) -> Result<Child, CoreError> {
+    for _ in 0..5 {
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(err) if err.kind() == ErrorKind::ExecutableFileBusy => {
+                thread::sleep(Duration::from_millis(KEYRING_POLL_MS));
+            }
+            Err(_) => break,
+        }
+    }
+    Err(keyring_error("could not start OS keyring command"))
+}
+
+#[cfg(unix)]
+fn exchange_keyring_pipes(
+    child: &mut Child,
+    deadline: Instant,
+    mut input: Zeroizing<Vec<u8>>,
+) -> Result<(ExitStatus, Zeroizing<Vec<u8>>), CoreError> {
+    let stdin = child.stdin.take().ok_or_else(keyring_pipe_error)?;
+    let mut stdout = child.stdout.take().ok_or_else(keyring_pipe_error)?;
+    set_nonblocking(&stdin)?;
+    set_nonblocking(&stdout)?;
+    let mut stdin = Some(stdin);
+    let mut output = Zeroizing::new(Vec::with_capacity(SUBPROCESS_OUTPUT_BYTES_MAX));
+    let mut written = 0;
+    let mut eof = false;
+    let mut status = None;
+    for _ in 0..=KEYRING_TIMEOUT_SECS
+        .saturating_mul(1_000)
+        .div_ceil(KEYRING_POLL_MS)
+    {
+        if Instant::now() >= deadline {
+            break;
+        }
+        if let Some(pipe) = stdin.as_mut() {
+            written = write_keyring_input(pipe, &input, written)?;
+            if written == input.len() {
+                input.zeroize();
+                stdin.take();
+            }
+        }
+        if !eof {
+            eof = read_keyring_output(&mut stdout, &mut output)?;
+        }
+        if status.is_none() {
+            status = child.try_wait().map_err(|_| keyring_pipe_error())?;
+        }
+        if let Some(exit) = status
+            && eof
+        {
+            return Ok((exit, output));
+        }
+        thread::sleep(Duration::from_millis(KEYRING_POLL_MS));
+    }
+    Err(keyring_error("OS keyring command timed out"))
+}
+
+#[cfg(unix)]
+fn set_nonblocking(fd: impl std::os::fd::AsFd) -> Result<(), CoreError> {
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+    let flags = fcntl_getfl(&fd).map_err(|_| keyring_pipe_error())?;
+    fcntl_setfl(fd, flags | OFlags::NONBLOCK).map_err(|_| keyring_pipe_error())
+}
+
+#[cfg(unix)]
+fn write_keyring_input(
+    pipe: &mut impl Write,
+    input: &[u8],
+    written: usize,
+) -> Result<usize, CoreError> {
+    let rest = input.get(written..).ok_or_else(keyring_pipe_error)?;
+    match pipe.write(rest) {
+        Ok(count) => Ok(written.saturating_add(count)),
+        Err(err) if matches!(err.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => {
+            Ok(written)
+        }
+        Err(_) => Err(keyring_pipe_error()),
+    }
+}
+
+#[cfg(unix)]
+fn read_keyring_output(pipe: &mut impl Read, output: &mut Vec<u8>) -> Result<bool, CoreError> {
+    let mut buffer = Zeroizing::new([0u8; 4096]);
+    match pipe.read(&mut *buffer) {
+        Ok(0) => Ok(true),
+        Ok(count) => {
+            if count > SUBPROCESS_OUTPUT_BYTES_MAX.saturating_sub(output.len()) {
+                return Err(keyring_error("OS keyring output exceeded the size limit"));
+            }
+            output.extend_from_slice(buffer.get(..count).ok_or_else(keyring_pipe_error)?);
+            Ok(false)
+        }
+        Err(err) if matches!(err.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => {
+            Ok(false)
+        }
+        Err(_) => Err(keyring_pipe_error()),
+    }
+}
+
+#[cfg(unix)]
+fn keyring_pipe_error() -> CoreError {
+    keyring_error("OS keyring command pipe failed")
 }
 
 /// Default non-persisting host keyring probe used in headless/Stage 2.1 checks.
@@ -1260,5 +1764,96 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+}
+
+#[cfg(test)]
+#[cfg(unix)]
+mod os_keyring_tests {
+    use super::*;
+    use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+    use tempfile::TempDir;
+
+    fn mock_keyring(os: &str, binary: &str, script: &str) -> (TempDir, UnixListener, OsKeyring) {
+        let dir = TempDir::new().unwrap();
+        let socket = dir.path().join("bus");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let executable = dir.path().join(binary);
+        fs::write(
+            &executable,
+            format!(
+                "#!/bin/sh\ncd -- '{}'\nprintf '%s\\n' \"$@\" >> argv\n{script}\n",
+                dir.path().display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let backend = OsKeyring::new(
+            KeyringProbeEnv {
+                os: os.into(),
+                dbus_session_bus_address: None,
+                xdg_runtime_dir: Some(dir.path().into()),
+            },
+            Some(dir.path().as_os_str().into()),
+        );
+        (dir, listener, backend)
+    }
+
+    fn assert_round_trip(dir: &TempDir, backend: &OsKeyring) {
+        let account = "developer@example.test";
+        let mut cookies = AppleSessionCookies::default();
+        cookies.merge_from_set_cookie_headers(["myacinfo=mock-private-cookie"]);
+        assert!(backend.availability().available);
+        assert_eq!(backend.load_session(account).unwrap(), None);
+        assert!(
+            backend
+                .store_session(account, &AppleSessionCookies::default())
+                .is_err()
+        );
+        assert!(backend.store_session("bad\naccount", &cookies).is_err());
+        backend.store_session(account, &cookies).unwrap();
+        assert_eq!(backend.load_session(account).unwrap(), Some(cookies));
+        backend.clear_session(account).unwrap();
+        assert_eq!(backend.load_session(account).unwrap(), None);
+        let argv = fs::read_to_string(dir.path().join("argv")).unwrap();
+        assert!(!argv.contains("mock-private-cookie"));
+        assert!(!argv.contains("6d6f636b2d707269766174652d636f6f6b6965"));
+    }
+
+    #[test]
+    fn secret_tool_round_trip_and_refuses_missing_service() {
+        let (dir, _listener, backend) = mock_keyring(
+            "linux",
+            "secret-tool",
+            r#"
+case "$1" in
+  store) test "$2" = '--label=xtoolbox Apple Account' || exit 2
+         /bin/cat > session ;;
+  lookup) test -f session && /bin/cat session ;;
+  clear) /bin/rm session ;;
+esac"#,
+        );
+        assert_round_trip(&dir, &backend);
+        fs::remove_file(dir.path().join("secret-tool")).unwrap();
+        assert!(backend.availability().reason.contains("libsecret-tools"));
+        fs::remove_file(dir.path().join("bus")).unwrap();
+        assert!(backend.availability().reason.contains("headless"));
+        assert!(backend.load_session("developer@example.test").is_err());
+    }
+
+    #[test]
+    fn security_round_trip_uses_interactive_stdin() {
+        let (dir, _listener, backend) = mock_keyring(
+            "macos",
+            "security",
+            r#"
+case "$1" in
+  -i) read -r line && printf '%s\n' "${line##* }" > session ;;
+  find-generic-password) test -f session || exit 44
+                        /bin/cat session ;;
+  delete-generic-password) /bin/rm session ;;
+esac"#,
+        );
+        assert_round_trip(&dir, &backend);
     }
 }

@@ -266,7 +266,7 @@ fn help_text() -> String {
          \x20   implode [-y|--yes] [--json]         Remove xtoolbox directories cleanly\n\
          \x20   doctor [--json]                     Run fast non-xsim host and toolbox checks\n\
          \x20   setup [--redo <step>] [--json]      Run idempotent resumable onboarding\n\
-         \x20   apple <import|list|remove>          Manage content-addressed Apple artifacts\n\
+         \x20   apple <command> [--help]            Sign in, browse, download, or manage Apple Artifacts\n\
          \n\
          GLOBAL FLAGS:\n\
          \x20   -h, --help              Show this help message\n\

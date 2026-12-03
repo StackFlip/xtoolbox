@@ -9,7 +9,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::apple_auth::{KeyringProbeEnv, probe_keyring_availability};
+use crate::apple_auth::{KeyringBackend, KeyringProbeEnv, OsKeyring};
 use crate::apple_store::{AppleArtifactKind, list_artifacts};
 use crate::atomic::{read_bounded, write_atomic};
 use crate::doctor::{DoctorContext, run_doctor};
@@ -539,7 +539,11 @@ fn run_apple_login_step(paths: &ToolboxPaths, options: &SetupOptions) -> (StepSt
         .keyring_probe_env
         .clone()
         .unwrap_or_else(KeyringProbeEnv::from_process);
-    let availability = probe_keyring_availability(&env);
+    let path = options
+        .doctor_context
+        .as_ref()
+        .map_or_else(|| std::env::var_os("PATH"), |ctx| ctx.path_env.clone());
+    let availability = OsKeyring::new(env, path).availability();
     let has_xip = has_ready_xcode_xip(paths);
 
     if has_xip {
@@ -560,7 +564,7 @@ fn run_apple_login_step(paths: &ToolboxPaths, options: &SetupOptions) -> (StepSt
     (
         StepStatus::ActionRequired,
         String::from(
-            "sign in with your Apple Account to download Xcode.xip / runtime DMGs, or run 'xtoolbox apple import <path>'",
+            "run 'xtoolbox apple login' to sign in and download Xcode.xip, or run 'xtoolbox apple import <path>'",
         ),
     )
 }
