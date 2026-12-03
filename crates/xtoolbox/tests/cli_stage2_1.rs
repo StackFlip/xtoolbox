@@ -213,6 +213,7 @@ mod stage2_cli_tests {
         assert!(first.stderr.is_empty());
         let first_json: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
         assert_eq!(first_json["ok"], true);
+        assert_eq!(first_json["ready"], false);
         assert_eq!(first_json["from_installer"], true);
         assert!(tb_home.join("config/env").is_file());
         assert!(tb_home.join("config/env.fish").is_file());
@@ -245,5 +246,31 @@ mod stage2_cli_tests {
         let bad_redo = run_cli_isolated(&tb_home, &fake_home, &["setup", "--redo", "bogus"]);
         assert!(!bad_redo.status.success());
         assert!(bad_redo.stdout.is_empty());
+    }
+
+    #[test]
+    fn cli_apple_import_accepts_double_dash_for_leading_hyphen_filename() {
+        let dir = TempDir::new().unwrap();
+        let tb_home = dir.path().join("tb");
+        let fake_home = dir.path().join("home");
+        fs::create_dir_all(&fake_home).unwrap();
+        let dash_xip = dir.path().join("-Xcode_16.4.xip");
+        fs::write(&dash_xip, synthetic_xip("16.4", b"dash-xip")).unwrap();
+
+        let out = run_cli_isolated(
+            &tb_home,
+            &fake_home,
+            &[
+                "apple",
+                "import",
+                "--copy",
+                "--json",
+                "--",
+                dash_xip.to_str().unwrap(),
+            ],
+        );
+        assert!(out.status.success());
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(parsed["record"]["original_filename"], "-Xcode_16.4.xip");
     }
 }

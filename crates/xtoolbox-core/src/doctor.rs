@@ -22,6 +22,9 @@ use crate::store::ComponentStore;
 /// Maximum `PATH` entries inspected when searching for external binaries.
 pub const PATH_ENTRIES_MAX: usize = 256;
 
+/// Maximum top-level entries counted when inspecting read-only upstream directories.
+pub const UPSTREAM_DIR_SCAN_MAX: usize = 1_024;
+
 /// Default Linux FUSE device node used by `xtool` `AppImage` direct mounting.
 pub const DEFAULT_FUSE_DEVICE: &str = "/dev/fuse";
 
@@ -159,6 +162,18 @@ fn is_executable_file(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|meta| meta.is_file())
 }
 
+#[cfg(unix)]
+fn is_unix_socket(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt as _;
+
+    fs::metadata(path).is_ok_and(|meta| meta.file_type().is_socket())
+}
+
+#[cfg(not(unix))]
+fn is_unix_socket(path: &Path) -> bool {
+    path.exists()
+}
+
 /// Executes all fast non-`xsim` diagnostic checks using `ctx`.
 ///
 /// # Panics
@@ -285,7 +300,10 @@ fn check_usbmuxd(ctx: &DoctorContext) -> DoctorCheck {
         };
     }
     let bin = find_executable_in_os_path("usbmuxd", ctx.path_env.as_deref());
-    let sock = ctx.usbmuxd_socket_paths.iter().find(|path| path.exists());
+    let sock = ctx
+        .usbmuxd_socket_paths
+        .iter()
+        .find(|path| is_unix_socket(path));
     match (bin, sock) {
         (Some(bin_path), Some(sock_path)) => DoctorCheck {
             id: String::from("usbmuxd"),
@@ -348,11 +366,18 @@ fn check_upstream_dir(id: &str, user_home: Option<&Path>, rel: &str) -> DoctorCh
     let target = home.join(rel);
     match fs::symlink_metadata(&target) {
         Ok(meta) if meta.is_dir() => {
-            let entry_count = fs::read_dir(&target).map_or(0, Iterator::count);
+            let entry_count = fs::read_dir(&target).map_or(0, |iter| {
+                iter.take(UPSTREAM_DIR_SCAN_MAX.saturating_add(1)).count()
+            });
+            let count_label = if entry_count > UPSTREAM_DIR_SCAN_MAX {
+                format!("{UPSTREAM_DIR_SCAN_MAX}+")
+            } else {
+                entry_count.to_string()
+            };
             DoctorCheck {
                 id: String::from(id),
                 status: CheckStatus::Ok,
-                summary: format!("present at {} ({entry_count} entries)", target.display()),
+                summary: format!("present at {} ({count_label} entries)", target.display()),
                 detail: String::from("inspected strictly read-only"),
             }
         }
@@ -528,6 +553,7 @@ mod tests {
     #[test]
     fn doctor_detects_executables_sockets_and_disk_space_failures() {
         use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::net::UnixListener;
 
         let dir = TempDir::new().unwrap();
         let bin_dir = dir.path().join("bin");
@@ -538,18 +564,41 @@ mod tests {
             fs::set_permissions(&tool_path, fs::Permissions::from_mode(0o755)).unwrap();
         }
         let fuse = dir.path().join("dev-fuse");
-        let sock = dir.path().join("usbmuxd.sock");
+        let fake_file_sock = dir.path().join("not-a-sock");
+        let real_sock = dir.path().join("usbmuxd.sock");
         fs::write(&fuse, b"").unwrap();
-        fs::write(&sock, b"").unwrap();
+        fs::write(&fake_file_sock, b"").unwrap();
+        let _listener = UnixListener::bind(&real_sock).unwrap();
 
         let mut ctx = make_isolated_ctx(&dir);
         ctx.path_env = Some(bin_dir.into_os_string());
         ctx.fuse_device_path = fuse;
-        ctx.usbmuxd_socket_paths = vec![sock];
+        ctx.usbmuxd_socket_paths = vec![fake_file_sock.clone()];
         ctx.disk_space_floor_bytes = u64::MAX;
 
+        let report_fake_sock = run_doctor(&ctx);
+        assert_eq!(
+            report_fake_sock
+                .checks
+                .iter()
+                .find(|c| c.id == "usbmuxd")
+                .unwrap()
+                .status,
+            CheckStatus::Warn
+        );
+
+        ctx.usbmuxd_socket_paths = vec![fake_file_sock, real_sock];
         let report = run_doctor(&ctx);
         assert!(!report.ok);
+        assert_eq!(
+            report
+                .checks
+                .iter()
+                .find(|c| c.id == "usbmuxd")
+                .unwrap()
+                .status,
+            CheckStatus::Ok
+        );
         assert_eq!(
             report
                 .checks

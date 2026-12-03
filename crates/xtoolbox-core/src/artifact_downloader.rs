@@ -12,7 +12,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -26,6 +26,7 @@ use crate::atomic::{ensure_dir, read_bounded, write_atomic};
 use crate::doctor::find_executable_in_path;
 use crate::downloader::{DOWNLOAD_BUFFER_BYTES, sha256_file_streaming};
 use crate::manifest::is_valid_sha256_hex;
+use crate::swift::run_command_bounded;
 use crate::{CoreError, PRODUCT_NAME, TOOLBOX_VERSION};
 
 /// Default parallel Range connection count for large Apple artifacts.
@@ -36,6 +37,15 @@ pub const PARALLEL_CONNECTIONS_MAX: u32 = 16;
 
 /// Default minimum byte size per Range chunk (1 MiB).
 pub const CHUNK_BYTES_MIN: u64 = 1024 * 1024;
+
+/// Maximum byte size permitted for a single Range chunk (64 MiB).
+pub const CHUNK_BYTES_MAX: u64 = 64 * 1024 * 1024;
+
+/// Maximum HTTP redirects followed when all hops remain on allowlisted hosts.
+pub const DOWNLOAD_REDIRECTS_MAX: usize = 5;
+
+/// Wall-clock timeout in seconds for external `aria2c` artifact transfers (4 hours).
+pub const ARIA2C_DOWNLOAD_TIMEOUT_SECS: u64 = 14_400;
 
 /// Timeout in seconds for per-mirror latency probes.
 pub const MIRROR_PROBE_TIMEOUT_SECS: u64 = 5;
@@ -118,6 +128,26 @@ fn is_valid_port_suffix(suffix: &str) -> bool {
         return false;
     };
     !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Strips userinfo, query parameters, and fragments before emitting URLs in diagnostics.
+#[must_use]
+pub fn redact_url_for_diagnostics(url: &str) -> String {
+    let no_frag = url.split('#').next().unwrap_or(url);
+    let base = no_frag.split('?').next().unwrap_or(no_frag);
+    let Some(scheme_pos) = base.find("://") else {
+        return base.to_string();
+    };
+    let prefix = base.get(..scheme_pos.saturating_add(3)).unwrap_or("");
+    let rest = base.get(scheme_pos.saturating_add(3)..).unwrap_or("");
+    let (authority, tail) = match rest.find('/') {
+        Some(idx) => (rest.get(..idx).unwrap_or(""), rest.get(idx..).unwrap_or("")),
+        None => (rest, ""),
+    };
+    let clean_auth = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    format!("{prefix}{clean_auth}{tail}")
 }
 
 /// Structured download lifecycle events shared by CLI and future GUI callers.
@@ -297,12 +327,12 @@ pub fn probe_fastest_mirror(
         candidate_count: candidates.len(),
     });
 
-    let agent = build_http_agent(timeout_secs.max(1));
+    let agent = build_probe_agent(timeout_secs.max(1));
     let mut best: Option<MirrorProbeResult> = None;
     let mut last_error = String::from("no healthy mirrors responded");
 
     for url in candidates {
-        match probe_single_mirror(&agent, url, cookies) {
+        match probe_single_mirror(&agent, url, cookies, allow_loopback_http) {
             Ok(result) => {
                 let replace = best
                     .as_ref()
@@ -318,7 +348,7 @@ pub fn probe_fastest_mirror(
     }
 
     let winner = best.ok_or_else(|| CoreError::DownloadFailed {
-        url: candidates.first().cloned().unwrap_or_default(),
+        url: redact_url_for_diagnostics(candidates.first().map_or("", String::as_str)),
         message: format!(
             "all {} mirror probes failed: {last_error}",
             candidates.len()
@@ -326,7 +356,7 @@ pub fn probe_fastest_mirror(
     })?;
 
     on_event(&DownloadEvent::MirrorSelected {
-        url: winner.url.clone(),
+        url: redact_url_for_diagnostics(&winner.url),
         latency_ms: winner.latency_ms,
     });
     Ok(winner)
@@ -336,17 +366,21 @@ fn probe_single_mirror(
     agent: &ureq::Agent,
     url: &str,
     cookies: Option<&AppleSessionCookies>,
+    allow_loopback_http: bool,
 ) -> Result<MirrorProbeResult, String> {
     let cookie_hdr = cookies.and_then(AppleSessionCookies::to_cookie_header);
     let started = Instant::now();
-    let mut head_req = agent.head(url);
-    if let Some(ref hdr) = cookie_hdr {
-        head_req = head_req.header("Cookie", hdr.expose());
-    }
-    let response = head_req.call().map_err(|err| err.to_string())?;
+    let (final_url, response) = execute_with_allowed_redirects(
+        agent,
+        RedirectMethod::Head,
+        url,
+        None,
+        cookie_hdr.as_ref(),
+        allow_loopback_http,
+    )?;
     let status = response.status().as_u16();
     if status == 405 {
-        return probe_via_range_zero(agent, url, cookie_hdr.as_ref());
+        return probe_via_range_zero(agent, &final_url, cookie_hdr.as_ref(), allow_loopback_http);
     }
     if status != 200 && status != 206 {
         return Err(format!("HTTP {status}"));
@@ -364,7 +398,7 @@ fn probe_single_mirror(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u64>().ok());
     Ok(MirrorProbeResult {
-        url: url.to_string(),
+        url: final_url,
         latency_ms,
         supports_ranges,
         content_length,
@@ -375,20 +409,24 @@ fn probe_via_range_zero(
     agent: &ureq::Agent,
     url: &str,
     cookie_hdr: Option<&crate::apple_auth::SecretString>,
+    allow_loopback_http: bool,
 ) -> Result<MirrorProbeResult, String> {
     let started = Instant::now();
-    let mut req = agent.get(url).header("Range", "bytes=0-0");
-    if let Some(hdr) = cookie_hdr {
-        req = req.header("Cookie", hdr.expose());
-    }
-    let response = req.call().map_err(|err| err.to_string())?;
+    let (final_url, response) = execute_with_allowed_redirects(
+        agent,
+        RedirectMethod::Get,
+        url,
+        Some("bytes=0-0"),
+        cookie_hdr,
+        allow_loopback_http,
+    )?;
     let status = response.status().as_u16();
     if status != 200 && status != 206 {
         return Err(format!("HTTP {status}"));
     }
     let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     Ok(MirrorProbeResult {
-        url: url.to_string(),
+        url: final_url,
         latency_ms,
         supports_ranges: status == 206,
         content_length: None,
@@ -432,8 +470,9 @@ impl ArtifactDownloader for NativeRangeDownloader {
         {
             return Ok(reused);
         }
-        ensure_disk_space(
+        ensure_disk_space_for_resume(
             &request.destination_dir,
+            &part_path,
             request.expected_bytes,
             request.disk_space_floor_bytes,
         )?;
@@ -453,14 +492,26 @@ impl ArtifactDownloader for NativeRangeDownloader {
             && request.expected_bytes >= min_chunk.saturating_mul(2);
 
         on_event(&DownloadEvent::DownloadStarted {
-            url: mirror.url.clone(),
+            url: redact_url_for_diagnostics(&mirror.url),
             expected_bytes: request.expected_bytes,
             connections: if use_parallel { connections } else { 1 },
         });
 
         let state_path = chunks_state_path(&part_path);
         if use_parallel {
-            self.download_parallel_chunks(request, &mirror.url, &part_path, &state_path, on_event)?;
+            if matches!(
+                self.download_parallel_chunks(
+                    request,
+                    &mirror.url,
+                    &part_path,
+                    &state_path,
+                    on_event
+                )?,
+                ParallelOutcome::FallbackSingleStream
+            ) {
+                let _ = fs::remove_file(&state_path);
+                self.download_single_stream(request, &mirror.url, &part_path, on_event)?;
+            }
         } else {
             self.download_single_stream(request, &mirror.url, &part_path, on_event)?;
         }
@@ -475,7 +526,7 @@ impl ArtifactDownloader for NativeRangeDownloader {
         });
         Ok(ArtifactDownloadResult {
             part_path,
-            selected_url: mirror.url,
+            selected_url: redact_url_for_diagnostics(&mirror.url),
             sha256,
             bytes,
             backend: "native-range",
@@ -499,6 +550,18 @@ struct ChunkPlan {
     chunks: Vec<ChunkRecord>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParallelOutcome {
+    Completed,
+    FallbackSingleStream,
+}
+
+enum WorkerEvent {
+    CompletedChunk(u32),
+    FallbackSingleStream,
+    Failed(CoreError),
+}
+
 impl NativeRangeDownloader {
     fn download_parallel_chunks(
         &self,
@@ -507,7 +570,7 @@ impl NativeRangeDownloader {
         part_path: &Path,
         state_path: &Path,
         on_event: &mut dyn FnMut(&DownloadEvent),
-    ) -> Result<(), CoreError> {
+    ) -> Result<ParallelOutcome, CoreError> {
         let mut plan = load_or_init_chunk_plan(request, url, part_path, state_path)?;
         let pending: VecDeque<ChunkRecord> = plan
             .chunks
@@ -522,23 +585,27 @@ impl NativeRangeDownloader {
             .map(|c| c.end_inclusive.saturating_sub(c.start).saturating_add(1))
             .sum();
         if pending.is_empty() {
-            return Ok(());
+            return Ok(ParallelOutcome::Completed);
         }
 
         let worker_count = clamped_connections(request.connections)
             .min(u32::try_from(pending.len()).unwrap_or(PARALLEL_CONNECTIONS_MAX))
             .max(1);
         let queue = Mutex::new(pending);
-        let agent = build_http_agent(self.timeout_secs);
-        let (tx, rx) = mpsc::channel::<Result<u32, CoreError>>();
+        let abort = AtomicBool::new(false);
+        let agent = build_stream_agent(self.timeout_secs);
+        let (tx, rx) = mpsc::channel::<WorkerEvent>();
 
-        thread::scope(|scope| {
+        let outcome = thread::scope(|scope| {
             let queue_ref = &queue;
+            let abort_ref = &abort;
             let agent_ref = &agent;
             for _ in 0..worker_count {
                 let worker_tx = tx.clone();
                 scope.spawn(move || {
-                    run_chunk_worker(agent_ref, url, part_path, request, queue_ref, &worker_tx);
+                    run_chunk_worker(
+                        agent_ref, url, part_path, request, queue_ref, abort_ref, &worker_tx,
+                    );
                 });
             }
             drop(tx);
@@ -550,7 +617,16 @@ impl NativeRangeDownloader {
                 request.expected_bytes,
                 on_event,
             )
-        })
+        })?;
+        if outcome == ParallelOutcome::Completed {
+            OpenOptions::new()
+                .write(true)
+                .open(part_path)
+                .map_err(|err| CoreError::io("open part file for final sync", part_path, &err))?
+                .sync_all()
+                .map_err(|err| CoreError::io("sync part file", part_path, &err))?;
+        }
+        Ok(outcome)
     }
 
     fn download_single_stream(
@@ -560,7 +636,7 @@ impl NativeRangeDownloader {
         part_path: &Path,
         on_event: &mut dyn FnMut(&DownloadEvent),
     ) -> Result<(), CoreError> {
-        let agent = build_http_agent(self.timeout_secs);
+        let agent = build_stream_agent(self.timeout_secs);
         let retries = request.retries_max.max(1);
         let mut last_err: Option<CoreError> = None;
 
@@ -571,26 +647,27 @@ impl NativeRangeDownloader {
             }
         }
         Err(last_err.unwrap_or_else(|| CoreError::DownloadFailed {
-            url: url.to_string(),
+            url: redact_url_for_diagnostics(url),
             message: String::from("single-stream download retries exhausted"),
         }))
     }
 }
 
 fn collect_chunk_progress(
-    rx: mpsc::Receiver<Result<u32, CoreError>>,
+    rx: mpsc::Receiver<WorkerEvent>,
     plan: &mut ChunkPlan,
     state_path: &Path,
     initial_bytes: u64,
     expected_bytes: u64,
     on_event: &mut dyn FnMut(&DownloadEvent),
-) -> Result<(), CoreError> {
+) -> Result<ParallelOutcome, CoreError> {
     let mut downloaded = initial_bytes;
     let mut first_error: Option<CoreError> = None;
+    let mut fallback = false;
 
     for msg in rx {
         match msg {
-            Ok(idx) => {
+            WorkerEvent::CompletedChunk(idx) => {
                 if let Some(chunk) = plan.chunks.iter_mut().find(|c| c.index == idx) {
                     chunk.completed = true;
                     let len = chunk
@@ -605,14 +682,18 @@ fn collect_chunk_progress(
                     total_bytes: expected_bytes,
                 });
             }
-            Err(err) if first_error.is_none() => first_error = Some(err),
-            Err(_) => {}
+            WorkerEvent::FallbackSingleStream => fallback = true,
+            WorkerEvent::Failed(err) if first_error.is_none() => first_error = Some(err),
+            WorkerEvent::Failed(_) => {}
         }
+    }
+    if fallback {
+        return Ok(ParallelOutcome::FallbackSingleStream);
     }
     if let Some(err) = first_error {
         return Err(err);
     }
-    Ok(())
+    Ok(ParallelOutcome::Completed)
 }
 
 fn run_chunk_worker(
@@ -621,10 +702,14 @@ fn run_chunk_worker(
     part_path: &Path,
     request: &ArtifactDownloadRequest,
     queue: &Mutex<VecDeque<ChunkRecord>>,
-    tx: &mpsc::Sender<Result<u32, CoreError>>,
+    abort: &AtomicBool,
+    tx: &mpsc::Sender<WorkerEvent>,
 ) {
     let max_chunks = request.expected_bytes.max(1);
     for _ in 0..max_chunks {
+        if abort.load(Ordering::Acquire) {
+            break;
+        }
         let next = queue.lock().ok().and_then(|mut q| q.pop_front());
         let Some(chunk) = next else {
             break;
@@ -632,17 +717,26 @@ fn run_chunk_worker(
         let mut attempt_err: Option<CoreError> = None;
         let retries = request.retries_max.max(1);
         for _ in 0..retries {
-            match fetch_and_write_chunk(agent, url, part_path, request, &chunk) {
-                Ok(()) => {
+            if abort.load(Ordering::Acquire) {
+                return;
+            }
+            match fetch_and_write_chunk(agent, url, part_path, request, &chunk, abort) {
+                Ok(ParallelOutcome::Completed) => {
                     attempt_err = None;
-                    let _ = tx.send(Ok(chunk.index));
+                    let _ = tx.send(WorkerEvent::CompletedChunk(chunk.index));
                     break;
+                }
+                Ok(ParallelOutcome::FallbackSingleStream) => {
+                    abort.store(true, Ordering::Release);
+                    let _ = tx.send(WorkerEvent::FallbackSingleStream);
+                    return;
                 }
                 Err(err) => attempt_err = Some(err),
             }
         }
         if let Some(err) = attempt_err {
-            let _ = tx.send(Err(err));
+            abort.store(true, Ordering::Release);
+            let _ = tx.send(WorkerEvent::Failed(err));
             break;
         }
     }
@@ -654,34 +748,72 @@ fn fetch_and_write_chunk(
     part_path: &Path,
     request: &ArtifactDownloadRequest,
     chunk: &ChunkRecord,
-) -> Result<(), CoreError> {
+    abort: &AtomicBool,
+) -> Result<ParallelOutcome, CoreError> {
     let expected_len = chunk
         .end_inclusive
         .saturating_sub(chunk.start)
         .saturating_add(1);
-    let mut req = agent.get(url).header(
-        "Range",
-        &format!("bytes={}-{}", chunk.start, chunk.end_inclusive),
-    );
-    if let Some(hdr) = request
+    let range_val = format!("bytes={}-{}", chunk.start, chunk.end_inclusive);
+    let cookie_hdr = request
         .cookies
         .as_ref()
-        .and_then(AppleSessionCookies::to_cookie_header)
-    {
-        req = req.header("Cookie", hdr.expose());
-    }
-    let response = req.call().map_err(|err| CoreError::DownloadFailed {
-        url: url.to_string(),
-        message: format!("chunk {} request failed: {err}", chunk.index),
+        .and_then(AppleSessionCookies::to_cookie_header);
+    let (final_url, response) = execute_with_allowed_redirects(
+        agent,
+        RedirectMethod::Get,
+        url,
+        Some(&range_val),
+        cookie_hdr.as_ref(),
+        request.allow_loopback_http,
+    )
+    .map_err(|detail| CoreError::DownloadFailed {
+        url: redact_url_for_diagnostics(url),
+        message: format!("chunk {} request failed: {detail}", chunk.index),
     })?;
     let status = response.status().as_u16();
+    if status == 200 {
+        return Ok(ParallelOutcome::FallbackSingleStream);
+    }
     if status != 206 {
         return Err(CoreError::DownloadFailed {
-            url: url.to_string(),
+            url: redact_url_for_diagnostics(&final_url),
             message: format!("chunk {} expected HTTP 206, got HTTP {status}", chunk.index),
         });
     }
+    let valid_range = response
+        .headers()
+        .get("content-range")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|hdr| {
+            parse_and_verify_content_range(
+                hdr,
+                chunk.start,
+                chunk.end_inclusive,
+                request.expected_bytes,
+            )
+        });
+    if !valid_range {
+        return Err(CoreError::DownloadFailed {
+            url: redact_url_for_diagnostics(&final_url),
+            message: format!(
+                "chunk {} returned missing or mismatched Content-Range",
+                chunk.index
+            ),
+        });
+    }
 
+    write_chunk_body(response, part_path, &final_url, chunk, expected_len, abort)
+}
+
+fn write_chunk_body(
+    response: ureq::http::Response<ureq::Body>,
+    part_path: &Path,
+    final_url: &str,
+    chunk: &ChunkRecord,
+    expected_len: u64,
+    abort: &AtomicBool,
+) -> Result<ParallelOutcome, CoreError> {
     let mut file = OpenOptions::new()
         .write(true)
         .open(part_path)
@@ -693,20 +825,22 @@ fn fetch_and_write_chunk(
         response.into_body().into_reader(),
         &mut file,
         part_path,
-        url,
+        final_url,
         expected_len,
+        abort,
     )?;
     if written != expected_len {
         return Err(CoreError::DownloadFailed {
-            url: url.to_string(),
+            url: redact_url_for_diagnostics(final_url),
             message: format!(
                 "chunk {} truncated: expected {expected_len} bytes, got {written}",
                 chunk.index
             ),
         });
     }
-    file.flush()
-        .map_err(|err| CoreError::io("flush chunk", part_path, &err))
+    file.sync_data()
+        .map_err(|err| CoreError::io("sync chunk data", part_path, &err))?;
+    Ok(ParallelOutcome::Completed)
 }
 
 fn copy_bounded_chunk<R: Read>(
@@ -715,14 +849,21 @@ fn copy_bounded_chunk<R: Read>(
     part_path: &Path,
     url: &str,
     expected_len: u64,
+    abort: &AtomicBool,
 ) -> Result<u64, CoreError> {
     let mut buffer = vec![0u8; DOWNLOAD_BUFFER_BYTES];
     let mut written: u64 = 0;
     loop {
+        if abort.load(Ordering::Acquire) {
+            return Err(CoreError::DownloadFailed {
+                url: redact_url_for_diagnostics(url),
+                message: String::from("chunk aborted due to sibling worker error"),
+            });
+        }
         let count = reader
             .read(&mut buffer)
             .map_err(|err| CoreError::DownloadFailed {
-                url: url.to_string(),
+                url: redact_url_for_diagnostics(url),
                 message: format!("chunk stream read error: {err}"),
             })?;
         if count == 0 {
@@ -750,22 +891,26 @@ fn stream_single_attempt(
     request: &ArtifactDownloadRequest,
     on_event: &mut dyn FnMut(&DownloadEvent),
 ) -> Result<(), CoreError> {
-    let mut req = agent.get(url);
-    if let Some(hdr) = request
+    let cookie_hdr = request
         .cookies
         .as_ref()
-        .and_then(AppleSessionCookies::to_cookie_header)
-    {
-        req = req.header("Cookie", hdr.expose());
-    }
-    let response = req.call().map_err(|err| CoreError::DownloadFailed {
-        url: url.to_string(),
-        message: err.to_string(),
+        .and_then(AppleSessionCookies::to_cookie_header);
+    let (final_url, response) = execute_with_allowed_redirects(
+        agent,
+        RedirectMethod::Get,
+        url,
+        None,
+        cookie_hdr.as_ref(),
+        request.allow_loopback_http,
+    )
+    .map_err(|detail| CoreError::DownloadFailed {
+        url: redact_url_for_diagnostics(url),
+        message: detail,
     })?;
     let status = response.status().as_u16();
     if status != 200 && status != 206 {
         return Err(CoreError::DownloadFailed {
-            url: url.to_string(),
+            url: redact_url_for_diagnostics(&final_url),
             message: format!("HTTP {status}"),
         });
     }
@@ -782,7 +927,7 @@ fn stream_single_attempt(
         let count = reader
             .read(&mut buffer)
             .map_err(|err| CoreError::DownloadFailed {
-                url: url.to_string(),
+                url: redact_url_for_diagnostics(&final_url),
                 message: format!("stream read failed: {err}"),
             })?;
         if count == 0 {
@@ -818,11 +963,9 @@ fn load_or_init_chunk_plan(
         && fs::metadata(part_path).is_ok_and(|meta| meta.len() == request.expected_bytes)
         && let Ok(bytes) = read_bounded(state_path, CHUNK_STATE_BYTES_MAX)
         && let Ok(mut existing) = serde_json::from_slice::<ChunkPlan>(&bytes)
-        && existing.expected_bytes == request.expected_bytes
-        && existing.expected_sha256 == request.expected_sha256
-        && !existing.chunks.is_empty()
+        && validate_chunk_plan(&existing, request.expected_bytes, &request.expected_sha256)
     {
-        existing.url = url.to_string();
+        existing.url = redact_url_for_diagnostics(url);
         return Ok(existing);
     }
 
@@ -841,7 +984,7 @@ fn load_or_init_chunk_plan(
         request.min_chunk_bytes.max(1),
     );
     let plan = ChunkPlan {
-        url: url.to_string(),
+        url: redact_url_for_diagnostics(url),
         expected_bytes: request.expected_bytes,
         expected_sha256: request.expected_sha256.clone(),
         chunks,
@@ -850,9 +993,44 @@ fn load_or_init_chunk_plan(
     Ok(plan)
 }
 
+fn validate_chunk_plan(plan: &ChunkPlan, expected_bytes: u64, expected_sha256: &str) -> bool {
+    if plan.expected_bytes != expected_bytes
+        || expected_bytes == 0
+        || plan.expected_sha256 != expected_sha256
+        || plan.chunks.is_empty()
+    {
+        return false;
+    }
+    let mut cursor: u64 = 0;
+    for (pos, chunk) in plan.chunks.iter().enumerate() {
+        let Ok(expected_idx) = u32::try_from(pos) else {
+            return false;
+        };
+        if chunk.index != expected_idx
+            || chunk.start != cursor
+            || chunk.end_inclusive < chunk.start
+            || chunk.end_inclusive >= expected_bytes
+        {
+            return false;
+        }
+        let len = chunk
+            .end_inclusive
+            .saturating_sub(chunk.start)
+            .saturating_add(1);
+        if len > CHUNK_BYTES_MAX {
+            return false;
+        }
+        cursor = chunk.end_inclusive.saturating_add(1);
+    }
+    cursor == expected_bytes
+}
+
 fn build_chunks(total_bytes: u64, connections: u32, min_chunk_bytes: u64) -> Vec<ChunkRecord> {
-    let max_by_size = u32::try_from(total_bytes / min_chunk_bytes).unwrap_or(connections);
-    let chunk_count = connections.min(max_by_size).max(1);
+    let cap_chunks = total_bytes.div_ceil(CHUNK_BYTES_MAX).max(1);
+    let max_by_min = (total_bytes / min_chunk_bytes.max(1)).max(cap_chunks);
+    let desired = u64::from(connections).max(cap_chunks);
+    let chunk_count_u64 = desired.min(max_by_min).clamp(1, u64::from(u32::MAX));
+    let chunk_count = u32::try_from(chunk_count_u64).unwrap_or(u32::MAX);
     let chunk_len = total_bytes.div_ceil(u64::from(chunk_count)).max(1);
 
     let mut chunks = Vec::with_capacity(usize::try_from(chunk_count).unwrap_or(1));
@@ -921,8 +1099,9 @@ impl ArtifactDownloader for Aria2cDownloader {
         if let Some(reused) = try_reuse_verified_part(request, &part_path, "aria2c", on_event) {
             return Ok(reused);
         }
-        ensure_disk_space(
+        ensure_disk_space_for_resume(
             &request.destination_dir,
+            &part_path,
             request.expected_bytes,
             request.disk_space_floor_bytes,
         )?;
@@ -936,7 +1115,7 @@ impl ArtifactDownloader for Aria2cDownloader {
         )?;
         let connections = clamped_connections(request.connections);
         on_event(&DownloadEvent::DownloadStarted {
-            url: mirror.url.clone(),
+            url: redact_url_for_diagnostics(&mirror.url),
             expected_bytes: request.expected_bytes,
             connections,
         });
@@ -951,14 +1130,20 @@ impl ArtifactDownloader for Aria2cDownloader {
         )?;
         drop(cookie_guard);
 
-        if !output.status.success() {
-            let stderr_text = String::from_utf8_lossy(&output.stderr);
+        let redacted = redact_url_for_diagnostics(&mirror.url);
+        if output.timed_out {
             return Err(CoreError::DownloadFailed {
-                url: mirror.url,
+                url: redacted,
+                message: format!("aria2c timed out after {ARIA2C_DOWNLOAD_TIMEOUT_SECS}s"),
+            });
+        }
+        if !output.success {
+            return Err(CoreError::DownloadFailed {
+                url: redacted,
                 message: format!(
-                    "aria2c exited with status {}: {}",
-                    output.status,
-                    stderr_text.trim()
+                    "aria2c exited with status {:?}: {}",
+                    output.exit_code,
+                    output.stderr.trim()
                 ),
             });
         }
@@ -971,7 +1156,7 @@ impl ArtifactDownloader for Aria2cDownloader {
         });
         Ok(ArtifactDownloadResult {
             part_path,
-            selected_url: mirror.url,
+            selected_url: redact_url_for_diagnostics(&mirror.url),
             sha256,
             bytes,
             backend: "aria2c",
@@ -985,9 +1170,14 @@ fn run_aria2c_command(
     url: &str,
     connections: u32,
     cookie_path: Option<&Path>,
-) -> Result<std::process::Output, CoreError> {
+) -> Result<crate::swift::BoundedProcessOutput, CoreError> {
     let mut cmd = Command::new(binary);
-    cmd.arg("-x")
+    cmd.arg("--no-conf=true")
+        .arg("--connect-timeout=30")
+        .arg("--timeout=60")
+        .arg(format!("--max-tries={}", request.retries_max.max(1)))
+        .arg("--max-file-not-found=3")
+        .arg("-x")
         .arg(connections.to_string())
         .arg("-s")
         .arg(connections.to_string())
@@ -1001,9 +1191,8 @@ fn run_aria2c_command(
     if let Some(jar_path) = cookie_path {
         cmd.arg(format!("--load-cookies={}", jar_path.display()));
     }
-    cmd.arg(url)
-        .output()
-        .map_err(|err| CoreError::io("spawn aria2c", binary, &err))
+    cmd.arg(url);
+    run_command_bounded(&mut cmd, ARIA2C_DOWNLOAD_TIMEOUT_SECS)
 }
 
 struct CookieFileGuard {
@@ -1139,7 +1328,7 @@ fn try_reuse_verified_part(
         });
         return Some(ArtifactDownloadResult {
             part_path: part_path.to_path_buf(),
-            selected_url: url,
+            selected_url: redact_url_for_diagnostics(&url),
             sha256: sha,
             bytes: len,
             backend,
@@ -1181,10 +1370,22 @@ fn verify_downloaded_file(
     Ok((actual_sha, actual_bytes))
 }
 
+fn ensure_disk_space_for_resume(
+    dest_dir: &Path,
+    part_path: &Path,
+    expected_bytes: u64,
+    floor_bytes: u64,
+) -> Result<(), CoreError> {
+    let already_on_disk = fs::metadata(part_path).map_or(0, |meta| meta.len().min(expected_bytes));
+    let needed = expected_bytes.saturating_sub(already_on_disk);
+    let _ = ensure_disk_space(dest_dir, needed, floor_bytes)?;
+    Ok(())
+}
+
 fn ensure_allowed_cdn_url(url: &str, allow_loopback_http: bool) -> Result<(), CoreError> {
     if !is_allowed_apple_cdn_url(url, allow_loopback_http) {
         return Err(CoreError::DownloadFailed {
-            url: url.to_string(),
+            url: redact_url_for_diagnostics(url),
             message: String::from("URL is not an allowed official Apple CDN HTTPS host"),
         });
     }
@@ -1195,16 +1396,150 @@ fn clamped_connections(connections: u32) -> u32 {
     connections.clamp(1, PARALLEL_CONNECTIONS_MAX)
 }
 
-fn build_http_agent(timeout_secs: u64) -> ureq::Agent {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RedirectMethod {
+    Head,
+    Get,
+}
+
+fn build_probe_agent(timeout_secs: u64) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(timeout_secs)))
         .timeout_recv_response(Some(Duration::from_secs(timeout_secs)))
         .timeout_recv_body(Some(Duration::from_secs(timeout_secs)))
-        .max_redirects(5)
+        .max_redirects(0)
         .http_status_as_error(false)
         .user_agent(format!("{PRODUCT_NAME}/{TOOLBOX_VERSION}"))
         .build();
     ureq::Agent::new_with_config(config)
+}
+
+fn build_stream_agent(timeout_secs: u64) -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(timeout_secs)))
+        .timeout_recv_response(Some(Duration::from_secs(timeout_secs)))
+        .timeout_recv_body(None)
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .user_agent(format!("{PRODUCT_NAME}/{TOOLBOX_VERSION}"))
+        .build();
+    ureq::Agent::new_with_config(config)
+}
+
+fn execute_with_allowed_redirects(
+    agent: &ureq::Agent,
+    method: RedirectMethod,
+    start_url: &str,
+    range_header: Option<&str>,
+    cookie_header: Option<&crate::apple_auth::SecretString>,
+    allow_loopback_http: bool,
+) -> Result<(String, ureq::http::Response<ureq::Body>), String> {
+    let mut current_url = start_url.to_string();
+    for hop in 0..=DOWNLOAD_REDIRECTS_MAX {
+        if !is_allowed_apple_cdn_url(&current_url, allow_loopback_http) {
+            return Err(format!(
+                "disallowed redirect or target host '{}'",
+                redact_url_for_diagnostics(&current_url)
+            ));
+        }
+        let response =
+            send_single_http_request(agent, method, &current_url, range_header, cookie_header)?;
+        let status = response.status().as_u16();
+        if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+            return Ok((current_url, response));
+        }
+        if hop == DOWNLOAD_REDIRECTS_MAX {
+            return Err(format!("exceeded {DOWNLOAD_REDIRECTS_MAX} redirects"));
+        }
+        let loc = response
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| format!("redirect HTTP {status} missing Location header"))?;
+        let next_url = resolve_redirect_location(&current_url, loc)
+            .ok_or_else(|| String::from("invalid redirect Location header"))?;
+        if !is_allowed_apple_cdn_url(&next_url, allow_loopback_http) {
+            return Err(format!(
+                "redirect to untrusted host '{}' refused",
+                redact_url_for_diagnostics(&next_url)
+            ));
+        }
+        current_url = next_url;
+    }
+    Err(format!("exceeded {DOWNLOAD_REDIRECTS_MAX} redirects"))
+}
+
+fn send_single_http_request(
+    agent: &ureq::Agent,
+    method: RedirectMethod,
+    url: &str,
+    range_header: Option<&str>,
+    cookie_header: Option<&crate::apple_auth::SecretString>,
+) -> Result<ureq::http::Response<ureq::Body>, String> {
+    let mut req = match method {
+        RedirectMethod::Head => agent.head(url),
+        RedirectMethod::Get => agent.get(url),
+    };
+    if let Some(range) = range_header {
+        req = req.header("Range", range);
+    }
+    if let Some(hdr) = cookie_header {
+        req = req.header("Cookie", hdr.expose());
+    }
+    req.call().map_err(|err| err.to_string())
+}
+
+fn resolve_redirect_location(current_url: &str, location: &str) -> Option<String> {
+    let loc = location.trim();
+    if loc.is_empty()
+        || loc
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return None;
+    }
+    if loc.starts_with("https://") || loc.starts_with("http://") {
+        return Some(loc.to_string());
+    }
+    let scheme_pos = current_url.find("://")?;
+    let scheme = current_url.get(..scheme_pos)?;
+    if loc.starts_with("//") {
+        return Some(format!("{scheme}:{loc}"));
+    }
+    if loc.starts_with('/') {
+        let rest = current_url.get(scheme_pos.saturating_add(3)..)?;
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = rest.get(..authority_end)?;
+        return Some(format!("{scheme}://{authority}{loc}"));
+    }
+    None
+}
+
+fn parse_and_verify_content_range(
+    header: &str,
+    start: u64,
+    end_inclusive: u64,
+    expected_total: u64,
+) -> bool {
+    let Some(rest) = header.trim().strip_prefix("bytes ") else {
+        return false;
+    };
+    let Some((range_part, total_part)) = rest.trim().split_once('/') else {
+        return false;
+    };
+    let Ok(parsed_total) = total_part.trim().parse::<u64>() else {
+        return false;
+    };
+    if parsed_total != expected_total {
+        return false;
+    }
+    let Some((s, e)) = range_part.trim().split_once('-') else {
+        return false;
+    };
+    let (Ok(ps), Ok(pe)) = (s.trim().parse::<u64>(), e.trim().parse::<u64>()) else {
+        return false;
+    };
+    ps == start && pe == end_inclusive
 }
 
 #[cfg(test)]
@@ -1492,6 +1827,8 @@ mod tests {
         let recorded_argv = fs::read_to_string(&argv_log).unwrap();
         assert!(!recorded_argv.contains("SECRET_ADC_TOKEN"));
         assert!(recorded_argv.contains("--load-cookies="));
+        assert!(recorded_argv.contains("--no-conf=true"));
+        assert!(recorded_argv.contains("--timeout=60"));
         assert_eq!(fs::read_to_string(&mode_log).unwrap().trim(), "600");
 
         let leftovers: Vec<_> = fs::read_dir(dir.path().join("dl"))
@@ -1561,5 +1898,165 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         assert_eq!(fs::read(&res.part_path).unwrap(), *payload);
         assert!(!state_path.exists());
+    }
+
+    #[test]
+    fn redacts_urls_and_enforces_allowlisted_redirects() {
+        assert_eq!(
+            redact_url_for_diagnostics(
+                "https://user:secret@updates.cdn-apple.com/a/Xcode.xip?token=tok#sec"
+            ),
+            "https://updates.cdn-apple.com/a/Xcode.xip"
+        );
+
+        let payload = b"redirected-payload";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            for idx in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line);
+                let resp = match idx {
+                    0 => String::from(
+                        "HTTP/1.1 302 Found\r\nLocation: https://evil.example/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    ),
+                    1 => String::from(
+                        "HTTP/1.1 302 Found\r\nLocation: /ok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    ),
+                    _ => format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    ),
+                };
+                let _ = stream.write_all(resp.as_bytes());
+                if idx == 2 {
+                    let _ = stream.write_all(payload);
+                }
+            }
+        });
+        let agent = build_probe_agent(5);
+        let base = format!("http://{addr}");
+        let err = execute_with_allowed_redirects(
+            &agent,
+            RedirectMethod::Get,
+            &format!("{base}/bad"),
+            None,
+            None,
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains("untrusted host"));
+        let (final_url, resp) = execute_with_allowed_redirects(
+            &agent,
+            RedirectMethod::Get,
+            &format!("{base}/start"),
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(final_url, format!("{base}/ok"));
+        assert_eq!(resp.status().as_u16(), 200);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn validates_chunk_plans_and_content_range() {
+        let sha = "a".repeat(64);
+        assert!(parse_and_verify_content_range("bytes 0-9/20", 0, 9, 20));
+        assert!(!parse_and_verify_content_range("bytes 0-8/20", 0, 9, 20));
+        assert!(!parse_and_verify_content_range("bytes 0-9/*", 0, 9, 20));
+        assert!(!validate_chunk_plan(
+            &ChunkPlan {
+                url: String::from("https://updates.cdn-apple.com/x"),
+                expected_bytes: 20,
+                expected_sha256: sha.clone(),
+                chunks: vec![
+                    ChunkRecord {
+                        index: 0,
+                        start: 0,
+                        end_inclusive: 9,
+                        completed: false
+                    },
+                    ChunkRecord {
+                        index: 1,
+                        start: 11,
+                        end_inclusive: 19,
+                        completed: false
+                    },
+                ],
+            },
+            20,
+            &sha,
+        ));
+    }
+
+    #[test]
+    fn falls_back_to_single_stream_when_range_returns_200() {
+        let payload: Arc<Vec<u8>> = Arc::new((0..2_048u32).map(|i| (i % 251) as u8).collect());
+        let sha = sha256_hex(&payload);
+        let stop = Arc::new(AtomicBool::new(false));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop_bg = Arc::clone(&stop);
+        let body_srv = Arc::clone(&payload);
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = stream.set_nonblocking(false);
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).is_err() {
+                    continue;
+                }
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).is_err() || h.trim().is_empty() {
+                        break;
+                    }
+                }
+                let is_head = req_line.starts_with("HEAD ");
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    if is_head {
+                        "Accept-Ranges: bytes\r\n"
+                    } else {
+                        ""
+                    },
+                    body_srv.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                if !is_head {
+                    let _ = stream.write_all(&body_srv);
+                }
+            }
+        });
+        let dir = TempDir::new().unwrap();
+        let req = ArtifactDownloadRequest {
+            mirror_urls: vec![format!("http://{addr}/fallback.xip?token=secret")],
+            destination_dir: dir.path().to_path_buf(),
+            filename: String::from("fallback.xip.part"),
+            expected_sha256: sha,
+            expected_bytes: payload.len() as u64,
+            connections: 2,
+            min_chunk_bytes: 512,
+            disk_space_floor_bytes: 1_024,
+            retries_max: 1,
+            allow_loopback_http: true,
+            cookies: None,
+        };
+        let res = NativeRangeDownloader::new(5)
+            .download_artifact(&req, &mut |_| {})
+            .unwrap();
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+        assert!(!res.selected_url.contains("token=secret"));
+        assert_eq!(fs::read(&res.part_path).unwrap(), *payload);
     }
 }

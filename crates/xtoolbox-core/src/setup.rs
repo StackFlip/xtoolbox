@@ -16,6 +16,7 @@ use crate::doctor::{DoctorContext, run_doctor};
 use crate::manifest::{ComponentId, PRODUCTION_MINISIGN_PUBKEY, load_cached_manifest};
 use crate::paths::ToolboxPaths;
 use crate::store::ComponentStore;
+use crate::swift::IsolatedSwiftlyProvider;
 use crate::{CoreError, unix_timestamp_secs};
 
 /// Schema version for `STATE/setup.json`.
@@ -186,6 +187,8 @@ pub struct SetupOptions {
 pub struct SetupReport {
     /// `true` when zero steps ended in [`StepStatus::Failed`].
     pub ok: bool,
+    /// `true` when every required step and final verification completed.
+    pub ready: bool,
     /// Whether this setup state includes an `--from-installer` handoff.
     pub from_installer: bool,
     /// Persisted `STATE/setup.json` snapshot.
@@ -262,12 +265,10 @@ where
         state.steps.remove(&target);
     }
 
+    let mut any_executed = options.redo.is_some();
     let mut events = Vec::new();
     for step in ALL_SETUP_STEPS {
-        if options.redo != Some(step)
-            && let Some(existing) = state.steps.get(&step)
-            && existing.status == StepStatus::Completed
-        {
+        if should_skip_completed_step(paths, options, &state, step, any_executed) {
             let event = SetupEvent::StepSkipped {
                 step,
                 reason: String::from("already completed"),
@@ -276,6 +277,7 @@ where
             events.push(event);
             continue;
         }
+        any_executed = true;
 
         let start_event = SetupEvent::StepStarted { step };
         on_event(&start_event);
@@ -301,12 +303,40 @@ where
         .steps
         .values()
         .all(|record| record.status != StepStatus::Failed);
+    let ready = ok
+        && state
+            .steps
+            .get(&SetupStep::Verify)
+            .is_some_and(|record| record.status == StepStatus::Completed);
     Ok(SetupReport {
         ok,
+        ready,
         from_installer: state.from_installer,
         state,
         events,
     })
+}
+
+fn should_skip_completed_step(
+    paths: &ToolboxPaths,
+    options: &SetupOptions,
+    state: &SetupState,
+    step: SetupStep,
+    any_executed: bool,
+) -> bool {
+    if options.redo == Some(step) {
+        return false;
+    }
+    let Some(existing) = state.steps.get(&step) else {
+        return false;
+    };
+    if existing.status != StepStatus::Completed {
+        return false;
+    }
+    if step == SetupStep::Verify {
+        return !any_executed && run_verify_step(paths, state).0 == StepStatus::Completed;
+    }
+    true
 }
 
 fn event_for_status(step: SetupStep, status: StepStatus, detail: String) -> SetupEvent {
@@ -339,7 +369,7 @@ fn execute_step(
         SetupStep::Shell => run_shell_step(paths),
         SetupStep::Apple => Ok(run_apple_step(paths)),
         SetupStep::AppleLogin => Ok(run_apple_login_step(paths, options)),
-        SetupStep::Verify => Ok(run_verify_step(state)),
+        SetupStep::Verify => Ok(run_verify_step(paths, state)),
     }
 }
 
@@ -387,9 +417,14 @@ fn run_components_step(paths: &ToolboxPaths, options: &SetupOptions) -> (StepSta
     }
 
     let store = ComponentStore::new(paths);
-    let xtool = store.active_version(ComponentId::Xtool).ok().flatten();
-    let swift = store.active_version(ComponentId::Swift).ok().flatten();
-    match (xtool, swift) {
+    let (xtool_ver, swift_ver) = match (
+        check_active_tool(store, ComponentId::Xtool),
+        check_active_tool(store, ComponentId::Swift),
+    ) {
+        (Ok(x), Ok(s)) => (x, s),
+        (Err(msg), _) | (_, Err(msg)) => return (StepStatus::Failed, msg),
+    };
+    match (xtool_ver, swift_ver) {
         (Some(x_ver), Some(s_ver)) => (
             StepStatus::Completed,
             format!("active tools ready (xtool {x_ver}, swift {s_ver})"),
@@ -411,6 +446,48 @@ fn run_components_step(paths: &ToolboxPaths, options: &SetupOptions) -> (StepSta
             )
         }
     }
+}
+
+fn check_active_tool(
+    store: ComponentStore<'_>,
+    component: ComponentId,
+) -> Result<Option<String>, String> {
+    let version = store
+        .active_version(component)
+        .map_err(|err| format!("corrupt active {} pointer: {err}", component.as_str()))?;
+    let Some(ver) = version else {
+        return Ok(None);
+    };
+    let bin = store
+        .active_executable_path(component, &IsolatedSwiftlyProvider)
+        .map_err(|err| format!("failed resolving {} executable: {err}", component.as_str()))?
+        .ok_or_else(|| {
+            format!(
+                "active {} {ver} has no executable binary",
+                component.as_str()
+            )
+        })?;
+    if !is_executable_file(&bin) {
+        return Err(format!(
+            "active {} binary '{}' is not executable",
+            component.as_str(),
+            bin.display()
+        ));
+    }
+    Ok(Some(ver))
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    std::fs::metadata(path)
+        .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
 }
 
 fn run_shell_step(paths: &ToolboxPaths) -> Result<(StepStatus, String), CoreError> {
@@ -498,7 +575,7 @@ fn has_ready_xcode_xip(paths: &ToolboxPaths) -> bool {
         .any(|rec| rec.kind == AppleArtifactKind::XcodeXip && blobs_dir.join(&rec.sha256).is_file())
 }
 
-fn run_verify_step(state: &SetupState) -> (StepStatus, String) {
+fn run_verify_step(paths: &ToolboxPaths, state: &SetupState) -> (StepStatus, String) {
     let required = [
         SetupStep::Doctor,
         SetupStep::Components,
@@ -515,17 +592,47 @@ fn run_verify_step(state: &SetupState) -> (StepStatus, String) {
             pending.push(step.as_str());
         }
     }
-    if pending.is_empty() {
-        (
-            StepStatus::Completed,
-            String::from("all setup steps verified"),
-        )
-    } else {
-        (
+    if !pending.is_empty() {
+        return (
             StepStatus::ActionRequired,
             format!("pending setup steps: {}", pending.join(", ")),
-        )
+        );
     }
+
+    if !has_shell_snippet(&paths.env_sh_path()) || !has_shell_snippet(&paths.env_fish_path()) {
+        return (
+            StepStatus::ActionRequired,
+            String::from("shell environment snippets missing; run 'xtoolbox setup --redo shell'"),
+        );
+    }
+    let store = ComponentStore::new(paths);
+    for component in [ComponentId::Xtool, ComponentId::Swift] {
+        match check_active_tool(store, component) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return (
+                    StepStatus::ActionRequired,
+                    format!(
+                        "{} missing; run 'xtoolbox setup --redo components'",
+                        component.as_str()
+                    ),
+                );
+            }
+            Err(msg) => return (StepStatus::Failed, msg),
+        }
+    }
+    if !has_ready_xcode_xip(paths) {
+        return (
+            StepStatus::ActionRequired,
+            String::from(
+                "Xcode.xip missing from Apple Artifact Store; run 'xtoolbox setup --redo apple'",
+            ),
+        );
+    }
+    (
+        StepStatus::Completed,
+        String::from("all setup steps verified"),
+    )
 }
 
 /// Checks whether a shell environment file exists at `path`.
@@ -549,6 +656,7 @@ mod tests {
     use crate::atomic::ensure_dir;
     use crate::paths::EnvSnapshot;
     use crate::store::InstallSentinel;
+    use crate::swift::SwiftProvider as _;
 
     fn make_isolated_setup_options(dir: &TempDir) -> (ToolboxPaths, SetupOptions) {
         let home = dir.path().join("fake-home");
@@ -591,11 +699,22 @@ mod tests {
             .component_staging_dir(component, version, 1, 1)
             .unwrap();
         ensure_dir(&staging).unwrap();
-        write_atomic(&staging.join("xtool.AppImage"), b"dummy").unwrap();
+        let bin_path = if component == ComponentId::Swift {
+            staging.join("bin/swiftly")
+        } else {
+            staging.join("xtool.AppImage")
+        };
+        write_atomic(&bin_path, b"#!/bin/sh\nexit 0\n").unwrap();
+        set_exec(&bin_path);
+        if component == ComponentId::Swift {
+            let swift_bin = IsolatedSwiftlyProvider.swift_binary_path(paths);
+            write_atomic(&swift_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+            set_exec(&swift_bin);
+        }
         let sentinel = InstallSentinel {
             version: version.to_string(),
             sha256: "a".repeat(64),
-            bytes: 5,
+            bytes: 16,
             source_url: String::from("https://example.invalid/tool"),
             installed_at_unix: 100,
         };
@@ -603,6 +722,16 @@ mod tests {
             .commit_staged_dir(&lock, component, &staging, &sentinel)
             .unwrap();
         store.activate(&lock, component, version, 2, false).unwrap();
+    }
+
+    fn set_exec(path: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        #[cfg(not(unix))]
+        let _ = path;
     }
 
     fn build_xip_bytes() -> Vec<u8> {
@@ -629,6 +758,7 @@ mod tests {
 
         let first = run_setup(&paths, &options, |_| {}).unwrap();
         assert!(first.ok);
+        assert!(!first.ready);
         assert!(first.from_installer);
         assert!(has_shell_snippet(&paths.env_sh_path()));
         assert!(has_shell_snippet(&paths.env_fish_path()));
@@ -700,8 +830,65 @@ mod tests {
 
         let report = run_setup(&paths, &options, |_| {}).unwrap();
         assert!(report.ok);
+        assert!(report.ready);
         for step in ALL_SETUP_STEPS {
             assert_eq!(report.state.steps[&step].status, StepStatus::Completed);
         }
+
+        let redo = run_setup(
+            &paths,
+            &SetupOptions {
+                redo: Some(SetupStep::Shell),
+                ..options.clone()
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert!(redo.ready);
+        assert!(redo.events.iter().any(|ev| {
+            matches!(
+                ev,
+                SetupEvent::StepCompleted {
+                    step: SetupStep::Verify,
+                    ..
+                }
+            )
+        }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_fails_on_corrupt_active_json_and_non_executable_tool() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TempDir::new().unwrap();
+        let (paths, options) = make_isolated_setup_options(&dir);
+        stage_active_component(&paths, ComponentId::Xtool, "1.22.2");
+        stage_active_component(&paths, ComponentId::Swift, "6.4.0");
+        let xtool_bin = ComponentStore::new(&paths)
+            .active_executable_path(ComponentId::Xtool, &IsolatedSwiftlyProvider)
+            .unwrap()
+            .unwrap();
+        fs::set_permissions(&xtool_bin, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let non_exec = run_setup(&paths, &options, |_| {}).unwrap();
+        assert!(!non_exec.ok);
+        assert!(!non_exec.ready);
+        assert_eq!(
+            non_exec.state.steps[&SetupStep::Components].status,
+            StepStatus::Failed
+        );
+
+        write_atomic(
+            &paths.component_active_path(ComponentId::Xtool),
+            b"{corrupt",
+        )
+        .unwrap();
+        let corrupt = run_setup(&paths, &options, |_| {}).unwrap();
+        assert!(!corrupt.ok);
+        assert_eq!(
+            corrupt.state.steps[&SetupStep::Components].status,
+            StepStatus::Failed
+        );
     }
 }

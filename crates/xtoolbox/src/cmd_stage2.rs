@@ -193,8 +193,20 @@ pub fn cmd_setup(
 
 fn parse_apple_import_args(args: &[String]) -> Result<AppleImportFlags, String> {
     let mut flags = AppleImportFlags::default();
+    let mut after_double_dash = false;
     for arg in args {
+        if after_double_dash {
+            if flags.path.is_none() {
+                flags.path = Some(PathBuf::from(arg));
+            } else {
+                return Err(format!(
+                    "unexpected extra argument '{arg}' for apple import"
+                ));
+            }
+            continue;
+        }
         match arg.as_str() {
+            "--" => after_double_dash = true,
             "--copy" => flags.copy = true,
             "--yes" | "-y" => flags.yes = true,
             "--json" => flags.json = true,
@@ -405,10 +417,16 @@ fn emit_setup(
         let json_status = emit_json(report, stdout, stderr);
         return if report.ok { json_status } else { status };
     }
+    let state_label = if !report.ok {
+        "failed"
+    } else if report.ready {
+        "complete"
+    } else {
+        "incomplete (action required)"
+    };
     let _ = writeln!(
         stdout,
-        "{PRODUCT_NAME} setup {} ({} steps recorded)",
-        if report.ok { "complete" } else { "failed" },
+        "{PRODUCT_NAME} setup {state_label} ({} steps recorded)",
         report.state.steps.len()
     );
     status

@@ -8,8 +8,9 @@
 
 use std::env;
 use std::fmt;
+use std::fs;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -115,7 +116,7 @@ pub struct CookiePresence {
 /// Captured Apple Account session cookies (`myacinfo`, `itctx`, `ADCDownloadAuth`).
 ///
 /// Never implements `Serialize` or `Display`; `Debug` outputs presence flags only.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct AppleSessionCookies {
     /// Apple Account web session cookie (`myacinfo`).
     pub myacinfo: Option<SecretString>,
@@ -258,11 +259,13 @@ pub struct AuthSessionSummary {
 #[derive(Clone, PartialEq, Eq)]
 pub struct TwoFactorChallenge {
     /// `X-Apple-ID-Session-Id` header value.
-    pub session_id: String,
+    pub session_id: SecretString,
     /// `scnt` token header value.
-    pub scnt: String,
+    pub scnt: SecretString,
     /// Expected numeric code length (typically 6).
     pub code_length: u32,
+    /// Cookies received with the HTTP 409 challenge response.
+    pub initial_cookies: AppleSessionCookies,
 }
 
 impl fmt::Debug for TwoFactorChallenge {
@@ -271,6 +274,7 @@ impl fmt::Debug for TwoFactorChallenge {
             .field("session_id", &REDACTED_LITERAL)
             .field("scnt", &REDACTED_LITERAL)
             .field("code_length", &self.code_length)
+            .field("initial_cookies", &self.initial_cookies.presence())
             .finish()
     }
 }
@@ -417,6 +421,25 @@ pub struct IdmsaClient {
     config: IdmsaConfig,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SignInPayload<'a> {
+    account_name: &'a str,
+    password: &'a str,
+    remember_me: bool,
+}
+
+#[derive(Serialize)]
+struct SecurityCodeInner<'a> {
+    code: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SecurityCodePayload<'a> {
+    security_code: SecurityCodeInner<'a>,
+}
+
 impl IdmsaClient {
     /// Constructs a new [`IdmsaClient`] after validating `config.base_url`.
     ///
@@ -435,7 +458,7 @@ impl IdmsaClient {
             .timeout_connect(Some(Duration::from_secs(config.timeout_secs)))
             .timeout_recv_response(Some(Duration::from_secs(config.timeout_secs)))
             .timeout_recv_body(Some(Duration::from_secs(config.timeout_secs)))
-            .max_redirects(5)
+            .max_redirects(0)
             .http_status_as_error(false)
             .user_agent(format!("{PRODUCT_NAME}/{TOOLBOX_VERSION}"))
             .build();
@@ -461,12 +484,12 @@ impl IdmsaClient {
             });
         }
         let url = format!("{}/signin", self.config.base_url.trim_end_matches('/'));
-        let mut payload = serde_json::to_vec(&serde_json::json!({
-            "accountName": account,
-            "password": credentials.password.expose(),
-            "rememberMe": false,
-        }))
-        .map_err(|err| CoreError::AppleAuthFailed {
+        let body = SignInPayload {
+            account_name: account,
+            password: credentials.password.expose(),
+            remember_me: false,
+        };
+        let mut payload = serde_json::to_vec(&body).map_err(|err| CoreError::AppleAuthFailed {
             stage: "signin",
             message: format!("encode signin JSON: {err}"),
         })?;
@@ -511,10 +534,10 @@ impl IdmsaClient {
                 ),
             });
         };
-        validate_two_factor_code(code, challenge.code_length)?;
+        let trimmed_code = validate_two_factor_code(code, challenge.code_length)?;
 
-        let mut cookies = AppleSessionCookies::default();
-        self.post_security_code(challenge, code, &mut cookies)?;
+        let mut cookies = challenge.initial_cookies.clone();
+        self.post_security_code(challenge, trimmed_code, &mut cookies)?;
         self.fetch_trust_cookies(challenge, &mut cookies)?;
         Ok(IdmsaAuthState::Authenticated {
             account_name: account_name.clone(),
@@ -525,31 +548,34 @@ impl IdmsaClient {
     fn post_security_code(
         &self,
         challenge: &TwoFactorChallenge,
-        code: &SecretString,
+        trimmed_code: &str,
         cookies: &mut AppleSessionCookies,
     ) -> Result<(), CoreError> {
         let url = format!(
             "{}/verify/trusteddevice/securitycode",
             self.config.base_url.trim_end_matches('/')
         );
-        let mut payload = serde_json::to_vec(&serde_json::json!({
-            "securityCode": { "code": code.expose() }
-        }))
-        .map_err(|err| CoreError::AppleAuthFailed {
+        let body = SecurityCodePayload {
+            security_code: SecurityCodeInner { code: trimmed_code },
+        };
+        let mut payload = serde_json::to_vec(&body).map_err(|err| CoreError::AppleAuthFailed {
             stage: "2fa",
             message: format!("encode 2FA JSON: {err}"),
         })?;
 
-        let response = self
+        let mut req = self
             .agent
             .post(&url)
             .header("Accept", "application/json")
             .header("Content-Type", "application/json")
             .header("X-Apple-Widget-Key", &self.config.widget_key)
             .header("X-Requested-With", "XMLHttpRequest")
-            .header("X-Apple-ID-Session-Id", &challenge.session_id)
-            .header("scnt", &challenge.scnt)
-            .send(payload.as_slice());
+            .header("X-Apple-ID-Session-Id", challenge.session_id.expose())
+            .header("scnt", challenge.scnt.expose());
+        if let Some(cookie_hdr) = cookies.to_cookie_header() {
+            req = req.header("Cookie", cookie_hdr.expose());
+        }
+        let response = req.send(payload.as_slice());
         payload.zeroize();
 
         let response = response.map_err(|err| CoreError::AppleAuthFailed {
@@ -579,8 +605,8 @@ impl IdmsaClient {
             .header("Accept", "application/json")
             .header("X-Apple-Widget-Key", &self.config.widget_key)
             .header("X-Requested-With", "XMLHttpRequest")
-            .header("X-Apple-ID-Session-Id", &challenge.session_id)
-            .header("scnt", &challenge.scnt);
+            .header("X-Apple-ID-Session-Id", challenge.session_id.expose())
+            .header("scnt", challenge.scnt.expose());
         if let Some(cookie_hdr) = cookies.to_cookie_header() {
             req = req.header("Cookie", cookie_hdr.expose());
         }
@@ -615,13 +641,23 @@ fn parse_signin_response(
     collect_response_cookies(&response, &mut cookies);
 
     match status {
-        200 => Ok(IdmsaAuthState::Authenticated {
-            account_name: account.to_string(),
-            cookies,
-        }),
+        200 => {
+            if cookies.is_empty() {
+                return Err(CoreError::AppleAuthFailed {
+                    stage: "signin",
+                    message: String::from(
+                        "IDMSA sign-in returned HTTP 200 without session cookies",
+                    ),
+                });
+            }
+            Ok(IdmsaAuthState::Authenticated {
+                account_name: account.to_string(),
+                cookies,
+            })
+        }
         409 => {
-            let session_id = header_str(&response, "x-apple-id-session-id")?;
-            let scnt = header_str(&response, "scnt")?;
+            let session_id = header_secret(&response, "x-apple-id-session-id")?;
+            let scnt = header_secret(&response, "scnt")?;
             let code_length = parse_2fa_code_length(response.into_body().into_reader());
             Ok(IdmsaAuthState::AwaitingTwoFactor {
                 account_name: account.to_string(),
@@ -629,6 +665,7 @@ fn parse_signin_response(
                     session_id,
                     scnt,
                     code_length,
+                    initial_cookies: cookies,
                 },
             })
         }
@@ -643,17 +680,17 @@ fn parse_signin_response(
     }
 }
 
-fn header_str(
+fn header_secret(
     response: &ureq::http::Response<ureq::Body>,
     name: &'static str,
-) -> Result<String, CoreError> {
+) -> Result<SecretString, CoreError> {
     response
         .headers()
         .get(name)
         .and_then(|val| val.to_str().ok())
         .map(str::trim)
         .filter(|val| !val.is_empty())
-        .map(str::to_string)
+        .map(|val| SecretString::new(val.to_string()))
         .ok_or_else(|| CoreError::AppleAuthFailed {
             stage: "signin",
             message: format!("IDMSA 409 challenge missing required '{name}' header"),
@@ -695,7 +732,7 @@ fn collect_response_cookies(
     cookies.merge_from_set_cookie_headers(raw_headers);
 }
 
-fn validate_two_factor_code(code: &SecretString, expected_len: u32) -> Result<(), CoreError> {
+fn validate_two_factor_code(code: &SecretString, expected_len: u32) -> Result<&str, CoreError> {
     let raw = code.expose().trim();
     if raw.len() != usize::try_from(expected_len).unwrap_or(6)
         || !raw.bytes().all(|b| b.is_ascii_digit())
@@ -705,7 +742,7 @@ fn validate_two_factor_code(code: &SecretString, expected_len: u32) -> Result<()
             message: format!("2FA security code must be {expected_len} ASCII digits"),
         });
     }
-    Ok(())
+    Ok(raw)
 }
 
 /// Availability status of an OS keyring / Secret Service daemon.
@@ -760,16 +797,16 @@ pub fn probe_keyring_availability(env: &KeyringProbeEnv) -> KeyringAvailability 
         };
     }
     if let Some(addr) = &env.dbus_session_bus_address
-        && !addr.trim().is_empty()
+        && is_usable_dbus_address(addr)
     {
         return KeyringAvailability {
             available: true,
             backend: "dbus-secret-service",
-            reason: String::from("DBUS_SESSION_BUS_ADDRESS detected"),
+            reason: String::from("DBUS_SESSION_BUS_ADDRESS socket verified"),
         };
     }
     if let Some(runtime_dir) = &env.xdg_runtime_dir
-        && runtime_dir.join("bus").exists()
+        && is_unix_socket(&runtime_dir.join("bus"))
     {
         return KeyringAvailability {
             available: true,
@@ -785,6 +822,36 @@ pub fn probe_keyring_availability(env: &KeyringProbeEnv) -> KeyringAvailability 
              refusing to persist interactive Apple cookies",
         ),
     }
+}
+
+fn is_usable_dbus_address(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    for segment in trimmed.split(';') {
+        if let Some(rest) = segment.strip_prefix("unix:path=") {
+            let sock_path = rest.split(',').next().unwrap_or("");
+            if !sock_path.is_empty() && is_unix_socket(Path::new(sock_path)) {
+                return true;
+            }
+        } else if segment.starts_with("unix:abstract=") {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+fn is_unix_socket(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt as _;
+
+    fs::metadata(path).is_ok_and(|meta| meta.file_type().is_socket())
+}
+
+#[cfg(not(unix))]
+fn is_unix_socket(path: &Path) -> bool {
+    path.exists()
 }
 
 /// Isolated OS keyring storage abstraction for Apple session cookies (ADR-002 & ADR-003).
@@ -850,7 +917,19 @@ impl SystemKeyringProbe {
 
 impl KeyringBackend for SystemKeyringProbe {
     fn availability(&self) -> KeyringAvailability {
-        probe_keyring_availability(&self.env)
+        let probed = probe_keyring_availability(&self.env);
+        if !probed.available {
+            return probed;
+        }
+        KeyringAvailability {
+            available: false,
+            backend: probed.backend,
+            reason: format!(
+                "{} detected, but OS keyring persistence is not implemented yet; \
+                 keep interactive Apple sessions ephemeral",
+                probed.reason
+            ),
+        }
     }
 
     fn store_session(
@@ -937,7 +1016,7 @@ mod tests {
         }
     }
 
-    type CapturedRequests = Arc<Mutex<Vec<(String, Vec<String>)>>>;
+    type CapturedRequests = Arc<Mutex<Vec<(String, Vec<String>, String)>>>;
 
     fn spawn_idmsa_server(
         responses: Vec<Vec<u8>>,
@@ -970,7 +1049,11 @@ mod tests {
                 if content_len > 0 {
                     reader.read_exact(&mut req_body).unwrap();
                 }
-                captured_clone.lock().unwrap().push((req_line, headers));
+                let req_body_str = String::from_utf8_lossy(&req_body).into_owned();
+                captured_clone
+                    .lock()
+                    .unwrap()
+                    .push((req_line, headers, req_body_str));
                 let _ = stream.write_all(&body);
                 let _ = stream.flush();
             }
@@ -1025,13 +1108,90 @@ mod tests {
 
         let reqs = captured.lock().unwrap();
         assert_eq!(reqs.len(), 3);
-        for (_, hdrs) in reqs.iter() {
+        for (_, hdrs, _) in reqs.iter() {
             for hdr in hdrs {
                 let lower = hdr.to_ascii_lowercase();
                 assert!(!lower.starts_with("x-apple-i-md"));
                 assert!(!lower.starts_with("x-mme-"));
             }
         }
+    }
+
+    #[test]
+    fn rejects_empty_cookie_200_and_carries_409_cookies_with_trimmed_2fa() {
+        let empty_200 =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+        let (u1, _, h1) = spawn_idmsa_server(vec![empty_200]);
+        let client1 = IdmsaClient::new(IdmsaConfig {
+            base_url: u1,
+            allow_loopback_http: true,
+            ..IdmsaConfig::default()
+        })
+        .unwrap();
+        let creds = AppleCredentials {
+            account_name: String::from("dev@stackflip.dev"),
+            password: SecretString::new("pw"),
+        };
+        assert!(matches!(
+            client1.sign_in(&creds),
+            Err(CoreError::AppleAuthFailed {
+                stage: "signin",
+                ..
+            })
+        ));
+        h1.join().unwrap();
+
+        let resp_409 = b"HTTP/1.1 409 Conflict\r\nX-Apple-ID-Session-Id: s1\r\nscnt: sc1\r\nSet-Cookie: myacinfo=FROM409; Path=/\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_vec();
+        let resp_2fa = b"HTTP/1.1 200 OK\r\nSet-Cookie: itctx=FROM2FA; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+        let resp_trust =
+            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+        let (u2, cap2, h2) = spawn_idmsa_server(vec![resp_409, resp_2fa, resp_trust]);
+        let client2 = IdmsaClient::new(IdmsaConfig {
+            base_url: u2,
+            allow_loopback_http: true,
+            ..IdmsaConfig::default()
+        })
+        .unwrap();
+        let st = client2.sign_in(&creds).unwrap();
+        let authed = client2
+            .submit_two_factor_code(&st, &SecretString::new(" 654321\n"))
+            .unwrap();
+        h2.join().unwrap();
+        assert_eq!(authed.kind(), IdmsaAuthStateKind::Authenticated);
+        let reqs = cap2.lock().unwrap();
+        assert!(reqs[1].2.contains("\"654321\""));
+        assert!(!reqs[1].2.contains(" 654321"));
+        assert!(
+            reqs[2]
+                .1
+                .iter()
+                .any(|h| h.to_ascii_lowercase().contains("myacinfo=from409")
+                    && h.to_ascii_lowercase().contains("itctx=from2fa"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keyring_probe_requires_real_socket_and_reports_unimplemented_writer() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let fake_file = dir.path().join("bus");
+        std::fs::write(&fake_file, b"").unwrap();
+        let bad_env = KeyringProbeEnv {
+            os: String::from("linux"),
+            dbus_session_bus_address: Some(format!("unix:path={}", fake_file.display())),
+            xdg_runtime_dir: Some(dir.path().to_path_buf()),
+        };
+        assert!(!probe_keyring_availability(&bad_env).available);
+
+        let sock = dir.path().join("real-bus");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let sock_env = KeyringProbeEnv {
+            os: String::from("linux"),
+            dbus_session_bus_address: Some(format!("unix:path={}", sock.display())),
+            xdg_runtime_dir: None,
+        };
+        assert!(probe_keyring_availability(&sock_env).available);
+        assert!(!SystemKeyringProbe::new(sock_env).availability().available);
     }
 
     #[test]

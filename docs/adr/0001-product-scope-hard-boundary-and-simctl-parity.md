@@ -68,7 +68,9 @@ contract (Stage 3), `xtoolbox` enforces a **Hard Boundary** against `xsim-linux`
 - **Zero coupling** to `xsim-linux` source code, Docker/Podman containers,
   Darling prefixes, or the `/mnt/DATA` SMR cache disk.
 - **No speculative `xsim` host checks** in `xtoolbox doctor` (such as Vulkan,
-  lavapipe, `/dev/fuse`, or rootless Podman probes) until Stage 3 locks §10.
+  lavapipe, or rootless Podman probes) until Stage 3 locks §10. (Checking `/dev/fuse`
+  is permitted strictly for Stage 1/2 `xtool` AppImage `APPIMAGE_EXTRACT_AND_RUN=1`
+  fallback, never as an `xsim` container or runtime probe.)
 - **Exactly three narrow seams are reserved in Stages 0–2:**
   1. The `simctl` Shim interface (`xtoolbox simctl` and `argv[0] = simctl`),
      implemented on macOS as a transparent passthrough to `xcrun simctl` and on

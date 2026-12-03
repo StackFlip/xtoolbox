@@ -22,6 +22,42 @@ use crate::manifest::is_valid_sha256_hex;
 use crate::paths::ToolboxPaths;
 use crate::{CoreError, unix_timestamp_secs};
 
+/// Exclusive advisory file lock guarding mutations to `DATA/apple/index.json` and `blobs/`.
+#[derive(Debug)]
+pub struct AppleStoreLock {
+    _file: File,
+    path: PathBuf,
+}
+
+impl AppleStoreLock {
+    /// Acquires `STATE/locks/apple-store.lock`, blocking until released by any peer holder.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Io`] if the lock file cannot be opened or locked.
+    pub fn acquire(paths: &ToolboxPaths) -> Result<Self, CoreError> {
+        let locks_dir = paths.locks_dir();
+        ensure_dir(&locks_dir)?;
+        let path = locks_dir.join("apple-store.lock");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|err| CoreError::io("open apple store lock", &path, &err))?;
+        file.lock()
+            .map_err(|err| CoreError::io("acquire apple store lock", &path, &err))?;
+        Ok(Self { _file: file, path })
+    }
+
+    /// Returns the underlying lock file path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
 /// Current JSON schema version for `DATA/apple/index.json`.
 pub const APPLE_INDEX_SCHEMA_VERSION: u32 = 1;
 
@@ -650,20 +686,31 @@ pub fn load_index(paths: &ToolboxPaths) -> Result<AppleArtifactIndex, CoreError>
 ///
 /// # Errors
 ///
-/// Returns [`CoreError::ArtifactInvalid`], [`CoreError::Json`], or [`CoreError::Io`].
-///
-/// # Panics
-///
-/// Panics if internal schema or entry count bounds are violated.
+/// Returns [`CoreError::ArtifactInvalid`], [`CoreError::FileTooLarge`],
+/// [`CoreError::Json`], or [`CoreError::Io`].
 pub fn save_index(paths: &ToolboxPaths, index: &AppleArtifactIndex) -> Result<(), CoreError> {
-    assert_eq!(index.schema, APPLE_INDEX_SCHEMA_VERSION);
-    assert!(index.artifacts.len() <= APPLE_INDEX_ENTRIES_MAX);
-    validate_index(index, &paths.apple_index_path())?;
+    let bytes = encode_validated_index(paths, index)?;
+    write_atomic(&paths.apple_index_path(), &bytes)
+}
+
+fn encode_validated_index(
+    paths: &ToolboxPaths,
+    index: &AppleArtifactIndex,
+) -> Result<Vec<u8>, CoreError> {
+    let index_path = paths.apple_index_path();
+    validate_index(index, &index_path)?;
     let bytes = serde_json::to_vec_pretty(index).map_err(|err| CoreError::Json {
         context: "encode apple index.json",
         message: err.to_string(),
     })?;
-    write_atomic(&paths.apple_index_path(), &bytes)
+    let actual_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if actual_len > APPLE_INDEX_BYTES_MAX {
+        return Err(CoreError::FileTooLarge {
+            path: index_path,
+            limit_bytes: APPLE_INDEX_BYTES_MAX,
+        });
+    }
+    Ok(bytes)
 }
 
 fn validate_index(index: &AppleArtifactIndex, index_path: &Path) -> Result<(), CoreError> {
@@ -721,14 +768,22 @@ pub fn import_artifact_with_confirm<F>(
     paths: &ToolboxPaths,
     source_path: &Path,
     options: &ImportOptions,
-    mut confirm_delete: F,
+    confirm_delete: F,
 ) -> Result<ImportOutcome, CoreError>
 where
     F: FnMut(&Path) -> bool,
 {
+    let _lock = AppleStoreLock::acquire(paths)?;
     let blobs_dir = paths.apple_blobs_dir();
     ensure_dir(&blobs_dir)?;
+    let (source_id, is_symlink) = capture_source_identity(source_path)?;
     let detected = inspect_artifact(source_path)?;
+    if detected.bytes != source_id.bytes {
+        return Err(CoreError::ByteCountMismatch {
+            expected: source_id.bytes,
+            actual: detected.bytes,
+        });
+    }
     let filename = original_filename_for(source_path);
     let mut index = load_index(paths)?;
 
@@ -739,16 +794,26 @@ where
         return Ok(outcome);
     }
 
+    ensure_index_capacity_for(paths, &index, &detected, &filename)?;
     let placement = place_blob_for_import(
         source_path,
         &blob_path,
         &blobs_dir,
         &detected,
+        source_id,
+        is_symlink,
         options,
-        &mut confirm_delete,
     )?;
 
-    let record = upsert_index_record(paths, &mut index, &detected, &filename)?;
+    let record = match upsert_index_record(paths, &mut index, &detected, &filename) {
+        Ok(rec) => rec,
+        Err(err) => {
+            if placement.mode != ImportMode::SameFsMove {
+                let _ = fs::remove_file(&blob_path);
+            }
+            return Err(err);
+        }
+    };
     let (source_deleted, source_deletion_pending) = finalize_cross_fs_source(
         source_path,
         placement.cross_fs_copied,
@@ -766,22 +831,88 @@ where
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SourceIdentity {
+    bytes: u64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+fn capture_source_identity(path: &Path) -> Result<(SourceIdentity, bool), CoreError> {
+    let sym_meta = fs::symlink_metadata(path)
+        .map_err(|err| CoreError::io("stat apple artifact", path, &err))?;
+    let is_symlink = sym_meta.file_type().is_symlink();
+    let meta =
+        fs::metadata(path).map_err(|err| CoreError::io("stat artifact target", path, &err))?;
+    Ok((metadata_to_identity(&meta), is_symlink))
+}
+
+fn metadata_to_identity(meta: &fs::Metadata) -> SourceIdentity {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        SourceIdentity {
+            bytes: meta.len(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        SourceIdentity { bytes: meta.len() }
+    }
+}
+
+fn ensure_index_capacity_for(
+    paths: &ToolboxPaths,
+    index: &AppleArtifactIndex,
+    detected: &DetectedArtifact,
+    filename: &str,
+) -> Result<(), CoreError> {
+    let mut trial = index.clone();
+    if !trial.artifacts.contains_key(&detected.sha256) {
+        trial.artifacts.insert(
+            detected.sha256.clone(),
+            AppleArtifactRecord {
+                sha256: detected.sha256.clone(),
+                kind: detected.kind,
+                version: detected.version_hint.clone(),
+                original_filename: filename.to_string(),
+                bytes: detected.bytes,
+                imported_at_unix: unix_timestamp_secs(),
+                references: Vec::new(),
+            },
+        );
+    }
+    let _ = encode_validated_index(paths, &trial)?;
+    Ok(())
+}
+
 struct PlacementResult {
     mode: ImportMode,
     cross_fs_copied: bool,
 }
 
-fn place_blob_for_import<F>(
+fn place_blob_for_import(
     source_path: &Path,
     blob_path: &Path,
     blobs_dir: &Path,
     detected: &DetectedArtifact,
+    source_id: SourceIdentity,
+    is_symlink: bool,
     options: &ImportOptions,
-    _confirm_delete: &mut F,
 ) -> Result<PlacementResult, CoreError> {
-    if options.copy {
+    if options.copy || is_symlink {
         ensure_disk_space(blobs_dir, detected.bytes, options.disk_space_floor_bytes)?;
-        stream_copy_verify_and_commit(source_path, blob_path, blobs_dir, detected)?;
+        stream_copy_verify_and_commit(
+            source_path,
+            blob_path,
+            blobs_dir,
+            detected,
+            Some(source_id),
+        )?;
         return Ok(PlacementResult {
             mode: ImportMode::Copy,
             cross_fs_copied: false,
@@ -791,6 +922,14 @@ fn place_blob_for_import<F>(
         ensure_disk_space(blobs_dir, 0, options.disk_space_floor_bytes)?;
         match fs::rename(source_path, blob_path) {
             Ok(()) => {
+                let moved_meta = fs::metadata(blob_path)
+                    .map_err(|err| CoreError::io("verify moved blob identity", blob_path, &err))?;
+                if metadata_to_identity(&moved_meta) != source_id {
+                    return Err(CoreError::ArtifactInvalid {
+                        path: blob_path.to_path_buf(),
+                        message: String::from("source artifact mutated concurrently during move"),
+                    });
+                }
                 sync_dir_best_effort(blobs_dir);
                 return Ok(PlacementResult {
                     mode: ImportMode::SameFsMove,
@@ -804,7 +943,7 @@ fn place_blob_for_import<F>(
         }
     }
     ensure_disk_space(blobs_dir, detected.bytes, options.disk_space_floor_bytes)?;
-    stream_copy_verify_and_commit(source_path, blob_path, blobs_dir, detected)?;
+    stream_copy_verify_and_commit(source_path, blob_path, blobs_dir, detected, Some(source_id))?;
     Ok(PlacementResult {
         mode: ImportMode::CrossFsCopy,
         cross_fs_copied: true,
@@ -896,6 +1035,7 @@ fn stream_copy_verify_and_commit(
     blob_path: &Path,
     blobs_dir: &Path,
     detected: &DetectedArtifact,
+    expected_source: Option<SourceIdentity>,
 ) -> Result<(), CoreError> {
     let nonce = PART_NONCE.fetch_add(1, Ordering::Relaxed);
     let part_path = blobs_dir.join(format!(
@@ -903,7 +1043,7 @@ fn stream_copy_verify_and_commit(
         detected.sha256,
         std::process::id()
     ));
-    if let Err(err) = stream_copy_and_hash(source_path, &part_path, detected) {
+    if let Err(err) = stream_copy_and_hash(source_path, &part_path, detected, expected_source) {
         let _ = fs::remove_file(&part_path);
         return Err(err);
     }
@@ -923,9 +1063,21 @@ fn stream_copy_and_hash(
     source_path: &Path,
     part_path: &Path,
     detected: &DetectedArtifact,
+    expected_source: Option<SourceIdentity>,
 ) -> Result<(), CoreError> {
     let mut reader = File::open(source_path)
         .map_err(|err| CoreError::io("open artifact for copy", source_path, &err))?;
+    if let Some(expected_id) = expected_source {
+        let meta = reader
+            .metadata()
+            .map_err(|err| CoreError::io("stat open artifact", source_path, &err))?;
+        if metadata_to_identity(&meta) != expected_id {
+            return Err(CoreError::ArtifactInvalid {
+                path: source_path.to_path_buf(),
+                message: String::from("source artifact replaced before copy"),
+            });
+        }
+    }
     let mut writer = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -943,9 +1095,15 @@ fn stream_copy_and_hash(
         if read_count == 0 {
             break;
         }
+        total_bytes = total_bytes.saturating_add(read_count as u64);
+        if total_bytes > detected.bytes {
+            return Err(CoreError::ByteCountMismatch {
+                expected: detected.bytes,
+                actual: total_bytes,
+            });
+        }
         let slice = buffer.get(..read_count).unwrap_or(&[]);
         hasher.update(slice);
-        total_bytes = total_bytes.saturating_add(read_count as u64);
         writer
             .write_all(slice)
             .map_err(|err| CoreError::io("write staging blob", part_path, &err))?;
@@ -999,6 +1157,7 @@ pub fn commit_downloaded_artifact(
     original_filename: &str,
     disk_space_floor_bytes: u64,
 ) -> Result<ImportOutcome, CoreError> {
+    let _lock = AppleStoreLock::acquire(paths)?;
     let blobs_dir = paths.apple_blobs_dir();
     ensure_dir(&blobs_dir)?;
     let mut detected = inspect_artifact(staged_part_path)?;
@@ -1015,6 +1174,7 @@ pub fn commit_downloaded_artifact(
         return Ok(outcome);
     }
 
+    ensure_index_capacity_for(paths, &index, &detected, original_filename)?;
     let mode = move_or_copy_part(
         staged_part_path,
         &blob_path,
@@ -1022,7 +1182,15 @@ pub fn commit_downloaded_artifact(
         &detected,
         disk_space_floor_bytes,
     )?;
-    let record = upsert_index_record(paths, &mut index, &detected, original_filename)?;
+    let record = match upsert_index_record(paths, &mut index, &detected, original_filename) {
+        Ok(rec) => rec,
+        Err(err) => {
+            if mode != ImportMode::SameFsMove {
+                let _ = fs::remove_file(&blob_path);
+            }
+            return Err(err);
+        }
+    };
     Ok(ImportOutcome {
         record,
         blob_path,
@@ -1048,7 +1216,7 @@ fn move_or_copy_part(
         }
         Err(err) if is_exdev_error(&err) => {
             ensure_disk_space(blobs_dir, detected.bytes, disk_space_floor_bytes)?;
-            stream_copy_verify_and_commit(staged_part_path, blob_path, blobs_dir, detected)?;
+            stream_copy_verify_and_commit(staged_part_path, blob_path, blobs_dir, detected, None)?;
             let _ = fs::remove_file(staged_part_path);
             Ok(ImportMode::CrossFsCopy)
         }
@@ -1133,6 +1301,7 @@ pub fn add_reference(
     hash_or_prefix: &str,
     reference: &str,
 ) -> Result<AppleArtifactRecord, CoreError> {
+    let _lock = AppleStoreLock::acquire(paths)?;
     let trimmed = reference.trim();
     if trimmed.is_empty() {
         return Err(CoreError::ArtifactInvalid {
@@ -1172,6 +1341,7 @@ pub fn remove_reference(
     hash_or_prefix: &str,
     reference: &str,
 ) -> Result<AppleArtifactRecord, CoreError> {
+    let _lock = AppleStoreLock::acquire(paths)?;
     let trimmed = reference.trim();
     let full_hash = resolve_artifact_hash(paths, hash_or_prefix)?;
     let mut index = load_index(paths)?;
@@ -1197,6 +1367,7 @@ pub fn remove_artifact(
     paths: &ToolboxPaths,
     hash_or_prefix: &str,
 ) -> Result<AppleArtifactRecord, CoreError> {
+    let _lock = AppleStoreLock::acquire(paths)?;
     let full_hash = resolve_artifact_hash(paths, hash_or_prefix)?;
     let mut index = load_index(paths)?;
     let Some(record) = index.artifacts.get(&full_hash).cloned() else {
@@ -1211,13 +1382,14 @@ pub fn remove_artifact(
         });
     }
 
+    index.artifacts.remove(&full_hash);
+    save_index(paths, &index)?;
+
     let blob_path = blob_path_for(paths, &full_hash);
     if blob_path.exists() {
         fs::remove_file(&blob_path)
             .map_err(|err| CoreError::io("remove apple artifact blob", &blob_path, &err))?;
     }
-    index.artifacts.remove(&full_hash);
-    save_index(paths, &index)?;
     Ok(record)
 }
 
@@ -1453,5 +1625,77 @@ mod tests {
         let removed = remove_artifact(&paths, prefix).unwrap();
         assert_eq!(removed.sha256, sha);
         assert!(list_artifacts(&paths).unwrap().is_empty());
+    }
+
+    #[test]
+    fn save_index_rejects_bad_schema_and_oversized_entries_without_panicking() {
+        let (_dir, paths) = make_paths();
+        let bad_schema = AppleArtifactIndex {
+            schema: 99,
+            artifacts: BTreeMap::new(),
+        };
+        assert!(matches!(
+            save_index(&paths, &bad_schema),
+            Err(CoreError::ArtifactInvalid { .. })
+        ));
+
+        let mut too_many = AppleArtifactIndex::default();
+        for idx in 0..=APPLE_INDEX_ENTRIES_MAX {
+            let sha = format!("{idx:064x}");
+            too_many.artifacts.insert(
+                sha.clone(),
+                AppleArtifactRecord {
+                    sha256: sha,
+                    kind: AppleArtifactKind::XcodeXip,
+                    version: None,
+                    original_filename: String::from("Xcode.xip"),
+                    bytes: 128,
+                    imported_at_unix: 1,
+                    references: Vec::new(),
+                },
+            );
+        }
+        assert!(matches!(
+            save_index(&paths, &too_many),
+            Err(CoreError::ArtifactInvalid { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_import_copies_target_never_renaming_symlink_and_lock_serializes() {
+        let (dir, paths) = make_paths();
+        let target = dir.path().join("real-Xcode_16.9.xip");
+        let link = dir.path().join("link-Xcode_16.9.xip");
+        let bytes = build_synthetic_xip("16.9", b"symlink-target-payload");
+        fs::write(&target, &bytes).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let opts = ImportOptions {
+            copy: false,
+            disk_space_floor_bytes: 1_024,
+            ..ImportOptions::default()
+        };
+        let outcome = import_artifact(&paths, &link, &opts).unwrap();
+        assert_eq!(outcome.mode, ImportMode::Copy);
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let blob_meta = fs::symlink_metadata(&outcome.blob_path).unwrap();
+        assert!(!blob_meta.file_type().is_symlink());
+        assert_eq!(fs::read(&outcome.blob_path).unwrap(), bytes);
+
+        let lock = AppleStoreLock::acquire(&paths).unwrap();
+        let lock_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(lock.path())
+            .unwrap();
+        assert!(lock_file.try_lock().is_err());
+        drop(lock);
+        assert!(lock_file.try_lock().is_ok());
     }
 }
