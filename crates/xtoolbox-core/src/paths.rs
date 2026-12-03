@@ -4,8 +4,8 @@
 use std::env;
 use std::path::{Path, PathBuf};
 
-use crate::CoreError;
 use crate::manifest::ComponentId;
+use crate::{CoreError, validate_version_str};
 
 /// Unified root override collapsing `data`, `cache`, `config`, and `state`.
 pub const ENV_XTOOLBOX_HOME: &str = "XTOOLBOX_HOME";
@@ -305,6 +305,112 @@ impl ToolboxPaths {
     #[must_use]
     pub fn manifest_sig_cache_path(&self) -> PathBuf {
         self.cache.join("manifest.json.minisig")
+    }
+
+    /// Resumable download staging directory (`CACHE/downloads`).
+    #[must_use]
+    pub fn downloads_dir(&self) -> PathBuf {
+        self.cache.join("downloads")
+    }
+
+    /// Background update check metadata file (`CACHE/update-check.json`).
+    #[must_use]
+    pub fn update_check_path(&self) -> PathBuf {
+        self.cache.join("update-check.json")
+    }
+
+    /// Shell environment snippet for POSIX shells (`CONFIG/env`).
+    #[must_use]
+    pub fn env_sh_path(&self) -> PathBuf {
+        self.config.join("env")
+    }
+
+    /// Shell environment snippet for fish (`CONFIG/env.fish`).
+    #[must_use]
+    pub fn env_fish_path(&self) -> PathBuf {
+        self.config.join("env.fish")
+    }
+
+    /// Advisory file lock path for `component` (`STATE/locks/<component>.lock`).
+    #[must_use]
+    pub fn component_lock_path(&self, component: ComponentId) -> PathBuf {
+        self.locks_dir()
+            .join(format!("{}.lock", component.as_str()))
+    }
+
+    /// Active version pointer JSON for `component` (`<component_dir>/active.json`).
+    #[must_use]
+    pub fn component_active_path(&self, component: ComponentId) -> PathBuf {
+        self.component_dir(component).join("active.json")
+    }
+
+    /// Previous rollback pointer JSON for `component` (`<component_dir>/previous.json`).
+    #[must_use]
+    pub fn component_previous_path(&self, component: ComponentId) -> PathBuf {
+        self.component_dir(component).join("previous.json")
+    }
+
+    /// Directory for a specific installed version of `component`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidVersion`] if `version` is unsafe as a path component.
+    pub fn component_version_dir(
+        &self,
+        component: ComponentId,
+        version: &str,
+    ) -> Result<PathBuf, CoreError> {
+        validate_version_str(version)?;
+        Ok(self.component_dir(component).join(version))
+    }
+
+    /// Sibling staging directory used before atomic commit into the component store.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidVersion`] if `version` is malformed.
+    pub fn component_staging_dir(
+        &self,
+        component: ComponentId,
+        version: &str,
+        pid: u32,
+        nonce: u64,
+    ) -> Result<PathBuf, CoreError> {
+        validate_version_str(version)?;
+        Ok(self
+            .component_dir(component)
+            .join(format!(".staging-{version}-{pid}-{nonce}")))
+    }
+
+    /// Sentinel path inside a version directory (`<version_dir>/.install-complete.json`).
+    #[must_use]
+    pub fn install_complete_path(&self, version_dir: &Path) -> PathBuf {
+        let _ = self;
+        version_dir.join(".install-complete.json")
+    }
+
+    /// Path to a symlink inside `DATA/bin`.
+    #[must_use]
+    pub fn shim_path(&self, name: &str) -> PathBuf {
+        self.bin_dir().join(name)
+    }
+
+    /// Root directory for isolated Swift toolchain storage (`DATA/tools/swift`).
+    #[must_use]
+    pub fn swift_root_dir(&self) -> PathBuf {
+        self.component_dir(ComponentId::Swift)
+    }
+
+    /// Isolated `SWIFTLY_HOME_DIR` (`DATA/tools/swift/home`).
+    #[must_use]
+    pub fn swiftly_home_dir(&self) -> PathBuf {
+        self.swift_root_dir().join("home")
+    }
+
+    /// Isolated `SWIFTLY_BIN_DIR` (`DATA/tools/swift/bin`).
+    #[must_use]
+    pub fn swiftly_bin_dir(&self) -> PathBuf {
+        self.swift_root_dir().join("bin")
     }
 
     /// Builds the reserved `XSIM_*` environment contract (ADR-001).

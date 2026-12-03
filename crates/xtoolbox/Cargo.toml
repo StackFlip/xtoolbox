@@ -10,7 +10,16 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+serde.workspace = true
+serde_json.workspace = true
 xtoolbox-core = { path = "../xtoolbox-core" }
+
+[dev-dependencies]
+flate2.workspace = true
+minisign.workspace = true
+sha2.workspace = true
+tar.workspace = true
+tempfile.workspace = true
 
 [[bin]]
 name = "xtoolbox"

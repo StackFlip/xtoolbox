@@ -26,6 +26,19 @@ indexing_slicing = "deny"
 # The 70-line limit is set in clippy.toml.
 too_many_lines = "deny"
 
+[workspace.dependencies]
+flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
+minisign = "=0.10.0"
+minisign-verify = "=0.3.0"
+semver = "=1.0.28"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+sha2 = "=0.10.9"
+tar = { version = "=0.4.46", default-features = false }
+tempfile = "=3.27.0"
+toml = "=1.1.2"
+ureq = { version = "=3.4.0", default-features = false, features = ["rustls", "gzip"] }
+
 [profile.dev]
 panic = "abort"
 

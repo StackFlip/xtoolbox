@@ -1,0 +1,246 @@
+//! User configuration (`CONFIG/config.toml`) for channels, pins, version
+//! retention, and optional bare Shims (ADR-001 & ADR-002).
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::atomic::{read_bounded, write_atomic};
+use crate::manifest::{Channel, ComponentId};
+use crate::paths::ToolboxPaths;
+use crate::{CoreError, validate_version_str};
+
+/// Maximum size accepted for `CONFIG/config.toml` (64 KiB).
+///
+/// Configuration holds channel, retention, shim toggle, and component pins;
+/// 64 KiB is orders of magnitude above any legitimate config.
+pub const CONFIG_BYTES_MAX: u64 = 65_536;
+
+/// Default number of installed versions retained per component for rollback.
+pub const DEFAULT_KEEP_VERSIONS: u32 = 2;
+
+/// Minimum retained versions per component.
+pub const KEEP_VERSIONS_MIN: u32 = 1;
+
+/// Maximum retained versions per component.
+pub const KEEP_VERSIONS_MAX: u32 = 16;
+
+/// Default base URL for published `StackFlip` channel manifests.
+pub const DEFAULT_MANIFEST_BASE_URL: &str = "https://xtoolbox.dev/manifests";
+
+/// Parsed `CONFIG/config.toml` settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolboxConfig {
+    /// Explicit release channel override; when omitted, inferred from binary version.
+    #[serde(default)]
+    pub channel: Option<Channel>,
+    /// Optional explicit manifest URL override (for mirrors or isolated testing).
+    #[serde(default)]
+    pub manifest_url: Option<String>,
+    /// Number of versions to keep per component when pruning (default: 2).
+    #[serde(default = "default_keep_versions")]
+    pub keep_versions: u32,
+    /// Whether optional bare `PATH` symlinks (`xtool`, `swift`, `simctl`) are managed
+    /// alongside `xtoolbox` in `DATA/bin`. Defaults to `false` per ADR-001.
+    #[serde(default)]
+    pub bare_shims: bool,
+    /// Per-component version pins set via `xtoolbox pin <component> <version>`.
+    #[serde(default)]
+    pub pins: BTreeMap<ComponentId, String>,
+}
+
+const fn default_keep_versions() -> u32 {
+    DEFAULT_KEEP_VERSIONS
+}
+
+impl Default for ToolboxConfig {
+    fn default() -> Self {
+        Self {
+            channel: None,
+            manifest_url: None,
+            keep_versions: DEFAULT_KEEP_VERSIONS,
+            bare_shims: false,
+            pins: BTreeMap::new(),
+        }
+    }
+}
+
+impl ToolboxConfig {
+    /// Loads `CONFIG/config.toml`, returning defaults if the file does not exist yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::FileTooLarge`], [`CoreError::ConfigParse`],
+    /// [`CoreError::ConfigInvalid`], or [`CoreError::Io`] on failure.
+    pub fn load(paths: &ToolboxPaths) -> Result<Self, CoreError> {
+        let path = paths.config_file_path();
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = read_bounded(&path, CONFIG_BYTES_MAX)?;
+        let text = String::from_utf8(raw).map_err(|err| CoreError::ConfigParse {
+            path: path.clone(),
+            message: format!("invalid UTF-8: {err}"),
+        })?;
+        let parsed: Self = toml::from_str(&text).map_err(|err| CoreError::ConfigParse {
+            path,
+            message: err.to_string(),
+        })?;
+        parsed.validate()?;
+        Ok(parsed)
+    }
+
+    /// Validates and atomically persists `CONFIG/config.toml`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::ConfigInvalid`] or [`CoreError::Io`] on failure.
+    pub fn save(&self, paths: &ToolboxPaths) -> Result<(), CoreError> {
+        self.validate()?;
+        let rendered = toml::to_string_pretty(self).map_err(|err| CoreError::ConfigInvalid {
+            message: format!("failed to encode config: {err}"),
+        })?;
+        let path = paths.config_file_path();
+        write_atomic(&path, rendered.as_bytes())
+    }
+
+    /// Validates all semantic bounds in this config.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::ConfigInvalid`] or [`CoreError::InvalidVersion`] when
+    /// any field is out of range.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if self.keep_versions < KEEP_VERSIONS_MIN || self.keep_versions > KEEP_VERSIONS_MAX {
+            return Err(CoreError::ConfigInvalid {
+                message: format!(
+                    "keep_versions must be between {KEEP_VERSIONS_MIN} and {KEEP_VERSIONS_MAX}, \
+                     got {}",
+                    self.keep_versions
+                ),
+            });
+        }
+        if let Some(url) = &self.manifest_url
+            && url.trim().is_empty()
+        {
+            return Err(CoreError::ConfigInvalid {
+                message: String::from("manifest_url must not be empty when set"),
+            });
+        }
+        for version in self.pins.values() {
+            validate_version_str(version)?;
+        }
+        Ok(())
+    }
+
+    /// Returns the effective release channel, falling back to inferring from `current_version`.
+    #[must_use]
+    pub fn effective_channel(&self, current_version: &str) -> Channel {
+        if let Some(configured) = self.channel {
+            return configured;
+        }
+        if current_version.contains("nightly") {
+            Channel::Nightly
+        } else {
+            Channel::Stable
+        }
+    }
+
+    /// Resolves the manifest URL for `channel`, honoring any configured override.
+    #[must_use]
+    pub fn manifest_url_for(&self, channel: Channel) -> String {
+        if let Some(url) = &self.manifest_url {
+            return url.clone();
+        }
+        format!(
+            "{DEFAULT_MANIFEST_BASE_URL}/{}/manifest.json",
+            channel.as_str()
+        )
+    }
+
+    /// Pins `component` to `version` after validating the version string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidVersion`] if `version` is malformed.
+    pub fn pin(&mut self, component: ComponentId, version: &str) -> Result<(), CoreError> {
+        validate_version_str(version)?;
+        self.pins.insert(component, version.to_string());
+        Ok(())
+    }
+
+    /// Removes any version pin for `component`, returning `true` if one existed.
+    pub fn unpin(&mut self, component: ComponentId) -> bool {
+        self.pins.remove(&component).is_some()
+    }
+
+    /// Returns the pinned version for `component`, if any.
+    #[must_use]
+    pub fn pinned_version(&self, component: ComponentId) -> Option<&str> {
+        self.pins.get(&component).map(String::as_str)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paths::EnvSnapshot;
+    use tempfile::TempDir;
+
+    fn test_paths() -> (TempDir, ToolboxPaths) {
+        let dir = TempDir::new().unwrap();
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(dir.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        (dir, paths)
+    }
+
+    #[test]
+    fn loads_defaults_when_missing_and_round_trips_pins() {
+        let (_dir, paths) = test_paths();
+        let mut config = ToolboxConfig::load(&paths).unwrap();
+        assert_eq!(config, ToolboxConfig::default());
+        assert!(!config.bare_shims);
+        assert_eq!(config.keep_versions, DEFAULT_KEEP_VERSIONS);
+        assert_eq!(config.effective_channel("0.1.0-dev"), Channel::Stable);
+        assert_eq!(
+            config.effective_channel("0.2.0-nightly.1"),
+            Channel::Nightly
+        );
+
+        config.channel = Some(Channel::Nightly);
+        config.pin(ComponentId::Xtool, "1.22.2").unwrap();
+        config.save(&paths).unwrap();
+
+        let reloaded = ToolboxConfig::load(&paths).unwrap();
+        assert_eq!(reloaded.effective_channel("1.0.0"), Channel::Nightly);
+        assert_eq!(reloaded.pinned_version(ComponentId::Xtool), Some("1.22.2"));
+        assert!(reloaded.pins.contains_key(&ComponentId::Xtool));
+
+        let mut mutable = reloaded;
+        assert!(mutable.unpin(ComponentId::Xtool));
+        assert!(!mutable.unpin(ComponentId::Xtool));
+    }
+
+    #[test]
+    fn rejects_invalid_pins_unknown_keys_and_bad_retention() {
+        let (_dir, paths) = test_paths();
+        let mut config = ToolboxConfig::default();
+        assert!(config.pin(ComponentId::Xtool, "../escape").is_err());
+
+        config.keep_versions = 0;
+        assert!(config.save(&paths).is_err());
+
+        config.keep_versions = KEEP_VERSIONS_MAX + 1;
+        assert!(config.save(&paths).is_err());
+
+        write_atomic(&paths.config_file_path(), b"unknown_field = true\n").unwrap();
+        assert!(matches!(
+            ToolboxConfig::load(&paths),
+            Err(CoreError::ConfigParse { .. })
+        ));
+    }
+}

@@ -4,6 +4,8 @@
 //! the manifest model until Stage 3 locks the refreshed `xsim` release
 //! contract.
 
+use serde::{Deserialize, Serialize};
+
 /// Current signed manifest JSON schema version (ADR-002).
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 
@@ -14,7 +16,8 @@ pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 pub const MANIFEST_BYTES_MAX: u64 = 1_048_576;
 
 /// Release stream for signed manifests.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Channel {
     /// Promoted releases vetted on nightly first.
     Stable,
@@ -53,7 +56,8 @@ impl Channel {
 }
 
 /// Versioned component managed by `xtoolbox`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ComponentId {
     /// The `xtoolbox` static CLI binary itself.
     Xtoolbox,
@@ -100,7 +104,8 @@ impl ComponentId {
 }
 
 /// Visibility status of a component entry in a manifest.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ComponentStatus {
     /// Visible and installable by default.
     Stable,

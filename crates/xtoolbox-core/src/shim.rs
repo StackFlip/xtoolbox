@@ -76,13 +76,59 @@ pub fn resolve_invocation(argv0: Option<&str>) -> InvocationMode {
     }
 }
 
+/// Prefixed subcommand invoking a managed tool through `xtoolbox <tool> ...` (ADR-001).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PrefixedTool {
+    /// `xtoolbox xtool ...`
+    Xtool,
+    /// `xtoolbox swift ...`
+    Swift,
+    /// `xtoolbox simctl ...`
+    Simctl,
+    /// `xtoolbox xsim ...` (reserved for Stage 3 simulator maintenance)
+    Xsim,
+}
+
+impl PrefixedTool {
+    /// Canonical subcommand name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Xtool => "xtool",
+            Self::Swift => "swift",
+            Self::Simctl => "simctl",
+            Self::Xsim => "xsim",
+        }
+    }
+
+    /// Converts to a [`ShimTool`] when this prefixed command corresponds to a Shim.
+    #[must_use]
+    pub const fn as_shim_tool(self) -> Option<ShimTool> {
+        match self {
+            Self::Xtool => Some(ShimTool::Xtool),
+            Self::Swift => Some(ShimTool::Swift),
+            Self::Simctl => Some(ShimTool::Simctl),
+            Self::Xsim => None,
+        }
+    }
+}
+
+/// Maps explicit `xtoolbox <subcommand>` dispatch for wrapped developer tools (ADR-001).
+#[must_use]
+pub fn resolve_prefixed_subcommand(subcommand: Option<&str>) -> Option<PrefixedTool> {
+    match subcommand {
+        Some("xtool") => Some(PrefixedTool::Xtool),
+        Some("swift") => Some(PrefixedTool::Swift),
+        Some("simctl") => Some(PrefixedTool::Simctl),
+        Some("xsim") => Some(PrefixedTool::Xsim),
+        _ => None,
+    }
+}
+
 /// Maps explicit `xtoolbox <subcommand>` dispatch when it shares a Shim path.
 #[must_use]
 pub fn resolve_toolbox_subcommand(subcommand: Option<&str>) -> Option<ShimTool> {
-    match subcommand {
-        Some("simctl") => Some(ShimTool::Simctl),
-        _ => None,
-    }
+    resolve_prefixed_subcommand(subcommand).and_then(PrefixedTool::as_shim_tool)
 }
 
 const BYPASS_BIT_ALL: u8 = 1 << 0;
@@ -212,12 +258,39 @@ mod tests {
     }
 
     #[test]
-    fn resolves_toolbox_simctl_subcommand() {
+    fn resolves_toolbox_prefixed_subcommands() {
+        assert_eq!(
+            resolve_prefixed_subcommand(Some("xtool")),
+            Some(PrefixedTool::Xtool)
+        );
+        assert_eq!(
+            resolve_prefixed_subcommand(Some("swift")),
+            Some(PrefixedTool::Swift)
+        );
+        assert_eq!(
+            resolve_prefixed_subcommand(Some("simctl")),
+            Some(PrefixedTool::Simctl)
+        );
+        assert_eq!(
+            resolve_prefixed_subcommand(Some("xsim")),
+            Some(PrefixedTool::Xsim)
+        );
+        assert_eq!(resolve_prefixed_subcommand(Some("status")), None);
+        assert_eq!(resolve_prefixed_subcommand(None), None);
+
         assert_eq!(
             resolve_toolbox_subcommand(Some("simctl")),
             Some(ShimTool::Simctl)
         );
-        assert_eq!(resolve_toolbox_subcommand(Some("xtool")), None);
+        assert_eq!(
+            resolve_toolbox_subcommand(Some("xtool")),
+            Some(ShimTool::Xtool)
+        );
+        assert_eq!(
+            resolve_toolbox_subcommand(Some("swift")),
+            Some(ShimTool::Swift)
+        );
+        assert_eq!(resolve_toolbox_subcommand(Some("xsim")), None);
         assert_eq!(resolve_toolbox_subcommand(None), None);
     }
 
