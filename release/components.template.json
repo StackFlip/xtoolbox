@@ -1,0 +1,73 @@
+{
+  "version": "0.1.0",
+  "min_version_to_apply": "0.1.0",
+  "published_at": null,
+  "release_base_url": "https://xtoolbox.dev/releases",
+  "xtoolbox_targets": [
+    "linux-x86_64",
+    "linux-aarch64",
+    "macos-x86_64",
+    "macos-aarch64"
+  ],
+  "components": {
+    "xtool": {
+      "version": "1.22.2",
+      "status": "stable",
+      "assets": {
+        "linux-x86_64": {
+          "url": "https://github.com/xtool-org/xtool/releases/download/1.22.2/xtool-x86_64.AppImage",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000001",
+          "bytes": 1
+        },
+        "linux-aarch64": {
+          "url": "https://github.com/xtool-org/xtool/releases/download/1.22.2/xtool-aarch64.AppImage",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000002",
+          "bytes": 1
+        }
+      }
+    },
+    "swift": {
+      "version": "6.4.0",
+      "status": "stable",
+      "assets": {
+        "linux-x86_64": {
+          "url": "https://download.swift.org/swiftly/linux/swiftly-x86_64.tar.gz",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000003",
+          "bytes": 1
+        },
+        "linux-aarch64": {
+          "url": "https://download.swift.org/swiftly/linux/swiftly-aarch64.tar.gz",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000004",
+          "bytes": 1
+        },
+        "macos-x86_64": {
+          "url": "https://download.swift.org/swiftly/darwin/swiftly-x86_64.tar.gz",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000005",
+          "bytes": 1
+        },
+        "macos-aarch64": {
+          "url": "https://download.swift.org/swiftly/darwin/swiftly-aarch64.tar.gz",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000006",
+          "bytes": 1
+        }
+      }
+    },
+    "xsim": {
+      "version": "0.1.0-preview.0",
+      "status": "preview",
+      "assets": {}
+    }
+  },
+  "compat": [
+    {
+      "xtool": "1.22.x",
+      "swift": "6.4.x",
+      "status": "supported"
+    },
+    {
+      "xtool": "<1.21",
+      "swift": "*",
+      "status": "unsupported"
+    }
+  ]
+}

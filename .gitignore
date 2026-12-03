@@ -2,5 +2,6 @@
 /dist/
 .scratch/
 spikes/*/target/
+tools/*/target/
 *.part
 *.tmp

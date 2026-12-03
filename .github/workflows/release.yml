@@ -1,0 +1,216 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "Target release channel"
+        required: true
+        default: "nightly"
+        type: choice
+        options:
+          - nightly
+          - stable
+      version:
+        description: "Release SemVer version (optional; defaults to tag or 0.1.0-nightly.<run>)"
+        required: false
+        default: ""
+        type: string
+      spec_path:
+        description: "Path to release spec JSON"
+        required: true
+        default: "release/components.template.json"
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            asset_key: linux-x86_64
+            cross_aarch64: false
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+            asset_key: linux-aarch64
+            cross_aarch64: true
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            asset_key: macos-x86_64
+            cross_aarch64: false
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            asset_key: macos-aarch64
+            cross_aarch64: false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux musl build tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          if [ "${{ matrix.cross_aarch64 }}" = "true" ]; then
+            sudo apt-get install -y --no-install-recommends musl-tools gcc-aarch64-linux-gnu file
+          else
+            sudo apt-get install -y --no-install-recommends musl-tools file
+          fi
+
+      - name: Install Rust toolchain and target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build and package release tarball
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_musl: aarch64-linux-gnu-gcc
+          RUSTFLAGS: ${{ matrix.cross_aarch64 && '-C target-feature=+crt-static' || '' }}
+        run: |
+          ./scripts/build-release.sh --target "${{ matrix.target }}" --out-dir dist
+
+      - name: Upload target tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: tarball-${{ matrix.asset_key }}
+          path: dist/xtoolbox-${{ matrix.asset_key }}.tar.gz
+          if-no-files-found: error
+
+  manifest-and-publish:
+    name: Sign Manifest & Publish Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Download built tarballs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: tarball-*
+          path: artifacts
+          merge-multiple: true
+
+      - name: Resolve release version, channel, and spec
+        id: meta
+        env:
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_SPEC_PATH: ${{ inputs.spec_path }}
+        run: |
+          set -eu
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            channel="${INPUT_CHANNEL}"
+            spec_path="${INPUT_SPEC_PATH}"
+            if [ -n "${INPUT_VERSION}" ]; then
+              version="${INPUT_VERSION}"
+            else
+              version="0.1.0-nightly.${GITHUB_RUN_NUMBER}"
+            fi
+          else
+            tag="${GITHUB_REF_NAME}"
+            version="${tag#v}"
+            spec_path="release/components.template.json"
+            case "${version}" in
+              *-*) channel="nightly" ;;
+              *) channel="stable" ;;
+            esac
+          fi
+
+          mkdir -p build-meta
+          python3 - "${spec_path}" "build-meta/spec.json" "${version}" <<'PY'
+          import json, sys
+          src, dst, ver = sys.argv[1], sys.argv[2], sys.argv[3]
+          with open(src, "r", encoding="utf-8") as fh:
+              data = json.load(fh)
+          data["version"] = ver
+          with open(dst, "w", encoding="utf-8") as fh:
+              json.dump(data, fh, indent=2)
+              fh.write("\n")
+          PY
+
+          printf 'channel=%s\n' "${channel}" >> "${GITHUB_OUTPUT}"
+          printf 'version=%s\n' "${version}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build, sign, and verify release manifest
+        env:
+          XTOOLBOX_MINISIGN_SECRET_KEY: ${{ secrets.XTOOLBOX_MINISIGN_SECRET_KEY }}
+          CHANNEL: ${{ steps.meta.outputs.channel }}
+        run: |
+          set -eu
+          if [ -z "${XTOOLBOX_MINISIGN_SECRET_KEY}" ]; then
+            echo "XTOOLBOX_MINISIGN_SECRET_KEY secret is not configured" >&2
+            exit 1
+          fi
+
+          report_json=$(cargo run --manifest-path tools/xtoolbox-release/Cargo.toml --locked --quiet -- \
+            build-manifest \
+              --spec build-meta/spec.json \
+              --channel "${CHANNEL}" \
+              --out-dir release-out \
+              --artifacts-dir artifacts \
+              --secret-key-env XTOOLBOX_MINISIGN_SECRET_KEY \
+              --json)
+
+          pubkey=$(printf '%s' "${report_json}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["public_key_base64"])')
+
+          cargo run --manifest-path tools/xtoolbox-release/Cargo.toml --locked --quiet -- \
+            verify-release \
+              --dir release-out \
+              --channel "${CHANNEL}" \
+              --pubkey "${pubkey}" \
+              --json
+
+          # ADR-002 guardrail: never bundle Apple .xip or .dmg artifacts in release assets.
+          if find release-out -type f \( -iname '*.xip' -o -iname '*.dmg' \) | grep -q .; then
+            echo "Refusing release bundle containing Apple artifacts (.xip/.dmg)" >&2
+            exit 1
+          fi
+
+      - name: Upload verified release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle-${{ steps.meta.outputs.channel }}-${{ steps.meta.outputs.version }}
+          path: release-out/
+          if-no-files-found: error
+
+      - name: Publish GitHub Release on tag push
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANNEL: ${{ steps.meta.outputs.channel }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -eu
+          prerelease_flag=""
+          if [ "${CHANNEL}" = "nightly" ]; then
+            prerelease_flag="--prerelease"
+          fi
+          gh release create "${GITHUB_REF_NAME}" \
+            release-out/xtoolbox-linux-x86_64.tar.gz \
+            release-out/xtoolbox-linux-aarch64.tar.gz \
+            release-out/xtoolbox-macos-x86_64.tar.gz \
+            release-out/xtoolbox-macos-aarch64.tar.gz \
+            release-out/SHA256SUMS \
+            release-out/manifest.json \
+            release-out/manifest.json.minisig \
+            "release-out/${CHANNEL}/latest" \
+            --title "xtoolbox ${VERSION}" \
+            --generate-notes \
+            ${prerelease_flag}

@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Check & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Workspace fmt, check, clippy, test, and rustdoc
+        run: |
+          cargo fmt --check
+          cargo check --workspace --all-targets
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+          RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+
+      - name: Check spikes/asc-upload-spike
+        working-directory: spikes/asc-upload-spike
+        run: |
+          cargo fmt --check
+          cargo check --all-targets
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+
+      - name: Check tools/xtoolbox-release
+        working-directory: tools/xtoolbox-release
+        run: |
+          cargo fmt --check
+          cargo check --all-targets
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+
+      - name: Verify POSIX shell scripts and lint discipline
+        run: |
+          sh -n install.sh
+          sh -n scripts/build-release.sh
+          ! grep -rn '#\[allow(' crates/ spikes/asc-upload-spike/src/ tools/xtoolbox-release/src/
+
+  musl-static:
+    name: Static Linux musl build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install musl-tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools file
+
+      - name: Install Rust musl target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Build and package static musl binary
+        run: |
+          ./scripts/build-release.sh --target x86_64-unknown-linux-musl --out-dir dist
+
+      - name: Assert static linkage
+        run: |
+          bin="target/x86_64-unknown-linux-musl/release/xtoolbox"
+          info="$(file "${bin}")"
+          echo "${info}"
+          echo "${info}" | grep -E 'statically linked|static-pie linked'
+          ! echo "${info}" | grep -q 'dynamically linked'

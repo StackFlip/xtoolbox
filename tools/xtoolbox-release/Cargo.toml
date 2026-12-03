@@ -1,0 +1,44 @@
+[workspace]
+
+[package]
+name = "xtoolbox-release"
+version = "0.1.0-dev"
+edition = "2024"
+rust-version = "1.96"
+license = "MIT"
+publish = false
+
+[lints.rust]
+missing_debug_implementations = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+pedantic = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+# The 70-line limit is set in clippy.toml.
+too_many_lines = "deny"
+
+[dependencies]
+flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
+minisign = "=0.10.0"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+sha2 = "=0.10.9"
+tar = { version = "=0.4.46", default-features = false }
+xtoolbox-core = { path = "../../crates/xtoolbox-core" }
+zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+tempfile = "=3.27.0"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+lto = "fat"
+codegen-units = 1
+strip = true

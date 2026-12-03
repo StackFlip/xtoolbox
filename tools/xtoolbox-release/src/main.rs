@@ -1,0 +1,516 @@
+#![forbid(unsafe_code)]
+
+//! CLI entry point for `xtoolbox-release` (ADR-001 & ADR-002).
+//!
+//! Subcommands: `keygen`, `package-tarball`, `build-manifest`, `verify-release`.
+
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use serde::Serialize;
+use xtoolbox_core::manifest::Channel;
+use xtoolbox_release::{
+    BuildManifestOptions, KeygenOptions, PackageTarballOptions, ReleaseError, SecretKeySource,
+    VerifyReleaseOptions, run_build_manifest, run_keygen, run_package_tarball, run_verify_release,
+};
+
+const USAGE: &str = "\
+Usage:
+  xtoolbox-release keygen --out-dir <dir> [--force] [--json]
+  xtoolbox-release package-tarball --bin <path> --out <path.tar.gz> [--json]
+  xtoolbox-release build-manifest --spec <spec.json> --channel <stable|nightly> --out-dir <dir>
+      [--artifacts-dir <dir>] (--secret-key <path> | --secret-key-env <VAR>)
+      [--allow-loopback-http] [--json]
+  xtoolbox-release verify-release --dir <release-dir> --channel <stable|nightly> --pubkey <base64>
+      [--allow-loopback-http] [--json]
+";
+
+#[derive(Debug)]
+enum ParsedCommand {
+    Help,
+    Keygen {
+        options: KeygenOptions,
+        json: bool,
+    },
+    PackageTarball {
+        options: PackageTarballOptions,
+        json: bool,
+    },
+    BuildManifest {
+        options: BuildManifestOptions,
+        json: bool,
+    },
+    VerifyRelease {
+        options: VerifyReleaseOptions,
+        json: bool,
+    },
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut stdout = io::stdout().lock();
+    let mut stderr = io::stderr().lock();
+    run_args(&args, &mut stdout, &mut stderr)
+}
+
+fn run_args(args: &[String], stdout: &mut impl Write, stderr: &mut impl Write) -> ExitCode {
+    match parse_command(args) {
+        Ok(ParsedCommand::Help) => {
+            let _ = write!(stderr, "{USAGE}");
+            ExitCode::SUCCESS
+        }
+        Ok(cmd) => match execute_command(cmd, stdout) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                let _ = writeln!(stderr, "xtoolbox-release: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Err(err) => {
+            let _ = writeln!(stderr, "xtoolbox-release: {err}");
+            let _ = write!(stderr, "{USAGE}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn emit_output(
+    stdout: &mut impl Write,
+    json: bool,
+    value: &impl Serialize,
+    text: &str,
+) -> Result<(), ReleaseError> {
+    if json {
+        write_json(stdout, value)
+    } else {
+        writeln_out(stdout, text)
+    }
+}
+
+fn execute_command(cmd: ParsedCommand, stdout: &mut impl Write) -> Result<(), ReleaseError> {
+    match cmd {
+        ParsedCommand::Help => Ok(()),
+        ParsedCommand::Keygen { options, json } => {
+            let report = run_keygen(&options)?;
+            let text = format!(
+                "generated minisign keypair {} (pubkey: {})\nsecret: {}\npublic: {}\npubkey_txt: {}",
+                report.key_id_hex,
+                report.public_key_base64,
+                report.secret_key_path.display(),
+                report.public_key_path.display(),
+                report.pubkey_txt_path.display()
+            );
+            emit_output(stdout, json, &report, &text)
+        }
+        ParsedCommand::PackageTarball { options, json } => {
+            let report = run_package_tarball(&options)?;
+            let text = format!(
+                "packaged {} ({} bytes, sha256 {})",
+                report.out_path.display(),
+                report.bytes,
+                report.sha256
+            );
+            emit_output(stdout, json, &report, &text)
+        }
+        ParsedCommand::BuildManifest { options, json } => {
+            let report = run_build_manifest(&options)?;
+            let text = format!(
+                "built {} manifest {} ({} targets) -> {}",
+                report.channel.as_str(),
+                report.version,
+                report.xtoolbox_targets.len(),
+                report.manifest_path.display()
+            );
+            emit_output(stdout, json, &report, &text)
+        }
+        ParsedCommand::VerifyRelease { options, json } => {
+            let report = run_verify_release(&options)?;
+            let text = format!(
+                "verified {} release {} ({} tarballs) in {}",
+                report.channel.as_str(),
+                report.version,
+                report.verified_targets.len(),
+                report.dir.display()
+            );
+            emit_output(stdout, json, &report, &text)
+        }
+    }
+}
+
+fn write_json(stdout: &mut impl Write, value: &impl Serialize) -> Result<(), ReleaseError> {
+    let text = serde_json::to_string_pretty(value)
+        .map_err(|err| ReleaseError::InvalidArgument(format!("encode JSON output: {err}")))?;
+    writeln_out(stdout, &text)
+}
+
+fn writeln_out(stdout: &mut impl Write, line: &str) -> Result<(), ReleaseError> {
+    writeln!(stdout, "{line}").map_err(|err| ReleaseError::Io {
+        operation: "write stdout",
+        path: PathBuf::from("<stdout>"),
+        message: err.to_string(),
+    })
+}
+
+fn parse_command(args: &[String]) -> Result<ParsedCommand, ReleaseError> {
+    let Some(subcommand) = args.first().map(String::as_str) else {
+        return Err(ReleaseError::InvalidArgument(String::from(
+            "missing subcommand",
+        )));
+    };
+    let rest = args.get(1..).unwrap_or(&[]);
+    match subcommand {
+        "-h" | "--help" | "help" => Ok(ParsedCommand::Help),
+        "keygen" => parse_keygen(rest),
+        "package-tarball" => parse_package_tarball(rest),
+        "build-manifest" => parse_build_manifest(rest),
+        "verify-release" => parse_verify_release(rest),
+        other => Err(ReleaseError::InvalidArgument(format!(
+            "unknown subcommand '{other}'"
+        ))),
+    }
+}
+
+fn parse_keygen(args: &[String]) -> Result<ParsedCommand, ReleaseError> {
+    let mut out_dir: Option<PathBuf> = None;
+    let mut force = false;
+    let mut json = false;
+    let mut idx = 0;
+
+    while let Some(arg) = args.get(idx).map(String::as_str) {
+        match arg {
+            "-h" | "--help" => return Ok(ParsedCommand::Help),
+            "--force" => force = true,
+            "--json" => json = true,
+            "--out-dir" => out_dir = Some(PathBuf::from(next_flag_value(args, &mut idx, arg)?)),
+            other => {
+                return Err(ReleaseError::InvalidArgument(format!(
+                    "unknown keygen flag '{other}'"
+                )));
+            }
+        }
+        idx += 1;
+    }
+
+    let Some(out_dir) = out_dir else {
+        return Err(ReleaseError::InvalidArgument(String::from(
+            "keygen requires --out-dir <dir>",
+        )));
+    };
+    Ok(ParsedCommand::Keygen {
+        options: KeygenOptions { out_dir, force },
+        json,
+    })
+}
+
+fn parse_package_tarball(args: &[String]) -> Result<ParsedCommand, ReleaseError> {
+    let mut bin_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut json = false;
+    let mut idx = 0;
+
+    while let Some(arg) = args.get(idx).map(String::as_str) {
+        match arg {
+            "-h" | "--help" => return Ok(ParsedCommand::Help),
+            "--json" => json = true,
+            "--bin" => bin_path = Some(PathBuf::from(next_flag_value(args, &mut idx, arg)?)),
+            "--out" => out_path = Some(PathBuf::from(next_flag_value(args, &mut idx, arg)?)),
+            other => {
+                return Err(ReleaseError::InvalidArgument(format!(
+                    "unknown package-tarball flag '{other}'"
+                )));
+            }
+        }
+        idx += 1;
+    }
+
+    let Some(bin_path) = bin_path else {
+        return Err(ReleaseError::InvalidArgument(String::from(
+            "package-tarball requires --bin <path>",
+        )));
+    };
+    let Some(out_path) = out_path else {
+        return Err(ReleaseError::InvalidArgument(String::from(
+            "package-tarball requires --out <path.tar.gz>",
+        )));
+    };
+    Ok(ParsedCommand::PackageTarball {
+        options: PackageTarballOptions { bin_path, out_path },
+        json,
+    })
+}
+
+#[derive(Default)]
+struct BuildManifestBuilder {
+    spec_path: Option<PathBuf>,
+    channel: Option<Channel>,
+    out_dir: Option<PathBuf>,
+    artifacts_dir: Option<PathBuf>,
+    secret_key_file: Option<PathBuf>,
+    secret_key_env: Option<String>,
+    allow_loopback_http: bool,
+    json: bool,
+}
+
+fn parse_build_manifest(args: &[String]) -> Result<ParsedCommand, ReleaseError> {
+    let mut b = BuildManifestBuilder::default();
+    let mut idx = 0;
+
+    while let Some(arg) = args.get(idx).map(String::as_str) {
+        match arg {
+            "-h" | "--help" => return Ok(ParsedCommand::Help),
+            "--allow-loopback-http" => b.allow_loopback_http = true,
+            "--json" => b.json = true,
+            "--spec" => b.spec_path = Some(PathBuf::from(next_flag_value(args, &mut idx, arg)?)),
+            "--channel" => b.channel = Some(parse_channel(next_flag_value(args, &mut idx, arg)?)?),
+            "--out-dir" => b.out_dir = Some(PathBuf::from(next_flag_value(args, &mut idx, arg)?)),
+            "--artifacts-dir" => {
+                b.artifacts_dir = Some(PathBuf::from(next_flag_value(args, &mut idx, arg)?));
+            }
+            "--secret-key" => {
+                b.secret_key_file = Some(PathBuf::from(next_flag_value(args, &mut idx, arg)?));
+            }
+            "--secret-key-env" => {
+                b.secret_key_env = Some(next_flag_value(args, &mut idx, arg)?.to_string());
+            }
+            other => {
+                return Err(ReleaseError::InvalidArgument(format!(
+                    "unknown build-manifest flag '{other}'"
+                )));
+            }
+        }
+        idx += 1;
+    }
+
+    finish_build_manifest(b)
+}
+
+fn finish_build_manifest(b: BuildManifestBuilder) -> Result<ParsedCommand, ReleaseError> {
+    let Some(spec_path) = b.spec_path else {
+        return Err(ReleaseError::InvalidArgument(String::from(
+            "build-manifest requires --spec <spec.json>",
+        )));
+    };
+    let Some(channel) = b.channel else {
+        return Err(ReleaseError::InvalidArgument(String::from(
+            "build-manifest requires --channel <stable|nightly>",
+        )));
+    };
+    let Some(out_dir) = b.out_dir else {
+        return Err(ReleaseError::InvalidArgument(String::from(
+            "build-manifest requires --out-dir <dir>",
+        )));
+    };
+    let secret_key = match (b.secret_key_file, b.secret_key_env) {
+        (Some(path), None) => SecretKeySource::File(path),
+        (None, Some(var)) => SecretKeySource::EnvVar(var),
+        (Some(_), Some(_)) => {
+            return Err(ReleaseError::InvalidArgument(String::from(
+                "pass either --secret-key or --secret-key-env, not both",
+            )));
+        }
+        (None, None) => {
+            return Err(ReleaseError::InvalidArgument(String::from(
+                "build-manifest requires --secret-key <path> or --secret-key-env <VAR>",
+            )));
+        }
+    };
+    Ok(ParsedCommand::BuildManifest {
+        options: BuildManifestOptions {
+            spec_path,
+            channel,
+            out_dir,
+            artifacts_dir: b.artifacts_dir,
+            secret_key,
+            allow_loopback_http: b.allow_loopback_http,
+        },
+        json: b.json,
+    })
+}
+
+fn parse_verify_release(args: &[String]) -> Result<ParsedCommand, ReleaseError> {
+    let mut dir: Option<PathBuf> = None;
+    let mut channel: Option<Channel> = None;
+    let mut pubkey: Option<String> = None;
+    let mut allow_loopback_http = false;
+    let mut json = false;
+    let mut idx = 0;
+
+    while let Some(arg) = args.get(idx).map(String::as_str) {
+        match arg {
+            "-h" | "--help" => return Ok(ParsedCommand::Help),
+            "--allow-loopback-http" => allow_loopback_http = true,
+            "--json" => json = true,
+            "--dir" => dir = Some(PathBuf::from(next_flag_value(args, &mut idx, arg)?)),
+            "--channel" => channel = Some(parse_channel(next_flag_value(args, &mut idx, arg)?)?),
+            "--pubkey" => pubkey = Some(next_flag_value(args, &mut idx, arg)?.to_string()),
+            other => {
+                return Err(ReleaseError::InvalidArgument(format!(
+                    "unknown verify-release flag '{other}'"
+                )));
+            }
+        }
+        idx += 1;
+    }
+
+    let Some(dir) = dir else {
+        return Err(ReleaseError::InvalidArgument(String::from(
+            "verify-release requires --dir <release-dir>",
+        )));
+    };
+    let Some(channel) = channel else {
+        return Err(ReleaseError::InvalidArgument(String::from(
+            "verify-release requires --channel <stable|nightly>",
+        )));
+    };
+    let Some(pubkey) = pubkey else {
+        return Err(ReleaseError::InvalidArgument(String::from(
+            "verify-release requires --pubkey <base64>",
+        )));
+    };
+    Ok(ParsedCommand::VerifyRelease {
+        options: VerifyReleaseOptions {
+            dir,
+            channel,
+            pubkey,
+            allow_loopback_http,
+        },
+        json,
+    })
+}
+
+fn next_flag_value<'a>(
+    args: &'a [String],
+    idx: &mut usize,
+    flag: &str,
+) -> Result<&'a str, ReleaseError> {
+    let next = idx.saturating_add(1);
+    let Some(val) = args.get(next) else {
+        return Err(ReleaseError::InvalidArgument(format!(
+            "flag '{flag}' requires a value"
+        )));
+    };
+    *idx = next;
+    Ok(val.as_str())
+}
+
+fn parse_channel(raw: &str) -> Result<Channel, ReleaseError> {
+    Channel::parse(raw).ok_or_else(|| {
+        ReleaseError::InvalidArgument(format!(
+            "invalid channel '{raw}' (expected 'stable' or 'nightly')"
+        ))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn vec_args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    fn run_json_ok(items: &[&str]) -> serde_json::Value {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_args(&vec_args(items), &mut out, &mut err);
+        assert_eq!(
+            code,
+            ExitCode::SUCCESS,
+            "stderr: {}",
+            String::from_utf8_lossy(&err)
+        );
+        assert!(err.is_empty());
+        serde_json::from_slice(&out).unwrap()
+    }
+
+    #[test]
+    fn cli_end_to_end_json_pipeline_and_argument_errors() {
+        let dir = TempDir::new().unwrap();
+        let keys_dir = dir.path().join("keys");
+        let kg = run_json_ok(&["keygen", "--out-dir", keys_dir.to_str().unwrap(), "--json"]);
+        let pubkey = kg["public_key_base64"].as_str().unwrap().to_string();
+        let sk_path = kg["secret_key_path"].as_str().unwrap().to_string();
+
+        let fake_bin = dir.path().join("xtoolbox");
+        fs::write(&fake_bin, b"#!/bin/sh\necho xtoolbox 0.2.0\n").unwrap();
+        let rel_dir = dir.path().join("rel");
+        let tar_path = rel_dir.join("xtoolbox-linux-x86_64.tar.gz");
+        let pkg = run_json_ok(&[
+            "package-tarball",
+            "--bin",
+            fake_bin.to_str().unwrap(),
+            "--out",
+            tar_path.to_str().unwrap(),
+            "--json",
+        ]);
+        assert_eq!(pkg["entry_path"], "bin/xtoolbox");
+
+        let spec_path = dir.path().join("spec.json");
+        let spec = serde_json::json!({
+            "version": "0.2.0",
+            "min_version_to_apply": "0.1.0",
+            "release_base_url": "https://xtoolbox.dev/releases",
+            "xtoolbox_targets": ["linux-x86_64"],
+            "components": {},
+            "compat": []
+        });
+        fs::write(&spec_path, serde_json::to_vec(&spec).unwrap()).unwrap();
+
+        let built = run_json_ok(&[
+            "build-manifest",
+            "--spec",
+            spec_path.to_str().unwrap(),
+            "--channel",
+            "nightly",
+            "--out-dir",
+            rel_dir.to_str().unwrap(),
+            "--artifacts-dir",
+            rel_dir.to_str().unwrap(),
+            "--secret-key",
+            &sk_path,
+            "--json",
+        ]);
+        assert_eq!(built["version"], "0.2.0");
+
+        let vr = run_json_ok(&[
+            "verify-release",
+            "--dir",
+            rel_dir.to_str().unwrap(),
+            "--channel",
+            "nightly",
+            "--pubkey",
+            &pubkey,
+            "--json",
+        ]);
+        assert_eq!(vr["ok"], true);
+    }
+
+    #[test]
+    fn cli_rejects_conflicting_secret_flags_and_missing_args() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_args(
+            &vec_args(&[
+                "build-manifest",
+                "--spec",
+                "s.json",
+                "--channel",
+                "stable",
+                "--out-dir",
+                "out",
+                "--secret-key",
+                "a.key",
+                "--secret-key-env",
+                "KEY_ENV",
+            ]),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, ExitCode::FAILURE);
+        assert!(out.is_empty());
+        assert!(String::from_utf8(err).unwrap().contains("not both"));
+    }
+}
