@@ -1,0 +1,779 @@
+//! Streaming SHA-256 verification and resumable HTTP Range downloads (ADR-002).
+//!
+//! Downloads stream directly through a reusable 64 KiB buffer into
+//! `CACHE/downloads/<component>-<version>.part`, enforcing exact byte caps and
+//! verifying SHA-256 digests against the minisign-verified manifest.
+
+use std::fmt::Write as _;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
+
+use sha2::{Digest, Sha256};
+
+use crate::atomic::{ensure_dir, write_atomic};
+use crate::manifest::{
+    AssetSpec, ComponentId, MANIFEST_BYTES_MAX, MINISIG_BYTES_MAX, SignedManifest,
+    is_allowed_download_url, verify_and_parse_manifest,
+};
+use crate::paths::ToolboxPaths;
+use crate::{CoreError, PRODUCT_NAME, TOOLBOX_VERSION, validate_version_str};
+
+/// Default TCP/TLS connect timeout in seconds.
+pub const HTTP_CONNECT_TIMEOUT_SECS: u64 = 15;
+
+/// Default response/body read timeout in seconds.
+pub const HTTP_RECV_TIMEOUT_SECS: u64 = 60;
+
+/// Maximum HTTP redirects followed per request.
+pub const HTTP_REDIRECTS_MAX: u32 = 5;
+
+/// Default retry attempts for transient download failures or hash mismatches.
+pub const DOWNLOAD_RETRIES_MAX: u32 = 3;
+
+/// Fixed 64 KiB streaming I/O buffer size.
+pub const DOWNLOAD_BUFFER_BYTES: usize = 65_536;
+
+/// Configuration for [`DownloadClient`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadConfig {
+    /// Permit plain `http://127.0.0.1` / `localhost` URLs (for local tests/mirrors only).
+    pub allow_loopback_http: bool,
+    /// Maximum retry attempts on transient errors or hash mismatches.
+    pub retries_max: u32,
+    /// Base retry backoff in milliseconds (multiplied by attempt index).
+    pub retry_backoff_ms: u64,
+    /// Connect timeout in seconds.
+    pub connect_timeout_secs: u64,
+    /// Receive timeout in seconds.
+    pub recv_timeout_secs: u64,
+}
+
+impl Default for DownloadConfig {
+    fn default() -> Self {
+        Self {
+            allow_loopback_http: false,
+            retries_max: DOWNLOAD_RETRIES_MAX,
+            retry_backoff_ms: 500,
+            connect_timeout_secs: HTTP_CONNECT_TIMEOUT_SECS,
+            recv_timeout_secs: HTTP_RECV_TIMEOUT_SECS,
+        }
+    }
+}
+
+/// Blocking pure-Rust HTTP client for manifests and resumable Range downloads.
+#[derive(Debug, Clone)]
+pub struct DownloadClient {
+    agent: ureq::Agent,
+    config: DownloadConfig,
+}
+
+impl DownloadClient {
+    /// Builds a new [`DownloadClient`] with explicit timeouts and redirect bounds.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if `config.retries_max == 0`.
+    #[must_use]
+    pub fn new(config: DownloadConfig) -> Self {
+        assert!(config.retries_max >= 1);
+        let agent_config = ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(config.connect_timeout_secs)))
+            .timeout_recv_response(Some(Duration::from_secs(config.recv_timeout_secs)))
+            .timeout_recv_body(Some(Duration::from_secs(config.recv_timeout_secs)))
+            .max_redirects(HTTP_REDIRECTS_MAX)
+            .http_status_as_error(false)
+            .user_agent(format!("{PRODUCT_NAME}/{TOOLBOX_VERSION}"))
+            .build();
+        Self {
+            agent: ureq::Agent::new_with_config(agent_config),
+            config,
+        }
+    }
+
+    /// Returns whether loopback plain HTTP URLs are permitted by this client.
+    #[must_use]
+    pub const fn allow_loopback_http(&self) -> bool {
+        self.config.allow_loopback_http
+    }
+
+    /// Fetches a small payload (such as a manifest or `.minisig`) bounded by `max_bytes`.
+    ///
+    /// Fails immediately on HTTP 404 or other non-retryable 4xx responses.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::DownloadFailed`] on disallowed URLs, HTTP errors, or oversized payloads.
+    pub fn fetch_bytes_bounded(&self, url: &str, max_bytes: u64) -> Result<Vec<u8>, CoreError> {
+        ensure_allowed_url(url, self.config.allow_loopback_http)?;
+
+        let mut last_error = String::from("no attempts executed");
+        for attempt in 1..=self.config.retries_max {
+            match self.agent.get(url).call() {
+                Ok(response) => {
+                    let status = response.status().as_u16();
+                    if status == 200 {
+                        return read_body_bounded(
+                            url,
+                            response.into_body().into_reader(),
+                            max_bytes,
+                        );
+                    }
+                    if is_fatal_client_status(status) {
+                        return Err(CoreError::DownloadFailed {
+                            url: url.to_string(),
+                            message: format!("HTTP {status}"),
+                        });
+                    }
+                    last_error = format!("HTTP {status}");
+                }
+                Err(err) => {
+                    last_error = err.to_string();
+                }
+            }
+            sleep_backoff(
+                self.config.retry_backoff_ms,
+                attempt,
+                self.config.retries_max,
+            );
+        }
+
+        Err(CoreError::DownloadFailed {
+            url: url.to_string(),
+            message: format!(
+                "failed after {} attempts: {last_error}",
+                self.config.retries_max
+            ),
+        })
+    }
+
+    /// Fetches `manifest_url` and `<manifest_url>.minisig`, verifies the Ed25519
+    /// signature and schema v1, and atomically updates `CACHE/manifest.json*`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::DownloadFailed`], [`CoreError::ManifestSignatureInvalid`],
+    /// [`CoreError::ManifestInvalid`], or [`CoreError::Io`].
+    pub fn fetch_and_verify_manifest(
+        &self,
+        paths: &ToolboxPaths,
+        manifest_url: &str,
+        public_key: &str,
+    ) -> Result<SignedManifest, CoreError> {
+        let sig_url = format!("{manifest_url}.minisig");
+        let manifest_bytes = self.fetch_bytes_bounded(manifest_url, MANIFEST_BYTES_MAX)?;
+        let sig_bytes = self.fetch_bytes_bounded(&sig_url, MINISIG_BYTES_MAX)?;
+        let sig_text =
+            String::from_utf8(sig_bytes).map_err(|err| CoreError::ManifestSignatureInvalid {
+                message: format!("downloaded signature is not UTF-8: {err}"),
+            })?;
+
+        let verified = verify_and_parse_manifest(
+            &manifest_bytes,
+            &sig_text,
+            public_key,
+            self.config.allow_loopback_http,
+        )?;
+
+        write_atomic(&paths.manifest_cache_path(), &manifest_bytes)?;
+        write_atomic(&paths.manifest_sig_cache_path(), sig_text.as_bytes())?;
+        Ok(verified)
+    }
+
+    /// Downloads `asset` into `CACHE/downloads/<component>-<version>.part` with
+    /// HTTP Range resume, streaming byte-cap enforcement, and SHA-256 verification.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::DownloadFailed`], [`CoreError::ChecksumMismatch`],
+    /// [`CoreError::ByteCountMismatch`], [`CoreError::InvalidVersion`], or [`CoreError::Io`].
+    pub fn download_asset_resumable(
+        &self,
+        paths: &ToolboxPaths,
+        component: ComponentId,
+        version: &str,
+        asset: &AssetSpec,
+    ) -> Result<PathBuf, CoreError> {
+        validate_version_str(version)?;
+        ensure_allowed_url(&asset.url, self.config.allow_loopback_http)?;
+        let downloads_dir = paths.downloads_dir();
+        ensure_dir(&downloads_dir)?;
+
+        let part_path = downloads_dir.join(format!("{}-{version}.part", component.as_str()));
+
+        // Fast path: if an existing .part already matches exact bytes and SHA-256, reuse it.
+        if let Ok(meta) = fs::metadata(&part_path)
+            && meta.len() == asset.bytes
+            && verify_file_digest(&part_path, asset).is_ok()
+        {
+            return Ok(part_path);
+        }
+
+        let mut last_err: Option<CoreError> = None;
+        for attempt in 1..=self.config.retries_max {
+            match self.download_once(&part_path, asset) {
+                Ok(()) => match verify_file_digest(&part_path, asset) {
+                    Ok(()) => return Ok(part_path),
+                    Err(err) => {
+                        let _ = fs::remove_file(&part_path);
+                        last_err = Some(err);
+                    }
+                },
+                Err(DownloadAttemptError::Fatal(err)) => return Err(err),
+                Err(DownloadAttemptError::Retryable { error, reset_part }) => {
+                    if reset_part {
+                        let _ = fs::remove_file(&part_path);
+                    }
+                    last_err = Some(error);
+                }
+            }
+            sleep_backoff(
+                self.config.retry_backoff_ms,
+                attempt,
+                self.config.retries_max,
+            );
+        }
+
+        Err(last_err.unwrap_or_else(|| CoreError::DownloadFailed {
+            url: asset.url.clone(),
+            message: String::from("download retries exhausted"),
+        }))
+    }
+
+    fn download_once(
+        &self,
+        part_path: &Path,
+        asset: &AssetSpec,
+    ) -> Result<(), DownloadAttemptError> {
+        let mut existing_bytes = fs::metadata(part_path).map_or(0, |meta| meta.len());
+        if existing_bytes > asset.bytes {
+            let _ = fs::remove_file(part_path);
+            existing_bytes = 0;
+        }
+
+        let mut request = self.agent.get(&asset.url);
+        if existing_bytes > 0 {
+            request = request.header("Range", &format!("bytes={existing_bytes}-"));
+        }
+
+        let response = request
+            .call()
+            .map_err(|err| DownloadAttemptError::Retryable {
+                error: CoreError::DownloadFailed {
+                    url: asset.url.clone(),
+                    message: err.to_string(),
+                },
+                reset_part: false,
+            })?;
+
+        handle_download_response(response, part_path, existing_bytes, asset)
+    }
+}
+
+fn handle_download_response(
+    response: ureq::http::Response<ureq::Body>,
+    part_path: &Path,
+    existing_bytes: u64,
+    asset: &AssetSpec,
+) -> Result<(), DownloadAttemptError> {
+    let status = response.status().as_u16();
+    let content_range = response
+        .headers()
+        .get("content-range")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    match status {
+        200 => stream_to_part(
+            part_path,
+            response.into_body().into_reader(),
+            0,
+            asset.bytes,
+            &asset.url,
+        ),
+        206 if existing_bytes > 0
+            && content_range_matches(content_range.as_deref(), existing_bytes) =>
+        {
+            stream_to_part(
+                part_path,
+                response.into_body().into_reader(),
+                existing_bytes,
+                asset.bytes,
+                &asset.url,
+            )
+        }
+        206 | 416 => Err(DownloadAttemptError::Retryable {
+            error: CoreError::DownloadFailed {
+                url: asset.url.clone(),
+                message: format!("HTTP {status} range reset required"),
+            },
+            reset_part: true,
+        }),
+        code if is_fatal_client_status(code) => {
+            Err(DownloadAttemptError::Fatal(CoreError::DownloadFailed {
+                url: asset.url.clone(),
+                message: format!("HTTP {code}"),
+            }))
+        }
+        code => Err(DownloadAttemptError::Retryable {
+            error: CoreError::DownloadFailed {
+                url: asset.url.clone(),
+                message: format!("HTTP {code}"),
+            },
+            reset_part: false,
+        }),
+    }
+}
+
+enum DownloadAttemptError {
+    Fatal(CoreError),
+    Retryable { error: CoreError, reset_part: bool },
+}
+
+/// Computes lowercase hex SHA-256 and exact byte length by streaming through a 64 KiB buffer.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Io`] on read failure.
+///
+/// # Panics
+///
+/// Panics only if an internal SHA-256 hex length invariant is violated.
+pub fn sha256_file_streaming(path: &Path) -> Result<(String, u64), CoreError> {
+    let mut file =
+        File::open(path).map_err(|err| CoreError::io("open file for sha256", path, &err))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; DOWNLOAD_BUFFER_BYTES];
+    let mut total_bytes: u64 = 0;
+
+    loop {
+        let read_count = file
+            .read(&mut buffer)
+            .map_err(|err| CoreError::io("read file for sha256", path, &err))?;
+        if read_count == 0 {
+            break;
+        }
+        let slice = buffer.get(..read_count).unwrap_or(&[]);
+        hasher.update(slice);
+        total_bytes = total_bytes.saturating_add(read_count as u64);
+    }
+
+    let digest = encode_lower_hex(&hasher.finalize());
+    assert_eq!(digest.len(), 64);
+    Ok((digest, total_bytes))
+}
+
+fn verify_file_digest(path: &Path, asset: &AssetSpec) -> Result<(), CoreError> {
+    let (actual_sha256, actual_bytes) = sha256_file_streaming(path)?;
+    if actual_bytes != asset.bytes {
+        return Err(CoreError::ByteCountMismatch {
+            expected: asset.bytes,
+            actual: actual_bytes,
+        });
+    }
+    if actual_sha256 != asset.sha256 {
+        return Err(CoreError::ChecksumMismatch {
+            expected: asset.sha256.clone(),
+            actual: actual_sha256,
+        });
+    }
+    Ok(())
+}
+
+fn stream_to_part<R: Read>(
+    part_path: &Path,
+    mut reader: R,
+    start_offset: u64,
+    expected_total_bytes: u64,
+    url: &str,
+) -> Result<(), DownloadAttemptError> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(start_offset == 0)
+        .open(part_path)
+        .map_err(|err| {
+            DownloadAttemptError::Fatal(CoreError::io("open part file", part_path, &err))
+        })?;
+
+    if start_offset > 0 {
+        file.seek(SeekFrom::Start(start_offset)).map_err(|err| {
+            DownloadAttemptError::Fatal(CoreError::io("seek part file", part_path, &err))
+        })?;
+    }
+
+    let mut buffer = vec![0u8; DOWNLOAD_BUFFER_BYTES];
+    let mut total = start_offset;
+    loop {
+        let count = reader.read(&mut buffer).map_err(|err| {
+            let _ = file.sync_all();
+            DownloadAttemptError::Retryable {
+                error: CoreError::DownloadFailed {
+                    url: url.to_string(),
+                    message: format!("stream read error: {err}"),
+                },
+                reset_part: false,
+            }
+        })?;
+        if count == 0 {
+            break;
+        }
+        total = total.saturating_add(count as u64);
+        if total > expected_total_bytes {
+            return Err(DownloadAttemptError::Fatal(CoreError::ByteCountMismatch {
+                expected: expected_total_bytes,
+                actual: total,
+            }));
+        }
+        let slice = buffer.get(..count).unwrap_or(&[]);
+        file.write_all(slice).map_err(|err| {
+            DownloadAttemptError::Fatal(CoreError::io("write part file", part_path, &err))
+        })?;
+    }
+    file.sync_all().map_err(|err| {
+        DownloadAttemptError::Fatal(CoreError::io("sync part file", part_path, &err))
+    })?;
+    Ok(())
+}
+
+fn read_body_bounded<R: Read>(url: &str, reader: R, max_bytes: u64) -> Result<Vec<u8>, CoreError> {
+    let mut out = Vec::new();
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|err| CoreError::DownloadFailed {
+            url: url.to_string(),
+            message: err.to_string(),
+        })?;
+    if (out.len() as u64) > max_bytes {
+        return Err(CoreError::DownloadFailed {
+            url: url.to_string(),
+            message: format!("response exceeds {max_bytes}-byte cap"),
+        });
+    }
+    Ok(out)
+}
+
+fn ensure_allowed_url(url: &str, allow_loopback_http: bool) -> Result<(), CoreError> {
+    if !is_allowed_download_url(url, allow_loopback_http) {
+        return Err(CoreError::DownloadFailed {
+            url: url.to_string(),
+            message: String::from("URL must use https://"),
+        });
+    }
+    Ok(())
+}
+
+const fn is_fatal_client_status(status: u16) -> bool {
+    status >= 400 && status < 500 && status != 416 && status != 429
+}
+
+fn content_range_matches(header: Option<&str>, expected_start: u64) -> bool {
+    let Some(raw) = header else {
+        return false;
+    };
+    let prefix = format!("bytes {expected_start}-");
+    raw.trim().starts_with(&prefix)
+}
+
+fn sleep_backoff(base_ms: u64, attempt: u32, max_attempts: u32) {
+    if attempt < max_attempts && base_ms > 0 {
+        let delay_ms = base_ms.saturating_mul(u64::from(attempt));
+        thread::sleep(Duration::from_millis(delay_ms));
+    }
+}
+
+fn encode_lower_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader, Cursor};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::manifest::load_cached_manifest;
+    use crate::paths::EnvSnapshot;
+    use tempfile::TempDir;
+
+    fn test_client() -> DownloadClient {
+        DownloadClient::new(DownloadConfig {
+            allow_loopback_http: true,
+            retries_max: 3,
+            retry_backoff_ms: 1,
+            connect_timeout_secs: 5,
+            recv_timeout_secs: 5,
+        })
+    }
+
+    fn sha256_bytes(bytes: &[u8]) -> String {
+        encode_lower_hex(&Sha256::digest(bytes))
+    }
+
+    type ResponseHandler = Box<dyn Fn(&str, Option<u64>) -> Vec<u8> + Send + Sync>;
+
+    fn spawn_scripted_http(
+        responses: Vec<ResponseHandler>,
+    ) -> (String, Arc<AtomicUsize>, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let counter = Arc::new(AtomicUsize::new(0));
+        let counter_clone = Arc::clone(&counter);
+
+        let handle = thread::spawn(move || {
+            for handler in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                counter_clone.fetch_add(1, Ordering::SeqCst);
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                let path = req_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_string();
+
+                let mut range_start = None;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(rest) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                        let start_str = rest.split('-').next().unwrap_or("");
+                        range_start = start_str.trim().parse::<u64>().ok();
+                    }
+                }
+                let raw_response = handler(&path, range_start);
+                let _ = stream.write_all(&raw_response);
+                let _ = stream.flush();
+            }
+        });
+
+        (format!("http://{addr}"), counter, handle)
+    }
+
+    #[test]
+    fn resumes_partial_download_via_http_range_and_verifies_sha256() {
+        let payload: Vec<u8> = (0..12_000u32).map(|i| (i % 251) as u8).collect();
+        let split_at = 5_000usize;
+        let full_hash = sha256_bytes(&payload);
+        let p1 = payload.clone();
+        let p2 = payload.clone();
+
+        // Request 1 declares full Content-Length but drops the socket after 5000 bytes.
+        // Request 2 receives Range: bytes=5000- and returns 206 Partial Content.
+        let (base_url, hits, handle) = spawn_scripted_http(vec![
+            Box::new(move |_path, range| {
+                assert_eq!(range, None);
+                let mut resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    p1.len()
+                )
+                .into_bytes();
+                resp.extend_from_slice(&p1[..split_at]);
+                resp
+            }),
+            Box::new(move |_path, range| {
+                assert_eq!(range, Some(split_at as u64));
+                let tail = &p2[split_at..];
+                let mut resp = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    split_at,
+                    p2.len() - 1,
+                    p2.len(),
+                    tail.len()
+                )
+                .into_bytes();
+                resp.extend_from_slice(tail);
+                resp
+            }),
+        ]);
+
+        let dir = TempDir::new().unwrap();
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(dir.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        let asset = AssetSpec {
+            url: format!("{base_url}/xtool.AppImage"),
+            sha256: full_hash,
+            bytes: payload.len() as u64,
+            zsync: None,
+            sig: None,
+        };
+
+        let part = test_client()
+            .download_asset_resumable(&paths, ComponentId::Xtool, "1.22.2", &asset)
+            .unwrap();
+        handle.join().unwrap();
+
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(fs::read(&part).unwrap(), payload);
+    }
+
+    #[test]
+    fn fails_immediately_on_404_without_retrying() {
+        let (base_url, hits, handle) = spawn_scripted_http(vec![Box::new(|_path, _range| {
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+        })]);
+
+        let dir = TempDir::new().unwrap();
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(dir.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        let asset = AssetSpec {
+            url: format!("{base_url}/missing.tar.gz"),
+            sha256: "a".repeat(64),
+            bytes: 128,
+            zsync: None,
+            sig: None,
+        };
+
+        let err = test_client()
+            .download_asset_resumable(&paths, ComponentId::Xtool, "1.0.0", &asset)
+            .unwrap_err();
+        handle.join().unwrap();
+
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(matches!(err, CoreError::DownloadFailed { .. }));
+    }
+
+    #[test]
+    fn rejects_checksum_mismatch_and_oversized_stream() {
+        let dir = TempDir::new().unwrap();
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(dir.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+
+        let (bad_hash_url, _hits, h1) = spawn_scripted_http(vec![
+            Box::new(|_, _| {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbad!".to_vec()
+            }),
+            Box::new(|_, _| {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbad!".to_vec()
+            }),
+        ]);
+        let client = DownloadClient::new(DownloadConfig {
+            allow_loopback_http: true,
+            retries_max: 2,
+            retry_backoff_ms: 1,
+            ..DownloadConfig::default()
+        });
+        let wrong_asset = AssetSpec {
+            url: format!("{bad_hash_url}/corrupt.bin"),
+            sha256: sha256_bytes(b"good"),
+            bytes: 4,
+            zsync: None,
+            sig: None,
+        };
+        let err = client
+            .download_asset_resumable(&paths, ComponentId::Xtool, "1.0.0", &wrong_asset)
+            .unwrap_err();
+        h1.join().unwrap();
+        assert!(matches!(err, CoreError::ChecksumMismatch { .. }));
+        assert!(!paths.downloads_dir().join("xtool-1.0.0.part").exists());
+
+        let (big_url, _hits2, h2) = spawn_scripted_http(vec![Box::new(|_, _| {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789".to_vec()
+        })]);
+        let small_asset = AssetSpec {
+            url: format!("{big_url}/oversized.bin"),
+            sha256: sha256_bytes(b"0123"),
+            bytes: 4,
+            zsync: None,
+            sig: None,
+        };
+        let err2 = client
+            .download_asset_resumable(&paths, ComponentId::Xtool, "1.0.1", &small_asset)
+            .unwrap_err();
+        h2.join().unwrap();
+        assert!(matches!(err2, CoreError::ByteCountMismatch { .. }));
+    }
+
+    #[test]
+    fn fetches_verifies_and_caches_signed_manifest_over_loopback() {
+        let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let pubkey = kp.pk.to_base64();
+        let manifest_bytes = serde_json::to_vec(&serde_json::json!({
+            "schema": 1,
+            "channel": "stable",
+            "published_at": "2026-12-03T00:00:00Z",
+            "xtoolbox": {
+                "version": "1.0.0",
+                "min_version_to_apply": "0.1.0-dev",
+                "assets": {}
+            },
+            "components": {},
+            "compat": []
+        }))
+        .unwrap();
+        let sig = minisign::sign(
+            Some(&kp.pk),
+            &kp.sk,
+            Cursor::new(&manifest_bytes),
+            Some("loopback-test"),
+            None,
+        )
+        .unwrap()
+        .to_string();
+
+        let m_body = manifest_bytes.clone();
+        let s_body = sig.into_bytes();
+        let (base_url, _hits, handle) = spawn_scripted_http(vec![
+            Box::new(move |path, _| {
+                assert_eq!(path, "/manifest.json");
+                let mut r = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    m_body.len()
+                )
+                .into_bytes();
+                r.extend_from_slice(&m_body);
+                r
+            }),
+            Box::new(move |path, _| {
+                assert_eq!(path, "/manifest.json.minisig");
+                let mut r = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    s_body.len()
+                )
+                .into_bytes();
+                r.extend_from_slice(&s_body);
+                r
+            }),
+        ]);
+
+        let dir = TempDir::new().unwrap();
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(dir.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+
+        let fetched = test_client()
+            .fetch_and_verify_manifest(&paths, &format!("{base_url}/manifest.json"), &pubkey)
+            .unwrap();
+        handle.join().unwrap();
+
+        assert_eq!(fetched.xtoolbox.version, "1.0.0");
+        let cached = load_cached_manifest(&paths, &pubkey, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cached, fetched);
+    }
+}

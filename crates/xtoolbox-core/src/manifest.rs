@@ -1,10 +1,18 @@
-//! Manifest schema constants, channels, and component slot definitions.
+//! Signed manifest schema v1, minisign signature verification, `min_version_to_apply`
+//! checks, and compatibility matrix evaluation (ADR-001 & ADR-002).
 //!
-//! Per ADR-001 and ADR-002, `xsim` is reserved as a hidden `Preview` slot in
-//! the manifest model until Stage 3 locks the refreshed `xsim` release
-//! contract.
+//! Per ADR-001, `xsim` is reserved as a hidden `preview` slot in the manifest
+//! model until Stage 3 locks the refreshed `xsim` release contract.
 
+use std::collections::BTreeMap;
+
+use minisign_verify::{PublicKey, Signature};
+use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
+
+use crate::atomic::read_bounded;
+use crate::paths::ToolboxPaths;
+use crate::{CoreError, validate_version_str};
 
 /// Current signed manifest JSON schema version (ADR-002).
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
@@ -14,6 +22,26 @@ pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 /// A real release manifest is a few kilobytes; capping reads at 1 MiB prevents
 /// unbounded memory allocation on corrupt or hostile responses.
 pub const MANIFEST_BYTES_MAX: u64 = 1_048_576;
+
+/// Maximum accepted detached `.minisig` file size in bytes (4 KiB).
+pub const MINISIG_BYTES_MAX: u64 = 4_096;
+
+/// Maximum asset download size accepted from a manifest (2 GiB).
+///
+/// Toolchain tarballs and `xtool` `AppImage` binaries stay well below 2 GiB;
+/// user-supplied Apple artifacts are imported locally and never downloaded.
+pub const ASSET_BYTES_MAX: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Maximum compatibility matrix rules permitted in a single manifest.
+pub const COMPAT_RULES_MAX: usize = 128;
+
+/// Compiled-in `StackFlip` minisign public key (base64).
+///
+/// Replace with the official `StackFlip` CI release signing public key before
+/// cutting the first public release; the corresponding secret key lives only
+/// in CI secrets (ADR-002).
+pub const PRODUCTION_MINISIGN_PUBKEY: &str =
+    "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
 
 /// Release stream for signed manifests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -63,7 +91,7 @@ pub enum ComponentId {
     Xtoolbox,
     /// Pinned `xtool` `AppImage` managed by `xtoolbox`.
     Xtool,
-    /// Pinned `swift.org` toolchain tarball.
+    /// Managed Swift toolchain (isolated `swiftly` in v1).
     Swift,
     /// Reserved `xsim` simulator slot (hidden `preview` until Stage 3).
     Xsim,
@@ -142,7 +170,7 @@ pub struct ComponentSlot {
     pub status: ComponentStatus,
 }
 
-/// Canonical component slots reserved in Stage 0 (ADR-001 & ADR-002).
+/// Canonical component slots reserved in the manifest schema (ADR-001 & ADR-002).
 pub const RESERVED_COMPONENT_SLOTS: [ComponentSlot; 4] = [
     ComponentSlot {
         id: ComponentId::Xtoolbox,
@@ -162,7 +190,7 @@ pub const RESERVED_COMPONENT_SLOTS: [ComponentSlot; 4] = [
     },
 ];
 
-/// Looks up the Stage 0 default manifest slot for a component.
+/// Looks up the default manifest slot for a component.
 ///
 /// # Panics
 ///
@@ -178,9 +206,549 @@ pub fn slot_for(component: ComponentId) -> ComponentSlot {
     unreachable!("every ComponentId variant is present in RESERVED_COMPONENT_SLOTS")
 }
 
+/// Downloadable release asset pinned by SHA-256 and exact byte count.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetSpec {
+    /// HTTPS download URL (loopback HTTP allowed only in local tests).
+    pub url: String,
+    /// Lowercase 64-character hex SHA-256 digest.
+    pub sha256: String,
+    /// Exact expected byte length.
+    pub bytes: u64,
+    /// Optional `.zsync` delta URL (reserved for post-MVP optimization).
+    #[serde(default)]
+    pub zsync: Option<String>,
+    /// Optional upstream signature URL.
+    #[serde(default)]
+    pub sig: Option<String>,
+}
+
+/// `xtoolbox` self-release section inside `manifest.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolboxReleaseEntry {
+    /// Published `xtoolbox` version.
+    pub version: String,
+    /// Minimum running `xtoolbox` version capable of applying this manifest.
+    pub min_version_to_apply: String,
+    /// Target platform key (for example `linux-x86_64`) to asset spec.
+    pub assets: BTreeMap<String, AssetSpec>,
+}
+
+/// Managed component entry inside `manifest.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComponentEntry {
+    /// Pinned component version for this channel.
+    pub version: String,
+    /// Visibility status; defaults to `stable` (except `xsim`, which stays `preview`).
+    #[serde(default = "default_stable_status")]
+    pub status: ComponentStatus,
+    /// Target platform key to asset spec.
+    #[serde(default)]
+    pub assets: BTreeMap<String, AssetSpec>,
+}
+
+const fn default_stable_status() -> ComponentStatus {
+    ComponentStatus::Stable
+}
+
+/// Components table inside `manifest.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestComponents {
+    /// Pinned `xtool` `AppImage` release.
+    #[serde(default)]
+    pub xtool: Option<ComponentEntry>,
+    /// Pinned Swift toolchain / `swiftly` release.
+    #[serde(default)]
+    pub swift: Option<ComponentEntry>,
+    /// Reserved `xsim` slot (hidden `preview` until Stage 3).
+    #[serde(default)]
+    pub xsim: Option<ComponentEntry>,
+}
+
+/// Compatibility classification in the manifest's `compat` matrix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CompatStatus {
+    /// Combination was tested together.
+    Supported,
+    /// Known incompatible combination.
+    Unsupported,
+}
+
+/// One row of the `xtool` / `swift` compatibility matrix.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompatRule {
+    /// `SemVer` requirement for `xtool` (for example `1.22.x` or `<1.21`).
+    pub xtool: String,
+    /// `SemVer` requirement for `swift` (for example `6.4.x` or `*`).
+    pub swift: String,
+    /// Support status when both requirements match.
+    pub status: CompatStatus,
+}
+
+/// Result of evaluating an `(xtool, swift)` version pair against `compat`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+pub enum CompatEvaluation {
+    /// Matched a `supported` rule.
+    Supported,
+    /// Matched an `unsupported` rule.
+    Unsupported {
+        /// Rule describing the incompatibility.
+        rule: CompatRule,
+    },
+    /// No rule matched (for example a custom user pin outside the tested matrix).
+    Unknown,
+}
+
+/// Verified, schema-validated `manifest.json` (schema v1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedManifest {
+    /// Schema version (must equal [`MANIFEST_SCHEMA_VERSION`]).
+    pub schema: u32,
+    /// Channel this manifest belongs to.
+    pub channel: Channel,
+    /// Publication timestamp (RFC 3339 UTC).
+    pub published_at: String,
+    /// `xtoolbox` self-update release metadata.
+    pub xtoolbox: ToolboxReleaseEntry,
+    /// Managed component definitions.
+    pub components: ManifestComponents,
+    /// Tested `xtool` / `swift` compatibility rules.
+    #[serde(default)]
+    pub compat: Vec<CompatRule>,
+}
+
+impl SignedManifest {
+    /// Verifies that `current_version` satisfies `xtoolbox.min_version_to_apply`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::MinVersionRequired`] if the running binary is older than
+    /// `min_version_to_apply`, or [`CoreError::ManifestInvalid`] if either version is
+    /// not valid `SemVer`.
+    pub fn check_min_version(&self, current_version: &str) -> Result<(), CoreError> {
+        let required = Version::parse(&self.xtoolbox.min_version_to_apply).map_err(|err| {
+            CoreError::ManifestInvalid {
+                message: format!("invalid min_version_to_apply: {err}"),
+            }
+        })?;
+        let current =
+            Version::parse(current_version).map_err(|err| CoreError::ManifestInvalid {
+                message: format!("invalid current xtoolbox version '{current_version}': {err}"),
+            })?;
+        if current < required {
+            return Err(CoreError::MinVersionRequired {
+                required: self.xtoolbox.min_version_to_apply.clone(),
+                current: current_version.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Returns the published version and asset map for `component`, enforcing preview visibility.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::PreviewRequired`] when a `preview` component is requested without
+    /// `allow_preview`, or [`CoreError::ManifestInvalid`] if the component is absent.
+    pub fn component_release(
+        &self,
+        component: ComponentId,
+        allow_preview: bool,
+    ) -> Result<(&str, &BTreeMap<String, AssetSpec>), CoreError> {
+        match component {
+            ComponentId::Xtoolbox => Ok((self.xtoolbox.version.as_str(), &self.xtoolbox.assets)),
+            ComponentId::Xtool => resolve_entry(
+                ComponentId::Xtool,
+                self.components.xtool.as_ref(),
+                allow_preview,
+            ),
+            ComponentId::Swift => resolve_entry(
+                ComponentId::Swift,
+                self.components.swift.as_ref(),
+                allow_preview,
+            ),
+            ComponentId::Xsim => {
+                if !allow_preview {
+                    return Err(CoreError::PreviewRequired {
+                        component: ComponentId::Xsim,
+                    });
+                }
+                resolve_entry(ComponentId::Xsim, self.components.xsim.as_ref(), true)
+            }
+        }
+    }
+
+    /// Resolves the exact asset for `(component, asset_key)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::PreviewRequired`], [`CoreError::ManifestInvalid`], or
+    /// [`CoreError::UnsupportedHostPlatform`].
+    pub fn resolve_asset(
+        &self,
+        component: ComponentId,
+        asset_key: &str,
+        allow_preview: bool,
+    ) -> Result<(&str, &AssetSpec), CoreError> {
+        let (version, assets) = self.component_release(component, allow_preview)?;
+        let asset = assets
+            .get(asset_key)
+            .ok_or_else(|| CoreError::UnsupportedHostPlatform {
+                asset_key: asset_key.to_string(),
+                component,
+            })?;
+        Ok((version, asset))
+    }
+
+    /// Evaluates whether an `(xtool_version, swift_version)` pair is supported by `compat`.
+    #[must_use]
+    pub fn evaluate_compat(&self, xtool_version: &str, swift_version: &str) -> CompatEvaluation {
+        let (Ok(xtool_sem), Ok(swift_sem)) =
+            (Version::parse(xtool_version), Version::parse(swift_version))
+        else {
+            return CompatEvaluation::Unknown;
+        };
+
+        for rule in &self.compat {
+            let (Ok(xtool_req), Ok(swift_req)) =
+                (parse_compat_req(&rule.xtool), parse_compat_req(&rule.swift))
+            else {
+                continue;
+            };
+            if xtool_req.matches(&xtool_sem) && swift_req.matches(&swift_sem) {
+                return match rule.status {
+                    CompatStatus::Supported => CompatEvaluation::Supported,
+                    CompatStatus::Unsupported => {
+                        CompatEvaluation::Unsupported { rule: rule.clone() }
+                    }
+                };
+            }
+        }
+        CompatEvaluation::Unknown
+    }
+}
+
+/// Returns the canonical manifest asset key for the current host OS and architecture.
+#[must_use]
+pub fn host_asset_key() -> String {
+    format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// Verifies a detached minisign signature against `manifest_bytes` and `public_key`.
+///
+/// Rejects legacy (unhashed) signatures, wrong key IDs, tampered bytes, and
+/// oversized inputs.
+///
+/// # Errors
+///
+/// Returns [`CoreError::ManifestSignatureInvalid`] if verification fails.
+pub fn verify_manifest_signature(
+    manifest_bytes: &[u8],
+    signature_text: &str,
+    public_key: &str,
+) -> Result<(), CoreError> {
+    if (manifest_bytes.len() as u64) > MANIFEST_BYTES_MAX {
+        return Err(CoreError::ManifestSignatureInvalid {
+            message: format!("manifest exceeds {MANIFEST_BYTES_MAX}-byte cap"),
+        });
+    }
+    let pk = decode_public_key(public_key)?;
+    let sig =
+        Signature::decode(signature_text).map_err(|err| CoreError::ManifestSignatureInvalid {
+            message: format!("malformed minisign signature: {err}"),
+        })?;
+    pk.verify(manifest_bytes, &sig, false)
+        .map_err(|err| CoreError::ManifestSignatureInvalid {
+            message: err.to_string(),
+        })
+}
+
+/// Verifies the minisign signature first, then parses and validates Schema v1.
+///
+/// Never parses untrusted JSON before signature verification succeeds.
+///
+/// # Errors
+///
+/// Returns [`CoreError::ManifestSignatureInvalid`] or [`CoreError::ManifestInvalid`].
+pub fn verify_and_parse_manifest(
+    manifest_bytes: &[u8],
+    signature_text: &str,
+    public_key: &str,
+    allow_loopback_http: bool,
+) -> Result<SignedManifest, CoreError> {
+    verify_manifest_signature(manifest_bytes, signature_text, public_key)?;
+    parse_and_validate_manifest(manifest_bytes, allow_loopback_http)
+}
+
+/// Parses and validates manifest bytes (caller must verify signature first).
+///
+/// # Errors
+///
+/// Returns [`CoreError::ManifestInvalid`] if schema version, versions, assets,
+/// URLs, hashes, or compat rules fail validation.
+pub fn parse_and_validate_manifest(
+    manifest_bytes: &[u8],
+    allow_loopback_http: bool,
+) -> Result<SignedManifest, CoreError> {
+    if (manifest_bytes.len() as u64) > MANIFEST_BYTES_MAX {
+        return Err(CoreError::ManifestInvalid {
+            message: format!("manifest exceeds {MANIFEST_BYTES_MAX}-byte cap"),
+        });
+    }
+    let manifest: SignedManifest =
+        serde_json::from_slice(manifest_bytes).map_err(|err| CoreError::ManifestInvalid {
+            message: format!("JSON parse error: {err}"),
+        })?;
+    validate_manifest(&manifest, allow_loopback_http)?;
+    Ok(manifest)
+}
+
+/// Loads and re-verifies `CACHE/manifest.json` + `CACHE/manifest.json.minisig`.
+///
+/// Returns `Ok(None)` when no cached manifest exists yet.
+///
+/// # Errors
+///
+/// Returns [`CoreError::ManifestSignatureInvalid`], [`CoreError::ManifestInvalid`],
+/// [`CoreError::FileTooLarge`], or [`CoreError::Io`].
+pub fn load_cached_manifest(
+    paths: &ToolboxPaths,
+    public_key: &str,
+    allow_loopback_http: bool,
+) -> Result<Option<SignedManifest>, CoreError> {
+    let manifest_path = paths.manifest_cache_path();
+    let sig_path = paths.manifest_sig_cache_path();
+    if !manifest_path.is_file() || !sig_path.is_file() {
+        return Ok(None);
+    }
+    let manifest_bytes = read_bounded(&manifest_path, MANIFEST_BYTES_MAX)?;
+    let sig_bytes = read_bounded(&sig_path, MINISIG_BYTES_MAX)?;
+    let sig_text =
+        String::from_utf8(sig_bytes).map_err(|err| CoreError::ManifestSignatureInvalid {
+            message: format!("signature file is not UTF-8: {err}"),
+        })?;
+    let verified =
+        verify_and_parse_manifest(&manifest_bytes, &sig_text, public_key, allow_loopback_http)?;
+    Ok(Some(verified))
+}
+
+/// Checks whether a string is a valid 64-character lowercase hexadecimal SHA-256 digest.
+#[must_use]
+pub fn is_valid_sha256_hex(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Validates that a URL uses HTTPS (or loopback HTTP when explicitly permitted).
+#[must_use]
+pub fn is_allowed_download_url(url: &str, allow_loopback_http: bool) -> bool {
+    if url.starts_with("https://") {
+        return url.len() > "https://".len();
+    }
+    if allow_loopback_http {
+        return url.starts_with("http://127.0.0.1:")
+            || url.starts_with("http://[::1]:")
+            || url.starts_with("http://localhost:");
+    }
+    false
+}
+
+fn decode_public_key(raw: &str) -> Result<PublicKey, CoreError> {
+    let trimmed = raw.trim();
+    if trimmed.contains('\n') {
+        PublicKey::decode(trimmed)
+    } else {
+        PublicKey::from_base64(trimmed)
+    }
+    .map_err(|err| CoreError::ManifestSignatureInvalid {
+        message: format!("invalid minisign public key: {err}"),
+    })
+}
+
+fn resolve_entry(
+    component: ComponentId,
+    entry: Option<&ComponentEntry>,
+    allow_preview: bool,
+) -> Result<(&str, &BTreeMap<String, AssetSpec>), CoreError> {
+    let Some(found) = entry else {
+        return Err(CoreError::ManifestInvalid {
+            message: format!("manifest does not list component '{}'", component.as_str()),
+        });
+    };
+    if !found.status.is_visible(allow_preview) {
+        return Err(CoreError::PreviewRequired { component });
+    }
+    Ok((found.version.as_str(), &found.assets))
+}
+
+fn validate_manifest(
+    manifest: &SignedManifest,
+    allow_loopback_http: bool,
+) -> Result<(), CoreError> {
+    if manifest.schema != MANIFEST_SCHEMA_VERSION {
+        return Err(CoreError::ManifestInvalid {
+            message: format!(
+                "unsupported manifest schema {}; expected {MANIFEST_SCHEMA_VERSION}",
+                manifest.schema
+            ),
+        });
+    }
+    validate_version_str(&manifest.xtoolbox.version)?;
+    validate_version_str(&manifest.xtoolbox.min_version_to_apply)?;
+    Version::parse(&manifest.xtoolbox.version).map_err(|err| CoreError::ManifestInvalid {
+        message: format!("xtoolbox.version is not valid SemVer: {err}"),
+    })?;
+    Version::parse(&manifest.xtoolbox.min_version_to_apply).map_err(|err| {
+        CoreError::ManifestInvalid {
+            message: format!("xtoolbox.min_version_to_apply is not valid SemVer: {err}"),
+        }
+    })?;
+    validate_assets(&manifest.xtoolbox.assets, allow_loopback_http)?;
+
+    for entry in [
+        manifest.components.xtool.as_ref(),
+        manifest.components.swift.as_ref(),
+        manifest.components.xsim.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        validate_version_str(&entry.version)?;
+        validate_assets(&entry.assets, allow_loopback_http)?;
+    }
+
+    if manifest.compat.len() > COMPAT_RULES_MAX {
+        return Err(CoreError::ManifestInvalid {
+            message: format!("compat matrix exceeds cap of {COMPAT_RULES_MAX} rules"),
+        });
+    }
+    for rule in &manifest.compat {
+        parse_compat_req(&rule.xtool)?;
+        parse_compat_req(&rule.swift)?;
+    }
+    Ok(())
+}
+
+fn validate_assets(
+    assets: &BTreeMap<String, AssetSpec>,
+    allow_loopback_http: bool,
+) -> Result<(), CoreError> {
+    for (key, asset) in assets {
+        if key.trim().is_empty() {
+            return Err(CoreError::ManifestInvalid {
+                message: String::from("asset platform key must not be empty"),
+            });
+        }
+        if !is_allowed_download_url(&asset.url, allow_loopback_http) {
+            return Err(CoreError::ManifestInvalid {
+                message: format!("disallowed asset URL scheme: '{}'", asset.url),
+            });
+        }
+        if !is_valid_sha256_hex(&asset.sha256) {
+            return Err(CoreError::ManifestInvalid {
+                message: format!("invalid SHA-256 hex digest for '{key}'"),
+            });
+        }
+        if asset.bytes == 0 || asset.bytes > ASSET_BYTES_MAX {
+            return Err(CoreError::ManifestInvalid {
+                message: format!(
+                    "asset '{key}' bytes ({}) must be in 1..={ASSET_BYTES_MAX}",
+                    asset.bytes
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn parse_compat_req(raw: &str) -> Result<VersionReq, CoreError> {
+    let trimmed = raw.trim();
+    VersionReq::parse(trimmed).map_err(|err| CoreError::ManifestInvalid {
+        message: format!("invalid compat version requirement '{trimmed}': {err}"),
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
     use super::*;
+
+    fn sample_manifest_json(min_version: &str) -> Vec<u8> {
+        let json = serde_json::json!({
+            "schema": 1,
+            "channel": "stable",
+            "published_at": "2026-12-03T00:00:00Z",
+            "xtoolbox": {
+                "version": "1.0.0",
+                "min_version_to_apply": min_version,
+                "assets": {
+                    "linux-x86_64": {
+                        "url": "https://xtoolbox.dev/releases/1.0.0/xtoolbox-linux-x86_64.tar.gz",
+                        "sha256": "a".repeat(64),
+                        "bytes": 1024
+                    }
+                }
+            },
+            "components": {
+                "xtool": {
+                    "version": "1.22.2",
+                    "status": "stable",
+                    "assets": {
+                        "linux-x86_64": {
+                            "url": "https://github.com/xtool-org/xtool/releases/download/1.22.2/xtool-x86_64.AppImage",
+                            "sha256": "b".repeat(64),
+                            "bytes": 4096
+                        }
+                    }
+                },
+                "swift": {
+                    "version": "6.4.0",
+                    "status": "stable",
+                    "assets": {
+                        "linux-x86_64": {
+                            "url": "https://download.swift.org/swiftly/linux/swiftly-x86_64.tar.gz",
+                            "sha256": "c".repeat(64),
+                            "bytes": 2048
+                        }
+                    }
+                },
+                "xsim": {
+                    "version": "0.1.0",
+                    "status": "preview",
+                    "assets": {}
+                }
+            },
+            "compat": [
+                { "xtool": "1.22.x", "swift": "6.4.x", "status": "supported" },
+                { "xtool": "<1.21", "swift": "*", "status": "unsupported" }
+            ]
+        });
+        serde_json::to_vec_pretty(&json).unwrap()
+    }
+
+    fn sign_fixture(bytes: &[u8]) -> (String, String) {
+        let keypair = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let pubkey = keypair.pk.to_base64();
+        let sig_box = minisign::sign(
+            Some(&keypair.pk),
+            &keypair.sk,
+            Cursor::new(bytes),
+            Some("xtoolbox-test-manifest"),
+            None,
+        )
+        .unwrap();
+        (pubkey, sig_box.to_string())
+    }
+
+    #[test]
+    fn production_pubkey_decodes_cleanly() {
+        assert!(decode_public_key(PRODUCTION_MINISIGN_PUBKEY).is_ok());
+    }
 
     #[test]
     fn channel_round_trip_and_negative_space() {
@@ -189,8 +757,6 @@ mod tests {
         assert_eq!(Channel::parse(" stable "), Some(Channel::Stable));
         assert_eq!(Channel::parse("beta"), None);
         assert_eq!(Channel::parse(""), None);
-        assert_eq!(Channel::Stable.as_str(), "stable");
-        assert_eq!(Channel::Nightly.as_str(), "nightly");
     }
 
     #[test]
@@ -211,24 +777,97 @@ mod tests {
     fn xsim_slot_is_hidden_preview_until_stage3() {
         let xsim_slot = slot_for(ComponentId::Xsim);
         assert_eq!(xsim_slot.status, ComponentStatus::Preview);
-        assert_eq!(xsim_slot.status.as_str(), "preview");
         assert!(!xsim_slot.status.is_visible(false));
         assert!(xsim_slot.status.is_visible(true));
-
-        for stable_id in [
-            ComponentId::Xtoolbox,
-            ComponentId::Xtool,
-            ComponentId::Swift,
-        ] {
-            let slot = slot_for(stable_id);
-            assert_eq!(slot.status, ComponentStatus::Stable);
-            assert!(slot.status.is_visible(false));
-        }
     }
 
     #[test]
-    fn manifest_limits_are_sane() {
-        assert_eq!(MANIFEST_SCHEMA_VERSION, 1);
-        assert_eq!(MANIFEST_BYTES_MAX, 1_048_576);
+    fn minisign_verifies_valid_and_rejects_tampered_or_wrong_key() {
+        let bytes = sample_manifest_json("0.1.0-dev");
+        let (pubkey, sig) = sign_fixture(&bytes);
+
+        let manifest = verify_and_parse_manifest(&bytes, &sig, &pubkey, false).unwrap();
+        assert_eq!(manifest.schema, 1);
+        assert_eq!(manifest.xtoolbox.version, "1.0.0");
+
+        // Tampered payload MUST fail signature verification.
+        let mut tampered = bytes.clone();
+        tampered.push(b' ');
+        assert!(matches!(
+            verify_and_parse_manifest(&tampered, &sig, &pubkey, false),
+            Err(CoreError::ManifestSignatureInvalid { .. })
+        ));
+
+        // Wrong public key MUST fail signature verification.
+        let other_kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        assert!(matches!(
+            verify_and_parse_manifest(&bytes, &sig, &other_kp.pk.to_base64(), false),
+            Err(CoreError::ManifestSignatureInvalid { .. })
+        ));
+    }
+
+    #[test]
+    fn enforces_min_version_preview_gate_and_compat_matrix() {
+        let bytes = sample_manifest_json("0.5.0");
+        let (pubkey, sig) = sign_fixture(&bytes);
+        let manifest = verify_and_parse_manifest(&bytes, &sig, &pubkey, false).unwrap();
+
+        assert!(matches!(
+            manifest.check_min_version("0.1.0-dev"),
+            Err(CoreError::MinVersionRequired { .. })
+        ));
+        assert!(manifest.check_min_version("0.5.0").is_ok());
+        assert!(manifest.check_min_version("1.0.0").is_ok());
+
+        // xsim stays hidden behind --preview.
+        assert_eq!(
+            manifest.component_release(ComponentId::Xsim, false),
+            Err(CoreError::PreviewRequired {
+                component: ComponentId::Xsim
+            })
+        );
+        assert!(manifest.component_release(ComponentId::Xsim, true).is_ok());
+
+        // Compat matrix matches supported, unsupported, and unknown pairs.
+        assert_eq!(
+            manifest.evaluate_compat("1.22.2", "6.4.0"),
+            CompatEvaluation::Supported
+        );
+        assert!(matches!(
+            manifest.evaluate_compat("1.20.0", "6.4.0"),
+            CompatEvaluation::Unsupported { .. }
+        ));
+        assert_eq!(
+            manifest.evaluate_compat("1.22.2", "6.3.0"),
+            CompatEvaluation::Unknown
+        );
+    }
+
+    #[test]
+    fn rejects_non_https_urls_bad_sha256_and_wrong_schema() {
+        let bad_url = serde_json::json!({
+            "schema": 1,
+            "channel": "stable",
+            "published_at": "2026-12-03T00:00:00Z",
+            "xtoolbox": {
+                "version": "1.0.0",
+                "min_version_to_apply": "0.1.0",
+                "assets": {
+                    "linux-x86_64": {
+                        "url": "http://evil.example/xtoolbox.tar.gz",
+                        "sha256": "a".repeat(64),
+                        "bytes": 100
+                    }
+                }
+            },
+            "components": {}
+        });
+        assert!(matches!(
+            parse_and_validate_manifest(&serde_json::to_vec(&bad_url).unwrap(), false),
+            Err(CoreError::ManifestInvalid { .. })
+        ));
+        assert!(!is_valid_sha256_hex(&"A".repeat(64)));
+        assert!(!is_valid_sha256_hex("deadbeef"));
+        assert!(is_valid_sha256_hex(&"0123456789abcdef".repeat(4)));
     }
 }

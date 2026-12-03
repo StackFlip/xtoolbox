@@ -8,8 +8,11 @@
 //! `simctl` dispatch seam, `XSIM_*` environment contract, and hidden `preview`
 //! `xsim` manifest slot exist before Stage 3.
 
+pub mod archive;
 pub mod atomic;
 pub mod config;
+pub mod downloader;
+pub mod installer;
 pub mod manifest;
 pub mod paths;
 pub mod shim;
