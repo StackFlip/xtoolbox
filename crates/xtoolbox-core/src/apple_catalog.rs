@@ -520,19 +520,38 @@ fn version_key(raw: &str) -> Option<Version> {
     Some(version)
 }
 
+fn is_prerelease_word(word: &str) -> bool {
+    let word = word.to_ascii_lowercase();
+    ["beta", "rc", "seed"].iter().any(|prefix| {
+        word.strip_prefix(prefix)
+            .is_some_and(|suffix| suffix.bytes().all(|byte| byte.is_ascii_digit()))
+    }) || word.strip_prefix('b').is_some_and(|suffix| {
+        !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
+fn is_candidate_token(word: &str) -> bool {
+    let len = "candidate".len();
+    word.get(..len)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("candidate"))
+        && word
+            .get(len..)
+            .is_some_and(|suffix| suffix.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
 fn is_prerelease_label(raw: &str) -> bool {
     let (_, label) = version_parts(raw);
-    label
+    let mut prev_is_release = false;
+    for word in label
         .split(|ch: char| !ch.is_ascii_alphanumeric())
-        .any(|word| {
-            let word = word.to_ascii_lowercase();
-            ["beta", "rc", "seed"].iter().any(|prefix| {
-                word.strip_prefix(prefix)
-                    .is_some_and(|suffix| suffix.bytes().all(|byte| byte.is_ascii_digit()))
-            }) || word.strip_prefix('b').is_some_and(|suffix| {
-                !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
-            })
-        })
+        .filter(|word| !word.is_empty())
+    {
+        if is_prerelease_word(word) || (prev_is_release && is_candidate_token(word)) {
+            return true;
+        }
+        prev_is_release = word.eq_ignore_ascii_case("release");
+    }
+    false
 }
 
 fn compare_entries(left: &CatalogEntry, right: &CatalogEntry) -> std::cmp::Ordering {
@@ -898,6 +917,42 @@ mod tests {
             assert!(is_prerelease_label(label), "{label}");
         }
         assert!(!is_prerelease_label("iOS 16.2 Birch"));
+    }
+
+    #[test]
+    fn release_candidate_labels_sort_behind_stable_entries() {
+        for label in [
+            "iOS 27.2 Release Candidate Simulator Runtime",
+            "16.2 Release Candidate 2",
+            "Xcode 16.2 Release Candidate.xip",
+        ] {
+            assert!(is_prerelease_label(label), "{label}");
+        }
+        for label in [
+            "iOS 27.2 Simulator Runtime",
+            "iOS 27.2 Release",
+            "iOS 27.2 Release Notes",
+            "iOS 27.2 Candidate",
+        ] {
+            assert!(!is_prerelease_label(label), "{label}");
+        }
+        let xml_rc = "<plist version=\"1.0\"><dict><key>downloadables</key><array>\
+            <dict><key>identifier</key><string>rc</string>\
+            <key>name</key><string>iOS 27.2 Release Candidate Simulator Runtime</string>\
+            <key>platform</key><string>iOS</string><key>version</key><string>27.2</string>\
+            <key>source</key><string>https://updates.cdn-apple.com/rc.dmg</string>\
+            <key>fileSize</key><integer>500</integer></dict>\
+            <dict><key>identifier</key><string>stable</string>\
+            <key>name</key><string>iOS 27.2 Simulator Runtime</string>\
+            <key>platform</key><string>iOS</string><key>version</key><string>27.2</string>\
+            <key>source</key><string>https://updates.cdn-apple.com/stable.dmg</string>\
+            <key>fileSize</key><integer>500</integer></dict>\
+            </array></dict></plist>";
+        let rc_entries = parse_simulator_catalog(xml_rc.as_bytes(), false).unwrap();
+        assert_eq!(rc_entries[0].id, "stable");
+        assert!(!rc_entries[0].is_prerelease);
+        assert_eq!(rc_entries[1].id, "rc");
+        assert!(rc_entries[1].is_prerelease);
     }
 
     #[test]
