@@ -238,11 +238,10 @@ fn emit_env_setup(
     if let Some(profile) = &outcome.updated_profile {
         let _ = writeln!(stdout, "Updated profile: {}", profile.display());
     } else {
-        let _ = writeln!(
-            stdout,
-            "Source in POSIX shell: . '{}'",
-            outcome.snippets.posix_env.display()
+        let escaped = xtoolbox_core::env_setup::escape_posix_single_quoted(
+            &outcome.snippets.posix_env.display().to_string(),
         );
+        let _ = writeln!(stdout, "Source in POSIX shell: . {escaped}");
     }
     ExitCode::SUCCESS
 }

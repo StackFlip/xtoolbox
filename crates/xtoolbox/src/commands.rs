@@ -508,6 +508,21 @@ fn run_background_update_op(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<(), CoreError> {
+    let json = flags.output == OutputFormat::Json;
+    if flags.source == ManifestSource::Offline {
+        let record = xtoolbox_core::update_check::load_update_check_record(paths)
+            .ok()
+            .flatten();
+        let outcome = xtoolbox_core::update_check::BackgroundCheckOutcome {
+            status: xtoolbox_core::update_check::BackgroundCheckStatus::Suppressed,
+            record,
+        };
+        if json {
+            let _ = emit_json(&outcome, stdout, stderr);
+        }
+        return Ok(());
+    }
+
     let channel = flags
         .channel
         .unwrap_or_else(|| config.effective_channel(TOOLBOX_VERSION));
@@ -524,11 +539,11 @@ fn run_background_update_op(
         retries_max: 1,
         ..DownloadConfig::default()
     });
-    let json = flags.output == OutputFormat::Json;
     let env_vars = UpdateCheckEnv::from_process();
     match run_background_update_check(
         paths,
         &client,
+        channel,
         &url,
         pubkey,
         &env_vars,

@@ -9,8 +9,18 @@ set -eu
 
 TMP_DIR=""
 STAGING_DIR=""
+BACKUP_DIR=""
+SWAP_TARGET_DIR=""
+
+LATEST_MAX_BYTES=1024
+SUMS_MAX_BYTES=65536
+ARCHIVE_MAX_BYTES=268435456
+EXTRACTED_MAX_BYTES=536870912
 
 cleanup() {
+    if [ -n "${BACKUP_DIR}" ] && [ -e "${BACKUP_DIR}" ] && [ -n "${SWAP_TARGET_DIR}" ] && [ ! -e "${SWAP_TARGET_DIR}" ]; then
+        mv "${BACKUP_DIR}" "${SWAP_TARGET_DIR}" || true
+    fi
     if [ -n "${TMP_DIR}" ] && [ -d "${TMP_DIR}" ]; then
         rm -rf "${TMP_DIR}"
     fi
@@ -109,13 +119,70 @@ resolve_data_dir() {
 fetch_file() {
     url="$1"
     dest="$2"
+    max_bytes="$3"
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --max-time 120 -o "${dest}" "${url}" || die "download failed: ${url}"
+        curl -fsSL --max-time 120 --max-filesize "${max_bytes}" -o "${dest}" "${url}" || die "download failed: ${url}"
     elif command -v wget >/dev/null 2>&1; then
         wget -q -T 120 -O "${dest}" "${url}" || die "download failed: ${url}"
     else
         die "neither curl nor wget is installed"
     fi
+    got_bytes=$(wc -c < "${dest}" | tr -d ' \t\r\n')
+    [ "${got_bytes}" -le "${max_bytes}" ] || die "downloaded payload exceeds ${max_bytes} byte limit: ${url}"
+}
+
+refuse_symlink() {
+    path="$1"
+    label="$2"
+    if [ -L "${path}" ]; then
+        die "refusing symlink at ${label} '${path}'"
+    fi
+}
+
+inspect_tar_safety() {
+    archive="$1"
+    max_bytes="$2"
+    tar_list="${TMP_DIR}/tar.list"
+    tar_verbose="${TMP_DIR}/tar.verbose"
+    tar -tzf "${archive}" > "${tar_list}"
+    while IFS= read -r entry; do
+        case "${entry}" in
+            /*) die "unsafe absolute path in '${archive}': ${entry}" ;;
+            ..|../*|*/..|*/../*) die "unsafe traversal path in '${archive}': ${entry}" ;;
+        esac
+    done < "${tar_list}"
+
+    tar -tvzf "${archive}" > "${tar_verbose}"
+    awk -v limit="${max_bytes}" '
+        NF > 0 {
+            kind = substr($1, 1, 1)
+            if (kind != "-" && kind != "d") {
+                exit 2
+            }
+            if ($2 ~ /\// && $3 ~ /^[0-9]+$/) {
+                sz = $3 + 0
+            } else if ($5 ~ /^[0-9]+$/) {
+                sz = $5 + 0
+            } else {
+                exit 3
+            }
+            total += sz
+            if (total > limit) {
+                exit 4
+            }
+        }
+    ' "${tar_verbose}" || die "archive '${archive}' contains disallowed entry type or exceeds ${max_bytes} byte limit"
+}
+
+write_pointer_json() {
+    dir="$1"
+    filename="$2"
+    ver="$3"
+    refuse_symlink "${dir}/${filename}" "${filename}"
+    ptr_tmp="${dir}/.${filename}.tmp.$$"
+    refuse_symlink "${ptr_tmp}" "temp ${filename}"
+    printf '{\n  "version": "%s"\n}\n' "${ver}" > "${ptr_tmp}"
+    mv -f "${ptr_tmp}" "${dir}/${filename}"
 }
 
 compute_sha256() {
@@ -186,7 +253,7 @@ main() {
     version="${XTOOLBOX_VERSION:-latest}"
     if [ "${version}" = "latest" ]; then
         latest_file="${TMP_DIR}/latest"
-        fetch_file "${base_url}/${channel}/latest" "${latest_file}"
+        fetch_file "${base_url}/${channel}/latest" "${latest_file}" "${LATEST_MAX_BYTES}"
         version=$(tr -d ' \t\r\n' < "${latest_file}")
     fi
     validate_version "${version}"
@@ -196,8 +263,8 @@ main() {
     sums_file="${TMP_DIR}/SHA256SUMS"
     archive_file="${TMP_DIR}/${archive_name}"
 
-    fetch_file "${sums_url}" "${sums_file}"
-    fetch_file "${archive_url}" "${archive_file}"
+    fetch_file "${sums_url}" "${sums_file}" "${SUMS_MAX_BYTES}"
+    fetch_file "${archive_url}" "${archive_file}" "${ARCHIVE_MAX_BYTES}"
 
     expected_sha=$(extract_expected_sha256 "${sums_file}" "${archive_name}")
     bad_hex=$(printf '%s' "${expected_sha}" | tr -d '0123456789abcdef')
@@ -211,30 +278,27 @@ main() {
     fi
 
     archive_bytes=$(wc -c < "${archive_file}" | tr -d ' \t\r\n')
-
-    tar_list="${TMP_DIR}/tar.list"
-    tar -tzf "${archive_file}" > "${tar_list}"
-    while IFS= read -r entry; do
-        case "${entry}" in
-            /*) die "unsafe absolute path in '${archive_name}': ${entry}" ;;
-            ..|../*|*/..|*/../*) die "unsafe traversal path in '${archive_name}': ${entry}" ;;
-        esac
-    done < "${tar_list}"
+    inspect_tar_safety "${archive_file}" "${EXTRACTED_MAX_BYTES}"
 
     extract_dir="${TMP_DIR}/extract"
     mkdir -p "${extract_dir}"
     tar -xzf "${archive_file}" -C "${extract_dir}"
 
-    if [ -f "${extract_dir}/bin/xtoolbox" ]; then
+    if [ -f "${extract_dir}/bin/xtoolbox" ] && [ ! -L "${extract_dir}/bin/xtoolbox" ]; then
         extracted_bin="${extract_dir}/bin/xtoolbox"
-    elif [ -f "${extract_dir}/xtoolbox" ]; then
+    elif [ -f "${extract_dir}/xtoolbox" ] && [ ! -L "${extract_dir}/xtoolbox" ]; then
         extracted_bin="${extract_dir}/xtoolbox"
     else
         die "archive '${archive_name}' does not contain bin/xtoolbox"
     fi
 
     versions_dir="${data_dir}/versions"
+    refuse_symlink "${data_dir}" "data_dir"
+    refuse_symlink "${versions_dir}" "versions_dir"
+    refuse_symlink "${data_dir}/bin" "bin_dir"
     target_dir="${versions_dir}/${version}"
+    refuse_symlink "${target_dir}" "version target"
+
     STAGING_DIR="${versions_dir}/.staging-${version}-$$"
     rm -rf "${STAGING_DIR}"
     mkdir -p "${STAGING_DIR}/bin"
@@ -252,26 +316,46 @@ main() {
 }
 EOF
 
-    backup_dir=""
-    if [ -e "${target_dir}" ] || [ -L "${target_dir}" ]; then
-        backup_dir="${versions_dir}/.old-${version}-$$"
-        rm -rf "${backup_dir}"
-        mv "${target_dir}" "${backup_dir}"
+    BACKUP_DIR=""
+    SWAP_TARGET_DIR="${target_dir}"
+    if [ -e "${target_dir}" ]; then
+        BACKUP_DIR="${versions_dir}/.old-${version}-$$"
+        refuse_symlink "${BACKUP_DIR}" "backup directory"
+        rm -rf "${BACKUP_DIR}"
+        mv "${target_dir}" "${BACKUP_DIR}"
     fi
     if ! mv "${STAGING_DIR}" "${target_dir}"; then
-        if [ -n "${backup_dir}" ] && [ -e "${backup_dir}" ]; then
-            mv "${backup_dir}" "${target_dir}" || true
+        if [ -n "${BACKUP_DIR}" ] && [ -e "${BACKUP_DIR}" ]; then
+            mv "${BACKUP_DIR}" "${target_dir}" || true
         fi
         die "failed to activate version directory '${target_dir}'"
     fi
     STAGING_DIR=""
-    if [ -n "${backup_dir}" ] && [ -e "${backup_dir}" ]; then
-        rm -rf "${backup_dir}"
+    SWAP_TARGET_DIR=""
+    if [ -n "${BACKUP_DIR}" ] && [ -e "${BACKUP_DIR}" ]; then
+        rm -rf "${BACKUP_DIR}"
+        BACKUP_DIR=""
     fi
 
-    active_tmp="${versions_dir}/.active.json.tmp.$$"
-    printf '{\n  "version": "%s"\n}\n' "${version}" > "${active_tmp}"
-    mv -f "${active_tmp}" "${versions_dir}/active.json"
+    prev_version=""
+    if [ -L "${data_dir}/current" ]; then
+        current_link_target=$(readlink "${data_dir}/current" 2>/dev/null || true)
+        case "${current_link_target}" in
+            versions/*)
+                candidate_prev="${current_link_target#versions/}"
+                candidate_prev="${candidate_prev%%/*}"
+                if [ -n "${candidate_prev}" ] && [ "${candidate_prev}" != "${version}" ]; then
+                    validate_version "${candidate_prev}"
+                    prev_version="${candidate_prev}"
+                fi
+                ;;
+        esac
+    fi
+
+    if [ -n "${prev_version}" ]; then
+        write_pointer_json "${versions_dir}" "previous.json" "${prev_version}"
+    fi
+    write_pointer_json "${versions_dir}" "active.json" "${version}"
 
     swap_symlink "versions/${version}" "${data_dir}/current"
     swap_symlink "../current/bin/xtoolbox" "${data_dir}/bin/xtoolbox"

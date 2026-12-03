@@ -1,11 +1,13 @@
 //! Throttled 24-hour background update check and `TTY`-only `stderr` notice formatting (ADR-002).
 
 use std::env;
+use std::fs::{self, File, OpenOptions};
+use std::path::Path;
 
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
-use crate::atomic::{read_bounded, write_atomic};
+use crate::atomic::{ensure_dir, read_bounded, write_atomic};
 use crate::downloader::DownloadClient;
 use crate::manifest::Channel;
 use crate::paths::ToolboxPaths;
@@ -112,6 +114,22 @@ pub fn is_check_due(record: Option<&UpdateCheckRecord>, now_unix: u64) -> bool {
     now_unix.saturating_sub(existing.checked_at_unix) >= UPDATE_CHECK_CADENCE_SECS
 }
 
+/// Returns `true` when no check has occurred for `channel` or the cadence window elapsed.
+#[must_use]
+pub fn is_check_due_for_channel(
+    record: Option<&UpdateCheckRecord>,
+    channel: Channel,
+    now_unix: u64,
+) -> bool {
+    let Some(existing) = record else {
+        return true;
+    };
+    if existing.channel != channel {
+        return true;
+    }
+    now_unix.saturating_sub(existing.checked_at_unix) >= UPDATE_CHECK_CADENCE_SECS
+}
+
 /// Returns `true` when both versions parse as `SemVer` and `latest > current`.
 #[must_use]
 pub fn is_newer_version(current: &str, latest: &str) -> bool {
@@ -211,28 +229,40 @@ pub fn mark_notice_prompted(
 
 /// Performs a throttled background manifest check and persists `CACHE/update-check.json`.
 ///
-/// Skips network I/O when suppressed by environment variables or when an earlier check
-/// completed within [`UPDATE_CHECK_CADENCE_SECS`].
+/// Skips network I/O when suppressed by environment variables, when another process
+/// already holds the non-blocking `update-check.lock`, or when an earlier check for
+/// `channel` completed within [`UPDATE_CHECK_CADENCE_SECS`].
 ///
 /// # Errors
 ///
-/// Returns [`CoreError`] when fetching, verifying, or saving the signed manifest fails.
+/// Returns [`CoreError`] when fetching, verifying, locking, or saving fails.
 pub fn run_background_update_check(
     paths: &ToolboxPaths,
     client: &DownloadClient,
+    channel: Channel,
     manifest_url: &str,
     public_key: &str,
     env_vars: &UpdateCheckEnv,
     now_unix: u64,
 ) -> Result<BackgroundCheckOutcome, CoreError> {
-    let existing = load_update_check_record(paths).ok().flatten();
     if is_update_check_suppressed(env_vars) {
+        let existing = load_update_check_record(paths).ok().flatten();
         return Ok(BackgroundCheckOutcome {
             status: BackgroundCheckStatus::Suppressed,
             record: existing,
         });
     }
-    if !is_check_due(existing.as_ref(), now_unix) {
+
+    let Some(_lock_file) = try_acquire_update_check_lock(paths)? else {
+        let existing = load_update_check_record(paths).ok().flatten();
+        return Ok(BackgroundCheckOutcome {
+            status: BackgroundCheckStatus::Throttled,
+            record: existing,
+        });
+    };
+
+    let existing = load_update_check_record(paths).ok().flatten();
+    if !is_check_due_for_channel(existing.as_ref(), channel, now_unix) {
         return Ok(BackgroundCheckOutcome {
             status: BackgroundCheckStatus::Throttled,
             record: existing,
@@ -241,7 +271,7 @@ pub fn run_background_update_check(
 
     let manifest = client.fetch_and_verify_manifest(paths, manifest_url, public_key)?;
     let prompted_at_unix = existing.and_then(|prev| {
-        (prev.latest_version == manifest.xtoolbox.version)
+        (prev.latest_version == manifest.xtoolbox.version && prev.channel == manifest.channel)
             .then_some(prev.prompted_at_unix)
             .flatten()
     });
@@ -257,6 +287,32 @@ pub fn run_background_update_check(
         status: BackgroundCheckStatus::Checked,
         record: Some(record),
     })
+}
+
+fn update_check_lock_path(paths: &ToolboxPaths) -> std::path::PathBuf {
+    paths.locks_dir().join("update-check.lock")
+}
+
+fn try_acquire_update_check_lock(paths: &ToolboxPaths) -> Result<Option<File>, CoreError> {
+    let locks_dir = paths.locks_dir();
+    ensure_dir(&locks_dir)?;
+    let path = update_check_lock_path(paths);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|err| CoreError::io("open update-check lock", &path, &err))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(err)) => Err(CoreError::io(
+            "try acquire update-check lock",
+            Path::new(&path),
+            &err,
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -369,21 +425,14 @@ mod tests {
         (format!("http://{addr}/manifest.json"), hits, handle)
     }
 
-    #[test]
-    fn background_check_throttles_for_24h_and_respects_suppression() {
-        let dir = TempDir::new().unwrap();
-        let paths = ToolboxPaths::resolve(&EnvSnapshot {
-            xtoolbox_home: Some(dir.path().to_path_buf()),
-            ..EnvSnapshot::default()
-        })
-        .unwrap();
+    fn build_signed_manifest(channel: &str, version: &str) -> (Vec<u8>, Vec<u8>, String) {
         let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
         let pubkey = kp.pk.to_base64();
         let manifest_bytes = serde_json::to_vec(&serde_json::json!({
             "schema": 1,
-            "channel": "stable",
+            "channel": channel,
             "published_at": "2026-12-03T00:00:00Z",
-            "xtoolbox": { "version": "1.5.0", "min_version_to_apply": "0.1.0-dev", "assets": {} },
+            "xtoolbox": { "version": version, "min_version_to_apply": "0.1.0-dev", "assets": {} },
             "components": {},
             "compat": []
         }))
@@ -398,50 +447,182 @@ mod tests {
         .unwrap()
         .to_string()
         .into_bytes();
+        (manifest_bytes, sig_bytes, pubkey)
+    }
 
-        let (url, hits, handle) = spawn_manifest_server(manifest_bytes, sig_bytes);
-        let client = DownloadClient::new(DownloadConfig {
+    fn test_paths(dir: &TempDir) -> ToolboxPaths {
+        ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(dir.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap()
+    }
+
+    fn test_client() -> DownloadClient {
+        DownloadClient::new(DownloadConfig {
             allow_loopback_http: true,
             retries_max: 1,
             ..DownloadConfig::default()
-        });
+        })
+    }
+
+    #[test]
+    fn background_check_throttles_for_24h_and_respects_suppression() {
+        let dir = TempDir::new().unwrap();
+        let paths = test_paths(&dir);
+        let (manifest_bytes, sig_bytes, pubkey) = build_signed_manifest("stable", "1.5.0");
+        let (url, hits, handle) = spawn_manifest_server(manifest_bytes, sig_bytes);
+        let client = test_client();
         let clean = UpdateCheckEnv::default();
 
+        let sup_env = UpdateCheckEnv {
+            no_update_check: Some("1".to_string()),
+            ci: None,
+        };
         let sup = run_background_update_check(
             &paths,
             &client,
+            Channel::Stable,
             &url,
             &pubkey,
-            &UpdateCheckEnv {
-                no_update_check: Some("1".to_string()),
-                ci: None,
-            },
+            &sup_env,
             100_000,
         )
         .unwrap();
         assert_eq!(sup.status, BackgroundCheckStatus::Suppressed);
         assert_eq!(hits.load(Ordering::SeqCst), 0);
 
-        let first =
-            run_background_update_check(&paths, &client, &url, &pubkey, &clean, 100_000).unwrap();
-        assert_eq!(first.status, BackgroundCheckStatus::Checked);
-        assert_eq!(hits.load(Ordering::SeqCst), 2);
-
-        let throttled =
-            run_background_update_check(&paths, &client, &url, &pubkey, &clean, 100_100).unwrap();
-        assert_eq!(throttled.status, BackgroundCheckStatus::Throttled);
-        assert_eq!(hits.load(Ordering::SeqCst), 2);
-
-        let second = run_background_update_check(
+        let first = run_background_update_check(
             &paths,
             &client,
+            Channel::Stable,
             &url,
             &pubkey,
             &clean,
-            100_000 + UPDATE_CHECK_CADENCE_SECS,
+            100_000,
+        )
+        .unwrap();
+        assert_eq!(first.status, BackgroundCheckStatus::Checked);
+        let throttled = run_background_update_check(
+            &paths,
+            &client,
+            Channel::Stable,
+            &url,
+            &pubkey,
+            &clean,
+            100_100,
+        )
+        .unwrap();
+        assert_eq!(throttled.status, BackgroundCheckStatus::Throttled);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        let due = 100_000 + UPDATE_CHECK_CADENCE_SECS;
+        let second = run_background_update_check(
+            &paths,
+            &client,
+            Channel::Stable,
+            &url,
+            &pubkey,
+            &clean,
+            due,
         )
         .unwrap();
         assert_eq!(second.status, BackgroundCheckStatus::Checked);
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn channel_switch_marks_check_due_even_within_cadence() {
+        let prev = UpdateCheckRecord {
+            checked_at_unix: 100_000,
+            latest_version: String::from("1.5.0"),
+            channel: Channel::Stable,
+            prompted_at_unix: Some(100_000),
+        };
+        assert!(is_check_due_for_channel(
+            Some(&prev),
+            Channel::Nightly,
+            100_001
+        ));
+        assert!(!is_check_due_for_channel(
+            Some(&prev),
+            Channel::Stable,
+            100_001
+        ));
+    }
+
+    #[test]
+    fn channel_switch_is_due_immediately_and_contended_lock_throttles() {
+        let dir = TempDir::new().unwrap();
+        let paths = test_paths(&dir);
+        let (manifest_bytes, sig_bytes, pubkey) =
+            build_signed_manifest("nightly", "1.6.0-nightly.1");
+
+        let prev = UpdateCheckRecord {
+            checked_at_unix: 100_000,
+            latest_version: String::from("1.5.0"),
+            channel: Channel::Stable,
+            prompted_at_unix: Some(100_000),
+        };
+        save_update_check_record(&paths, &prev).unwrap();
+
+        let (url, hits, handle) = spawn_manifest_server(manifest_bytes, sig_bytes);
+        let client = test_client();
+        let clean = UpdateCheckEnv::default();
+
+        ensure_dir(&paths.locks_dir()).unwrap();
+        let held = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(update_check_lock_path(&paths))
+            .unwrap();
+        held.lock().unwrap();
+        let contended = run_background_update_check(
+            &paths,
+            &client,
+            Channel::Nightly,
+            &url,
+            &pubkey,
+            &clean,
+            100_001,
+        )
+        .unwrap();
+        assert_eq!(contended.status, BackgroundCheckStatus::Throttled);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        drop(held);
+
+        let switched = run_background_update_check(
+            &paths,
+            &client,
+            Channel::Nightly,
+            &url,
+            &pubkey,
+            &clean,
+            100_001,
+        )
+        .unwrap();
+        assert_eq!(switched.status, BackgroundCheckStatus::Checked);
+        assert_eq!(switched.record.as_ref().unwrap().channel, Channel::Nightly);
+        assert_eq!(switched.record.as_ref().unwrap().prompted_at_unix, None);
+
+        let due = 100_001 + UPDATE_CHECK_CADENCE_SECS;
+        assert_eq!(
+            run_background_update_check(
+                &paths,
+                &client,
+                Channel::Nightly,
+                &url,
+                &pubkey,
+                &clean,
+                due
+            )
+            .unwrap()
+            .status,
+            BackgroundCheckStatus::Checked
+        );
         assert_eq!(hits.load(Ordering::SeqCst), 4);
         handle.join().unwrap();
     }

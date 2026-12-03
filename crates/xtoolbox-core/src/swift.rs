@@ -12,6 +12,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -25,8 +26,14 @@ pub const ENV_SWIFTLY_HOME_DIR: &str = "SWIFTLY_HOME_DIR";
 /// Environment variable isolating `swiftly`'s shim/bin directory inside `xtoolbox`.
 pub const ENV_SWIFTLY_BIN_DIR: &str = "SWIFTLY_BIN_DIR";
 
-/// Timeout in seconds for `swiftly` provisioning and smoke-check subprocesses.
+/// Timeout in seconds for `swiftly` bootstrap and `use` / smoke-check subprocesses.
 pub const SUBPROCESS_TIMEOUT_SECS: u64 = 60;
+
+/// Timeout in seconds for `swiftly install` toolchain downloads and unpacking.
+pub const SWIFT_INSTALL_TIMEOUT_SECS: u64 = 1_800;
+
+/// Maximum binary size accepted when copying `swiftly` into `DATA/tools/swift/bin` (128 MiB).
+pub const SWIFTLY_BINARY_BYTES_MAX: u64 = 128 * 1024 * 1024;
 
 /// Timeout in seconds for non-fatal post-install `xtool sdk status` hooks.
 pub const POST_INSTALL_HOOK_TIMEOUT_SECS: u64 = 15;
@@ -35,6 +42,8 @@ pub const POST_INSTALL_HOOK_TIMEOUT_SECS: u64 = 15;
 pub const SUBPROCESS_OUTPUT_BYTES_MAX: usize = 65_536;
 
 const SUBPROCESS_POLL_INTERVAL_MS: u64 = 20;
+const STREAM_DRAIN_JOIN_TIMEOUT_SECS: u64 = 2;
+const SPAWN_ETXTBSY_RETRIES_MAX: usize = 5;
 const COPY_BUFFER_BYTES: usize = 65_536;
 
 static SWIFT_COPY_NONCE: AtomicU64 = AtomicU64::new(0);
@@ -75,21 +84,16 @@ pub fn run_command_bounded(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child = command
-        .spawn()
-        .map_err(|err| CoreError::io("spawn subprocess", Path::new(&program), &err))?;
+    let mut child = spawn_with_etxtbsy_retry(command, &program)?;
 
-    let stdout_handle = child.stdout.take().map(spawn_stream_drainer);
-    let stderr_handle = child.stderr.take().map(spawn_stream_drainer);
+    let stdout_pipe = child.stdout.take().map(spawn_stream_drainer);
+    let stderr_pipe = child.stderr.take().map(spawn_stream_drainer);
 
     let (final_status, timed_out) = wait_child_bounded(&mut child, &program, timeout_secs)?;
 
-    let stdout_bytes = stdout_handle
-        .and_then(|handle| handle.join().ok())
-        .unwrap_or_default();
-    let stderr_bytes = stderr_handle
-        .and_then(|handle| handle.join().ok())
-        .unwrap_or_default();
+    let drain_wait = Duration::from_secs(STREAM_DRAIN_JOIN_TIMEOUT_SECS);
+    let stdout_bytes = collect_drained_stream(stdout_pipe, drain_wait);
+    let stderr_bytes = collect_drained_stream(stderr_pipe, drain_wait);
 
     let exit_code = final_status.and_then(|status| status.code());
     let success = !timed_out && final_status.is_some_and(|status| status.success());
@@ -185,7 +189,10 @@ impl IsolatedSwiftlyProvider {
         Ok(dest)
     }
 
-    /// Runs isolated `swiftly install <version> --assume-yes --use` and verifies `swift` exists.
+    /// Runs isolated `swiftly install <version> --assume-yes` without altering the active toolchain.
+    ///
+    /// Returns the managed `swift` shim path under `SWIFTLY_BIN_DIR`; callers must
+    /// activate `version` via [`Self::use_swift_toolchain`] before invoking `swift`.
     ///
     /// # Errors
     ///
@@ -200,23 +207,13 @@ impl IsolatedSwiftlyProvider {
 
         self.run_swiftly(
             paths,
-            &["install", version, "--assume-yes", "--use"],
-            SUBPROCESS_TIMEOUT_SECS,
+            &["install", version, "--assume-yes"],
+            SWIFT_INSTALL_TIMEOUT_SECS,
         )?;
-
-        let swift_bin = self.swift_binary_path(paths);
-        if !swift_bin.is_file() {
-            return Err(CoreError::SwiftProvisionFailed {
-                message: format!(
-                    "swiftly install '{version}' completed without creating '{}'",
-                    swift_bin.display()
-                ),
-            });
-        }
-        Ok(swift_bin)
+        Ok(self.swift_binary_path(paths))
     }
 
-    /// Switches the active isolated Swift toolchain via `swiftly use <version>`.
+    /// Switches the active isolated Swift toolchain via `swiftly use --global-default <version>`.
     ///
     /// # Errors
     ///
@@ -228,7 +225,20 @@ impl IsolatedSwiftlyProvider {
     ) -> Result<(), CoreError> {
         validate_version_str(version)?;
         ensure_swiftly_present(paths)?;
-        self.run_swiftly(paths, &["use", version], SUBPROCESS_TIMEOUT_SECS)?;
+        self.run_swiftly(
+            paths,
+            &["use", "--global-default", version],
+            SUBPROCESS_TIMEOUT_SECS,
+        )?;
+        let swift_bin = self.swift_binary_path(paths);
+        if !swift_bin.is_file() {
+            return Err(CoreError::SwiftProvisionFailed {
+                message: format!(
+                    "swiftly use '--global-default {version}' completed without creating '{}'",
+                    swift_bin.display()
+                ),
+            });
+        }
         Ok(())
     }
 
@@ -239,8 +249,12 @@ impl IsolatedSwiftlyProvider {
         timeout_secs: u64,
     ) -> Result<BoundedProcessOutput, CoreError> {
         let swiftly_bin = Self::swiftly_binary_path(paths);
+        let swiftly_home = paths.swiftly_home_dir();
+        ensure_dir(&swiftly_home)?;
+
         let mut command = Command::new(&swiftly_bin);
         command.args(args);
+        command.current_dir(&swiftly_home);
         command.env(
             "PATH",
             build_isolated_path(
@@ -313,26 +327,65 @@ fn ensure_swiftly_present(paths: &ToolboxPaths) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn spawn_stream_drainer<R: Read + Send + 'static>(pipe: R) -> thread::JoinHandle<Vec<u8>> {
-    thread::spawn(move || drain_stream_bounded(pipe, SUBPROCESS_OUTPUT_BYTES_MAX))
-}
-
-fn drain_stream_bounded<R: Read>(mut reader: R, limit_bytes: usize) -> Vec<u8> {
-    let mut captured = Vec::new();
-    let mut buf = [0u8; 4096];
-    while let Ok(read_count) = reader.read(&mut buf) {
-        if read_count == 0 {
-            break;
-        }
-        let remaining = limit_bytes.saturating_sub(captured.len());
-        if remaining > 0 {
-            let take = read_count.min(remaining);
-            if let Some(slice) = buf.get(..take) {
-                captured.extend_from_slice(slice);
+fn spawn_with_etxtbsy_retry(command: &mut Command, program: &str) -> Result<Child, CoreError> {
+    let mut backoff_ms: u64 = 10;
+    for attempt in 0..=SPAWN_ETXTBSY_RETRIES_MAX {
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && attempt < SPAWN_ETXTBSY_RETRIES_MAX =>
+            {
+                thread::sleep(Duration::from_millis(backoff_ms));
+                backoff_ms = backoff_ms.saturating_mul(2);
             }
+            Err(err) => return Err(CoreError::io("spawn subprocess", Path::new(program), &err)),
         }
     }
-    captured
+    unreachable!("loop returns on final attempt")
+}
+
+type StreamDrainerHandle = (Arc<Mutex<Vec<u8>>>, mpsc::Receiver<()>);
+
+fn spawn_stream_drainer<R: Read + Send + 'static>(pipe: R) -> StreamDrainerHandle {
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let buf_bg = Arc::clone(&buf);
+    let (tx, rx) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        drain_stream_bounded(pipe, SUBPROCESS_OUTPUT_BYTES_MAX, &buf_bg);
+        let _ = tx.send(());
+    });
+    (buf, rx)
+}
+
+fn collect_drained_stream(handle: Option<StreamDrainerHandle>, wait: Duration) -> Vec<u8> {
+    let Some((buf, rx)) = handle else {
+        return Vec::new();
+    };
+    let _ = rx.recv_timeout(wait);
+    buf.lock().map(|guard| guard.clone()).unwrap_or_default()
+}
+
+fn drain_stream_bounded<R: Read>(mut reader: R, limit_bytes: usize, captured: &Mutex<Vec<u8>>) {
+    let mut buf = [0u8; 4096];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(read_count) => {
+                if let Ok(mut guard) = captured.lock() {
+                    let remaining = limit_bytes.saturating_sub(guard.len());
+                    if remaining > 0 {
+                        let take = read_count.min(remaining);
+                        if let Some(slice) = buf.get(..take) {
+                            guard.extend_from_slice(slice);
+                        }
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
 }
 
 fn wait_child_bounded(
@@ -401,6 +454,14 @@ fn copy_executable_atomic(source: &Path, dest: &Path) -> Result<(), CoreError> {
 }
 
 fn stream_copy_sync(source: &Path, temp: &Path) -> Result<(), CoreError> {
+    let src_meta =
+        fs::metadata(source).map_err(|err| CoreError::io("stat swiftly", source, &err))?;
+    if src_meta.len() > SWIFTLY_BINARY_BYTES_MAX {
+        return Err(CoreError::FileTooLarge {
+            path: source.to_path_buf(),
+            limit_bytes: SWIFTLY_BINARY_BYTES_MAX,
+        });
+    }
     let mut src = File::open(source).map_err(|err| CoreError::io("open swiftly", source, &err))?;
     let mut dst = OpenOptions::new()
         .write(true)
@@ -408,6 +469,7 @@ fn stream_copy_sync(source: &Path, temp: &Path) -> Result<(), CoreError> {
         .open(temp)
         .map_err(|err| CoreError::io("create temp swiftly", temp, &err))?;
 
+    let mut copied: u64 = 0;
     let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
     loop {
         let count = src
@@ -415,6 +477,13 @@ fn stream_copy_sync(source: &Path, temp: &Path) -> Result<(), CoreError> {
             .map_err(|err| CoreError::io("read swiftly", source, &err))?;
         if count == 0 {
             break;
+        }
+        copied = copied.saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
+        if copied > SWIFTLY_BINARY_BYTES_MAX {
+            return Err(CoreError::FileTooLarge {
+                path: source.to_path_buf(),
+                limit_bytes: SWIFTLY_BINARY_BYTES_MAX,
+            });
         }
         let slice = buffer.get(..count).unwrap_or(&[]);
         dst.write_all(slice)
@@ -462,7 +531,7 @@ mod tests {
 set -eu
 log="${SWIFTLY_HOME_DIR}/calls.log"
 mkdir -p "${SWIFTLY_HOME_DIR}" "${SWIFTLY_BIN_DIR}"
-printf '%s|%s|%s\n' "${SWIFTLY_HOME_DIR}" "${SWIFTLY_BIN_DIR}" "$*" >> "$log"
+printf '%s|%s|%s|%s\n' "${SWIFTLY_HOME_DIR}" "${SWIFTLY_BIN_DIR}" "$PWD" "$*" >> "$log"
 case "${1:-}" in
   init)
     printf '{"initialized":true}\n' > "${SWIFTLY_HOME_DIR}/config.json"
@@ -473,14 +542,17 @@ case "${1:-}" in
       echo "download failed" >&2
       exit 1
     fi
-    cat > "${SWIFTLY_BIN_DIR}/swift" <<EOF
-#!/bin/sh
-echo "Swift version ${ver}"
-EOF
-    chmod 0755 "${SWIFTLY_BIN_DIR}/swift"
+    : > "${SWIFTLY_HOME_DIR}/installed-${ver}"
     ;;
   use)
-    ver="${2:-unknown}"
+    ver=""
+    for arg in "$@"; do
+      case "$arg" in
+        -*) ;;
+        use) ;;
+        *) ver="$arg" ;;
+      esac
+    done
     cat > "${SWIFTLY_BIN_DIR}/swift" <<EOF
 #!/bin/sh
 echo "Swift version ${ver}"
@@ -557,15 +629,39 @@ esac
         provider.bootstrap_swiftly(&paths, &staged).unwrap();
 
         let swift_bin = provider.install_swift_toolchain(&paths, "6.4.0").unwrap();
-        assert!(swift_bin.is_file());
+        assert!(!swift_bin.exists());
         provider.use_swift_toolchain(&paths, "6.3.0").unwrap();
+        assert!(swift_bin.is_file());
 
         let log = fs::read_to_string(paths.swiftly_home_dir().join("calls.log")).unwrap();
         let lines: Vec<&str> = log.lines().collect();
         assert_eq!(lines.len(), 3);
+        let expected_pwd = paths.swiftly_home_dir().display().to_string();
+        assert!(
+            lines
+                .iter()
+                .all(|l| l.contains(&format!("|{expected_pwd}|")))
+        );
         assert!(lines[0].ends_with("|init --assume-yes --no-modify-profile --skip-install"));
-        assert!(lines[1].ends_with("|install 6.4.0 --assume-yes --use"));
-        assert!(lines[2].ends_with("|use 6.3.0"));
+        assert!(lines[1].ends_with("|install 6.4.0 --assume-yes"));
+        assert!(!lines[1].contains("--use"));
+        assert!(lines[2].ends_with("|use --global-default 6.3.0"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drainer_handles_grandchild_inheriting_fd_without_hanging() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "(sleep 5) >/dev/null 2>&1 & echo fast"]);
+        let out = run_command_bounded(&mut cmd, 2).unwrap();
+        assert!(out.success);
+        assert_eq!(out.stdout.trim(), "fast");
+
+        let mut leak_fd = Command::new("/bin/sh");
+        leak_fd.args(["-c", "sleep 5 & echo ok"]);
+        let out_leak = run_command_bounded(&mut leak_fd, 2).unwrap();
+        assert!(out_leak.success);
+        assert_eq!(out_leak.stdout.trim(), "ok");
     }
 
     #[cfg(unix)]

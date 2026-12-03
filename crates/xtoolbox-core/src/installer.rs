@@ -179,33 +179,43 @@ pub fn install_from_manifest(
 
     let store = ComponentStore::new(paths);
     let lock = store.acquire_lock(component)?;
-
-    let already_installed = store.is_version_installed(component, manifest_version)?;
-    if already_installed {
-        if component == ComponentId::Swift {
-            activate_existing_swift(paths, store, manifest_version, options.verify_smoke)?;
-        }
+    let prior_swift = if component == ComponentId::Swift {
+        store.active_version(ComponentId::Swift)?
     } else {
-        let stage_req = StageRequest {
+        None
+    };
+
+    let stage_req = StageRequest {
+        paths,
+        store,
+        lock: &lock,
+        downloader,
+        component,
+        version: manifest_version,
+        asset,
+        verify_smoke: options.verify_smoke,
+    };
+    let already_installed = ensure_component_staged(&stage_req)?;
+
+    let activation = if component == ComponentId::Swift {
+        activate_swift_with_rollback(
             paths,
             store,
-            lock: &lock,
-            downloader,
+            &lock,
+            config,
+            manifest_version,
+            prior_swift.as_deref(),
+            options.verify_smoke,
+        )?
+    } else {
+        store.activate(
+            &lock,
             component,
-            version: manifest_version,
-            asset,
-            verify_smoke: options.verify_smoke,
-        };
-        download_stage_and_commit(&stage_req)?;
-    }
-
-    let activation = store.activate(
-        &lock,
-        component,
-        manifest_version,
-        config.keep_versions,
-        config.bare_shims,
-    )?;
+            manifest_version,
+            config.keep_versions,
+            config.bare_shims,
+        )?
+    };
     let compat_warnings = collect_compat_warnings(store, manifest)?;
     let sdk_status_notice = run_post_install_hooks(paths, component)?;
 
@@ -217,6 +227,18 @@ pub fn install_from_manifest(
         compat_warnings,
         sdk_status_notice,
     })
+}
+
+fn ensure_component_staged(req: &StageRequest<'_>) -> Result<bool, CoreError> {
+    let already_installed = req.store.is_version_installed(req.component, req.version)?;
+    if already_installed {
+        if req.component == ComponentId::Swift {
+            activate_existing_swift(req.paths, req.store, req.version, req.verify_smoke)?;
+        }
+        return Ok(true);
+    }
+    download_stage_and_commit(req)?;
+    Ok(false)
 }
 
 /// Performs an offline rollback of `component`, switching `swiftly` when rolling back `swift`,
@@ -473,11 +495,13 @@ fn stage_asset(
     component: ComponentId,
     asset: &AssetSpec,
 ) -> Result<(), CoreError> {
-    let url_path = Path::new(&asset.url);
+    let url_no_frag = asset.url.split('#').next().unwrap_or(asset.url.as_str());
+    let clean_url = url_no_frag.split('?').next().unwrap_or(url_no_frag);
+    let url_path = Path::new(clean_url);
     let is_tgz = url_path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("tgz"));
-    if asset.url.to_ascii_lowercase().ends_with(".tar.gz") || is_tgz {
+    if clean_url.to_ascii_lowercase().ends_with(".tar.gz") || is_tgz {
         let _ = extract_tar_gz_safe(part_path, staging_dir)?;
         return Ok(());
     }
@@ -506,6 +530,13 @@ fn run_version_smoke_check(
 
     let mut command = Command::new(&binary);
     command.arg("--version");
+    #[cfg(target_os = "linux")]
+    if component == ComponentId::Xtool
+        && !Path::new("/dev/fuse").exists()
+        && std::env::var_os("APPIMAGE_EXTRACT_AND_RUN").is_none()
+    {
+        command.env("APPIMAGE_EXTRACT_AND_RUN", "1");
+    }
     let output = run_command_bounded(&mut command, SUBPROCESS_TIMEOUT_SECS).map_err(|err| {
         CoreError::SmokeCheckFailed {
             component,
@@ -588,11 +619,54 @@ fn provision_staged_swift(
     }
 
     let _ = provider.bootstrap_swiftly(paths, staged_swiftly)?;
-    let swift_bin = provider.install_swift_toolchain(paths, swift_version)?;
-    if verify_smoke {
-        verify_swift_binary_version(provider, paths, &swift_bin, swift_version)?;
-    }
+    let _ = provider.install_swift_toolchain(paths, swift_version)?;
     Ok(())
+}
+
+fn activate_swift_with_rollback(
+    paths: &ToolboxPaths,
+    store: ComponentStore<'_>,
+    lock: &crate::atomic::ComponentLock,
+    config: &ToolboxConfig,
+    version: &str,
+    prior_swift: Option<&str>,
+    verify_smoke: bool,
+) -> Result<ActivationResult, CoreError> {
+    let provider = IsolatedSwiftlyProvider;
+    if let Err(err) = provider.use_swift_toolchain(paths, version) {
+        restore_prior_swift(provider, paths, prior_swift);
+        return Err(err);
+    }
+    if verify_smoke {
+        let swift_bin = provider.swift_binary_path(paths);
+        if let Err(err) = verify_swift_binary_version(provider, paths, &swift_bin, version) {
+            restore_prior_swift(provider, paths, prior_swift);
+            return Err(err);
+        }
+    }
+    match store.activate(
+        lock,
+        ComponentId::Swift,
+        version,
+        config.keep_versions,
+        config.bare_shims,
+    ) {
+        Ok(res) => Ok(res),
+        Err(err) => {
+            restore_prior_swift(provider, paths, prior_swift);
+            Err(err)
+        }
+    }
+}
+
+fn restore_prior_swift(
+    provider: IsolatedSwiftlyProvider,
+    paths: &ToolboxPaths,
+    prior_swift: Option<&str>,
+) {
+    if let Some(prev) = prior_swift {
+        let _ = provider.use_swift_toolchain(paths, prev);
+    }
 }
 
 fn verify_swift_binary_version(
@@ -656,12 +730,11 @@ fn activate_existing_swift(
         return Ok(());
     }
 
-    if IsolatedSwiftlyProvider::swiftly_binary_path(paths).is_file() {
-        return provider.use_swift_toolchain(paths, version);
-    }
-    let version_dir = paths.component_version_dir(ComponentId::Swift, version)?;
-    if let Some(staged_swiftly) = find_staged_swiftly(&version_dir) {
-        provision_staged_swift(paths, &staged_swiftly, version, verify_smoke)?;
+    if !IsolatedSwiftlyProvider::swiftly_binary_path(paths).is_file() {
+        let version_dir = paths.component_version_dir(ComponentId::Swift, version)?;
+        if let Some(staged_swiftly) = find_staged_swiftly(&version_dir) {
+            provision_staged_swift(paths, &staged_swiftly, version, verify_smoke)?;
+        }
     }
     Ok(())
 }
@@ -719,6 +792,8 @@ fn evaluate_sdk_status_output(output: &crate::swift::BoundedProcessOutput) -> Op
         "incompatible",
         "needs update",
         "update required",
+        "legacy",
+        "rebuild",
     ];
     if action_keywords.iter().any(|kw| lower.contains(kw)) {
         return Some(format!(
@@ -1078,7 +1153,7 @@ mod tests {
             ..EnvSnapshot::default()
         })
         .unwrap();
-        let swiftly_script = "#!/bin/sh\nset -eu\nmkdir -p \"$SWIFTLY_HOME_DIR\" \"$SWIFTLY_BIN_DIR\"\ncase \"${1:-}\" in\n  --version) echo 'swiftly 1.0.0' ;;\n  init) printf '{}' > \"$SWIFTLY_HOME_DIR/config.json\" ;;\n  install|use) printf '#!/bin/sh\\necho \"Swift version %s\"\\n' \"$2\" > \"$SWIFTLY_BIN_DIR/swift\" && chmod 0755 \"$SWIFTLY_BIN_DIR/swift\" ;;\n  *) exit 1 ;;\nesac\n";
+        let swiftly_script = "#!/bin/sh\nset -eu\nmkdir -p \"$SWIFTLY_HOME_DIR\" \"$SWIFTLY_BIN_DIR\"\ncase \"${1:-}\" in\n  --version) echo 'swiftly 1.0.0' ;;\n  init) printf '{}' > \"$SWIFTLY_HOME_DIR/config.json\" ;;\n  install) : > \"$SWIFTLY_HOME_DIR/installed-$2\" ;;\n  use) ver=\"\"; for a in \"$@\"; do case \"$a\" in -*|use) ;; *) ver=\"$a\" ;; esac; done; printf '#!/bin/sh\\necho \"Swift version %s\"\\n' \"$ver\" > \"$SWIFTLY_BIN_DIR/swift\" && chmod 0755 \"$SWIFTLY_BIN_DIR/swift\" ;;\n  *) exit 1 ;;\nesac\n";
         let tar = make_tar_gz_raw("bin/swiftly", swiftly_script);
         let (base_url, handle) = serve_files(vec![
             ("/s63.tar.gz", tar.clone()),
@@ -1192,5 +1267,112 @@ mod tests {
         .unwrap();
         handle.join().unwrap();
         assert_eq!(out2.sdk_status_notice, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_swift_upgrade_smoke_check_restores_prior_swiftly_toolchain() {
+        let dir = TempDir::new().unwrap();
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(dir.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        let swiftly_script = "#!/bin/sh\nset -eu\nmkdir -p \"$SWIFTLY_HOME_DIR\" \"$SWIFTLY_BIN_DIR\"\ncase \"${1:-}\" in\n  --version) echo 'swiftly 1.0.0' ;;\n  init) printf '{}' > \"$SWIFTLY_HOME_DIR/config.json\" ;;\n  install) : > \"$SWIFTLY_HOME_DIR/installed-$2\" ;;\n  use) ver=\"\"; for a in \"$@\"; do case \"$a\" in -*|use) ;; *) ver=\"$a\" ;; esac; done; if [ \"$ver\" = \"6.4.0\" ]; then printf '#!/bin/sh\\necho \"Swift broken\"\\n' > \"$SWIFTLY_BIN_DIR/swift\"; else printf '#!/bin/sh\\necho \"Swift version %s\"\\n' \"$ver\" > \"$SWIFTLY_BIN_DIR/swift\"; fi; chmod 0755 \"$SWIFTLY_BIN_DIR/swift\" ;;\n  *) exit 1 ;;\nesac\n";
+        let tar = make_tar_gz_raw("bin/swiftly", swiftly_script);
+        let (base_url, handle) = serve_files(vec![
+            ("/s63.tar.gz?token=a", tar.clone()),
+            ("/s64.tar.gz?token=b", tar.clone()),
+        ]);
+        let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let m1 = build_component_manifest(
+            &kp,
+            "swift",
+            &base_url,
+            "6.3.0",
+            &tar,
+            "/s63.tar.gz?token=a",
+        );
+        let m2 = build_component_manifest(
+            &kp,
+            "swift",
+            &base_url,
+            "6.4.0",
+            &tar,
+            "/s64.tar.gz?token=b",
+        );
+        let opts = InstallOptions::default();
+        let cfg = ToolboxConfig::default();
+        let client = test_client();
+
+        install_from_manifest(&paths, &cfg, &client, &m1, ComponentId::Swift, None, &opts).unwrap();
+        let err =
+            install_from_manifest(&paths, &cfg, &client, &m2, ComponentId::Swift, None, &opts)
+                .unwrap_err();
+        handle.join().unwrap();
+        assert!(matches!(err, CoreError::SmokeCheckFailed { .. }));
+
+        let store = ComponentStore::new(&paths);
+        assert_eq!(
+            store.active_version(ComponentId::Swift).unwrap().as_deref(),
+            Some("6.3.0")
+        );
+        let swift_bin = IsolatedSwiftlyProvider.swift_binary_path(&paths);
+        let ver_out = String::from_utf8(
+            Command::new(&swift_bin)
+                .arg("--version")
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        assert!(ver_out.contains("6.3.0"));
+    }
+
+    #[test]
+    fn stage_asset_handles_tar_gz_query_and_sdk_status_matches_upstream() {
+        let dir = TempDir::new().unwrap();
+        let tar_bytes = make_tar_gz_raw("bin/xtoolbox", "#!/bin/sh\necho ok\n");
+        let part = dir.path().join("asset.part");
+        fs::write(&part, &tar_bytes).unwrap();
+        let staging = dir.path().join("stage");
+        let asset = AssetSpec {
+            url: String::from("https://example.com/pkg.tar.gz?sig=secret#frag"),
+            sha256: String::from("unused"),
+            bytes: tar_bytes.len() as u64,
+            sig: None,
+            zsync: None,
+        };
+        stage_asset(&part, &staging, ComponentId::Xtoolbox, &asset).unwrap();
+        assert!(staging.join("bin/xtoolbox").is_file());
+
+        let ok = crate::swift::BoundedProcessOutput {
+            success: true,
+            exit_code: Some(0),
+            stdout: String::from(
+                "Darwin SDK is installed\n  Path: /tmp/sdk\n  Flavor: ios\n  Version: 18.0\n",
+            ),
+            stderr: String::new(),
+            timed_out: false,
+        };
+        assert_eq!(evaluate_sdk_status_output(&ok), None);
+
+        let not_inst = crate::swift::BoundedProcessOutput {
+            success: true,
+            exit_code: Some(0),
+            stdout: String::from("Not installed\n"),
+            stderr: String::new(),
+            timed_out: false,
+        };
+        assert!(evaluate_sdk_status_output(&not_inst).is_some());
+
+        let legacy = crate::swift::BoundedProcessOutput {
+            success: true,
+            exit_code: Some(0),
+            stdout: String::from("Darwin SDK is installed\n  Flavor: legacy\n"),
+            stderr: String::new(),
+            timed_out: false,
+        };
+        assert!(evaluate_sdk_status_output(&legacy).is_some());
     }
 }

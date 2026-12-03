@@ -230,6 +230,64 @@ pub fn render_profile_block(paths: &ToolboxPaths, shell: ShellKind) -> Result<St
     }
 }
 
+/// Maximum number of top-level entries inspected when verifying `implode` directory ownership.
+pub const IMPLODE_OWNERSHIP_SCAN_MAX: usize = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RootKind {
+    Data,
+    Cache,
+    Config,
+    State,
+}
+
+/// Validates `# >>> xtoolbox env >>>` / `# <<< xtoolbox env <<<` fence markers.
+///
+/// Rejects unmatched, reversed, or duplicate fences with [`CoreError::ConfigInvalid`].
+///
+/// # Errors
+///
+/// Returns [`CoreError::ConfigInvalid`] when fence markers are malformed.
+pub fn validate_fence_structure(lines: &[&str]) -> Result<Option<(usize, usize)>, CoreError> {
+    let mut start_indices = Vec::new();
+    let mut end_indices = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_end();
+        if trimmed == ENV_FENCE_START {
+            start_indices.push(idx);
+        } else if trimmed == ENV_FENCE_END {
+            end_indices.push(idx);
+        }
+    }
+
+    if start_indices.len() > 1 || end_indices.len() > 1 {
+        return Err(CoreError::ConfigInvalid {
+            message: String::from(
+                "shell profile contains duplicate xtoolbox env fence blocks; resolve manually",
+            ),
+        });
+    }
+
+    match (start_indices.first().copied(), end_indices.first().copied()) {
+        (None, None) => Ok(None),
+        (Some(_), None) | (None, Some(_)) => Err(CoreError::ConfigInvalid {
+            message: String::from(
+                "shell profile contains an unclosed xtoolbox env fence block; resolve manually",
+            ),
+        }),
+        (Some(start_idx), Some(end_idx)) => {
+            if end_idx <= start_idx {
+                return Err(CoreError::ConfigInvalid {
+                    message: String::from(
+                        "shell profile has closing xtoolbox env fence before opening fence",
+                    ),
+                });
+            }
+            Ok(Some((start_idx, end_idx)))
+        }
+    }
+}
+
 /// Idempotently inserts or replaces the `# >>> xtoolbox env >>>` block in `existing`.
 ///
 /// # Panics
@@ -238,9 +296,28 @@ pub fn render_profile_block(paths: &ToolboxPaths, shell: ShellKind) -> Result<St
 #[must_use]
 pub fn upsert_fenced_block(existing: &str, block: &str) -> String {
     let lines: Vec<&str> = existing.lines().collect();
-    let block_lines: Vec<&str> = block.lines().collect();
+    let bounds = find_fence_bounds(&lines);
+    let rendered = render_upserted_lines(lines, block, bounds);
+    assert!(rendered.contains(ENV_FENCE_START));
+    assert!(rendered.contains(ENV_FENCE_END));
+    rendered
+}
 
-    let mut out = if let Some((start_idx, end_idx)) = find_fence_bounds(&lines) {
+/// Inserts or replaces the fenced block after validating existing fence integrity.
+///
+/// # Errors
+///
+/// Returns [`CoreError::ConfigInvalid`] if `existing` has malformed, unclosed,
+/// or duplicate `xtoolbox env` fences.
+pub fn upsert_fenced_block_checked(existing: &str, block: &str) -> Result<String, CoreError> {
+    let lines: Vec<&str> = existing.lines().collect();
+    let bounds = validate_fence_structure(&lines)?;
+    Ok(render_upserted_lines(lines, block, bounds))
+}
+
+fn render_upserted_lines(lines: Vec<&str>, block: &str, bounds: Option<(usize, usize)>) -> String {
+    let block_lines: Vec<&str> = block.lines().collect();
+    let mut out = if let Some((start_idx, end_idx)) = bounds {
         let mut rebuilt = Vec::with_capacity(lines.len().saturating_add(block_lines.len()));
         rebuilt.extend_from_slice(lines.get(..start_idx).unwrap_or(&[]));
         rebuilt.extend_from_slice(&block_lines);
@@ -260,8 +337,6 @@ pub fn upsert_fenced_block(existing: &str, block: &str) -> String {
         rendered.push('\n');
     }
     out.clear();
-    assert!(rendered.contains(ENV_FENCE_START));
-    assert!(rendered.contains(ENV_FENCE_END));
     rendered
 }
 
@@ -278,22 +353,45 @@ pub fn strip_fenced_block(existing: &str) -> (String, bool) {
         let Some((start_idx, end_idx)) = find_fence_bounds(&lines) else {
             break;
         };
-        let mut before = lines.get(..start_idx).unwrap_or(&[]).to_vec();
-        let mut after = lines
-            .get(end_idx.saturating_add(1)..)
-            .unwrap_or(&[])
-            .to_vec();
-
-        if after.is_empty() && before.last().is_some_and(|line| line.is_empty()) {
-            let _ = before.pop();
-        } else if before.is_empty() && after.first().is_some_and(|line| line.is_empty()) {
-            after.remove(0);
-        }
-        before.extend(after);
-        lines = before;
+        lines = strip_fence_range(&lines, start_idx, end_idx);
         changed = true;
     }
 
+    finish_stripped_lines(existing, &lines, changed)
+}
+
+/// Validates fence integrity and removes a well-formed `# >>> xtoolbox env >>>` block.
+///
+/// # Errors
+///
+/// Returns [`CoreError::ConfigInvalid`] if `existing` has malformed, unclosed,
+/// or duplicate `xtoolbox env` fences.
+pub fn strip_fenced_block_checked(existing: &str) -> Result<(String, bool), CoreError> {
+    let lines: Vec<&str> = existing.lines().collect();
+    let Some((start_idx, end_idx)) = validate_fence_structure(&lines)? else {
+        return Ok((existing.to_string(), false));
+    };
+    let updated = strip_fence_range(&lines, start_idx, end_idx);
+    Ok(finish_stripped_lines(existing, &updated, true))
+}
+
+fn strip_fence_range<'a>(lines: &[&'a str], start_idx: usize, end_idx: usize) -> Vec<&'a str> {
+    let mut before = lines.get(..start_idx).unwrap_or(&[]).to_vec();
+    let mut after = lines
+        .get(end_idx.saturating_add(1)..)
+        .unwrap_or(&[])
+        .to_vec();
+
+    if after.is_empty() && before.last().is_some_and(|line| line.is_empty()) {
+        let _ = before.pop();
+    } else if before.is_empty() && after.first().is_some_and(|line| line.is_empty()) {
+        after.remove(0);
+    }
+    before.extend(after);
+    before
+}
+
+fn finish_stripped_lines(existing: &str, lines: &[&str], changed: bool) -> (String, bool) {
     if !changed {
         return (existing.to_string(), false);
     }
@@ -384,13 +482,13 @@ pub fn implode(
     }
 
     let targets = collect_implode_targets(paths);
-    for target in &targets {
-        validate_implode_target(target, options.user_home_guard.as_deref())?;
+    for (kinds, target) in &targets {
+        validate_implode_target(target, kinds, options.user_home_guard.as_deref())?;
     }
 
     let cleaned_profiles = clean_profile_files(&options.profile_paths)?;
     let mut removed_dirs = Vec::new();
-    for target in targets {
+    for (_, target) in targets {
         if remove_target_root(&target)? {
             removed_dirs.push(target);
         }
@@ -427,7 +525,7 @@ fn upsert_profile_file(profile: &Path, block: &str) -> Result<(), CoreError> {
         String::new()
     };
 
-    let updated = upsert_fenced_block(&existing, block);
+    let updated = upsert_fenced_block_checked(&existing, block)?;
     if !profile.exists() || updated != existing {
         write_atomic(profile, updated.as_bytes())?;
     }
@@ -447,7 +545,7 @@ fn clean_profile_files(profile_paths: &[PathBuf]) -> Result<Vec<PathBuf>, CoreEr
                 profile.display()
             ),
         })?;
-        let (updated, changed) = strip_fenced_block(&text);
+        let (updated, changed) = strip_fenced_block_checked(&text)?;
         if changed {
             write_atomic(profile, updated.as_bytes())?;
             cleaned.push(profile.clone());
@@ -456,32 +554,35 @@ fn clean_profile_files(profile_paths: &[PathBuf]) -> Result<Vec<PathBuf>, CoreEr
     Ok(cleaned)
 }
 
-fn collect_implode_targets(paths: &ToolboxPaths) -> Vec<PathBuf> {
+fn collect_implode_targets(paths: &ToolboxPaths) -> Vec<(Vec<RootKind>, PathBuf)> {
     let candidates = [
-        paths.data_dir(),
-        paths.cache_dir(),
-        paths.config_dir(),
-        paths.state_dir(),
+        (RootKind::Data, paths.data_dir()),
+        (RootKind::Cache, paths.cache_dir()),
+        (RootKind::Config, paths.config_dir()),
+        (RootKind::State, paths.state_dir()),
     ];
-    let mut unique: Vec<PathBuf> = Vec::with_capacity(candidates.len());
-    for candidate in candidates {
-        let duplicate = unique.iter().any(|seen| {
-            if seen == candidate {
-                return true;
-            }
-            if let (Ok(left), Ok(right)) = (fs::canonicalize(seen), fs::canonicalize(candidate)) {
-                return left == right;
-            }
-            false
+    let mut unique: Vec<(Vec<RootKind>, PathBuf)> = Vec::with_capacity(candidates.len());
+    for (kind, candidate) in candidates {
+        let existing_idx = unique.iter().position(|(_, seen)| {
+            seen == candidate
+                || canonicalize_best_effort(seen) == canonicalize_best_effort(candidate)
         });
-        if !duplicate {
-            unique.push(candidate.to_path_buf());
+        if let Some(idx) = existing_idx {
+            if let Some((kinds, _)) = unique.get_mut(idx) {
+                kinds.push(kind);
+            }
+        } else {
+            unique.push((vec![kind], candidate.to_path_buf()));
         }
     }
     unique
 }
 
-fn validate_implode_target(target: &Path, user_home_guard: Option<&Path>) -> Result<(), CoreError> {
+fn validate_implode_target(
+    target: &Path,
+    kinds: &[RootKind],
+    user_home_guard: Option<&Path>,
+) -> Result<(), CoreError> {
     if !target.is_absolute() {
         return Err(CoreError::ImplodeRefused {
             message: format!("refusing relative target path '{}'", target.display()),
@@ -508,16 +609,54 @@ fn validate_implode_target(target: &Path, user_home_guard: Option<&Path>) -> Res
     if let Some(home) = user_home_guard {
         guard_against_protected_paths(target, home)?;
     }
-    Ok(())
+    validate_implode_ownership(target, kinds)
+}
+
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let mut suffix_parts = Vec::new();
+    let mut cursor = path;
+    while let Some(name) = cursor.file_name() {
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        suffix_parts.push(name.to_os_string());
+        if let Ok(canon_parent) = fs::canonicalize(parent) {
+            let mut rebuilt = canon_parent;
+            for part in suffix_parts.into_iter().rev() {
+                rebuilt.push(part);
+            }
+            return rebuilt;
+        }
+        cursor = parent;
+    }
+    path.to_path_buf()
 }
 
 fn guard_against_protected_paths(target: &Path, home: &Path) -> Result<(), CoreError> {
-    let xtool_dir = home.join(".config").join("xtool");
+    let config_dir = home.join(".config");
+    let local_dir = home.join(".local");
+    let local_share_dir = local_dir.join("share");
+    let local_state_dir = local_dir.join("state");
+    let cache_dir = home.join(".cache");
+    let xtool_dir = config_dir.join("xtool");
     let swiftpm_dir = home.join(".swiftpm");
 
-    let protected = [home, xtool_dir.as_path(), swiftpm_dir.as_path()];
+    let protected = [
+        home,
+        config_dir.as_path(),
+        local_dir.as_path(),
+        local_share_dir.as_path(),
+        local_state_dir.as_path(),
+        cache_dir.as_path(),
+        xtool_dir.as_path(),
+        swiftpm_dir.as_path(),
+    ];
+    let c_target = canonicalize_best_effort(target);
     for prot in protected {
-        if prot.starts_with(target) {
+        if prot.starts_with(target) || target == prot {
             return Err(CoreError::ImplodeRefused {
                 message: format!(
                     "target '{}' overlaps protected directory '{}'",
@@ -526,9 +665,8 @@ fn guard_against_protected_paths(target: &Path, home: &Path) -> Result<(), CoreE
                 ),
             });
         }
-        if let (Ok(c_target), Ok(c_prot)) = (fs::canonicalize(target), fs::canonicalize(prot))
-            && c_prot.starts_with(&c_target)
-        {
+        let c_prot = canonicalize_best_effort(prot);
+        if c_prot.starts_with(&c_target) || c_target == c_prot {
             return Err(CoreError::ImplodeRefused {
                 message: format!(
                     "target '{}' resolves over protected directory '{}'",
@@ -540,7 +678,8 @@ fn guard_against_protected_paths(target: &Path, home: &Path) -> Result<(), CoreE
     }
 
     for tool_owned in [&xtool_dir, &swiftpm_dir] {
-        if target.starts_with(tool_owned) {
+        let c_owned = canonicalize_best_effort(tool_owned);
+        if target.starts_with(tool_owned) || c_target.starts_with(&c_owned) {
             return Err(CoreError::ImplodeRefused {
                 message: format!(
                     "target '{}' lies inside tool-owned directory '{}'",
@@ -551,6 +690,78 @@ fn guard_against_protected_paths(target: &Path, home: &Path) -> Result<(), CoreE
         }
     }
     Ok(())
+}
+
+fn validate_implode_ownership(target: &Path, kinds: &[RootKind]) -> Result<(), CoreError> {
+    let Ok(meta) = fs::symlink_metadata(target) else {
+        return Ok(());
+    };
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    let entries = fs::read_dir(target)
+        .map_err(|err| CoreError::io("inspect implode directory", target, &err))?;
+    let mut seen: usize = 0;
+    for entry_res in entries {
+        seen = seen.saturating_add(1);
+        if seen > IMPLODE_OWNERSHIP_SCAN_MAX {
+            return Err(CoreError::ImplodeRefused {
+                message: format!(
+                    "target '{}' contains more than {IMPLODE_OWNERSHIP_SCAN_MAX} top-level entries",
+                    target.display()
+                ),
+            });
+        }
+        let entry = entry_res.map_err(|err| CoreError::io("read implode entry", target, &err))?;
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            return Err(CoreError::ImplodeRefused {
+                message: format!(
+                    "target '{}' contains non-UTF-8 entry unrelated to xtoolbox",
+                    target.display()
+                ),
+            });
+        };
+        if !is_allowed_root_entry(name, kinds) {
+            return Err(CoreError::ImplodeRefused {
+                message: format!(
+                    "target '{}' contains non-toolbox entry '{name}'",
+                    target.display()
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn is_allowed_root_entry(name: &str, kinds: &[RootKind]) -> bool {
+    const DATA_ENTRIES: &[&str] = &[
+        "bin",
+        "current",
+        "active.json",
+        "previous.json",
+        "versions",
+        "tools",
+        "apple",
+        "apple-store",
+        "runtimes",
+        ".install-complete.json",
+    ];
+    const CONFIG_ENTRIES: &[&str] = &["config.toml", "env", "env.fish"];
+    const CACHE_ENTRIES: &[&str] = &[
+        "manifest.json",
+        "manifest.json.minisig",
+        "update-check.json",
+        "downloads",
+    ];
+    const STATE_ENTRIES: &[&str] = &["locks", "setup.json", "setup-state.json", "xsim", "logs"];
+
+    kinds.iter().any(|kind| match kind {
+        RootKind::Data => DATA_ENTRIES.contains(&name),
+        RootKind::Config => CONFIG_ENTRIES.contains(&name),
+        RootKind::Cache => CACHE_ENTRIES.contains(&name),
+        RootKind::State => STATE_ENTRIES.contains(&name),
+    })
 }
 
 fn remove_target_root(target: &Path) -> Result<bool, CoreError> {
@@ -717,9 +928,9 @@ mod tests {
         let swiftpm_state = fake_home.join(".swiftpm/configuration");
         write_atomic(&xtool_cfg, b"{\"team\":\"ABC\"}").unwrap();
         write_atomic(&swiftpm_state, b"ok").unwrap();
-        write_atomic(&paths.data_dir().join("marker"), b"1").unwrap();
-        write_atomic(&paths.cache_dir().join("marker"), b"1").unwrap();
-        write_atomic(&paths.state_dir().join("marker"), b"1").unwrap();
+        write_atomic(&paths.data_dir().join("active.json"), b"{}").unwrap();
+        write_atomic(&paths.cache_dir().join("update-check.json"), b"{}").unwrap();
+        write_atomic(&paths.state_dir().join("setup.json"), b"{}").unwrap();
 
         let profile = fake_home.join(".profile");
         write_atomic(&profile, b"export LANG=C\n").unwrap();
@@ -774,5 +985,82 @@ mod tests {
             "{\"team\":\"ABC\"}"
         );
         assert_eq!(fs::read_to_string(&swiftpm_state).unwrap(), "ok");
+    }
+
+    #[test]
+    fn malformed_fences_are_refused_without_mutating_profile() {
+        let dir = TempDir::new().unwrap();
+        let paths = test_paths(&dir);
+        let unclosed = dir.path().join(".zshrc");
+        let original_unclosed = format!("export PATH=/usr/bin\n{ENV_FENCE_START}\nexport FOO=1\n");
+        write_atomic(&unclosed, original_unclosed.as_bytes()).unwrap();
+        let err = setup_env(
+            &paths,
+            &EnvSetupOptions {
+                profile_path: Some(unclosed.clone()),
+                shell: Some(ShellKind::Posix),
+                ..EnvSetupOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, CoreError::ConfigInvalid { .. }));
+        assert_eq!(fs::read_to_string(&unclosed).unwrap(), original_unclosed);
+
+        let block = render_profile_block(&paths, ShellKind::Posix).unwrap();
+        let dup_body = format!("{block}\n{block}");
+        assert!(matches!(
+            upsert_fenced_block_checked(&dup_body, &block),
+            Err(CoreError::ConfigInvalid { .. })
+        ));
+        assert!(matches!(
+            strip_fenced_block_checked(&dup_body),
+            Err(CoreError::ConfigInvalid { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn implode_refuses_xdg_parents_symlinks_and_unknown_files() {
+        let root = TempDir::new().unwrap();
+        let real_home = root.path().join("real-home");
+        let sym_home = root.path().join("sym-home");
+        fs::create_dir_all(real_home.join(".config")).unwrap();
+        std::os::unix::fs::symlink(&real_home, &sym_home).unwrap();
+
+        let bad_cfg_paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(root.path().join("xt")),
+            xtoolbox_config_dir: Some(real_home.join(".config")),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        let err_xdg = implode(
+            &bad_cfg_paths,
+            &ImplodeOptions {
+                confirmed: true,
+                user_home_guard: Some(sym_home.clone()),
+                profile_paths: Vec::new(),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err_xdg, CoreError::ImplodeRefused { .. }));
+
+        let xt_paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(root.path().join("xt-owned")),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        let user_file = xt_paths.data_dir().join("my_project.txt");
+        write_atomic(&user_file, b"keep me").unwrap();
+        let err_unknown = implode(
+            &xt_paths,
+            &ImplodeOptions {
+                confirmed: true,
+                user_home_guard: Some(sym_home),
+                profile_paths: Vec::new(),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err_unknown, CoreError::ImplodeRefused { .. }));
+        assert!(user_file.exists());
     }
 }

@@ -177,7 +177,7 @@ mod stage1_3_tests {
     }
 
     fn start_swift_and_xtool_server(kp: &minisign::KeyPair) -> (String, thread::JoinHandle<()>) {
-        let swiftly_script = "#!/bin/sh\nset -eu\nmkdir -p \"$SWIFTLY_HOME_DIR\" \"$SWIFTLY_BIN_DIR\"\nprintf '%s|%s\\n' \"$SWIFTLY_HOME_DIR\" \"$*\" >> \"$SWIFTLY_HOME_DIR/calls.log\"\ncase \"${1:-}\" in\n  --version) echo 'swiftly 1.0.0' ;;\n  init) printf '{}' > \"$SWIFTLY_HOME_DIR/config.json\" ;;\n  install|use) printf '#!/bin/sh\\necho \"Swift %s:$SWIFTLY_HOME_DIR\"\\n' \"$2\" > \"$SWIFTLY_BIN_DIR/swift\" && chmod 0755 \"$SWIFTLY_BIN_DIR/swift\" ;;\n  *) exit 1 ;;\nesac\n";
+        let swiftly_script = "#!/bin/sh\nset -eu\nmkdir -p \"$SWIFTLY_HOME_DIR\" \"$SWIFTLY_BIN_DIR\"\nprintf '%s|%s\\n' \"$SWIFTLY_HOME_DIR\" \"$*\" >> \"$SWIFTLY_HOME_DIR/calls.log\"\ncase \"${1:-}\" in\n  --version) echo 'swiftly 1.0.0' ;;\n  init) printf '{}' > \"$SWIFTLY_HOME_DIR/config.json\" ;;\n  install) : > \"$SWIFTLY_HOME_DIR/installed-$2\" ;;\n  use) ver=\"\"; for a in \"$@\"; do case \"$a\" in -*|use) ;; *) ver=\"$a\" ;; esac; done; printf '#!/bin/sh\\necho \"Swift %s:$SWIFTLY_HOME_DIR\"\\n' \"$ver\" > \"$SWIFTLY_BIN_DIR/swift\" && chmod 0755 \"$SWIFTLY_BIN_DIR/swift\" ;;\n  *) exit 1 ;;\nesac\n";
         let xtool_script = "#!/bin/sh\nif [ \"${1:-}\" = \"--version\" ]; then echo 'xtool 1.22.2'; exit 0; fi\nif [ \"${1:-} ${2:-}\" = \"sdk status\" ]; then echo 'No Darwin SDK installed' >&2; exit 1; fi\n";
         let swift_tar = build_tar_gz_script("bin/swiftly", swiftly_script);
         let xtool_tar = build_tar_gz_script("xtool.AppImage", xtool_script);
@@ -589,12 +589,73 @@ mod stage1_3_tests {
             fs::read_link(dir.path().join("data/current")).unwrap(),
             Path::new("versions/1.2.4")
         );
+        let prev_json: serde_json::Value = serde_json::from_slice(
+            &fs::read(dir.path().join("data/versions/previous.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(prev_json["version"], "1.2.3");
         assert_eq!(
             fs::read_to_string(dir.path().join("handoff.log"))
                 .unwrap()
                 .trim(),
             "setup --from-installer"
         );
+        assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_sh_rejects_symlink_in_tarball_and_update_bg_honors_offline() {
+        let dir = TempDir::new().unwrap();
+        let offline = run_cli(
+            dir.path(),
+            &["update", "--check", "--background", "--offline", "--json"],
+        );
+        assert!(offline.status.success());
+        let off_json: serde_json::Value = serde_json::from_slice(&offline.stdout).unwrap();
+        assert_eq!(off_json["status"], "suppressed");
+
+        let install_sh = repo_root().join("install.sh");
+        let archive_name = format!(
+            "xtoolbox-{}-{}.tar.gz",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        );
+        let encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        let mut builder = Builder::new(encoder);
+        let mut header = Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_size(0);
+        header.set_mode(0o777);
+        builder
+            .append_link(&mut header, "bin/xtoolbox", "/etc/passwd")
+            .unwrap();
+        builder.finish().unwrap();
+        let tar = builder.into_inner().unwrap().finish().unwrap();
+        let sums = format!("{}  {archive_name}\n", sha256_hex(&tar));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let (_hits, handle) = spawn_server(
+            listener,
+            vec![
+                ("/1.0.0/SHA256SUMS".into(), sums.into_bytes()),
+                (format!("/1.0.0/{archive_name}"), tar),
+            ],
+            2,
+        );
+        let tmp = dir.path().join("tmp");
+        fs::create_dir_all(&tmp).unwrap();
+        let out = run_install_sh(
+            &install_sh,
+            dir.path(),
+            &tmp,
+            &base_url,
+            &[("XTOOLBOX_VERSION", "1.0.0"), ("XTOOLBOX_SKIP_SETUP", "1")],
+        );
+        handle.join().unwrap();
+        assert!(!out.status.success());
+        assert!(!dir.path().join("data/current").exists());
         assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0);
     }
 

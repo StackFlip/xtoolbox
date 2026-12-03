@@ -14,16 +14,18 @@ mod dispatch;
 
 use std::env;
 use std::io::{self, IsTerminal, Write};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
 
+use xtoolbox_core::config::ToolboxConfig;
+use xtoolbox_core::manifest::Channel;
 use xtoolbox_core::paths::{EnvSnapshot, ToolboxPaths};
 use xtoolbox_core::shim::{
     BypassPolicy, ENV_XTOOLBOX_BYPASS, InvocationMode, resolve_invocation,
     resolve_prefixed_subcommand,
 };
 use xtoolbox_core::update_check::{
-    UpdateCheckEnv, format_tty_notice, is_update_check_suppressed, load_update_check_record,
-    mark_notice_prompted,
+    UpdateCheckEnv, UpdateCheckRecord, format_tty_notice, is_check_due_for_channel,
+    is_update_check_suppressed, load_update_check_record, mark_notice_prompted,
 };
 use xtoolbox_core::{DOMAIN, ORG_NAME, PRODUCT_NAME, TOOLBOX_VERSION, unix_timestamp_secs};
 
@@ -152,6 +154,7 @@ fn run_toolbox(
 
     if exit == ExitCode::SUCCESS && should_emit_update_notice(subcommand, tail) {
         maybe_emit_cached_update_notice(paths, ctx, stderr);
+        maybe_spawn_background_update_check(subcommand, tail, paths, ctx);
     }
     exit
 }
@@ -164,6 +167,57 @@ fn should_emit_update_notice(subcommand: &str, tail: &[String]) -> bool {
         return false;
     }
     !(subcommand == "update" && tail.iter().any(|arg| arg == "--background"))
+}
+
+fn should_spawn_background_check(
+    subcommand: &str,
+    tail: &[String],
+    is_stderr_tty: bool,
+    env_vars: &UpdateCheckEnv,
+    record: Option<&UpdateCheckRecord>,
+    channel: Channel,
+    now_unix: u64,
+) -> bool {
+    if !is_stderr_tty || is_update_check_suppressed(env_vars) {
+        return false;
+    }
+    if matches!(subcommand, "update" | "implode") || tail.iter().any(|arg| arg == "--json") {
+        return false;
+    }
+    is_check_due_for_channel(record, channel, now_unix)
+}
+
+fn maybe_spawn_background_update_check(
+    subcommand: &str,
+    tail: &[String],
+    paths: &ToolboxPaths,
+    ctx: &RunContext,
+) {
+    let record = load_update_check_record(paths).ok().flatten();
+    let channel = ToolboxConfig::load(paths).map_or(Channel::Stable, |cfg| {
+        cfg.effective_channel(TOOLBOX_VERSION)
+    });
+    let now = unix_timestamp_secs();
+    if !should_spawn_background_check(
+        subcommand,
+        tail,
+        ctx.is_stderr_tty,
+        &ctx.update_env,
+        record.as_ref(),
+        channel,
+        now,
+    ) {
+        return;
+    }
+    let Ok(exe) = env::current_exe() else {
+        return;
+    };
+    let _ = Command::new(exe)
+        .args(["update", "--check", "--background"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
 }
 
 fn maybe_emit_cached_update_notice(paths: &ToolboxPaths, ctx: &RunContext, stderr: &mut dyn Write) {
@@ -218,4 +272,65 @@ fn help_text() -> String {
          \x20   -h, --help              Show this help message\n\
          \x20   -V, --version           Print version\n"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn background_spawn_predicate_checks_tty_subcommand_json_and_channel() {
+        let clean = UpdateCheckEnv::default();
+        let recent_stable = UpdateCheckRecord {
+            checked_at_unix: 100_000,
+            latest_version: String::from("1.0.0"),
+            channel: Channel::Stable,
+            prompted_at_unix: None,
+        };
+        assert!(!should_spawn_background_check(
+            "status",
+            &[],
+            false,
+            &clean,
+            None,
+            Channel::Stable,
+            100_010
+        ));
+        assert!(!should_spawn_background_check(
+            "update",
+            &[],
+            true,
+            &clean,
+            None,
+            Channel::Stable,
+            100_010
+        ));
+        assert!(!should_spawn_background_check(
+            "status",
+            &[String::from("--json")],
+            true,
+            &clean,
+            None,
+            Channel::Stable,
+            100_010
+        ));
+        assert!(!should_spawn_background_check(
+            "status",
+            &[],
+            true,
+            &clean,
+            Some(&recent_stable),
+            Channel::Stable,
+            100_010
+        ));
+        assert!(should_spawn_background_check(
+            "status",
+            &[],
+            true,
+            &clean,
+            Some(&recent_stable),
+            Channel::Nightly,
+            100_010
+        ));
+    }
 }
