@@ -56,9 +56,12 @@ parallel without destabilizing or coupling to `xsim-linux`.
 5. **Diagnostics and setup:** a fast (`< 2 s`) `xtoolbox doctor --json` and an
    idempotent, resumable `xtoolbox setup` wizard.
 
-Every command supports `--json`. A desktop GUI (Tauri AppImage speaking to
-`xtoolbox serve` over `STATE/rpc.sock`) is deferred post-v1 and must never hold
-business logic absent from the CLI.
+Every command supports `--json`. A planned post-v1 desktop GUI
+(JetBrains-Toolbox-style **GPUI** app speaking to `xtoolbox serve` over
+`STATE/rpc.sock`, superseding the earlier Tauri AppImage idea) is deferred post-v1
+and must never hold business logic absent from the CLI; for Stage 3 container engine
+setup, the GUI supports 1-click installation via `pkexec` / PolicyKit alongside
+`sudo` in `xtoolbox setup` CLI.
 
 ### 2. Hard Boundary with `xsim` (Stages 0–2)
 
@@ -68,7 +71,7 @@ contract (Stage 3), `xtoolbox` enforces a **Hard Boundary** against `xsim-linux`
 - **Zero coupling** to `xsim-linux` source code, Docker/Podman containers,
   Darling prefixes, or the `/mnt/DATA` SMR cache disk.
 - **No speculative `xsim` host checks** in `xtoolbox doctor` (such as Vulkan,
-  lavapipe, or rootless Podman probes) until Stage 3 locks §10. (Checking `/dev/fuse`
+  lavapipe, or Podman/`docker info` container probes) until Stage 3 locks §10. (Checking `/dev/fuse`
   is permitted strictly for Stage 1/2 `xtool` AppImage `APPIMAGE_EXTRACT_AND_RUN=1`
   fallback, never as an `xsim` container or runtime probe.)
 - **Exactly three narrow seams are reserved in Stages 0–2:**
@@ -133,8 +136,11 @@ repo's ADR**, not in `xtoolbox`, preserving the Hard Boundary.
   disk contention on `/mnt/DATA`, or breaking refactors when `xsim`'s container
   and Vulkan host architecture settles.
 - Legacy Draft 1 §10 (`xsim` release contract) is superseded and will be
-  replaced by a Stage 3 ADR once `xsim` Metal Step 2+ locks the host service,
-  GPU passthrough, and rootless Podman rules.
+  replaced by a Stage 3 ADR aligning with `xsim` ADR-0002 (no custom
+  `userns`/`bwrap` sandbox runtime; upstream OCI engines with rootless Podman
+  default + Docker first-class option after `docker info` check, persisted
+  `podman` | `docker` config + `--engine podman|docker` override, and
+  `podman | docker.io` distro deps alongside host-native `xsim-gpud`).
 - `xtoolbox` remains MIT-licensed with zero GPL-3.0 Darling code linked into its
   binary; `xsim`'s patched Darling runtime stays cleanly separated across process
   and container boundaries with its own published GPL-3.0 source.

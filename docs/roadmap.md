@@ -14,9 +14,9 @@ and the [ADR-003](adr/0003-native-app-store-connect-uploader.md) upload contract
 | **Stage 2.1** | **Done (fixture-tested)** | Content-addressed Apple Artifact Store, OS keyring, shared IDMSA auth, parallel `ArtifactDownloader`, Apple catalogs & SDK handoff, non-`xsim` `doctor`, resumable `setup` | Live Apple IDMSA/SRP sign-in, real OS keyrings (D-Bus Secret Service / macOS Keychain), and live `mobileAsset` / Apple CDN simulator runtime downloads remain untested until verified with a real Apple Account |
 | **Stage 2.2** | **Spike ready** | Standalone `ASSET`-only ASC uploader spike (`spikes/asc-upload-spike/`) supporting `v1` `.p8` JWT and `iris` cookie | Blocked on an Apple Developer account + throwaway `.ipa` for live empirical validation |
 | **Stage 2.3** | **Pending** | Native `xtoolbox upload` (`Transporter.app` UX, preflight, 3-tier auth with `APP_MANAGER` `.p8` auto-mint, chunked upload, polling) | Gated on Stage 2.2 empirical findings |
-| **Stage 3 (3.1–3.2)** | **Gated on `xsim`** | Refreshed §10 `xsim` release contract, GPU/container `doctor`, Linux `simctl` shim wiring, runtime extraction & prefixes | `3.1` gated on `xsim` Metal Step 2+; `3.2` gated on clean `xsim` self-boot & packaging |
+| **Stage 3 (3.1–3.2)** | **Gated on `xsim`** | Refreshed §10 `xsim` release contract (`Podman` default + `Docker` first-class OCI engine), engine onboarding, Linux `simctl` shim wiring, runtime extraction & prefixes | `3.1` gated on `xsim` Metal Step 2+; `3.2` gated on clean `xsim` self-boot & packaging |
 | **Stage 4** | **Target** | StackFlip Joint v1.0 release (`xtoolbox` + Metal-backed `xsim` together, Linux-first, then macOS packaging) | Converges with `xsim` Stage 5 |
-| **Post-v1** | **Deferred** | Tauri GUI over `xtoolbox serve` (`STATE/rpc.sock`), `.xtool-version` pins, automated `nightly` -> `stable` promotion, `xtoolbox run`, `.zsync` deltas, store signing | After Joint v1.0 stabilizes |
+| **Post-v1** | **Deferred** | JetBrains-Toolbox-style GPUI desktop app over `xtoolbox serve` (`STATE/rpc.sock`), `.xtool-version` pins, automated `nightly` -> `stable` promotion, `xtoolbox run`, `.zsync` deltas, store signing | After Joint v1.0 stabilizes |
 
 ---
 
@@ -70,7 +70,7 @@ Commits: `3cf2fc1`, `0471c94`.
 
 ### Stage 3 — `xsim` Integration (`Gated on xsim`)
 
-- **3.1 — Refreshed §10 `xsim` Release Contract & GPU Doctor:** Once `xsim` Metal Step 2+ locks its host service, socket/display protocol, GPU passthrough, and rootless Podman rules, supersede legacy §10 with a Stage 3 ADR, wire `xsim` host tarball + pinned OCI digest schemas into signed manifests, and add GPU/container checks to `xtoolbox doctor`.
+- **3.1 — Refreshed §10 `xsim` Release Contract & Container Engine Onboarding:** Align with `xsim` ADR-0002 (no custom `userns`/`bwrap` sandbox runtime; upstream OCI engines with rootless `podman` default and `docker` first-class option running the same signed OCI image): wire `xsim` host tarball + pinned OCI digest schemas into signed manifests; detect `podman` → else reachable `docker` (`docker info`) → else prompt to install `podman` (`sudo` in `xtoolbox setup` CLI, 1-click `pkexec` / PolicyKit in the planned GPUI desktop app, and `podman | docker.io` package deps); persist chosen engine in config with `--engine podman|docker` override.
 - **3.2 — `simctl` Shim Wiring & Runtime Extraction:** Once the clean `xsim` product repository achieves self-boot and packaging, wire Linux `xtoolbox simctl` (and optional bare `simctl` shim) to `xsim` with `XSIM_APPLE_STORE`, `XSIM_RUNTIMES_DIR`, and `XSIM_STATE_DIR` exported, validate against recorded macOS `xcrun simctl` parity fixtures, extract simulator runtime DMGs into `DATA/runtimes/ios/<ver>/`, and manage per-runtime prefixes under `STATE/xsim/prefixes/`.
 
 ### Stage 4 — StackFlip Joint v1.0 Release (`Target`)
@@ -80,7 +80,7 @@ Commits: `3cf2fc1`, `0471c94`.
 
 ### Post-v1 (`Deferred`)
 
-- Thin Tauri desktop GUI speaking to `xtoolbox serve` over `STATE/rpc.sock` (zero business logic absent from the CLI).
+- JetBrains-Toolbox-style GPUI desktop app speaking to `xtoolbox serve` over `STATE/rpc.sock` (zero business logic absent from the CLI; includes 1-click `pkexec` / PolicyKit component and `podman` setup flows).
 - Per-project `.xtool-version` pins, automated `nightly` -> `stable` promotion, `.zsync` delta transfers for `xtool`, one-command `xtoolbox run` (build with `xtool` + boot/launch in `xsim`), and native App Store distribution signing.
 
 ---

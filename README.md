@@ -38,8 +38,9 @@ built in Rust by [StackFlip](https://stackflip.dev) (`xtoolbox.dev`).
   for optional bare shims. `simctl` matches Apple's `xcrun simctl` inputs and
   outputs, passing straight through to Apple's real `xcrun simctl` on macOS and
   dispatching to `xsim` on Linux once Stage 3 is wired.
-- **CLI first, GUI second:** every command supports `--json`; the post-v1 Tauri GUI
-  is a thin client over `xtoolbox serve` with zero logic absent from the CLI.
+- **CLI first, GUI second:** every command supports `--json`; the post-v1
+  JetBrains-Toolbox-style GPUI desktop app is a thin client over `xtoolbox serve`
+  with zero logic absent from the CLI (adding 1-click `pkexec` setup UX).
 
 ## Hard Boundary with `xsim`
 
@@ -94,9 +95,9 @@ See [docs/roadmap.md](docs/roadmap.md) for per-substage details, operator checkl
 | **Stage 2.1** | **Done (fixture-tested)** | Apple Artifact Store, OS keyring, shared IDMSA auth, parallel downloader, catalogs/SDK install, non-`xsim` `doctor`/`setup` | Live Apple IDMSA/SRP, real OS keyrings & `mobileAsset` runtimes await live Apple Account verification |
 | **Stage 2.2** | **Spike ready** | Standalone ASC `ASSET`-only upload spike (`spikes/asc-upload-spike/`) | Apple Developer account + throwaway `.ipa` |
 | **Stage 2.3** | **Pending** | Native `xtoolbox upload` (`Transporter.app` UX, IPA preflight, 3-tier auth, chunked upload, TestFlight polling) | Gated on Stage 2.2 empirical findings |
-| **Stage 3 (3.1–3.2)** | **Gated on `xsim`** | Refreshed `xsim` release contract, GPU/container `doctor`, Linux `simctl` shim wiring, runtime extraction | Gated on `xsim` Metal Step 2+ & clean self-boot |
+| **Stage 3 (3.1–3.2)** | **Gated on `xsim`** | Refreshed `xsim` release contract (`Podman` default + `Docker` option, engine setup), `doctor`, Linux `simctl` shim wiring, runtime extraction | Gated on `xsim` Metal Step 2+ & clean self-boot |
 | **Stage 4** | **Target** | StackFlip Joint v1.0 release (`xtoolbox` + `xsim` together) | Converges with `xsim` Stage 5 |
-| **Post-v1** | **Deferred** | Tauri GUI over `xtoolbox serve` RPC socket, `.xtool-version` pins, nightly promotion, `xtoolbox run`, `.zsync` deltas, store signing | After Joint v1.0 stabilizes |
+| **Post-v1** | **Deferred** | GPUI desktop app over `xtoolbox serve` RPC socket, `.xtool-version` pins, nightly promotion, `xtoolbox run`, `.zsync` deltas, store signing | After Joint v1.0 stabilizes |
 
 ## Development
 
