@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::atomic::{ComponentLock, ensure_dir, read_bounded, swap_symlink_atomic, write_atomic};
+use crate::atomic::{
+    ComponentLock, ensure_dir, read_bounded, remove_dir_best_effort, remove_file_best_effort,
+    swap_symlink_atomic, write_atomic,
+};
 use crate::manifest::ComponentId;
 use crate::paths::ToolboxPaths;
 use crate::swift::SwiftProvider;
@@ -102,7 +105,7 @@ impl<'a> ComponentStore<'a> {
     /// # Errors
     ///
     /// Returns [`CoreError::Io`] on lock setup failure.
-    pub fn acquire_lock(&self, component: ComponentId) -> Result<ComponentLock, CoreError> {
+    pub fn acquire_lock(self, component: ComponentId) -> Result<ComponentLock, CoreError> {
         ComponentLock::acquire(self.paths, component)
     }
 
@@ -111,7 +114,7 @@ impl<'a> ComponentStore<'a> {
     /// # Errors
     ///
     /// Returns [`CoreError::LockContended`] if busy or [`CoreError::Io`] on OS errors.
-    pub fn try_acquire_lock(&self, component: ComponentId) -> Result<ComponentLock, CoreError> {
+    pub fn try_acquire_lock(self, component: ComponentId) -> Result<ComponentLock, CoreError> {
         ComponentLock::try_acquire(self.paths, component)
     }
 
@@ -126,7 +129,7 @@ impl<'a> ComponentStore<'a> {
     /// [`CoreError::FileTooLarge`], or [`CoreError::Json`] if an existing
     /// sentinel is corrupt.
     pub fn read_sentinel(
-        &self,
+        self,
         component: ComponentId,
         version: &str,
     ) -> Result<Option<InstallSentinel>, CoreError> {
@@ -154,7 +157,7 @@ impl<'a> ComponentStore<'a> {
     ///
     /// Propagates validation or JSON errors from [`Self::read_sentinel`].
     pub fn is_version_installed(
-        &self,
+        self,
         component: ComponentId,
         version: &str,
     ) -> Result<bool, CoreError> {
@@ -170,7 +173,7 @@ impl<'a> ComponentStore<'a> {
     ///
     /// Returns [`CoreError::Io`], [`CoreError::Json`], or [`CoreError::InvalidVersion`]
     /// if pointer metadata on disk is corrupt.
-    pub fn active_version(&self, component: ComponentId) -> Result<Option<String>, CoreError> {
+    pub fn active_version(self, component: ComponentId) -> Result<Option<String>, CoreError> {
         if component == ComponentId::Xtoolbox {
             let current = self.paths.current_link();
             if let Ok(target) = fs::read_link(&current)
@@ -189,7 +192,7 @@ impl<'a> ComponentStore<'a> {
     ///
     /// Returns [`CoreError::Io`], [`CoreError::Json`], or [`CoreError::InvalidVersion`]
     /// if `previous.json` is corrupt.
-    pub fn previous_version(&self, component: ComponentId) -> Result<Option<String>, CoreError> {
+    pub fn previous_version(self, component: ComponentId) -> Result<Option<String>, CoreError> {
         read_pointer_file(&self.paths.component_previous_path(component))
     }
 
@@ -201,10 +204,7 @@ impl<'a> ComponentStore<'a> {
     /// # Errors
     ///
     /// Returns [`CoreError::Io`] if reading the component directory fails.
-    pub fn list_installed_versions(
-        &self,
-        component: ComponentId,
-    ) -> Result<Vec<String>, CoreError> {
+    pub fn list_installed_versions(self, component: ComponentId) -> Result<Vec<String>, CoreError> {
         let root = self.paths.component_dir(component);
         if !root.is_dir() {
             return Ok(Vec::new());
@@ -219,7 +219,7 @@ impl<'a> ComponentStore<'a> {
             }
             let entry =
                 entry_result.map_err(|err| CoreError::io("read component entry", &root, &err))?;
-            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
             if validate_version_str(&name).is_err() {
@@ -243,7 +243,7 @@ impl<'a> ComponentStore<'a> {
     /// # Errors
     ///
     /// Propagates store read errors.
-    pub fn report(&self, component: ComponentId) -> Result<ComponentStoreReport, CoreError> {
+    pub fn report(self, component: ComponentId) -> Result<ComponentStoreReport, CoreError> {
         Ok(ComponentStoreReport {
             component,
             active: self.active_version(component)?,
@@ -265,7 +265,7 @@ impl<'a> ComponentStore<'a> {
     ///
     /// Panics if `lock` is not held for `component`.
     pub fn commit_staged_dir(
-        &self,
+        self,
         lock: &ComponentLock,
         component: ComponentId,
         staging_dir: &Path,
@@ -289,7 +289,7 @@ impl<'a> ComponentStore<'a> {
 
         if target_dir.exists() {
             if self.is_version_installed(component, &sentinel.version)? {
-                let _ = fs::remove_dir_all(staging_dir);
+                remove_dir_best_effort(staging_dir);
                 return Ok(target_dir);
             }
             fs::remove_dir_all(&target_dir)
@@ -317,7 +317,7 @@ impl<'a> ComponentStore<'a> {
     ///
     /// Panics if `lock` is not held for `component` or if `keep_versions == 0`.
     pub fn activate(
-        &self,
+        self,
         lock: &ComponentLock,
         component: ComponentId,
         version: &str,
@@ -331,7 +331,7 @@ impl<'a> ComponentStore<'a> {
         if !self.is_version_installed(component, version)? {
             return Err(CoreError::ComponentNotInstalled {
                 component,
-                version: version.to_string(),
+                version: version.to_owned(),
             });
         }
 
@@ -359,7 +359,7 @@ impl<'a> ComponentStore<'a> {
 
         Ok(ActivationResult {
             component,
-            active_version: version.to_string(),
+            active_version: version.to_owned(),
             previous_version,
             pruned_versions,
         })
@@ -377,7 +377,7 @@ impl<'a> ComponentStore<'a> {
     ///
     /// Panics if `lock` is not held for `component`.
     pub fn rollback(
-        &self,
+        self,
         lock: &ComponentLock,
         component: ComponentId,
         keep_versions: u32,
@@ -406,7 +406,7 @@ impl<'a> ComponentStore<'a> {
     ///
     /// Returns [`CoreError::Io`] if symlink operations fail.
     #[cfg(unix)]
-    pub fn sync_shims(&self, bare_shims: bool) -> Result<(), CoreError> {
+    pub fn sync_shims(self, bare_shims: bool) -> Result<(), CoreError> {
         let bin_dir = self.paths.bin_dir();
         ensure_dir(&bin_dir)?;
         let target = Path::new(SHIM_RELATIVE_TARGET);
@@ -419,7 +419,7 @@ impl<'a> ComponentStore<'a> {
             } else if let Ok(existing) = fs::read_link(&link)
                 && existing == target
             {
-                let _ = fs::remove_file(&link);
+                remove_file_best_effort(&link);
             }
         }
         Ok(())
@@ -431,7 +431,7 @@ impl<'a> ComponentStore<'a> {
     ///
     /// Propagates store read errors.
     pub fn active_executable_path(
-        &self,
+        self,
         component: ComponentId,
         swift_provider: &dyn SwiftProvider,
     ) -> Result<Option<PathBuf>, CoreError> {
@@ -534,7 +534,7 @@ fn read_pointer_file(path: &Path) -> Result<Option<String>, CoreError> {
 fn write_pointer_file(path: &Path, version: &str) -> Result<(), CoreError> {
     validate_version_str(version)?;
     let bytes = serde_json::to_vec_pretty(&PointerRecord {
-        version: version.to_string(),
+        version: version.to_owned(),
     })
     .map_err(|err| CoreError::Json {
         context: "encode pointer json",
@@ -548,7 +548,7 @@ fn parse_current_symlink_version(target: &Path) -> Option<String> {
     let first = parts.next()?.to_str()?;
     let second = parts.next()?.to_str()?;
     if first == "versions" && parts.next().is_none() {
-        Some(second.to_string())
+        Some(second.to_owned())
     } else {
         None
     }
@@ -589,10 +589,10 @@ mod tests {
             write_atomic(&staging.join("xtool.AppImage"), b"dummy").unwrap();
         }
         let sentinel = InstallSentinel {
-            version: version.to_string(),
+            version: version.to_owned(),
             sha256: "a".repeat(64),
             bytes: 5,
-            source_url: "https://example.invalid/asset".to_string(),
+            source_url: "https://example.invalid/asset".to_owned(),
             installed_at_unix: ts,
         };
         store
@@ -611,11 +611,9 @@ mod tests {
             .component_version_dir(ComponentId::Xtool, "0.9.0")
             .unwrap();
         ensure_dir(&orphan).unwrap();
-        assert!(
-            store
-                .list_installed_versions(ComponentId::Xtool)
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            store.list_installed_versions(ComponentId::Xtool).unwrap(),
+            Vec::<String>::new()
         );
         assert!(matches!(
             store.activate(&lock, ComponentId::Xtool, "0.9.0", 2, false),
@@ -650,7 +648,7 @@ mod tests {
             .unwrap();
         assert_eq!(a3.active_version, "1.2.0");
         assert_eq!(a3.previous_version.as_deref(), Some("1.1.0"));
-        assert_eq!(a3.pruned_versions, vec!["1.0.0".to_string()]);
+        assert_eq!(a3.pruned_versions, vec!["1.0.0".to_owned()]);
 
         // Rollback swaps back to 1.1.0 offline and records 1.2.0 as previous.
         let rb = store.rollback(&lock, ComponentId::Xtool, 2, false).unwrap();

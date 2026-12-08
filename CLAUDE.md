@@ -38,8 +38,9 @@ updates and rollback, and—once Stage 3 unlocks—`xsim` orchestration behind A
    outputs recorded as fixtures.
 5. **Respect TigerStyle and lints.** Do not weaken `[workspace.lints]`, `clippy.toml`,
    `#![forbid(unsafe_code)]`, or `docs/STYLE.md`. Write tests before implementation,
-   including negative-space tests. Never add `unwrap()`, `expect()`, `panic!()`, or
-   unchecked slice indexing in production code.
+   including negative-space tests. Never add `unwrap()`, `expect()`, `panic!()`,
+   `#[allow(...)]`, or unchecked slice indexing in production code; use
+   `#[expect(..., reason = "...")]` only at genuine process-boundary seams.
 6. **Protect credentials and secrets.** Never log, print in `--json`, or commit Apple
    passwords, 2FA codes, `myacinfo` / `itctx` / `ADCDownloadAuth` cookies, `.p8`
    private keys, or presigned upload URLs/headers.
@@ -51,13 +52,23 @@ updates and rollback, and—once Stage 3 unlocks—`xsim` orchestration behind A
 
 ## Verification
 
-Every code change must pass all four checks before committing:
+Run the unified verification recipe before committing (runs formatting, check,
+Clippy with root `clippy.toml`, tests, private-item rustdoc, POSIX script checks,
+and the `#[allow(` guard across the workspace, `tools/xtoolbox-release`, and
+`spikes/asc-upload-spike`):
+
+```bash
+just check
+```
+
+Equivalent workspace-level checks:
 
 ```bash
 cargo fmt --check
 cargo check --workspace --all-targets
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items
 ```
 
 Keep tests offline and deterministic using isolated temporary `XTOOLBOX_HOME`

@@ -191,19 +191,16 @@ pub const RESERVED_COMPONENT_SLOTS: [ComponentSlot; 4] = [
 ];
 
 /// Looks up the default manifest slot for a component.
-///
-/// # Panics
-///
-/// Panics only if `RESERVED_COMPONENT_SLOTS` is missing a `ComponentId` variant.
 #[must_use]
-pub fn slot_for(component: ComponentId) -> ComponentSlot {
-    for slot in RESERVED_COMPONENT_SLOTS {
-        if slot.id == component {
-            assert_eq!(slot.id.as_str(), component.as_str());
-            return slot;
-        }
+pub const fn slot_for(component: ComponentId) -> ComponentSlot {
+    let status = match component {
+        ComponentId::Xtoolbox | ComponentId::Xtool | ComponentId::Swift => ComponentStatus::Stable,
+        ComponentId::Xsim => ComponentStatus::Preview,
+    };
+    ComponentSlot {
+        id: component,
+        status,
     }
-    unreachable!("every ComponentId variant is present in RESERVED_COMPONENT_SLOTS")
 }
 
 /// Downloadable release asset pinned by SHA-256 and exact byte count.
@@ -340,7 +337,7 @@ impl SignedManifest {
         if current < required {
             return Err(CoreError::MinVersionRequired {
                 required: self.xtoolbox.min_version_to_apply.clone(),
-                current: current_version.to_string(),
+                current: current_version.to_owned(),
             });
         }
         Ok(())
@@ -396,7 +393,7 @@ impl SignedManifest {
         let asset = assets
             .get(asset_key)
             .ok_or_else(|| CoreError::UnsupportedHostPlatform {
-                asset_key: asset_key.to_string(),
+                asset_key: asset_key.to_owned(),
                 component,
             })?;
         Ok((version, asset))

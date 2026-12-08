@@ -535,6 +535,10 @@ fn run_apple_step(paths: &ToolboxPaths) -> (StepStatus, String) {
     )
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "fallback process PATH lookup when SetupOptions omits an explicit DoctorContext"
+)]
 fn run_apple_login_step(paths: &ToolboxPaths, options: &SetupOptions) -> (StepStatus, String) {
     let env = options
         .keyring_probe_env
@@ -684,7 +688,7 @@ mod tests {
             fuse_device_path: dir.path().join("no-fuse"),
             usbmuxd_socket_paths: Vec::new(),
             disk_space_floor_bytes: 1_024,
-            manifest_pubkey: PRODUCTION_MINISIGN_PUBKEY.to_string(),
+            manifest_pubkey: PRODUCTION_MINISIGN_PUBKEY.to_owned(),
             allow_loopback_http: false,
             os: String::from("linux"),
             arch: String::from("x86_64"),
@@ -723,7 +727,7 @@ mod tests {
             set_exec(&swift_bin);
         }
         let sentinel = InstallSentinel {
-            version: version.to_string(),
+            version: version.to_owned(),
             sha256: "a".repeat(64),
             bytes: 16,
             source_url: String::from("https://example.invalid/tool"),
@@ -805,7 +809,7 @@ mod tests {
         let redo_opts = SetupOptions {
             redo: Some(SetupStep::Shell),
             from_installer: false,
-            ..options.clone()
+            ..options
         };
         let third = run_setup(&paths, &redo_opts, |_| {}).unwrap();
         assert!(third.from_installer);
@@ -893,7 +897,7 @@ mod tests {
             &paths,
             &SetupOptions {
                 redo: Some(SetupStep::Shell),
-                ..options.clone()
+                ..options
             },
             |_| {},
         )

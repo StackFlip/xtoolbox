@@ -99,7 +99,8 @@ multi-gigabyte archives whose sizes are known only at invocation time.
   can tell (`chunk_index`, `chunk_count`, `size_bytes`).
 - Use checked or saturating arithmetic (`checked_add`, `checked_mul`, `saturating_sub`)
   for byte offsets, file sizes, and disk-space budgets. Never rely on wrapping or
-  overflow panics.
+  overflow panics; `[profile.release]` also keeps `overflow-checks = true` as a
+  defense-in-depth safety net.
 - Make rounding explicit: `div_ceil`, `div_floor`, or a named helper.
 
 ## Functions
@@ -154,12 +155,31 @@ multi-gigabyte archives whose sizes are known only at invocation time.
 
 ## Formatting and lints
 
-Enforced by tools, failing the build:
+Enforced by tools (run locally via `just check`), failing the build:
 
+- Rust toolchain pinned in `rust-toolchain.toml` (`1.100.1`, `rust-version = "1.100"`),
+  with `[profile.dev]` (`panic = "abort"`, `debug = "line-tables-only"`) and
+  `[profile.release]` (`panic = "abort"`, `overflow-checks = true`, `lto = true`,
+  `codegen-units = 1`, `strip = true`).
 - `rustfmt` with `max_width = 100`, four-space indentation.
-- `clippy::pedantic` with warnings denied, plus `clippy::unwrap_used`,
-  `clippy::expect_used`, `clippy::panic`, `clippy::indexing_slicing`,
-  `clippy::too_many_lines` at a 70-line threshold.
+- `clippy::pedantic`, `clippy::nursery`, `clippy::cargo`, and strict restriction lints
+  with warnings denied, including `clippy::unwrap_used`, `clippy::expect_used`,
+  `clippy::panic`, `clippy::unreachable`, `clippy::indexing_slicing`,
+  `clippy::let_underscore_must_use`, `clippy::str_to_string`, and
+  `clippy::disallowed_methods` (banning ambient `std::env::*`, `temp_dir`,
+  `current_dir`, `home_dir`, and `std::process::abort` outside explicit boundary seams).
+- `clippy.toml` structural bounds: `too-many-lines-threshold = 70`,
+  `excessive-nesting-threshold = 5`, `stack-size-threshold = 131072`,
+  `max-include-file-size = 65536`, `avoid-breaking-exported-api = false`, and
+  `check-inconsistent-struct-field-initializers = true`. Standalone crates
+  (`tools/xtoolbox-release` and `spikes/asc-upload-spike`) mirror the root `[lints]`
+  and load the root `clippy.toml` via `CLIPPY_CONF_DIR=../..`.
+- `#[allow(...)]` is denied (`clippy::allow_attributes = "deny"` and CI grep guard).
+  Genuine boundary exceptions (such as capturing `std::env::args` in `main` or
+  `EnvSnapshot::from_process`) use self-expiring `#[expect(..., reason = "...")]`
+  with a concrete justification.
+- `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items` enforces
+  clean intra-doc links and rustdoc warnings across public and private items.
 - `#![forbid(unsafe_code)]` in every crate. If a future platform crate needs an OS
   syscall wrapper (for example `flock` or `exec` without a safe wrapper crate),
   allowing `unsafe` requires an explicit ADR naming the crate and bounding its

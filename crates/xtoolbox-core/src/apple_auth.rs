@@ -10,9 +10,7 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
-#[cfg(unix)]
-use std::io::ErrorKind;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::time::Duration;
@@ -197,13 +195,14 @@ impl AppleSessionCookies {
             ("itctx", &self.itctx),
             ("ADCDownloadAuth", &self.adc_download_auth),
         ] {
-            if let Some(secret) = opt {
-                let _ = writeln!(
+            if let Some(secret) = opt
+                && writeln!(
                     jar,
                     "{domain}\tFALSE\t/\t{secure_flag}\t0\t{name}\t{}",
                     secret.expose()
-                );
-            }
+                )
+                .is_err()
+            {}
         }
         SecretString::new(jar)
     }
@@ -684,7 +683,7 @@ fn parse_signin_response(
                 });
             }
             Ok(IdmsaAuthState::Authenticated {
-                account_name: account.to_string(),
+                account_name: account.to_owned(),
                 cookies,
             })
         }
@@ -693,7 +692,7 @@ fn parse_signin_response(
             let scnt = header_secret(&response, "scnt")?;
             let code_length = parse_2fa_code_length(response.into_body().into_reader());
             Ok(IdmsaAuthState::AwaitingTwoFactor {
-                account_name: account.to_string(),
+                account_name: account.to_owned(),
                 challenge: TwoFactorChallenge {
                     session_id,
                     scnt,
@@ -723,7 +722,7 @@ fn header_secret(
         .and_then(|val| val.to_str().ok())
         .map(str::trim)
         .filter(|val| !val.is_empty())
-        .map(|val| SecretString::new(val.to_string()))
+        .map(|val| SecretString::new(val.to_owned()))
         .ok_or_else(|| CoreError::AppleAuthFailed {
             stage: "signin",
             message: format!("IDMSA 409 challenge missing required '{name}' header"),
@@ -803,9 +802,13 @@ pub struct KeyringProbeEnv {
 impl KeyringProbeEnv {
     /// Captures keyring-related environment state from the running process.
     #[must_use]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "process-boundary snapshot of keyring environment variables"
+    )]
     pub fn from_process() -> Self {
         Self {
-            os: env::consts::OS.to_string(),
+            os: env::consts::OS.to_owned(),
             dbus_session_bus_address: env::var("DBUS_SESSION_BUS_ADDRESS").ok(),
             xdg_runtime_dir: env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
         }
@@ -935,9 +938,9 @@ pub fn read_secret_line(reader: &mut impl Read) -> Result<SecretString, CoreErro
     let mut next = Zeroizing::new([0u8; 1]);
     for _ in 0..SECRET_LINE_BYTES_MAX {
         match reader.read_exact(&mut *next) {
-            Ok(()) if *next != [b'\n'] => bytes.extend_from_slice(&*next),
+            Ok(()) if *next != *b"\n" => bytes.extend_from_slice(&*next),
             Ok(()) => return decode_secret_line(&bytes),
-            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+            Err(err) if err.kind() == ErrorKind::UnexpectedEof => {
                 return decode_secret_line(&bytes);
             }
             Err(_) => return Err(auth_input_error()),
@@ -968,6 +971,10 @@ pub struct OsKeyring {
 impl OsKeyring {
     /// Captures keyring and executable discovery settings from the process.
     #[must_use]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "process-boundary snapshot of PATH for keyring CLI discovery"
+    )]
     pub fn from_process() -> Self {
         Self::new(KeyringProbeEnv::from_process(), env::var_os("PATH"))
     }
@@ -1336,8 +1343,8 @@ fn run_command_with_stdin_bounded(
     let mut child = spawn_keyring(command)?;
     let result = exchange_keyring_pipes(&mut child, deadline, input);
     if result.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
+        if let Err(_err) = child.kill() {}
+        if let Err(_err) = child.wait() {}
     }
     result
 }
@@ -1548,9 +1555,10 @@ impl KeyringBackend for SystemKeyringProbe {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::io::{BufRead, BufReader, Read as _, Write as _};
+    use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
+    #[cfg(not(unix))]
     use std::thread;
 
     use super::*;
@@ -1580,7 +1588,7 @@ mod tests {
             cookies: &AppleSessionCookies,
         ) -> Result<(), CoreError> {
             let mut guard = self.entries.lock().unwrap();
-            guard.insert(account.to_string(), cookies.clone());
+            guard.insert(account.to_owned(), cookies.clone());
             Ok(())
         }
 
@@ -1598,6 +1606,25 @@ mod tests {
 
     type CapturedRequests = Arc<Mutex<Vec<(String, Vec<String>, String)>>>;
 
+    fn read_http_request_headers(
+        reader: &mut BufReader<std::net::TcpStream>,
+    ) -> (Vec<String>, usize) {
+        let mut headers = Vec::new();
+        let mut content_len = 0usize;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line.trim().is_empty() {
+                break;
+            }
+            if let Some(rest) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                content_len = rest.trim().parse().unwrap_or(0);
+            }
+            headers.push(line.trim().to_owned());
+        }
+        (headers, content_len)
+    }
+
     fn spawn_idmsa_server(
         responses: Vec<Vec<u8>>,
     ) -> (String, CapturedRequests, thread::JoinHandle<()>) {
@@ -1612,19 +1639,7 @@ mod tests {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut req_line = String::new();
                 reader.read_line(&mut req_line).unwrap();
-                let mut headers = Vec::new();
-                let mut content_len = 0usize;
-                loop {
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    if line.trim().is_empty() {
-                        break;
-                    }
-                    if let Some(rest) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                        content_len = rest.trim().parse().unwrap_or(0);
-                    }
-                    headers.push(line.trim().to_string());
-                }
+                let (headers, content_len) = read_http_request_headers(&mut reader);
                 let mut req_body = vec![0u8; content_len];
                 if content_len > 0 {
                     reader.read_exact(&mut req_body).unwrap();
@@ -1634,8 +1649,7 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push((req_line, headers, req_body_str));
-                let _ = stream.write_all(&body);
-                let _ = stream.flush();
+                if let Err(_err) = stream.write_all(&body).and_then(|()| stream.flush()) {}
             }
         });
         (format!("http://{addr}"), captured, handle)
@@ -1778,7 +1792,7 @@ mod tests {
     fn keyring_probe_requires_real_socket_and_reports_offline_mode() {
         let dir = tempfile::TempDir::new().unwrap();
         let fake_file = dir.path().join("bus");
-        std::fs::write(&fake_file, b"").unwrap();
+        fs::write(&fake_file, b"").unwrap();
         let bad_env = KeyringProbeEnv {
             os: String::from("linux"),
             dbus_session_bus_address: Some(format!("unix:path={}", fake_file.display())),

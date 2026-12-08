@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::atomic::ensure_dir;
+use crate::atomic::{ensure_dir, remove_file_best_effort};
 use crate::paths::ToolboxPaths;
 use crate::{CoreError, validate_version_str};
 
@@ -159,7 +159,7 @@ impl IsolatedSwiftlyProvider {
     ///
     /// Returns [`CoreError::SwiftProvisionFailed`] or [`CoreError::Io`] on failure.
     pub fn bootstrap_swiftly(
-        &self,
+        self,
         paths: &ToolboxPaths,
         staged_swiftly_binary: &Path,
     ) -> Result<PathBuf, CoreError> {
@@ -233,7 +233,7 @@ impl IsolatedSwiftlyProvider {
     ///
     /// Returns [`CoreError::InvalidVersion`], [`CoreError::SwiftProvisionFailed`], or [`CoreError::Io`].
     pub fn install_swift_toolchain(
-        &self,
+        self,
         paths: &ToolboxPaths,
         version: &str,
     ) -> Result<PathBuf, CoreError> {
@@ -253,11 +253,7 @@ impl IsolatedSwiftlyProvider {
     /// # Errors
     ///
     /// Returns [`CoreError::InvalidVersion`], [`CoreError::SwiftProvisionFailed`], or [`CoreError::Io`].
-    pub fn use_swift_toolchain(
-        &self,
-        paths: &ToolboxPaths,
-        version: &str,
-    ) -> Result<(), CoreError> {
+    pub fn use_swift_toolchain(self, paths: &ToolboxPaths, version: &str) -> Result<(), CoreError> {
         validate_version_str(version)?;
         ensure_swiftly_present(paths)?;
         self.run_swiftly(
@@ -277,6 +273,10 @@ impl IsolatedSwiftlyProvider {
         Ok(())
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "subprocess seam: inherits host PATH while prepending isolated swiftly bin dir"
+    )]
     fn run_swiftly(
         self,
         paths: &ToolboxPaths,
@@ -501,20 +501,19 @@ fn map_debian_codename(codename: &str) -> Option<&'static str> {
 
 fn spawn_with_etxtbsy_retry(command: &mut Command, program: &str) -> Result<Child, CoreError> {
     let mut backoff_ms: u64 = 10;
-    for attempt in 0..=SPAWN_ETXTBSY_RETRIES_MAX {
+    for _ in 0..SPAWN_ETXTBSY_RETRIES_MAX {
         match command.spawn() {
             Ok(child) => return Ok(child),
-            Err(err)
-                if err.kind() == std::io::ErrorKind::ExecutableFileBusy
-                    && attempt < SPAWN_ETXTBSY_RETRIES_MAX =>
-            {
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy => {
                 thread::sleep(Duration::from_millis(backoff_ms));
                 backoff_ms = backoff_ms.saturating_mul(2);
             }
             Err(err) => return Err(CoreError::io("spawn subprocess", Path::new(program), &err)),
         }
     }
-    unreachable!("loop returns on final attempt")
+    command
+        .spawn()
+        .map_err(|err| CoreError::io("spawn subprocess", Path::new(program), &err))
 }
 
 type StreamDrainerHandle = (Arc<Mutex<Vec<u8>>>, mpsc::Receiver<()>);
@@ -525,7 +524,7 @@ fn spawn_stream_drainer<R: Read + Send + 'static>(pipe: R) -> StreamDrainerHandl
     let (tx, rx) = mpsc::sync_channel(1);
     thread::spawn(move || {
         drain_stream_bounded(pipe, SUBPROCESS_OUTPUT_BYTES_MAX, &buf_bg);
-        let _ = tx.send(());
+        if let Err(_err) = tx.send(()) {}
     });
     (buf, rx)
 }
@@ -534,30 +533,36 @@ fn collect_drained_stream(handle: Option<StreamDrainerHandle>, wait: Duration) -
     let Some((buf, rx)) = handle else {
         return Vec::new();
     };
-    let _ = rx.recv_timeout(wait);
-    buf.lock().map(|guard| guard.clone()).unwrap_or_default()
+    if let Err(_err) = rx.recv_timeout(wait) {}
+    buf.lock()
+        .map_or_else(|_| Vec::new(), |guard| guard.clone())
 }
 
 fn drain_stream_bounded<R: Read>(mut reader: R, limit_bytes: usize, captured: &Mutex<Vec<u8>>) {
     let mut buf = [0u8; 4096];
     loop {
-        match reader.read(&mut buf) {
+        let read_count = match reader.read(&mut buf) {
             Ok(0) => break,
-            Ok(read_count) => {
-                if let Ok(mut guard) = captured.lock() {
-                    let remaining = limit_bytes.saturating_sub(guard.len());
-                    if remaining > 0 {
-                        let take = read_count.min(remaining);
-                        if let Some(slice) = buf.get(..take) {
-                            guard.extend_from_slice(slice);
-                        }
-                    }
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Ok(count) => count,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
+        };
+        let Ok(mut guard) = captured.lock() else {
+            continue;
+        };
+        let remaining = limit_bytes.saturating_sub(guard.len());
+        let take = read_count.min(remaining);
+        if take > 0
+            && let Some(slice) = buf.get(..take)
+        {
+            guard.extend_from_slice(slice);
         }
     }
+}
+
+fn terminate_child_best_effort(child: &mut Child) {
+    if let Err(_err) = child.kill() {}
+    if let Err(_err) = child.wait() {}
 }
 
 fn wait_child_bounded(
@@ -581,15 +586,13 @@ fn wait_child_bounded(
                 thread::sleep(Duration::from_millis(SUBPROCESS_POLL_INTERVAL_MS));
             }
             Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate_child_best_effort(child);
                 return Err(CoreError::io("wait subprocess", Path::new(program), &err));
             }
         }
     }
 
-    let _ = child.kill();
-    let _ = child.wait();
+    terminate_child_best_effort(child);
     Ok((None, true))
 }
 
@@ -611,15 +614,15 @@ fn copy_executable_atomic(source: &Path, dest: &Path) -> Result<(), CoreError> {
     let seq = SWIFT_COPY_NONCE.fetch_add(1, Ordering::Relaxed);
     let temp = parent.join(format!(".swiftly.tmp.{}.{seq}", std::process::id()));
     if let Err(err) = stream_copy_sync(source, &temp) {
-        let _ = fs::remove_file(&temp);
+        remove_file_best_effort(&temp);
         return Err(err);
     }
     if let Err(err) = set_executable_mode(&temp) {
-        let _ = fs::remove_file(&temp);
+        remove_file_best_effort(&temp);
         return Err(err);
     }
     if let Err(err) = fs::rename(&temp, dest) {
-        let _ = fs::remove_file(&temp);
+        remove_file_best_effort(&temp);
         return Err(CoreError::io("install swiftly binary", dest, &err));
     }
     Ok(())
@@ -695,7 +698,6 @@ fn summarize_failure_output(output: &BoundedProcessOutput) -> String {
 mod tests {
     use super::*;
     use crate::paths::EnvSnapshot;
-    use std::path::Path;
     use tempfile::TempDir;
 
     fn write_fake_swiftly_script(path: &Path) {
@@ -950,7 +952,7 @@ exit 1
         );
 
         // Without fallback platform, unsupported OS fails without retrying.
-        let _ = fs::remove_file(paths.swiftly_home_dir().join("calls.log"));
+        remove_file_best_effort(&paths.swiftly_home_dir().join("calls.log"));
         assert!(matches!(
             provider.init_swiftly_with_fallback(&paths, None),
             Err(CoreError::SwiftProvisionFailed { .. })
@@ -963,7 +965,7 @@ exit 1
         let err_script = "#!/bin/sh\nmkdir -p \"$SWIFTLY_HOME_DIR\"\necho \"$*\" >> \"$SWIFTLY_HOME_DIR/calls.log\"\necho 'permission denied' >&2\nexit 1\n";
         fs::write(&swiftly_bin, err_script).unwrap();
         set_executable_mode(&swiftly_bin).unwrap();
-        let _ = fs::remove_file(paths.swiftly_home_dir().join("calls.log"));
+        remove_file_best_effort(&paths.swiftly_home_dir().join("calls.log"));
         assert!(matches!(
             provider.init_swiftly_with_fallback(&paths, Some("ubuntu24.04")),
             Err(CoreError::SwiftProvisionFailed { .. })

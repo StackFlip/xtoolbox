@@ -161,7 +161,7 @@ jobs:
       - name: Install Rust toolchain and target
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.96.0"
+          toolchain: "1.100.1"
           targets: ${{ matrix.target }}
 
       - name: Build and package release tarball
@@ -207,7 +207,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.96.0"
+          toolchain: "1.100.1"
 
       - name: Download built tarballs
         uses: actions/download-artifact@v4

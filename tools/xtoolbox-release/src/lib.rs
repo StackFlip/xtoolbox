@@ -8,7 +8,7 @@
 //! specs/manifests reject `.xip` or `.dmg` URLs.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::{self, Write as _};
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -21,7 +21,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tar::{Archive, Builder, EntryType, Header};
 use xtoolbox_core::archive::extract_tar_gz_safe;
-use xtoolbox_core::atomic::{ensure_dir, read_bounded, write_atomic};
+use xtoolbox_core::atomic::{
+    ensure_dir, read_bounded, remove_dir_best_effort, remove_file_best_effort, write_atomic,
+};
 use xtoolbox_core::manifest::{
     AssetSpec, Channel, CompatRule, ComponentStatus, MANIFEST_BYTES_MAX, MANIFEST_SCHEMA_VERSION,
     MINISIG_BYTES_MAX, ManifestComponents, PRODUCTION_MINISIGN_PUBKEY, SignedManifest,
@@ -355,7 +357,7 @@ impl TempDirGuard {
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        remove_dir_best_effort(&self.path);
     }
 }
 
@@ -381,7 +383,7 @@ impl TempFileGuard {
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
         if self.armed {
-            let _ = fs::remove_file(&self.path);
+            remove_file_best_effort(&self.path);
         }
     }
 }
@@ -441,9 +443,9 @@ pub fn run_keygen(options: &KeygenOptions) -> Result<KeygenReport, ReleaseError>
     drop(sk_box);
 
     if let Err(err) = verify_generated_keypair(&secret_key_path, &public_key_base64) {
-        let _ = fs::remove_file(&secret_key_path);
-        let _ = fs::remove_file(&pubkey_txt_path);
-        let _ = fs::remove_file(&public_key_path);
+        remove_file_best_effort(&secret_key_path);
+        remove_file_best_effort(&pubkey_txt_path);
+        remove_file_best_effort(&public_key_path);
         return Err(err);
     }
     Ok(KeygenReport {
@@ -466,12 +468,12 @@ fn write_keygen_files(
 ) -> Result<(), ReleaseError> {
     write_file_guarded(public_key_path, pk_box_bytes, force, false)?;
     if let Err(err) = write_file_guarded(pubkey_txt_path, pubkey_txt_bytes, force, false) {
-        let _ = fs::remove_file(public_key_path);
+        remove_file_best_effort(public_key_path);
         return Err(err);
     }
     if let Err(err) = write_file_guarded(secret_key_path, sk_box_bytes, force, true) {
-        let _ = fs::remove_file(pubkey_txt_path);
-        let _ = fs::remove_file(public_key_path);
+        remove_file_best_effort(pubkey_txt_path);
+        remove_file_best_effort(public_key_path);
         return Err(err);
     }
     Ok(())
@@ -570,7 +572,7 @@ pub fn run_build_manifest(
     let manifest = SignedManifest {
         schema: MANIFEST_SCHEMA_VERSION,
         channel: options.channel,
-        published_at: published_at.clone(),
+        published_at,
         xtoolbox: ToolboxReleaseEntry {
             version: spec.version.clone(),
             min_version_to_apply: spec.min_version_to_apply.clone(),
@@ -784,10 +786,7 @@ pub fn hash_file_streaming(path: &Path, max_bytes: u64) -> Result<(String, u64),
         hasher.update(chunk);
     }
 
-    let mut hex = String::with_capacity(64);
-    for byte in hasher.finalize() {
-        let _ = write!(hex, "{byte:02x}");
-    }
+    let hex = format!("{:x}", hasher.finalize());
     Ok((hex, total_bytes))
 }
 
@@ -992,6 +991,10 @@ struct BinaryFormatCheck<'a> {
     require_static_linux: bool,
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "uses OS temp_dir so read-only release directories can still be verified"
+)]
 fn extract_and_verify_tarball(
     tarball_path: &Path,
     expected_binary_bytes: Option<u64>,
@@ -1155,7 +1158,7 @@ fn resolve_published_at(raw: Option<&str>) -> Result<String, ReleaseError> {
                     "published_at '{trimmed}' must be RFC 3339 UTC (YYYY-MM-DDTHH:MM:SSZ)"
                 )));
             }
-            Ok(trimmed.to_string())
+            Ok(trimmed.to_owned())
         }
         _ => Ok(format_rfc3339_utc(unix_timestamp_secs())),
     }
@@ -1191,7 +1194,7 @@ fn collect_xtoolbox_assets(
                     let (sha256, bytes) = verify_packaged_tarball(&candidate, None)?;
                     let url = format!("{base_url}/{}/{filename}", spec.version);
                     assets.insert(
-                        target.to_string(),
+                        target.to_owned(),
                         AssetSpec {
                             url,
                             sha256: sha256.clone(),
@@ -1316,6 +1319,10 @@ fn reject_apple_artifact_url(target: &str, url: &str) -> Result<(), ReleaseError
     Ok(())
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "CI signing seam: reads signing secret from explicit --secret-key-env variable"
+)]
 fn load_unencrypted_secret_key(
     source: &SecretKeySource,
 ) -> Result<RedactedSecretKey, ReleaseError> {
@@ -1438,7 +1445,10 @@ fn write_release_outputs(
         let mut sums_text = String::new();
         for item in discovered {
             copy_artifact_if_needed(&item.source_path, &options.out_dir.join(&item.filename))?;
-            let _ = writeln!(sums_text, "{}  {}", item.sha256, item.filename);
+            sums_text.push_str(&item.sha256);
+            sums_text.push_str("  ");
+            sums_text.push_str(&item.filename);
+            sums_text.push('\n');
         }
         let sums_path = options.out_dir.join("SHA256SUMS");
         refuse_symlink_if_present(&sums_path, "SHA256SUMS")?;
@@ -1557,10 +1567,7 @@ fn read_and_parse_sha256sums(path: &Path) -> Result<BTreeMap<String, String>, Re
                 "unexpected filename '{filename}' in SHA256SUMS"
             )));
         }
-        if map
-            .insert(filename.to_string(), digest.to_string())
-            .is_some()
-        {
+        if map.insert(filename.to_owned(), digest.to_owned()).is_some() {
             return Err(ReleaseError::VerificationFailed(format!(
                 "duplicate SHA256SUMS entry for '{filename}'"
             )));
@@ -1598,7 +1605,7 @@ fn verify_tarballs_against_manifest(
             ))
         })?;
         verify_single_release_tarball(options, filename, target, expected_sum, asset)?;
-        verified_targets.push(target.to_string());
+        verified_targets.push(target.to_owned());
     }
 
     if verified_targets.len() != manifest.xtoolbox.assets.len() {
@@ -1682,7 +1689,7 @@ fn verify_release_dir_entries(
                 reason: String::from("refusing symlink inside release directory"),
             });
         }
-        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             return Err(ReleaseError::VerificationFailed(String::from(
                 "release directory contains non-UTF-8 entry name",
             )));
@@ -1725,7 +1732,7 @@ fn classify_release_entry(
                     release_dir.display()
                 )));
             }
-            found_tarballs.insert(other.to_string());
+            found_tarballs.insert(other.to_owned());
             Ok(())
         }
         unexpected => Err(ReleaseError::VerificationFailed(format!(
@@ -2035,9 +2042,9 @@ fn sibling_temp_path(parent: &Path, target: &Path, suffix: &str) -> PathBuf {
 }
 
 fn sync_dir(path: &Path) {
-    if let Ok(dir) = File::open(path) {
-        let _ = dir.sync_all();
-    }
+    if let Ok(dir) = File::open(path)
+        && let Err(_err) = dir.sync_all()
+    {}
 }
 
 #[cfg(test)]
@@ -2149,7 +2156,7 @@ mod tests {
 
         // Allows overwrite with --force.
         let rotated = run_keygen(&KeygenOptions {
-            out_dir: keys_dir.clone(),
+            out_dir: keys_dir,
             force: true,
         })
         .unwrap();
@@ -2383,6 +2390,34 @@ mod tests {
         ));
     }
 
+    fn drain_http_headers(reader: &mut BufReader<std::net::TcpStream>) {
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line.trim().is_empty() {
+                break;
+            }
+        }
+    }
+
+    fn write_route_response(stream: &mut std::net::TcpStream, body: Option<&[u8]>) {
+        let res = match body {
+            Some(bytes) => {
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                stream
+                    .write_all(hdr.as_bytes())
+                    .and_then(|()| stream.write_all(bytes))
+            }
+            None => stream.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ),
+        };
+        if let Err(_err) = res.and_then(|()| stream.flush()) {}
+    }
+
     fn spawn_static_server(
         listener: TcpListener,
         routes: Vec<(String, Vec<u8>)>,
@@ -2395,26 +2430,12 @@ mod tests {
                 let mut req = String::new();
                 reader.read_line(&mut req).unwrap();
                 let path = req.split_whitespace().nth(1).unwrap_or("/");
-                loop {
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    if line.trim().is_empty() {
-                        break;
-                    }
-                }
-                if let Some((_, body)) = routes.iter().find(|(p, _)| p == path) {
-                    let hdr = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = stream.write_all(hdr.as_bytes());
-                    let _ = stream.write_all(body);
-                } else {
-                    let _ = stream.write_all(
-                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    );
-                }
-                let _ = stream.flush();
+                drain_http_headers(&mut reader);
+                let body = routes
+                    .iter()
+                    .find(|(p, _)| p == path)
+                    .map(|(_, b)| b.as_slice());
+                write_route_response(&mut stream, body);
             }
         })
     }
@@ -2801,10 +2822,8 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&out_dir, fs::Permissions::from_mode(0o555)).unwrap();
-            let verified = run_verify_release(&verify_opts(
-                out_dir.clone(),
-                keys.public_key_base64.clone(),
-            ));
+            let verified =
+                run_verify_release(&verify_opts(out_dir.clone(), keys.public_key_base64));
             fs::set_permissions(&out_dir, fs::Permissions::from_mode(0o755)).unwrap();
             assert!(verified.unwrap().ok);
         }

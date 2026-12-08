@@ -23,6 +23,7 @@ use xtoolbox_core::update_check::{UpdateCheckEnv, run_background_update_check};
 use xtoolbox_core::{CoreError, PRODUCT_NAME, TOOLBOX_VERSION, unix_timestamp_secs};
 
 use crate::dispatch::EXIT_UNAVAILABLE;
+use crate::write_line;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum OutputFormat {
@@ -157,7 +158,7 @@ pub fn cmd_which(
             stderr,
         );
     }
-    let _ = writeln!(stdout, "{}", resolved.display());
+    write_line(stdout, format_args!("{}", resolved.display()));
     ExitCode::SUCCESS
 }
 
@@ -293,7 +294,7 @@ pub fn cmd_update(
     }
 
     match run_update_op(paths, &targets, &flags, stdout, stderr) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(err) => fail_err(stderr, &err),
     }
 }
@@ -313,7 +314,7 @@ fn build_status(paths: &ToolboxPaths) -> Result<StatusOutput, CoreError> {
     ] {
         components.push(ComponentStatusLine {
             store: store.report(id)?,
-            pinned: config.pinned_version(id).map(str::to_string),
+            pinned: config.pinned_version(id).map(str::to_owned),
         });
     }
 
@@ -391,7 +392,7 @@ fn apply_pin_change(
 
     let output = PinOutput {
         component,
-        pinned: config.pinned_version(component).map(str::to_string),
+        pinned: config.pinned_version(component).map(str::to_owned),
         compat_warnings,
     };
     if json {
@@ -399,14 +400,17 @@ fn apply_pin_change(
     }
     match &output.pinned {
         Some(ver) => {
-            let _ = writeln!(stdout, "Pinned {} to {ver}", component.as_str());
+            write_line(
+                stdout,
+                format_args!("Pinned {} to {ver}", component.as_str()),
+            );
         }
         None => {
-            let _ = writeln!(stdout, "Unpinned {}", component.as_str());
+            write_line(stdout, format_args!("Unpinned {}", component.as_str()));
         }
     }
     for warning in &output.compat_warnings {
-        let _ = writeln!(stderr, "{PRODUCT_NAME}: warning: {warning}");
+        write_line(stderr, format_args!("{PRODUCT_NAME}: warning: {warning}"));
     }
     ExitCode::SUCCESS
 }
@@ -445,7 +449,7 @@ fn run_update_op(
     flags: &ManifestFlags,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
-) -> Result<(), CoreError> {
+) -> Result<ExitCode, CoreError> {
     let config = ToolboxConfig::load(paths)?;
     if flags.update_mode == UpdateMode::BackgroundCheck {
         return run_background_update_op(paths, &config, flags, stdout, stderr);
@@ -458,15 +462,14 @@ fn run_update_op(
 
     let json = flags.output == OutputFormat::Json;
     if flags.update_mode == UpdateMode::CheckOnly {
-        emit_update_check(
+        return Ok(emit_update_check(
             manifest.channel,
             &manifest.xtoolbox.version,
             &plan,
             json,
             stdout,
             stderr,
-        );
-        return Ok(());
+        ));
     }
 
     let mut applied = Vec::new();
@@ -497,8 +500,7 @@ fn run_update_op(
         applied,
         skipped_pinned,
     };
-    emit_update_apply(&summary, json, stdout, stderr);
-    Ok(())
+    Ok(emit_update_apply(&summary, json, stdout, stderr))
 }
 
 fn run_background_update_op(
@@ -507,7 +509,7 @@ fn run_background_update_op(
     flags: &ManifestFlags,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
-) -> Result<(), CoreError> {
+) -> Result<ExitCode, CoreError> {
     let json = flags.output == OutputFormat::Json;
     if flags.source == ManifestSource::Offline {
         let record = xtoolbox_core::update_check::load_update_check_record(paths)
@@ -518,9 +520,9 @@ fn run_background_update_op(
             record,
         };
         if json {
-            let _ = emit_json(&outcome, stdout, stderr);
+            return Ok(emit_json(&outcome, stdout, stderr));
         }
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
 
     let channel = flags
@@ -551,15 +553,16 @@ fn run_background_update_op(
     ) {
         Ok(outcome) => {
             if json {
-                let _ = emit_json(&outcome, stdout, stderr);
+                Ok(emit_json(&outcome, stdout, stderr))
+            } else {
+                Ok(ExitCode::SUCCESS)
             }
-            Ok(())
         }
         Err(err) => {
             if json {
                 Err(err)
             } else {
-                Ok(())
+                Ok(ExitCode::SUCCESS)
             }
         }
     }
@@ -657,7 +660,7 @@ fn parse_manifest_command_args(
             other if other.starts_with('-') => {
                 return Err(format!("unknown option '{other}' for {command_name}"));
             }
-            other => positionals.push(other.to_string()),
+            other => positionals.push(other.to_owned()),
         }
         idx = idx.saturating_add(1);
     }
@@ -722,25 +725,33 @@ fn emit_status(
     if json {
         return emit_json(report, stdout, stderr);
     }
-    let _ = writeln!(stdout, "{PRODUCT_NAME} {}", report.version);
-    let _ = writeln!(stdout, "channel: {}", report.channel.as_str());
-    let _ = writeln!(stdout, "swift provider: {}", report.swift_provider);
-    let _ = writeln!(stdout, "bare shims: {}", report.bare_shims);
-    let _ = writeln!(stdout, "data dir: {}", report.paths.data.display());
+    write_line(stdout, format_args!("{PRODUCT_NAME} {}", report.version));
+    write_line(stdout, format_args!("channel: {}", report.channel.as_str()));
+    write_line(
+        stdout,
+        format_args!("swift provider: {}", report.swift_provider),
+    );
+    write_line(stdout, format_args!("bare shims: {}", report.bare_shims));
+    write_line(
+        stdout,
+        format_args!("data dir: {}", report.paths.data.display()),
+    );
     for entry in &report.components {
         let active = entry.store.active.as_deref().unwrap_or("none");
         let pin_note = entry
             .pinned
             .as_deref()
             .map_or(String::new(), |v| format!(" (pinned {v})"));
-        let _ = writeln!(
+        write_line(
             stdout,
-            "  {:<8} active={active}{pin_note}",
-            entry.store.component.as_str()
+            format_args!(
+                "  {:<8} active={active}{pin_note}",
+                entry.store.component.as_str()
+            ),
         );
     }
     for warning in &report.compat_warnings {
-        let _ = writeln!(stderr, "{PRODUCT_NAME}: warning: {warning}");
+        write_line(stderr, format_args!("{PRODUCT_NAME}: warning: {warning}"));
     }
     ExitCode::SUCCESS
 }
@@ -754,11 +765,13 @@ fn emit_rollback(
     if json {
         return emit_json(rb, stdout, stderr);
     }
-    let _ = writeln!(
+    write_line(
         stdout,
-        "Rolled back {} to {}",
-        rb.component.as_str(),
-        rb.restored_version
+        format_args!(
+            "Rolled back {} to {}",
+            rb.component.as_str(),
+            rb.restored_version
+        ),
     );
     ExitCode::SUCCESS
 }
@@ -777,17 +790,15 @@ fn emit_install(
     } else {
         "Installed and activated"
     };
-    let _ = writeln!(
+    write_line(
         stdout,
-        "{verb} {} {}",
-        outcome.component.as_str(),
-        outcome.version
+        format_args!("{verb} {} {}", outcome.component.as_str(), outcome.version),
     );
     for warning in &outcome.compat_warnings {
-        let _ = writeln!(stderr, "{PRODUCT_NAME}: warning: {warning}");
+        write_line(stderr, format_args!("{PRODUCT_NAME}: warning: {warning}"));
     }
     if let Some(notice) = &outcome.sdk_status_notice {
-        let _ = writeln!(stderr, "{PRODUCT_NAME}: note: {notice}");
+        write_line(stderr, format_args!("{PRODUCT_NAME}: note: {notice}"));
     }
     ExitCode::SUCCESS
 }
@@ -799,20 +810,21 @@ fn emit_update_check(
     json: bool,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
-) {
+) -> ExitCode {
     if json {
         let payload = UpdateCheckOutput {
             channel,
-            manifest_version: manifest_version.to_string(),
+            manifest_version: manifest_version.to_owned(),
             entries: entries.to_vec(),
         };
-        let _ = emit_json(&payload, stdout, stderr);
-        return;
+        return emit_json(&payload, stdout, stderr);
     }
-    let _ = writeln!(
+    write_line(
         stdout,
-        "Channel {} (manifest {manifest_version}):",
-        channel.as_str()
+        format_args!(
+            "Channel {} (manifest {manifest_version}):",
+            channel.as_str()
+        ),
     );
     for entry in entries {
         let current = entry.installed_version.as_deref().unwrap_or("none");
@@ -823,13 +835,16 @@ fn emit_update_check(
         } else {
             "up to date"
         };
-        let _ = writeln!(
+        write_line(
             stdout,
-            "  {:<8} {current} -> {} ({note})",
-            entry.component.as_str(),
-            entry.manifest_version
+            format_args!(
+                "  {:<8} {current} -> {} ({note})",
+                entry.component.as_str(),
+                entry.manifest_version
+            ),
         );
     }
+    ExitCode::SUCCESS
 }
 
 fn emit_update_apply(
@@ -837,48 +852,50 @@ fn emit_update_apply(
     json: bool,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
-) {
+) -> ExitCode {
     if json {
-        let _ = emit_json(summary, stdout, stderr);
-        return;
+        return emit_json(summary, stdout, stderr);
     }
     if summary.applied.is_empty() {
-        let _ = writeln!(
+        write_line(
             stdout,
-            "All unpinned components are up to date (channel {}).",
-            summary.channel.as_str()
+            format_args!(
+                "All unpinned components are up to date (channel {}).",
+                summary.channel.as_str()
+            ),
         );
     } else {
         for item in &summary.applied {
-            let _ = writeln!(
+            write_line(
                 stdout,
-                "Updated {} to {}",
-                item.component.as_str(),
-                item.version
+                format_args!("Updated {} to {}", item.component.as_str(), item.version),
             );
         }
     }
     for pinned in &summary.skipped_pinned {
-        let _ = writeln!(
+        write_line(
             stderr,
-            "{PRODUCT_NAME}: skipped pinned component '{}'",
-            pinned.as_str()
+            format_args!(
+                "{PRODUCT_NAME}: skipped pinned component '{}'",
+                pinned.as_str()
+            ),
         );
     }
     for item in &summary.applied {
         for warning in &item.compat_warnings {
-            let _ = writeln!(stderr, "{PRODUCT_NAME}: warning: {warning}");
+            write_line(stderr, format_args!("{PRODUCT_NAME}: warning: {warning}"));
         }
         if let Some(notice) = &item.sdk_status_notice {
-            let _ = writeln!(stderr, "{PRODUCT_NAME}: note: {notice}");
+            write_line(stderr, format_args!("{PRODUCT_NAME}: note: {notice}"));
         }
     }
+    ExitCode::SUCCESS
 }
 
 fn emit_json<T: Serialize>(value: &T, stdout: &mut dyn Write, stderr: &mut dyn Write) -> ExitCode {
     match serde_json::to_string_pretty(value) {
         Ok(rendered) => {
-            let _ = writeln!(stdout, "{rendered}");
+            write_line(stdout, format_args!("{rendered}"));
             ExitCode::SUCCESS
         }
         Err(err) => fail_msg(stderr, &format!("failed to serialize JSON output: {err}")),
@@ -886,11 +903,11 @@ fn emit_json<T: Serialize>(value: &T, stdout: &mut dyn Write, stderr: &mut dyn W
 }
 
 fn fail_err(stderr: &mut dyn Write, err: &CoreError) -> ExitCode {
-    let _ = writeln!(stderr, "{PRODUCT_NAME}: {err}");
+    write_line(stderr, format_args!("{PRODUCT_NAME}: {err}"));
     ExitCode::from(EXIT_UNAVAILABLE)
 }
 
 fn fail_msg(stderr: &mut dyn Write, message: &str) -> ExitCode {
-    let _ = writeln!(stderr, "{PRODUCT_NAME}: {message}");
+    write_line(stderr, format_args!("{PRODUCT_NAME}: {message}"));
     ExitCode::from(EXIT_UNAVAILABLE)
 }

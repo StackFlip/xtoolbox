@@ -1,5 +1,5 @@
-# Stable only (ADR-002). Bump deliberately; static musl release targets are added in Stage 1 CI.
+# Stable only (ADR-002). Aligned with StackFlip xsim toolchain.
 [toolchain]
-channel = "1.96.0"
+channel = "1.100.1"
 components = ["rustfmt", "clippy", "rust-src"]
 profile = "minimal"

@@ -52,6 +52,10 @@ pub struct EnvSnapshot {
 
 impl EnvSnapshot {
     /// Captures directory variables from the current process environment.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "explicit process-environment capture seam for ToolboxPaths"
+    )]
     #[must_use]
     pub fn from_process() -> Self {
         Self {

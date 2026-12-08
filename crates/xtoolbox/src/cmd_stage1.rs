@@ -11,9 +11,10 @@ use xtoolbox_core::env_setup::{
     EnvSetupOptions, EnvSetupOutcome, EnvShimOutcome, ImplodeOptions, ImplodeOutcome, ShellKind,
     implode, set_bare_shims, setup_env,
 };
-use xtoolbox_core::paths::ToolboxPaths;
+use xtoolbox_core::paths::{EnvSnapshot, ToolboxPaths};
 
 use crate::dispatch::EXIT_UNAVAILABLE;
+use crate::{write_line, write_raw};
 
 const IMPLODE_PROFILES_MAX: usize = 16;
 
@@ -61,14 +62,14 @@ pub fn cmd_implode(
 
     let options = ImplodeOptions {
         confirmed,
-        user_home_guard: std::env::var_os("HOME").map(PathBuf::from),
+        user_home_guard: EnvSnapshot::from_process().home,
         profile_paths: parsed.profile_paths,
     };
 
     match implode(paths, &options) {
         Ok(outcome) => emit_implode(&outcome, parsed.json, stdout, stderr),
         Err(err) => {
-            let _ = writeln!(stderr, "{PRODUCT_NAME}: {err}");
+            write_line(stderr, format_args!("{PRODUCT_NAME}: {err}"));
             ExitCode::from(EXIT_UNAVAILABLE)
         }
     }
@@ -87,7 +88,7 @@ fn cmd_env_setup(
     match setup_env(paths, &options) {
         Ok(outcome) => emit_env_setup(&outcome, json, stdout, stderr),
         Err(err) => {
-            let _ = writeln!(stderr, "{PRODUCT_NAME}: {err}");
+            write_line(stderr, format_args!("{PRODUCT_NAME}: {err}"));
             ExitCode::from(EXIT_UNAVAILABLE)
         }
     }
@@ -107,7 +108,7 @@ fn cmd_env_toggle(
     match set_bare_shims(paths, enabled) {
         Ok(outcome) => emit_env_toggle(&outcome, json, stdout, stderr),
         Err(err) => {
-            let _ = writeln!(stderr, "{PRODUCT_NAME}: {err}");
+            write_line(stderr, format_args!("{PRODUCT_NAME}: {err}"));
             ExitCode::from(EXIT_UNAVAILABLE)
         }
     }
@@ -202,12 +203,14 @@ fn parse_json_only(args: &[String], cmd: &str) -> Result<bool, String> {
 }
 
 fn prompt_implode_confirmation(stderr: &mut dyn Write) -> bool {
-    let _ = write!(
+    write_raw(
         stderr,
-        "{PRODUCT_NAME}: this deletes all xtoolbox data, cache, config, and state directories.\n\
-         Type 'yes' to confirm: "
+        format_args!(
+            "{PRODUCT_NAME}: this deletes all xtoolbox data, cache, config, and state directories.\n\
+             Type 'yes' to confirm: "
+        ),
     );
-    let _ = stderr.flush();
+    if let Err(_err) = stderr.flush() {}
     let mut input = String::new();
     if io::stdin().read_line(&mut input).is_err() {
         return false;
@@ -224,24 +227,35 @@ fn emit_env_setup(
     if json {
         return emit_json(outcome, stdout, stderr);
     }
-    let _ = writeln!(stdout, "Wrote shell environment snippets:");
-    let _ = writeln!(stdout, "  POSIX: {}", outcome.snippets.posix_env.display());
-    let _ = writeln!(stdout, "  fish:  {}", outcome.snippets.fish_env.display());
+    write_line(stdout, format_args!("Wrote shell environment snippets:"));
+    write_line(
+        stdout,
+        format_args!("  POSIX: {}", outcome.snippets.posix_env.display()),
+    );
+    write_line(
+        stdout,
+        format_args!("  fish:  {}", outcome.snippets.fish_env.display()),
+    );
     if outcome.shims_synced {
-        let _ = writeln!(
+        write_line(
             stdout,
-            "Synchronized shims in {} (bare_shims: {}).",
-            outcome.snippets.bin_dir.display(),
-            outcome.bare_shims
+            format_args!(
+                "Synchronized shims in {} (bare_shims: {}).",
+                outcome.snippets.bin_dir.display(),
+                outcome.bare_shims
+            ),
         );
     }
     if let Some(profile) = &outcome.updated_profile {
-        let _ = writeln!(stdout, "Updated profile: {}", profile.display());
+        write_line(
+            stdout,
+            format_args!("Updated profile: {}", profile.display()),
+        );
     } else {
         let escaped = xtoolbox_core::env_setup::escape_posix_single_quoted(
             &outcome.snippets.posix_env.display().to_string(),
         );
-        let _ = writeln!(stdout, "Source in POSIX shell: . {escaped}");
+        write_line(stdout, format_args!("Source in POSIX shell: . {escaped}"));
     }
     ExitCode::SUCCESS
 }
@@ -256,16 +270,20 @@ fn emit_env_toggle(
         return emit_json(outcome, stdout, stderr);
     }
     if outcome.bare_shims {
-        let _ = writeln!(
+        write_line(
             stdout,
-            "Enabled bare shims (xtool, swift, simctl) in {}.",
-            outcome.bin_dir.display()
+            format_args!(
+                "Enabled bare shims (xtool, swift, simctl) in {}.",
+                outcome.bin_dir.display()
+            ),
         );
     } else {
-        let _ = writeln!(
+        write_line(
             stdout,
-            "Disabled bare shims in {} (xtoolbox remains active).",
-            outcome.bin_dir.display()
+            format_args!(
+                "Disabled bare shims in {} (xtoolbox remains active).",
+                outcome.bin_dir.display()
+            ),
         );
     }
     ExitCode::SUCCESS
@@ -281,15 +299,21 @@ fn emit_implode(
         return emit_json(outcome, stdout, stderr);
     }
     if outcome.removed_dirs.is_empty() {
-        let _ = writeln!(stdout, "No xtoolbox directories were present.");
+        write_line(
+            stdout,
+            format_args!("No xtoolbox directories were present."),
+        );
     } else {
-        let _ = writeln!(stdout, "Removed xtoolbox directories:");
+        write_line(stdout, format_args!("Removed xtoolbox directories:"));
         for dir in &outcome.removed_dirs {
-            let _ = writeln!(stdout, "  {}", dir.display());
+            write_line(stdout, format_args!("  {}", dir.display()));
         }
     }
     for profile in &outcome.cleaned_profiles {
-        let _ = writeln!(stdout, "Cleaned profile block: {}", profile.display());
+        write_line(
+            stdout,
+            format_args!("Cleaned profile block: {}", profile.display()),
+        );
     }
     ExitCode::SUCCESS
 }
@@ -297,7 +321,7 @@ fn emit_implode(
 fn emit_json<T: Serialize>(value: &T, stdout: &mut dyn Write, stderr: &mut dyn Write) -> ExitCode {
     match serde_json::to_string_pretty(value) {
         Ok(rendered) => {
-            let _ = writeln!(stdout, "{rendered}");
+            write_line(stdout, format_args!("{rendered}"));
             ExitCode::SUCCESS
         }
         Err(err) => fail_msg(stderr, &format!("failed to serialize JSON output: {err}")),
@@ -305,6 +329,6 @@ fn emit_json<T: Serialize>(value: &T, stdout: &mut dyn Write, stderr: &mut dyn W
 }
 
 fn fail_msg(stderr: &mut dyn Write, message: &str) -> ExitCode {
-    let _ = writeln!(stderr, "{PRODUCT_NAME}: {message}");
+    write_line(stderr, format_args!("{PRODUCT_NAME}: {message}"));
     ExitCode::from(EXIT_UNAVAILABLE)
 }

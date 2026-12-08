@@ -28,7 +28,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.96.0"
+          toolchain: "1.100.1"
           components: rustfmt, clippy
 
       - name: Workspace fmt, check, clippy, test, and rustdoc
@@ -37,25 +37,25 @@ jobs:
           cargo check --workspace --all-targets --locked
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo test --workspace --locked
-          RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+          RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items --locked
 
       - name: Check spikes/asc-upload-spike
         working-directory: spikes/asc-upload-spike
         run: |
           cargo fmt --check
           cargo check --all-targets --locked
-          cargo clippy --all-targets --locked -- -D warnings
+          CLIPPY_CONF_DIR=../.. cargo clippy --all-targets --locked -- -D warnings
           cargo test --locked
-          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
+          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items --locked
 
       - name: Check tools/xtoolbox-release
         working-directory: tools/xtoolbox-release
         run: |
           cargo fmt --check
           cargo check --all-targets --locked
-          cargo clippy --all-targets --locked -- -D warnings
+          CLIPPY_CONF_DIR=../.. cargo clippy --all-targets --locked -- -D warnings
           cargo test --locked
-          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
+          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items --locked
 
       - name: Verify POSIX shell scripts and lint discipline
         run: |
@@ -80,7 +80,7 @@ jobs:
       - name: Install Rust musl target
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.96.0"
+          toolchain: "1.100.1"
           targets: x86_64-unknown-linux-musl
 
       - name: Build and package static musl binary

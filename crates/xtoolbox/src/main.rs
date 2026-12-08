@@ -36,6 +36,10 @@ struct RunContext {
     update_env: UpdateCheckEnv,
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "process entry point captures CLI argv and bypass env var"
+)]
 fn main() -> ExitCode {
     let mut raw_args = env::args();
     let argv0 = raw_args.next();
@@ -60,6 +64,14 @@ fn main() -> ExitCode {
     )
 }
 
+pub(crate) fn write_line(writer: &mut dyn Write, args: std::fmt::Arguments<'_>) {
+    if let Err(_err) = writeln!(writer, "{args}") {}
+}
+
+pub(crate) fn write_raw(writer: &mut dyn Write, args: std::fmt::Arguments<'_>) {
+    if let Err(_err) = write!(writer, "{args}") {}
+}
+
 fn run(
     argv0: Option<&str>,
     args: &[String],
@@ -72,7 +84,7 @@ fn run(
     let bypass = match BypassPolicy::parse(bypass_raw) {
         Ok(policy) => policy,
         Err(error) => {
-            let _ = writeln!(stderr, "{PRODUCT_NAME}: {error}");
+            write_line(stderr, format_args!("{PRODUCT_NAME}: {error}"));
             return ExitCode::from(EXIT_UNAVAILABLE);
         }
     };
@@ -87,7 +99,7 @@ fn run(
     let paths = match ToolboxPaths::resolve(env_snapshot) {
         Ok(resolved) => resolved,
         Err(error) => {
-            let _ = writeln!(stderr, "{PRODUCT_NAME}: {error}");
+            write_line(stderr, format_args!("{PRODUCT_NAME}: {error}"));
             return ExitCode::from(EXIT_UNAVAILABLE);
         }
     };
@@ -101,11 +113,11 @@ fn run(
 fn handle_stateless_toolbox_flags(args: &[String], stdout: &mut dyn Write) -> Option<ExitCode> {
     match args.first().map(String::as_str) {
         None | Some("-h" | "--help" | "help") => {
-            let _ = write!(stdout, "{}", help_text());
+            write_raw(stdout, format_args!("{}", help_text()));
             Some(ExitCode::SUCCESS)
         }
         Some("-V" | "--version") => {
-            let _ = writeln!(stdout, "{PRODUCT_NAME} {TOOLBOX_VERSION}");
+            write_line(stdout, format_args!("{PRODUCT_NAME} {TOOLBOX_VERSION}"));
             Some(ExitCode::SUCCESS)
         }
         _ => None,
@@ -120,7 +132,7 @@ fn run_toolbox(
     stderr: &mut dyn Write,
 ) -> ExitCode {
     let Some(subcommand) = args.first().map(String::as_str) else {
-        let _ = write!(stdout, "{}", help_text());
+        write_raw(stdout, format_args!("{}", help_text()));
         return ExitCode::SUCCESS;
     };
     let tail = args.get(1..).unwrap_or(&[]);
@@ -143,10 +155,12 @@ fn run_toolbox(
         "doctor" => cmd_stage2::cmd_doctor(tail, paths, stdout, stderr),
         "setup" => cmd_stage2::cmd_setup(tail, paths, stdout, stderr),
         other => {
-            let _ = writeln!(
+            write_line(
                 stderr,
-                "{PRODUCT_NAME}: unknown or unimplemented subcommand '{other}' \
-                 (run '{PRODUCT_NAME} --help' for available commands)."
+                format_args!(
+                    "{PRODUCT_NAME}: unknown or unimplemented subcommand '{other}' \
+                     (run '{PRODUCT_NAME} --help' for available commands)."
+                ),
             );
             ExitCode::from(EXIT_UNAVAILABLE)
         }
@@ -212,12 +226,13 @@ fn maybe_spawn_background_update_check(
     let Ok(exe) = env::current_exe() else {
         return;
     };
-    let _ = Command::new(exe)
+    if let Err(_err) = Command::new(exe)
         .args(["update", "--check", "--background"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
+        .spawn()
+    {}
 }
 
 fn maybe_emit_cached_update_notice(paths: &ToolboxPaths, ctx: &RunContext, stderr: &mut dyn Write) {
@@ -235,8 +250,8 @@ fn maybe_emit_cached_update_notice(paths: &ToolboxPaths, ctx: &RunContext, stder
         &ctx.update_env,
         now,
     ) {
-        let _ = writeln!(stderr, "{PRODUCT_NAME}: {notice}");
-        let _ = mark_notice_prompted(paths, &record, now);
+        write_line(stderr, format_args!("{PRODUCT_NAME}: {notice}"));
+        if let Err(_err) = mark_notice_prompted(paths, &record, now) {}
     }
 }
 

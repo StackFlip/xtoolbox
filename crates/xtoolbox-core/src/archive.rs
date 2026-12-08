@@ -310,8 +310,7 @@ fn extract_one_entry<R: Read>(
         }
         other => Err(CoreError::ArchiveUnsafe {
             message: format!(
-                "unsupported archive entry type {:?} at '{}'",
-                other,
+                "unsupported archive entry type {other:?} at '{}'",
                 rel_path.display()
             ),
         }),

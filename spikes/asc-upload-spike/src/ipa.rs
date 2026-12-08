@@ -4,7 +4,7 @@
 //! with an explicit uncompressed byte cap, checks code signature and provisioning
 //! profile presence, and computes MD5 + SHA-256 digests in a single streaming pass.
 
-use std::fmt::{self, Write as _};
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -400,9 +400,17 @@ fn compute_reader_checksums<R: Read>(
 
 /// Encodes raw bytes as lowercase hexadecimal.
 pub(crate) fn encode_lower_hex(bytes: &[u8]) -> String {
+    const HEX: [char; 16] = [
+        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+    ];
     let mut out = String::with_capacity(bytes.len().saturating_mul(2));
-    for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
+    for &byte in bytes {
+        if let Some(&hi) = HEX.get(usize::from(byte >> 4)) {
+            out.push(hi);
+        }
+        if let Some(&lo) = HEX.get(usize::from(byte & 0x0f)) {
+            out.push(lo);
+        }
     }
     out
 }
@@ -454,7 +462,7 @@ fn validate_open_ipa_file(file: &File, path: &Path) -> Result<(String, FileIdent
         .file_name()
         .and_then(std::ffi::OsStr::to_str)
         .filter(|name| !name.is_empty())
-        .map(str::to_string)
+        .map(str::to_owned)
         .ok_or_else(|| IpaError::InvalidArchive {
             path: path.to_path_buf(),
             message: String::from("path lacks a valid UTF-8 file name"),
@@ -635,12 +643,12 @@ fn record_app_bundle(current: &mut Option<String>, candidate: &str) -> Result<()
     if let Some(existing) = current.as_deref() {
         if existing != candidate {
             return Err(IpaError::MultipleAppBundles {
-                first: existing.to_string(),
-                second: candidate.to_string(),
+                first: existing.to_owned(),
+                second: candidate.to_owned(),
             });
         }
     } else {
-        *current = Some(candidate.to_string());
+        *current = Some(candidate.to_owned());
     }
     Ok(())
 }
@@ -680,7 +688,7 @@ fn validate_zip_entry_path(
                 "entry contains Windows drive prefix",
             ));
         }
-        segments.push(segment.to_string());
+        segments.push(segment.to_owned());
         if segments.len() > PATH_DEPTH_MAX {
             return Err(unsafe_entry(raw_name, "entry exceeds max path depth"));
         }
@@ -690,7 +698,7 @@ fn validate_zip_entry_path(
 
 fn unsafe_entry(entry: &str, reason: &'static str) -> IpaError {
     IpaError::UnsafeEntryPath {
-        entry: entry.to_string(),
+        entry: entry.to_owned(),
         reason,
     }
 }
@@ -760,7 +768,7 @@ fn require_plist_str(value: Option<String>, field: &'static str) -> Result<Strin
     if trimmed.is_empty() {
         return Err(IpaError::MissingPlistField { field });
     }
-    Ok(trimmed.to_string())
+    Ok(trimmed.to_owned())
 }
 
 fn resolve_platform(
@@ -770,7 +778,7 @@ fn resolve_platform(
     if let Some(dt_raw) = dt_platform_name.map(str::trim).filter(|s| !s.is_empty()) {
         return AscPlatform::parse_platform_token(dt_raw).ok_or_else(|| {
             IpaError::UnsupportedPlatform {
-                raw: dt_raw.to_string(),
+                raw: dt_raw.to_owned(),
             }
         });
     }

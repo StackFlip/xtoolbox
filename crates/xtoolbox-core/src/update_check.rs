@@ -51,6 +51,10 @@ pub struct UpdateCheckEnv {
 impl UpdateCheckEnv {
     /// Captures update-check suppression variables from the current process environment.
     #[must_use]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "process-boundary snapshot of update-check suppression env vars"
+    )]
     pub fn from_process() -> Self {
         Self {
             no_update_check: env::var(ENV_NO_UPDATE_CHECK).ok(),
@@ -333,21 +337,21 @@ mod tests {
     fn suppression_cadence_and_tty_notice_rules() {
         assert!(!is_update_check_suppressed(&UpdateCheckEnv::default()));
         assert!(is_update_check_suppressed(&UpdateCheckEnv {
-            no_update_check: Some("1".to_string()),
+            no_update_check: Some("1".to_owned()),
             ci: None,
         }));
         assert!(is_update_check_suppressed(&UpdateCheckEnv {
             no_update_check: None,
-            ci: Some("true".to_string()),
+            ci: Some("true".to_owned()),
         }));
         assert!(!is_update_check_suppressed(&UpdateCheckEnv {
-            no_update_check: Some("0".to_string()),
-            ci: Some("false".to_string()),
+            no_update_check: Some("0".to_owned()),
+            ci: Some("false".to_owned()),
         }));
 
         let record = UpdateCheckRecord {
             checked_at_unix: 1_000_000,
-            latest_version: "1.2.0".to_string(),
+            latest_version: "1.2.0".to_owned(),
             channel: Channel::Stable,
             prompted_at_unix: None,
         };
@@ -384,6 +388,16 @@ mod tests {
         );
     }
 
+    fn drain_http_headers(reader: &mut BufReader<std::net::TcpStream>) {
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line.trim().is_empty() {
+                break;
+            }
+        }
+    }
+
     fn spawn_manifest_server(
         manifest_bytes: Vec<u8>,
         sig_bytes: Vec<u8>,
@@ -401,13 +415,7 @@ mod tests {
                 let mut req_line = String::new();
                 reader.read_line(&mut req_line).unwrap();
                 let path = req_line.split_whitespace().nth(1).unwrap_or("/");
-                loop {
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    if line.trim().is_empty() {
-                        break;
-                    }
-                }
+                drain_http_headers(&mut reader);
                 let body = if path == "/manifest.json.minisig" {
                     &sig_bytes
                 } else {
@@ -417,9 +425,11 @@ mod tests {
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
-                let _ = stream.write_all(hdr.as_bytes());
-                let _ = stream.write_all(body);
-                let _ = stream.flush();
+                if let Err(_err) = stream
+                    .write_all(hdr.as_bytes())
+                    .and_then(|()| stream.write_all(body))
+                    .and_then(|()| stream.flush())
+                {}
             }
         });
         (format!("http://{addr}/manifest.json"), hits, handle)
@@ -476,7 +486,7 @@ mod tests {
         let clean = UpdateCheckEnv::default();
 
         let sup_env = UpdateCheckEnv {
-            no_update_check: Some("1".to_string()),
+            no_update_check: Some("1".to_owned()),
             ci: None,
         };
         let sup = run_background_update_check(

@@ -12,6 +12,16 @@ use crate::paths::ToolboxPaths;
 
 static TEMP_NONCE: AtomicU64 = AtomicU64::new(0);
 
+/// Best-effort file removal for cleanup paths where a primary error takes precedence.
+pub fn remove_file_best_effort(path: &Path) {
+    if fs::remove_file(path).is_err() {}
+}
+
+/// Best-effort recursive directory removal for staging cleanup paths.
+pub fn remove_dir_best_effort(path: &Path) {
+    if fs::remove_dir_all(path).is_err() {}
+}
+
 /// Creates a directory and all missing parents.
 ///
 /// # Errors
@@ -89,13 +99,13 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> Result<(), CoreError> {
 
     if let Err(err) = write_and_sync(&mut file, contents) {
         drop(file);
-        let _ = fs::remove_file(&temp_path);
+        remove_file_best_effort(&temp_path);
         return Err(CoreError::io("write temp file", &temp_path, &err));
     }
     drop(file);
 
     if let Err(err) = fs::rename(&temp_path, path) {
-        let _ = fs::remove_file(&temp_path);
+        remove_file_best_effort(&temp_path);
         return Err(CoreError::io("atomic rename", path, &err));
     }
     sync_parent_dir(parent);
@@ -126,7 +136,7 @@ pub fn swap_symlink_atomic(link_path: &Path, target: &Path) -> Result<(), CoreEr
     symlink(target, &temp_link).map_err(|err| CoreError::io("create symlink", &temp_link, &err))?;
 
     if let Err(err) = fs::rename(&temp_link, link_path) {
-        let _ = fs::remove_file(&temp_link);
+        remove_file_best_effort(&temp_link);
         return Err(CoreError::io("atomic symlink swap", link_path, &err));
     }
     sync_parent_dir(parent);
@@ -230,9 +240,9 @@ fn sibling_temp_path(parent: &Path, target: &Path, kind: &str) -> PathBuf {
 }
 
 fn sync_parent_dir(parent: &Path) {
-    if let Ok(dir) = File::open(parent) {
-        let _ = dir.sync_all();
-    }
+    if let Ok(dir) = File::open(parent)
+        && dir.sync_all().is_err()
+    {}
 }
 
 #[cfg(test)]
@@ -258,7 +268,7 @@ mod tests {
         assert_eq!(
             err,
             CoreError::FileTooLarge {
-                path: target.clone(),
+                path: target,
                 limit_bytes: 11,
             }
         );

@@ -17,6 +17,8 @@ use xtoolbox_core::shim::{BypassPolicy, PrefixedTool, ShimTool};
 use xtoolbox_core::store::ComponentStore;
 use xtoolbox_core::swift::{IsolatedSwiftlyProvider, SwiftProvider};
 
+use crate::write_line;
+
 /// Non-zero exit code used when a tool is unavailable, uninstalled, or Stage 3 gated.
 pub const EXIT_UNAVAILABLE: u8 = 2;
 
@@ -51,30 +53,41 @@ pub fn run_prefixed(
         PrefixedTool::Swift => run_swift(args, paths, stderr),
         PrefixedTool::Simctl => run_simctl(args, stderr),
         PrefixedTool::Xsim => {
-            let _ = writeln!(
+            write_line(
                 stderr,
-                "{PRODUCT_NAME}: 'xsim' maintenance commands are gated on Stage 3 \
-                 (xsim Metal Step 2+ release contract; see ADR-001)."
+                format_args!(
+                    "{PRODUCT_NAME}: 'xsim' maintenance commands are gated on Stage 3 \
+                     (xsim Metal Step 2+ release contract; see ADR-001)."
+                ),
             );
             ExitCode::from(EXIT_UNAVAILABLE)
         }
     }
 }
 
+#[cfg_attr(
+    target_os = "linux",
+    expect(
+        clippy::disallowed_methods,
+        reason = "exec seam: respects user APPIMAGE_EXTRACT_AND_RUN override"
+    )
+)]
 fn run_xtool(args: &[String], paths: &ToolboxPaths, stderr: &mut dyn Write) -> ExitCode {
     let store = ComponentStore::new(paths);
     let swift_provider = IsolatedSwiftlyProvider;
     let executable = match store.active_executable_path(ComponentId::Xtool, &swift_provider) {
         Ok(Some(path)) => path,
         Ok(None) => {
-            let _ = writeln!(
+            write_line(
                 stderr,
-                "{PRODUCT_NAME}: xtool is not installed. Run 'xtoolbox install xtool'."
+                format_args!(
+                    "{PRODUCT_NAME}: xtool is not installed. Run 'xtoolbox install xtool'."
+                ),
             );
             return ExitCode::from(EXIT_UNAVAILABLE);
         }
         Err(err) => {
-            let _ = writeln!(stderr, "{PRODUCT_NAME}: {err}");
+            write_line(stderr, format_args!("{PRODUCT_NAME}: {err}"));
             return ExitCode::from(EXIT_UNAVAILABLE);
         }
     };
@@ -102,11 +115,13 @@ fn run_swift(args: &[String], paths: &ToolboxPaths, stderr: &mut dyn Write) -> E
     let swift_provider = IsolatedSwiftlyProvider;
     let swift_bin = swift_provider.swift_binary_path(paths);
     if !swift_bin.is_file() {
-        let _ = writeln!(
+        write_line(
             stderr,
-            "{PRODUCT_NAME}: managed Swift toolchain is not installed under '{}'. \
-             Run 'xtoolbox install swift'.",
-            swift_bin.display()
+            format_args!(
+                "{PRODUCT_NAME}: managed Swift toolchain is not installed under '{}'. \
+                 Run 'xtoolbox install swift'.",
+                swift_bin.display()
+            ),
         );
         return ExitCode::from(EXIT_UNAVAILABLE);
     }
@@ -134,10 +149,12 @@ fn run_simctl(args: &[String], stderr: &mut dyn Write) -> ExitCode {
 #[cfg(not(target_os = "macos"))]
 fn run_simctl(args: &[String], stderr: &mut dyn Write) -> ExitCode {
     let _ = args;
-    let _ = writeln!(
+    write_line(
         stderr,
-        "{PRODUCT_NAME}: Linux 'simctl' backend is gated on Stage 3 \
-         (xsim Metal Step 2+ release contract; see ADR-001)."
+        format_args!(
+            "{PRODUCT_NAME}: Linux 'simctl' backend is gated on Stage 3 \
+             (xsim Metal Step 2+ release contract; see ADR-001)."
+        ),
     );
     ExitCode::from(EXIT_UNAVAILABLE)
 }
@@ -150,12 +167,14 @@ fn run_bypassed_from_path(
 ) -> ExitCode {
     let shim_bin_dir = paths.bin_dir();
     let Some(next_binary) = find_next_on_path(tool.as_str(), &shim_bin_dir) else {
-        let _ = writeln!(
+        write_line(
             stderr,
-            "{PRODUCT_NAME}: shim '{}' bypassed via XTOOLBOX_BYPASS, \
-             but no other '{}' binary was found on PATH.",
-            tool.as_str(),
-            tool.as_str()
+            format_args!(
+                "{PRODUCT_NAME}: shim '{}' bypassed via XTOOLBOX_BYPASS, \
+                 but no other '{}' binary was found on PATH.",
+                tool.as_str(),
+                tool.as_str()
+            ),
         );
         return ExitCode::from(EXIT_UNAVAILABLE);
     };
@@ -165,6 +184,10 @@ fn run_bypassed_from_path(
     exec_or_status(&mut command, &next_binary, stderr)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "shim bypass seam: searches process PATH for next executable"
+)]
 fn find_next_on_path(program: &str, skip_dir: &Path) -> Option<PathBuf> {
     let path_var = env::var_os("PATH")?;
     for dir in env::split_paths(&path_var) {
@@ -179,6 +202,10 @@ fn find_next_on_path(program: &str, skip_dir: &Path) -> Option<PathBuf> {
     None
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "exec seam: inherits process PATH while prepending managed swift bin dir"
+)]
 fn prepend_path_dir(prefix_dir: &Path) -> OsString {
     let mut dirs = vec![prefix_dir.to_path_buf()];
     if let Some(existing) = env::var_os("PATH") {
@@ -192,10 +219,12 @@ fn exec_or_status(command: &mut Command, display_path: &Path, stderr: &mut dyn W
     use std::os::unix::process::CommandExt;
 
     let err = command.exec();
-    let _ = writeln!(
+    write_line(
         stderr,
-        "{PRODUCT_NAME}: failed to exec '{}': {err}",
-        display_path.display()
+        format_args!(
+            "{PRODUCT_NAME}: failed to exec '{}': {err}",
+            display_path.display()
+        ),
     );
     ExitCode::from(EXIT_UNAVAILABLE)
 }
@@ -208,10 +237,12 @@ fn exec_or_status(command: &mut Command, display_path: &Path, stderr: &mut dyn W
             ExitCode::from(u8::try_from(code).unwrap_or(1))
         }
         Err(err) => {
-            let _ = writeln!(
+            write_line(
                 stderr,
-                "{PRODUCT_NAME}: failed to execute '{}': {err}",
-                display_path.display()
+                format_args!(
+                    "{PRODUCT_NAME}: failed to execute '{}': {err}",
+                    display_path.display()
+                ),
             );
             ExitCode::from(EXIT_UNAVAILABLE)
         }

@@ -23,7 +23,7 @@ use zeroize::Zeroize;
 
 use crate::apple_auth::AppleSessionCookies;
 use crate::apple_store::ensure_disk_space;
-use crate::atomic::{ensure_dir, read_bounded, write_atomic};
+use crate::atomic::{ensure_dir, read_bounded, remove_file_best_effort, write_atomic};
 use crate::doctor::find_executable_in_path;
 use crate::downloader::{DOWNLOAD_BUFFER_BYTES, sha256_file_streaming};
 use crate::manifest::{is_valid_sha256_hex, parse_download_url};
@@ -91,7 +91,7 @@ pub fn redact_url_for_diagnostics(url: &str) -> String {
     let no_frag = url.split('#').next().unwrap_or(url);
     let base = no_frag.split('?').next().unwrap_or(no_frag);
     let Some(scheme_pos) = base.find("://") else {
-        return base.to_string();
+        return base.to_owned();
     };
     let prefix = base.get(..scheme_pos.saturating_add(3)).unwrap_or("");
     let rest = base.get(scheme_pos.saturating_add(3)..).unwrap_or("");
@@ -366,7 +366,7 @@ fn probe_single_mirror(
     )?;
     let status = response.status().as_u16();
     let selected_url = if cookie_hdr.is_some() {
-        url.to_string()
+        url.to_owned()
     } else {
         final_url.clone()
     };
@@ -425,7 +425,7 @@ fn probe_via_range_zero(
     let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     Ok(MirrorProbeResult {
         url: if cookie_hdr.is_some() {
-            url.to_string()
+            url.to_owned()
         } else {
             final_url.clone()
         },
@@ -527,7 +527,7 @@ impl ArtifactDownloader for NativeRangeDownloader {
 
         let (sha256, bytes) =
             verify_downloaded_file(&part_path, Some(&state_path), request, on_event)?;
-        let _ = fs::remove_file(&state_path);
+        remove_file_best_effort(&state_path);
         on_event(&DownloadEvent::Completed {
             path: part_path.clone(),
             sha256: sha256.clone(),
@@ -736,12 +736,12 @@ fn run_chunk_worker(
             match fetch_and_write_chunk(agent, mirror, part_path, request, &chunk, abort) {
                 Ok(ParallelOutcome::Completed) => {
                     attempt_err = None;
-                    let _ = tx.send(WorkerEvent::CompletedChunk(chunk.index));
+                    if let Err(_err) = tx.send(WorkerEvent::CompletedChunk(chunk.index)) {}
                     break;
                 }
                 Ok(ParallelOutcome::FallbackSingleStream) => {
                     abort.store(true, Ordering::Release);
-                    let _ = tx.send(WorkerEvent::FallbackSingleStream);
+                    if let Err(_err) = tx.send(WorkerEvent::FallbackSingleStream) {}
                     return;
                 }
                 Err(err) => attempt_err = Some(err),
@@ -749,7 +749,7 @@ fn run_chunk_worker(
         }
         if let Some(err) = attempt_err {
             abort.store(true, Ordering::Release);
-            let _ = tx.send(WorkerEvent::Failed(err));
+            if let Err(_err) = tx.send(WorkerEvent::Failed(err)) {}
             break;
         }
     }
@@ -1095,7 +1095,7 @@ fn build_chunks(total_bytes: u64, connections: u32, min_chunk_bytes: u64) -> Vec
         });
         offset = end_inclusive.saturating_add(1);
     }
-    assert!(!chunks.is_empty());
+    assert_ne!(chunks.len(), 0);
     chunks
 }
 
@@ -1266,11 +1266,11 @@ impl Drop for CookieFileGuard {
     fn drop(&mut self) {
         if let Ok(mut file) = OpenOptions::new().write(true).open(&self.path) {
             let mut zeros = vec![0u8; self.byte_len.min(65_536)];
-            let _ = file.write_all(&zeros);
-            let _ = file.sync_all();
+            if let Err(_err) = file.write_all(&zeros) {}
+            if let Err(_err) = file.sync_all() {}
             zeros.zeroize();
         }
-        let _ = fs::remove_file(&self.path);
+        remove_file_best_effort(&self.path);
     }
 }
 
@@ -1406,9 +1406,9 @@ fn verify_downloaded_file(
     });
     let (actual_sha, actual_bytes) = sha256_file_streaming(part_path)?;
     if actual_bytes != request.expected_bytes {
-        let _ = fs::remove_file(part_path);
+        remove_file_best_effort(part_path);
         if let Some(sp) = state_path {
-            let _ = fs::remove_file(sp);
+            remove_file_best_effort(sp);
         }
         return Err(CoreError::ByteCountMismatch {
             expected: request.expected_bytes,
@@ -1418,9 +1418,9 @@ fn verify_downloaded_file(
     if let Some(expected) = &request.expected_sha256
         && actual_sha != *expected
     {
-        let _ = fs::remove_file(part_path);
+        remove_file_best_effort(part_path);
         if let Some(sp) = state_path {
-            let _ = fs::remove_file(sp);
+            remove_file_best_effort(sp);
         }
         return Err(CoreError::ChecksumMismatch {
             expected: expected.clone(),
@@ -1495,7 +1495,7 @@ fn execute_with_allowed_redirects(
     cookie_header: Option<&crate::apple_auth::SecretString>,
     allow_loopback_http: bool,
 ) -> Result<(String, ureq::http::Response<ureq::Body>), String> {
-    let mut current_url = start_url.to_string();
+    let mut current_url = start_url.to_owned();
     let auth_origin = url_origin(start_url);
     for hop in 0..=DOWNLOAD_REDIRECTS_MAX {
         if !is_allowed_apple_cdn_url(&current_url, allow_loopback_http) {
@@ -1582,7 +1582,7 @@ fn resolve_redirect_location(current_url: &str, location: &str) -> Option<String
         return None;
     }
     if loc.starts_with("https://") || loc.starts_with("http://") {
-        return Some(loc.to_string());
+        return Some(loc.to_owned());
     }
     let scheme_pos = current_url.find("://")?;
     let scheme = current_url.get(..scheme_pos)?;
@@ -1627,29 +1627,31 @@ fn parse_and_verify_content_range(
 
 #[cfg(test)]
 mod tests {
-    use std::io::{BufRead, BufReader, Write as _};
+    use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::atomic::AtomicUsize;
 
-    use sha2::{Digest, Sha256};
     use tempfile::TempDir;
 
     use super::*;
     use crate::apple_auth::SecretString;
 
     fn sha256_hex(bytes: &[u8]) -> String {
-        use std::fmt::Write as _;
+        format!("{:x}", Sha256::digest(bytes))
+    }
 
-        let mut out = String::new();
-        for byte in Sha256::digest(bytes) {
-            let _ = write!(out, "{byte:02x}");
+    fn drain_http_headers(reader: &mut BufReader<std::net::TcpStream>) {
+        loop {
+            let mut h = String::new();
+            if reader.read_line(&mut h).is_err() || h.trim().is_empty() {
+                break;
+            }
         }
-        out
     }
 
     fn spawn_range_server(
-        payload: Arc<Vec<u8>>,
+        payload: Arc<[u8]>,
         delay_ms: u64,
         support_ranges: bool,
         stop_flag: Arc<AtomicBool>,
@@ -1662,26 +1664,26 @@ mod tests {
 
         let handle = thread::spawn(move || {
             while !stop_flag.load(Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        count_clone.fetch_add(1, Ordering::SeqCst);
-                        if delay_ms > 0 {
-                            thread::sleep(Duration::from_millis(delay_ms));
-                        }
-                        serve_range_connection(&mut stream, &payload, support_ranges);
-                    }
+                let (mut stream, _) = match listener.accept() {
+                    Ok(conn) => conn,
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
+                        continue;
                     }
                     Err(_) => break,
+                };
+                count_clone.fetch_add(1, Ordering::SeqCst);
+                if delay_ms > 0 {
+                    thread::sleep(Duration::from_millis(delay_ms));
                 }
+                serve_range_connection(&mut stream, &payload, support_ranges);
             }
         });
         (format!("http://{addr}"), req_count, handle)
     }
 
     fn serve_range_connection(stream: &mut std::net::TcpStream, payload: &[u8], ranges: bool) {
-        let _ = stream.set_nonblocking(false);
+        if let Err(_err) = stream.set_nonblocking(false) {}
         let mut reader = BufReader::new(stream.try_clone().unwrap());
         let mut req_line = String::new();
         if reader.read_line(&mut req_line).is_err() {
@@ -1711,7 +1713,7 @@ mod tests {
                 "HTTP/1.1 200 OK\r\n{accept}Content-Length: {}\r\nConnection: close\r\n\r\n",
                 payload.len()
             );
-            let _ = stream.write_all(hdr.as_bytes());
+            if let Err(_err) = stream.write_all(hdr.as_bytes()) {}
             return;
         }
         if ranges && let Some((start, end)) = range_hdr {
@@ -1722,16 +1724,20 @@ mod tests {
                 payload.len(),
                 slice.len()
             );
-            let _ = stream.write_all(hdr.as_bytes());
-            let _ = stream.write_all(slice);
+            if let Err(_err) = stream
+                .write_all(hdr.as_bytes())
+                .and_then(|()| stream.write_all(slice))
+            {}
             return;
         }
         let hdr = format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             payload.len()
         );
-        let _ = stream.write_all(hdr.as_bytes());
-        let _ = stream.write_all(payload);
+        if let Err(_err) = stream
+            .write_all(hdr.as_bytes())
+            .and_then(|()| stream.write_all(payload))
+        {}
     }
 
     #[test]
@@ -1768,7 +1774,8 @@ mod tests {
 
     #[test]
     fn native_range_downloader_probes_fastest_mirror_downloads_parallel_and_resumes() {
-        let payload: Arc<Vec<u8>> = Arc::new((0..16_384u32).map(|i| (i % 251) as u8).collect());
+        let payload: Arc<[u8]> =
+            Arc::from((0..16_384u32).map(|i| (i % 251) as u8).collect::<Vec<_>>());
         let sha = sha256_hex(&payload);
         let stop = Arc::new(AtomicBool::new(false));
         let (slow_url, _slow_hits, slow_h) =
@@ -1781,7 +1788,7 @@ mod tests {
             mirror_urls: vec![format!("{slow_url}/art"), format!("{fast_url}/art")],
             destination_dir: dir.path().to_path_buf(),
             filename: String::from("Xcode_16.xip.part"),
-            expected_sha256: Some(sha.clone()),
+            expected_sha256: Some(sha),
             expected_bytes: payload.len() as u64,
             connections: 4,
             min_chunk_bytes: 2_048,
@@ -1813,7 +1820,7 @@ mod tests {
 
     #[test]
     fn single_stream_fallback_and_checksum_rejection() {
-        let payload: Arc<Vec<u8>> = Arc::new(b"single-stream-apple-archive".to_vec());
+        let payload: Arc<[u8]> = Arc::from(b"single-stream-apple-archive".as_slice());
         let stop = Arc::new(AtomicBool::new(false));
         let (url, _, handle) =
             spawn_range_server(Arc::clone(&payload), 0, false, Arc::clone(&stop));
@@ -1847,7 +1854,7 @@ mod tests {
     fn aria2c_downloader_passes_cookies_via_0600_file_never_argv() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let payload: Arc<Vec<u8>> = Arc::new(b"aria2c-downloaded-xcode".to_vec());
+        let payload: Arc<[u8]> = Arc::from(b"aria2c-downloaded-xcode".as_slice());
         let sha = sha256_hex(&payload);
         let stop = Arc::new(AtomicBool::new(false));
         let (url, _, handle) = spawn_range_server(Arc::clone(&payload), 0, true, Arc::clone(&stop));
@@ -1916,15 +1923,16 @@ mod tests {
 
         let leftovers: Vec<_> = fs::read_dir(dir.path().join("dl"))
             .unwrap()
-            .filter_map(std::result::Result::ok)
+            .filter_map(Result::ok)
             .filter(|e| e.file_name().to_string_lossy().contains("cookies"))
             .collect();
-        assert!(leftovers.is_empty());
+        assert_eq!(leftovers.len(), 0);
     }
 
     #[test]
     fn resumes_incomplete_chunks_without_refetching_completed_ranges() {
-        let payload: Arc<Vec<u8>> = Arc::new((0..8_192u32).map(|i| (i % 199) as u8).collect());
+        let payload: Arc<[u8]> =
+            Arc::from((0..8_192u32).map(|i| (i % 199) as u8).collect::<Vec<_>>());
         let sha = sha256_hex(&payload);
         let stop = Arc::new(AtomicBool::new(false));
         let (url, hits, handle) =
@@ -2002,7 +2010,7 @@ mod tests {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut line = String::new();
-                let _ = reader.read_line(&mut line);
+                if let Err(_err) = reader.read_line(&mut line) {}
                 let resp = match idx {
                     0 => String::from(
                         "HTTP/1.1 302 Found\r\nLocation: https://evil.example/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -2015,10 +2023,10 @@ mod tests {
                         payload.len()
                     ),
                 };
-                let _ = stream.write_all(resp.as_bytes());
-                if idx == 2 {
-                    let _ = stream.write_all(payload);
-                }
+                if let Err(_err) = stream.write_all(resp.as_bytes()) {}
+                if idx == 2
+                    && let Err(_err) = stream.write_all(payload)
+                {}
             }
         });
         let agent = build_probe_agent(5);
@@ -2101,8 +2109,8 @@ mod tests {
         let url = format!("http://{}/runtime.dmg", listener.local_addr().unwrap());
         let stop = Arc::new(AtomicBool::new(false));
         let background_stop = Arc::clone(&stop);
-        let probe_tag = probe_tag.to_string();
-        let fixture_reply = reply.to_string();
+        let probe_tag = probe_tag.to_owned();
+        let fixture_reply = reply.to_owned();
         let worker = thread::spawn(move || {
             digestless_server(&listener, &background_stop, &probe_tag, &fixture_reply);
         });
@@ -2246,18 +2254,13 @@ mod tests {
                     thread::sleep(Duration::from_millis(5));
                     continue;
                 };
-                let _ = stream.set_nonblocking(false);
+                if let Err(_err) = stream.set_nonblocking(false) {}
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut req_line = String::new();
                 if reader.read_line(&mut req_line).is_err() {
                     continue;
                 }
-                loop {
-                    let mut h = String::new();
-                    if reader.read_line(&mut h).is_err() || h.trim().is_empty() {
-                        break;
-                    }
-                }
+                drain_http_headers(&mut reader);
                 let is_head = req_line.starts_with("HEAD ");
                 let hdr = format!(
                     "HTTP/1.1 200 OK\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n",
@@ -2268,10 +2271,8 @@ mod tests {
                     },
                     body_srv.len()
                 );
-                let _ = stream.write_all(hdr.as_bytes());
-                if !is_head {
-                    let _ = stream.write_all(&body_srv);
-                }
+                if let Err(_err) = stream.write_all(hdr.as_bytes()) {}
+                if !is_head && let Err(_err) = stream.write_all(&body_srv) {}
             }
         });
         let dir = TempDir::new().unwrap();

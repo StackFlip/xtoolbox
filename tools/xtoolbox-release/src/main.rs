@@ -48,6 +48,10 @@ enum ParsedCommand {
     },
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "CLI entry point captures process argv"
+)]
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut stdout = io::stdout().lock();
@@ -58,19 +62,19 @@ fn main() -> ExitCode {
 fn run_args(args: &[String], stdout: &mut impl Write, stderr: &mut impl Write) -> ExitCode {
     match parse_command(args) {
         Ok(ParsedCommand::Help) => {
-            let _ = write!(stdout, "{USAGE}");
+            if let Err(_err) = write!(stdout, "{USAGE}") {}
             ExitCode::SUCCESS
         }
         Ok(cmd) => match execute_command(cmd, stdout) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
-                let _ = writeln!(stderr, "xtoolbox-release: {err}");
+                if let Err(_err) = writeln!(stderr, "xtoolbox-release: {err}") {}
                 ExitCode::FAILURE
             }
         },
         Err(err) => {
-            let _ = writeln!(stderr, "xtoolbox-release: {err}");
-            let _ = write!(stderr, "{USAGE}");
+            if let Err(_err) = writeln!(stderr, "xtoolbox-release: {err}") {}
+            if let Err(_err) = write!(stderr, "{USAGE}") {}
             ExitCode::FAILURE
         }
     }
@@ -274,7 +278,7 @@ fn parse_build_manifest(args: &[String]) -> Result<ParsedCommand, ReleaseError> 
                 b.secret_key_file = Some(PathBuf::from(next_flag_value(args, &mut idx, arg)?));
             }
             "--secret-key-env" => {
-                b.secret_key_env = Some(next_flag_value(args, &mut idx, arg)?.to_string());
+                b.secret_key_env = Some(next_flag_value(args, &mut idx, arg)?.to_owned());
             }
             other => {
                 return Err(ReleaseError::InvalidArgument(format!(
@@ -358,7 +362,7 @@ fn parse_verify_release(args: &[String]) -> Result<ParsedCommand, ReleaseError> 
             "--json" => json = true,
             "--dir" => dir = Some(PathBuf::from(next_flag_value(args, &mut idx, arg)?)),
             "--channel" => channel = Some(parse_channel(next_flag_value(args, &mut idx, arg)?)?),
-            "--pubkey" => pubkey = Some(next_flag_value(args, &mut idx, arg)?.to_string()),
+            "--pubkey" => pubkey = Some(next_flag_value(args, &mut idx, arg)?.to_owned()),
             other => {
                 return Err(ReleaseError::InvalidArgument(format!(
                     "unknown verify-release flag '{other}'"
@@ -458,7 +462,7 @@ mod tests {
     use tempfile::TempDir;
 
     fn vec_args(items: &[&str]) -> Vec<String> {
-        items.iter().map(|s| (*s).to_string()).collect()
+        items.iter().map(|s| (*s).to_owned()).collect()
     }
 
     fn run_json_ok(items: &[&str]) -> serde_json::Value {
@@ -471,7 +475,7 @@ mod tests {
             "stderr: {}",
             String::from_utf8_lossy(&err)
         );
-        assert!(err.is_empty());
+        assert_eq!(err, [] as [u8; 0]);
         serde_json::from_slice(&out).unwrap()
     }
 
@@ -480,8 +484,8 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let keys_dir = dir.path().join("keys");
         let kg = run_json_ok(&["keygen", "--out-dir", keys_dir.to_str().unwrap(), "--json"]);
-        let pubkey = kg["public_key_base64"].as_str().unwrap().to_string();
-        let sk_path = kg["secret_key_path"].as_str().unwrap().to_string();
+        let pubkey = kg["public_key_base64"].as_str().unwrap().to_owned();
+        let sk_path = kg["secret_key_path"].as_str().unwrap().to_owned();
 
         let fake_bin = dir.path().join("xtoolbox");
         fs::write(&fake_bin, b"#!/bin/sh\necho xtoolbox 0.2.0\n").unwrap();
@@ -559,7 +563,7 @@ mod tests {
             &mut err,
         );
         assert_eq!(code, ExitCode::FAILURE);
-        assert!(out.is_empty());
+        assert_eq!(out, [] as [u8; 0]);
         assert!(String::from_utf8(err).unwrap().contains("not both"));
     }
 
@@ -569,7 +573,7 @@ mod tests {
         let mut err = Vec::new();
         let code = run_args(&vec_args(&["--help"]), &mut out, &mut err);
         assert_eq!(code, ExitCode::SUCCESS);
-        assert!(err.is_empty());
+        assert_eq!(err, [] as [u8; 0]);
         let stdout_text = String::from_utf8(out).unwrap();
         assert!(stdout_text.contains("--require-production-pubkey"));
         assert!(stdout_text.contains("--use-production-pubkey"));
@@ -584,7 +588,7 @@ mod tests {
             &mut err,
         );
         assert_eq!(code, ExitCode::FAILURE);
-        assert!(out.is_empty());
+        assert_eq!(out, [] as [u8; 0]);
         assert!(
             String::from_utf8(err)
                 .unwrap()
@@ -595,8 +599,8 @@ mod tests {
     fn setup_cli_release_fixture(dir: &std::path::Path) -> (String, String, PathBuf, PathBuf) {
         let keys_dir = dir.join("keys");
         let kg = run_json_ok(&["keygen", "--out-dir", keys_dir.to_str().unwrap(), "--json"]);
-        let sk_path = kg["secret_key_path"].as_str().unwrap().to_string();
-        let pubkey = kg["public_key_base64"].as_str().unwrap().to_string();
+        let sk_path = kg["secret_key_path"].as_str().unwrap().to_owned();
+        let pubkey = kg["public_key_base64"].as_str().unwrap().to_owned();
         let fake_bin = dir.join("xtoolbox");
         fs::write(&fake_bin, b"#!/bin/sh\necho xtoolbox 0.2.0\n").unwrap();
         let rel_dir = dir.join("rel");

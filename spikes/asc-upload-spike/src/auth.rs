@@ -503,17 +503,17 @@ impl AuthMode {
                 if let Some(cached) = generator.cached.as_ref()
                     && !cached.token.is_empty()
                 {
-                    out.push(cached.token.expose().to_string());
+                    out.push(cached.token.expose().to_owned());
                 }
             }
             Self::Iris(session) => {
                 if !session.myacinfo.is_empty() {
-                    out.push(session.myacinfo.expose().to_string());
+                    out.push(session.myacinfo.expose().to_owned());
                 }
                 if let Some(itctx) = session.itctx.as_ref()
                     && !itctx.is_empty()
                 {
-                    out.push(itctx.expose().to_string());
+                    out.push(itctx.expose().to_owned());
                 }
             }
         }
@@ -528,8 +528,8 @@ impl AuthMode {
                 mode: ApiMode::V1,
                 header_name: "Authorization",
                 header_preview: String::from("Bearer [REDACTED]"),
-                key_id: Some(generator.key_id().to_string()),
-                issuer_id: Some(generator.issuer_id().to_string()),
+                key_id: Some(generator.key_id().to_owned()),
+                issuer_id: Some(generator.issuer_id().to_owned()),
             },
             Self::Iris(session) => RedactedAuthSummary {
                 mode: ApiMode::Iris,
@@ -675,6 +675,10 @@ impl fmt::Display for AuthError {
 
 impl std::error::Error for AuthError {}
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "process-boundary snapshot of ASC_* authentication environment variables"
+)]
 fn non_empty_env(name: &str) -> Option<String> {
     env::var(name).ok().filter(|val| !val.trim().is_empty())
 }
@@ -697,7 +701,7 @@ fn validate_identifier(raw: &str, field: &'static str) -> Result<String, AuthErr
             reason: "value must be printable ASCII without whitespace",
         });
     }
-    Ok(trimmed.to_string())
+    Ok(trimmed.to_owned())
 }
 
 fn sanitize_cookie_value(raw: &str, field: &'static str) -> Result<SecretString, AuthError> {
@@ -724,7 +728,7 @@ fn sanitize_cookie_value(raw: &str, field: &'static str) -> Result<SecretString,
             reason: "value contains semicolons, whitespace, or control characters",
         });
     }
-    Ok(SecretString::new(stripped.to_string()))
+    Ok(SecretString::new(stripped.to_owned()))
 }
 
 struct ZeroizingBuf(Vec<u8>);
@@ -765,8 +769,7 @@ fn read_secret_file_bounded(
 
     let raw = std::mem::take(&mut buf.0);
     let text = String::from_utf8(raw).map_err(|err| {
-        let mut bytes = err.into_bytes();
-        bytes.zeroize();
+        drop(ZeroizingBuf(err.into_bytes()));
         AuthError::InvalidPrivateKey {
             message: format!("{label} file '{}' is not valid UTF-8", path.display()),
         }
@@ -803,11 +806,7 @@ mod tests {
         let mut jwt_gen = AscJwtGenerator::new(&key).unwrap();
         let verifying_key = jwt_gen.verifying_key();
 
-        let token = jwt_gen
-            .token_at(1_700_000_000)
-            .unwrap()
-            .expose()
-            .to_string();
+        let token = jwt_gen.token_at(1_700_000_000).unwrap().expose().to_owned();
         assert!(!token.contains('+'));
         assert!(!token.contains('/'));
         assert!(!token.contains('='));
@@ -841,13 +840,13 @@ mod tests {
         let (_pem, key) = test_pem_and_key();
         let mut jwt_gen = AscJwtGenerator::new(&key).unwrap();
 
-        let first = jwt_gen.token_at(1_000).unwrap().expose().to_string();
+        let first = jwt_gen.token_at(1_000).unwrap().expose().to_owned();
         // At iat + 779 (121s before exp), cached token is still reused.
-        let reused = jwt_gen.token_at(1_779).unwrap().expose().to_string();
+        let reused = jwt_gen.token_at(1_779).unwrap().expose().to_owned();
         assert_eq!(first, reused);
 
         // At iat + 780 (exact 120s renewal margin), a fresh JWT is minted.
-        let renewed = jwt_gen.token_at(1_780).unwrap().expose().to_string();
+        let renewed = jwt_gen.token_at(1_780).unwrap().expose().to_owned();
         assert_ne!(first, renewed);
 
         let payload_b64 = renewed.split('.').nth(1).unwrap();
@@ -906,11 +905,7 @@ mod tests {
         assert!(!pem_dbg.contains(&pem));
 
         let mut jwt_gen = AscJwtGenerator::new(&key).unwrap();
-        let jwt = jwt_gen
-            .token_at(1_700_000_000)
-            .unwrap()
-            .expose()
-            .to_string();
+        let jwt = jwt_gen.token_at(1_700_000_000).unwrap().expose().to_owned();
         let gen_dbg = format!("{jwt_gen:?}");
         assert!(gen_dbg.contains("[REDACTED]"));
         assert!(!gen_dbg.contains(&jwt));

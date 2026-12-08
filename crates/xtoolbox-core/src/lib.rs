@@ -303,16 +303,12 @@ impl fmt::Display for CoreError {
 }
 
 fn write_error(err: &CoreError, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    if write_local_error(err, f)? {
-        return Ok(());
-    }
-    if write_stage1_error(err, f)? {
-        return Ok(());
-    }
-    if write_stage2_error(err, f)? {
-        return Ok(());
-    }
-    write_install_error(err, f)
+    let handled = write_local_error(err, f)?
+        || write_stage1_error(err, f)?
+        || write_stage2_error(err, f)?
+        || write_install_error(err, f)?;
+    assert!(handled);
+    Ok(())
 }
 
 fn write_stage1_error(err: &CoreError, f: &mut fmt::Formatter<'_>) -> Result<bool, fmt::Error> {
@@ -444,21 +440,21 @@ fn write_local_error(err: &CoreError, f: &mut fmt::Formatter<'_>) -> Result<bool
     Ok(true)
 }
 
-fn write_install_error(err: &CoreError, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+fn write_install_error(err: &CoreError, f: &mut fmt::Formatter<'_>) -> Result<bool, fmt::Error> {
     match err {
         CoreError::PreviewRequired { component } => write!(
             f,
             "component '{}' is marked preview; pass --preview to opt in",
             component.as_str()
-        ),
+        )?,
         CoreError::ManifestSignatureInvalid { message } => {
-            write!(f, "manifest signature verification failed: {message}")
+            write!(f, "manifest signature verification failed: {message}")?;
         }
-        CoreError::ManifestInvalid { message } => write!(f, "invalid manifest: {message}"),
+        CoreError::ManifestInvalid { message } => write!(f, "invalid manifest: {message}")?,
         CoreError::MinVersionRequired { required, current } => write!(
             f,
             "manifest requires xtoolbox >= {required} (current: {current}); re-run install.sh"
-        ),
+        )?,
         CoreError::UnsupportedHostPlatform {
             asset_key,
             component,
@@ -466,35 +462,36 @@ fn write_install_error(err: &CoreError, f: &mut fmt::Formatter<'_>) -> fmt::Resu
             f,
             "no '{}' asset published for host platform '{asset_key}'",
             component.as_str()
-        ),
+        )?,
         CoreError::PackageManagerOwned {
             manager,
             upgrade_hint,
         } => write!(
             f,
             "xtoolbox is managed by {manager}; refusing self-update. Upgrade via: {upgrade_hint}"
-        ),
+        )?,
         CoreError::DownloadFailed { url, message } => {
-            write!(f, "download failed for '{url}': {message}")
+            write!(f, "download failed for '{url}': {message}")?;
         }
         CoreError::ChecksumMismatch { expected, actual } => {
-            write!(f, "SHA-256 mismatch: expected {expected}, got {actual}")
+            write!(f, "SHA-256 mismatch: expected {expected}, got {actual}")?;
         }
         CoreError::ByteCountMismatch { expected, actual } => {
-            write!(f, "byte count mismatch: expected {expected}, got {actual}")
+            write!(f, "byte count mismatch: expected {expected}, got {actual}")?;
         }
-        CoreError::ArchiveUnsafe { message } => write!(f, "unsafe archive rejected: {message}"),
+        CoreError::ArchiveUnsafe { message } => write!(f, "unsafe archive rejected: {message}")?,
         CoreError::SmokeCheckFailed { component, message } => write!(
             f,
             "version verification failed for '{}': {message}",
             component.as_str()
-        ),
+        )?,
         CoreError::Stage3Gated { feature } => write!(
             f,
             "'{feature}' is gated on Stage 3 (xsim Metal Step 2+ release contract; see ADR-001)"
-        ),
-        _ => unreachable!("local and stage1 errors already handled"),
+        )?,
+        _ => return Ok(false),
     }
+    Ok(true)
 }
 
 impl std::error::Error for CoreError {}
@@ -518,19 +515,19 @@ pub fn validate_version_str(version: &str) -> Result<(), CoreError> {
     }
     if version.len() > VERSION_LEN_MAX {
         return Err(CoreError::InvalidVersion {
-            version: version.to_string(),
+            version: version.to_owned(),
             reason: "version exceeds 64-byte maximum",
         });
     }
     if version.starts_with('.') {
         return Err(CoreError::InvalidVersion {
-            version: version.to_string(),
+            version: version.to_owned(),
             reason: "version must not start with '.'",
         });
     }
     if version.contains("..") {
         return Err(CoreError::InvalidVersion {
-            version: version.to_string(),
+            version: version.to_owned(),
             reason: "version must not contain '..'",
         });
     }
@@ -538,12 +535,12 @@ pub fn validate_version_str(version: &str) -> Result<(), CoreError> {
         let allowed = byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'+');
         if !allowed {
             return Err(CoreError::InvalidVersion {
-                version: version.to_string(),
+                version: version.to_owned(),
                 reason: "version contains disallowed character",
             });
         }
     }
-    assert!(!version.is_empty());
+    assert_ne!(version, "");
     assert!(version.len() <= VERSION_LEN_MAX);
     Ok(())
 }
@@ -565,7 +562,7 @@ mod tests {
         assert_eq!(PRODUCT_NAME, "xtoolbox");
         assert_eq!(ORG_NAME, "StackFlip");
         assert_eq!(DOMAIN, "xtoolbox.dev");
-        assert!(!TOOLBOX_VERSION.is_empty());
+        assert_ne!(TOOLBOX_VERSION, "");
     }
 
     #[test]

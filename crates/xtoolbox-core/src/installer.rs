@@ -1,12 +1,12 @@
 //! Unified 10-step component installer, self-updater, and package-manager guard (ADR-002).
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
 use crate::archive::{extract_tar_gz_safe, stage_single_executable};
+use crate::atomic::{remove_dir_best_effort, remove_file_best_effort};
 use crate::config::ToolboxConfig;
 use crate::downloader::DownloadClient;
 use crate::env_setup::write_env_snippets;
@@ -98,7 +98,7 @@ impl Default for InstallOptions {
             allow_preview: false,
             verify_smoke: true,
             current_exe_path: std::env::current_exe().ok(),
-            current_toolbox_version: TOOLBOX_VERSION.to_string(),
+            current_toolbox_version: TOOLBOX_VERSION.to_owned(),
             asset_key_override: None,
         }
     }
@@ -221,7 +221,7 @@ pub fn install_from_manifest(
 
     Ok(InstallOutcome {
         component,
-        version: manifest_version.to_string(),
+        version: manifest_version.to_owned(),
         already_installed,
         activation,
         compat_warnings,
@@ -279,6 +279,10 @@ pub fn rollback_component(
 /// Never fails an installation or update; returns an actionable notice when
 /// `xtool sdk status` fails, times out, or reports missing/outdated Darwin SDK state.
 #[must_use]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "subprocess seam: inherits host PATH and respects APPIMAGE_EXTRACT_AND_RUN"
+)]
 pub fn check_xtool_sdk_status(paths: &ToolboxPaths) -> Option<String> {
     let store = ComponentStore::new(paths);
     let provider = IsolatedSwiftlyProvider;
@@ -332,7 +336,7 @@ pub fn plan_updates(
     for component in components {
         let (manifest_version, _assets) = manifest.component_release(component, allow_preview)?;
         let installed_version = store.active_version(component)?;
-        let pinned_version = config.pinned_version(component).map(str::to_string);
+        let pinned_version = config.pinned_version(component).map(str::to_owned);
         let explicitly_requested = targets.contains(&component);
         let skipped_due_to_pin = !explicitly_requested && pinned_version.is_some();
         let update_available =
@@ -341,7 +345,7 @@ pub fn plan_updates(
         plan.push(UpdateCheckEntry {
             component,
             installed_version,
-            manifest_version: manifest_version.to_string(),
+            manifest_version: manifest_version.to_owned(),
             pinned_version,
             update_available,
             skipped_due_to_pin,
@@ -450,11 +454,11 @@ fn download_stage_and_commit(req: &StageRequest<'_>) -> Result<(), CoreError> {
         unix_timestamp_secs(),
     )?;
     if staging_dir.exists() {
-        let _ = fs::remove_dir_all(&staging_dir);
+        remove_dir_best_effort(&staging_dir);
     }
 
     if let Err(err) = stage_asset(&part_path, &staging_dir, req.component, req.asset) {
-        let _ = fs::remove_dir_all(&staging_dir);
+        remove_dir_best_effort(&staging_dir);
         return Err(err);
     }
 
@@ -472,12 +476,12 @@ fn download_stage_and_commit(req: &StageRequest<'_>) -> Result<(), CoreError> {
         Ok(())
     };
     if let Err(err) = hook_res {
-        let _ = fs::remove_dir_all(&staging_dir);
+        remove_dir_best_effort(&staging_dir);
         return Err(err);
     }
 
     let sentinel = InstallSentinel {
-        version: req.version.to_string(),
+        version: req.version.to_owned(),
         sha256: req.asset.sha256.clone(),
         bytes: req.asset.bytes,
         source_url: req.asset.url.clone(),
@@ -485,7 +489,7 @@ fn download_stage_and_commit(req: &StageRequest<'_>) -> Result<(), CoreError> {
     };
     req.store
         .commit_staged_dir(req.lock, req.component, &staging_dir, &sentinel)?;
-    let _ = fs::remove_file(&part_path);
+    remove_file_best_effort(&part_path);
     Ok(())
 }
 
@@ -516,6 +520,13 @@ fn stage_asset(
     Ok(())
 }
 
+#[cfg_attr(
+    target_os = "linux",
+    expect(
+        clippy::disallowed_methods,
+        reason = "subprocess seam: respects user APPIMAGE_EXTRACT_AND_RUN override"
+    )
+)]
 fn run_version_smoke_check(
     staging_dir: &Path,
     component: ComponentId,
@@ -677,11 +688,15 @@ fn restore_prior_swift(
     paths: &ToolboxPaths,
     prior_swift: Option<&str>,
 ) {
-    if let Some(prev) = prior_swift {
-        let _ = provider.use_swift_toolchain(paths, prev);
-    }
+    if let Some(prev) = prior_swift
+        && provider.use_swift_toolchain(paths, prev).is_err()
+    {}
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "subprocess seam: inherits host PATH while prepending isolated swiftly bin dir"
+)]
 fn verify_swift_binary_version(
     provider: IsolatedSwiftlyProvider,
     paths: &ToolboxPaths,
@@ -835,6 +850,7 @@ fn find_staged_binary(staging_dir: &Path, component: ComponentId) -> Option<Path
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::io::{BufRead, BufReader, Cursor, Write};
     use std::net::TcpListener;
     use std::thread;
@@ -851,12 +867,17 @@ mod tests {
     use crate::paths::EnvSnapshot;
 
     fn hex_sha256(bytes: &[u8]) -> String {
-        use std::fmt::Write as _;
-        let mut out = String::new();
-        for b in Sha256::digest(bytes) {
-            let _ = write!(out, "{b:02x}");
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
+    fn drain_http_headers(reader: &mut BufReader<std::net::TcpStream>) {
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line.trim().is_empty() {
+                break;
+            }
         }
-        out
     }
 
     fn make_tar_gz_binary(rel_path: &str, version_line: &str) -> Vec<u8> {
@@ -873,6 +894,24 @@ mod tests {
         builder.into_inner().unwrap().finish().unwrap()
     }
 
+    fn write_served_file(stream: &mut std::net::TcpStream, body: Option<&[u8]>) {
+        let res = match body {
+            Some(bytes) => {
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                stream
+                    .write_all(header.as_bytes())
+                    .and_then(|()| stream.write_all(bytes))
+            }
+            None => stream.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ),
+        };
+        if let Err(_err) = res.and_then(|()| stream.flush()) {}
+    }
+
     fn serve_files(files: Vec<(&'static str, Vec<u8>)>) -> (String, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -885,26 +924,12 @@ mod tests {
                 let mut req_line = String::new();
                 reader.read_line(&mut req_line).unwrap();
                 let path = req_line.split_whitespace().nth(1).unwrap_or("/");
-                loop {
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    if line.trim().is_empty() {
-                        break;
-                    }
-                }
-                if let Some((_, body)) = files.iter().find(|(p, _)| *p == path) {
-                    let header = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = stream.write_all(header.as_bytes());
-                    let _ = stream.write_all(body);
-                } else {
-                    let _ = stream.write_all(
-                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    );
-                }
-                let _ = stream.flush();
+                drain_http_headers(&mut reader);
+                let body = files
+                    .iter()
+                    .find(|(p, _)| *p == path)
+                    .map(|(_, b)| b.as_slice());
+                write_served_file(&mut stream, body);
             }
         });
         (format!("http://{addr}"), handle)
@@ -1020,7 +1045,7 @@ mod tests {
             allow_preview: false,
             verify_smoke: true,
             current_exe_path: Some(dir.path().join("bin/xtoolbox")),
-            current_toolbox_version: "0.1.0-dev".to_string(),
+            current_toolbox_version: "0.1.0-dev".to_owned(),
             asset_key_override: Some(key),
         };
 
@@ -1080,7 +1105,7 @@ mod tests {
         let mut config = ToolboxConfig::default();
         let brew_opts = InstallOptions {
             current_exe_path: Some(PathBuf::from("/opt/homebrew/bin/xtoolbox")),
-            current_toolbox_version: "0.1.0-dev".to_string(),
+            current_toolbox_version: "0.1.0-dev".to_owned(),
             asset_key_override: Some(key),
             ..InstallOptions::default()
         };
@@ -1353,8 +1378,8 @@ mod tests {
             url: String::from("https://example.com/pkg.tar.gz?sig=secret#frag"),
             sha256: String::from("unused"),
             bytes: tar_bytes.len() as u64,
-            sig: None,
             zsync: None,
+            sig: None,
         };
         stage_asset(&part, &staging, ComponentId::Xtoolbox, &asset).unwrap();
         assert!(staging.join("bin/xtoolbox").is_file());

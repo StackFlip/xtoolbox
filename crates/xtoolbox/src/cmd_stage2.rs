@@ -32,6 +32,7 @@ use xtoolbox_core::setup::{SetupEvent, SetupOptions, SetupReport, SetupStep, run
 use xtoolbox_core::swift::{BoundedProcessOutput, run_command_bounded};
 
 use crate::dispatch::EXIT_UNAVAILABLE;
+use crate::{write_line, write_raw};
 
 #[derive(Debug, Default)]
 struct AppleImportFlags {
@@ -75,7 +76,7 @@ pub fn cmd_apple(
             cmd_apple_online(subcommand, tail, paths, stdout, stderr)
         }
         "-h" | "--help" | "help" => {
-            let _ = write!(stdout, "{APPLE_HELP}");
+            write_raw(stdout, format_args!("{APPLE_HELP}"));
             ExitCode::SUCCESS
         }
         other => fail_msg(stderr, &format!("unknown apple subcommand '{other}'")),
@@ -303,7 +304,7 @@ fn emit_apple_result<T: Serialize>(
     if json {
         return emit_json(result, stdout, stderr);
     }
-    let _ = writeln!(stdout, "{message}");
+    write_line(stdout, format_args!("{message}"));
     ExitCode::SUCCESS
 }
 
@@ -450,7 +451,7 @@ fn read_login_secret(
     prompt(stderr, message)?;
     let secret = read_secret_line(input);
     drop(guard);
-    let _ = writeln!(stderr);
+    write_line(stderr, format_args!(""));
     secret.map_err(|err| err.to_string())
 }
 
@@ -460,7 +461,7 @@ impl TerminalEchoGuard {
     fn disable() -> Result<Self, String> {
         const ERROR: &str = "could not disable terminal echo; use --password-stdin with a pipe";
         let saved = stty(&["-g"]).ok_or(ERROR)?;
-        let mode = saved.stdout.trim().to_string();
+        let mode = saved.stdout.trim().to_owned();
         if mode.is_empty() {
             return Err(ERROR.into());
         }
@@ -551,9 +552,9 @@ fn load_apple_catalog(
                 .map_err(|err| err.to_string())?
         } else {
             if default_kind == CatalogKind::All && !flags.json {
-                let _ = writeln!(
+                write_line(
                     stderr,
-                    "Skipping Xcode entries because the OS keyring is unavailable."
+                    format_args!("Skipping Xcode entries because the OS keyring is unavailable."),
                 );
             }
             None
@@ -606,10 +607,12 @@ fn apple_download(
             .take_while(|candidate| *candidate != entry)
             .any(|candidate| candidate.download_method == CatalogDownloadMethod::MobileAsset)
     {
-        let _ = writeln!(
+        write_line(
             stderr,
-            "Selecting {} for direct download. The catalog lists newer MobileAsset runtimes.",
-            entry.name
+            format_args!(
+                "Selecting {} for direct download. The catalog lists newer MobileAsset runtimes.",
+                entry.name
+            ),
         );
     }
     if session.is_none()
@@ -635,10 +638,12 @@ fn apple_download(
                     ..
                 } = event
             {
-                let _ = writeln!(
+                write_line(
                     stderr,
-                    "Downloading {} ({expected_bytes} bytes, {connections} connections)",
-                    entry.filename
+                    format_args!(
+                        "Downloading {} ({expected_bytes} bytes, {connections} connections)",
+                        entry.filename
+                    ),
                 );
             }
         },
@@ -673,10 +678,12 @@ fn emit_catalog(
             CatalogDownloadMethod::DirectUrl => format!("{} bytes", entry.bytes),
             CatalogDownloadMethod::MobileAsset => String::from("MobileAsset"),
         };
-        let _ = writeln!(
+        write_line(
             stdout,
-            "{}  {}  {} ({delivery})",
-            entry.id, entry.version, entry.name
+            format_args!(
+                "{}  {}  {} ({delivery})",
+                entry.id, entry.version, entry.name
+            ),
         );
     }
     ExitCode::SUCCESS
@@ -749,10 +756,12 @@ fn cmd_apple_remove(
                 return emit_json(&removed, stdout, stderr);
             }
             let prefix = removed.sha256.get(..12).unwrap_or(&removed.sha256);
-            let _ = writeln!(
+            write_line(
                 stdout,
-                "Removed Apple artifact {prefix} ({})",
-                removed.original_filename
+                format_args!(
+                    "Removed Apple artifact {prefix} ({})",
+                    removed.original_filename
+                ),
             );
             ExitCode::SUCCESS
         }
@@ -904,12 +913,14 @@ fn prompt_source_delete(source_path: &Path, stderr: &mut dyn Write) -> bool {
     if !stdin.is_terminal() {
         return false;
     }
-    let _ = write!(
+    write_raw(
         stderr,
-        "{PRODUCT_NAME}: verified cross-FS copy complete; delete source '{}'? [y/N]: ",
-        source_path.display()
+        format_args!(
+            "{PRODUCT_NAME}: verified cross-FS copy complete; delete source '{}'? [y/N]: ",
+            source_path.display()
+        ),
     );
-    let _ = stderr.flush();
+    if let Err(_err) = stderr.flush() {}
     let mut line = String::new();
     if stdin.lock().read_line(&mut line).is_err() {
         return false;
@@ -932,18 +943,21 @@ fn emit_apple_import(
         .get(..12)
         .unwrap_or(&outcome.record.sha256);
     let ver = outcome.record.version.as_deref().unwrap_or("unknown");
-    let _ = writeln!(
+    write_line(
         stdout,
-        "Imported {} ({}, version {ver}, {} bytes) -> {}",
-        outcome.record.original_filename,
-        outcome.record.kind.as_str(),
-        outcome.record.bytes,
-        prefix
+        format_args!(
+            "Imported {} ({}, version {ver}, {} bytes) -> {prefix}",
+            outcome.record.original_filename,
+            outcome.record.kind.as_str(),
+            outcome.record.bytes
+        ),
     );
     if outcome.source_deletion_pending {
-        let _ = writeln!(
+        write_line(
             stderr,
-            "{PRODUCT_NAME}: source file was preserved after cross-FS verification (pass --yes to delete automatically)"
+            format_args!(
+                "{PRODUCT_NAME}: source file was preserved after cross-FS verification (pass --yes to delete automatically)"
+            ),
         );
     }
     ExitCode::SUCCESS
@@ -965,20 +979,21 @@ fn emit_apple_list(
         );
     }
     if artifacts.is_empty() {
-        let _ = writeln!(stdout, "No Apple artifacts in store.");
+        write_line(stdout, format_args!("No Apple artifacts in store."));
         return ExitCode::SUCCESS;
     }
     for rec in artifacts {
         let prefix = rec.sha256.get(..12).unwrap_or(&rec.sha256);
         let ver = rec.version.as_deref().unwrap_or("unknown");
-        let _ = writeln!(
+        write_line(
             stdout,
-            "{prefix}  {:<21}  {:<10}  {:>12} B  refs={}  {}",
-            rec.kind.as_str(),
-            ver,
-            rec.bytes,
-            rec.references.len(),
-            rec.original_filename
+            format_args!(
+                "{prefix}  {:<21}  {ver:<10}  {:>12} B  refs={}  {}",
+                rec.kind.as_str(),
+                rec.bytes,
+                rec.references.len(),
+                rec.original_filename
+            ),
         );
     }
     ExitCode::SUCCESS
@@ -999,10 +1014,9 @@ fn emit_doctor(
         let json_status = emit_json(report, stdout, stderr);
         return if report.ok { json_status } else { status };
     }
-    let _ = writeln!(
+    write_line(
         stdout,
-        "{PRODUCT_NAME} doctor ({}-{})",
-        report.os, report.arch
+        format_args!("{PRODUCT_NAME} doctor ({}-{})", report.os, report.arch),
     );
     for check in &report.checks {
         let tag = match check.status {
@@ -1010,7 +1024,10 @@ fn emit_doctor(
             CheckStatus::Warn => "WARN",
             CheckStatus::Fail => "FAIL",
         };
-        let _ = writeln!(stdout, "  [{tag:<4}] {:<22} {}", check.id, check.summary);
+        write_line(
+            stdout,
+            format_args!("  [{tag:<4}] {:<22} {}", check.id, check.summary),
+        );
     }
     status
 }
@@ -1037,10 +1054,12 @@ fn emit_setup(
     } else {
         "incomplete (action required)"
     };
-    let _ = writeln!(
+    write_line(
         stdout,
-        "{PRODUCT_NAME} setup {state_label} ({} steps recorded)",
-        report.state.steps.len()
+        format_args!(
+            "{PRODUCT_NAME} setup {state_label} ({} steps recorded)",
+            report.state.steps.len()
+        ),
     );
     status
 }
@@ -1048,22 +1067,33 @@ fn emit_setup(
 fn print_setup_event(event: &SetupEvent, stderr: &mut dyn Write) {
     match event {
         SetupEvent::StepStarted { step } => {
-            let _ = writeln!(stderr, "[setup] running {}", step.as_str());
+            write_line(stderr, format_args!("[setup] running {}", step.as_str()));
         }
         SetupEvent::StepSkipped { step, reason } => {
-            let _ = writeln!(stderr, "[setup] skipped {}: {reason}", step.as_str());
+            write_line(
+                stderr,
+                format_args!("[setup] skipped {}: {reason}", step.as_str()),
+            );
         }
         SetupEvent::StepCompleted { step, detail } => {
-            let _ = writeln!(stderr, "[setup] completed {}: {detail}", step.as_str());
+            write_line(
+                stderr,
+                format_args!("[setup] completed {}: {detail}", step.as_str()),
+            );
         }
         SetupEvent::StepFailed { step, message } => {
-            let _ = writeln!(stderr, "[setup] failed {}: {message}", step.as_str());
+            write_line(
+                stderr,
+                format_args!("[setup] failed {}: {message}", step.as_str()),
+            );
         }
         SetupEvent::ActionRequired { step, instruction } => {
-            let _ = writeln!(
+            write_line(
                 stderr,
-                "[setup] action required for {}: {instruction}",
-                step.as_str()
+                format_args!(
+                    "[setup] action required for {}: {instruction}",
+                    step.as_str()
+                ),
             );
         }
     }
@@ -1072,7 +1102,7 @@ fn print_setup_event(event: &SetupEvent, stderr: &mut dyn Write) {
 fn emit_json<T: Serialize>(value: &T, stdout: &mut dyn Write, stderr: &mut dyn Write) -> ExitCode {
     match serde_json::to_string_pretty(value) {
         Ok(rendered) => {
-            let _ = writeln!(stdout, "{rendered}");
+            write_line(stdout, format_args!("{rendered}"));
             ExitCode::SUCCESS
         }
         Err(err) => fail_msg(stderr, &format!("failed to serialize JSON output: {err}")),
@@ -1080,7 +1110,7 @@ fn emit_json<T: Serialize>(value: &T, stdout: &mut dyn Write, stderr: &mut dyn W
 }
 
 fn fail_msg(stderr: &mut dyn Write, message: &str) -> ExitCode {
-    let _ = writeln!(stderr, "{PRODUCT_NAME}: {message}");
+    write_line(stderr, format_args!("{PRODUCT_NAME}: {message}"));
     ExitCode::from(EXIT_UNAVAILABLE)
 }
 
@@ -1172,7 +1202,7 @@ mod tests {
             .unwrap_err();
             assert!(err.contains("terminal"));
             assert_eq!(stdin, b"test-private\n");
-            assert!(stderr.is_empty());
+            assert_eq!(stderr, [] as [u8; 0]);
         }
     }
 
@@ -1220,7 +1250,7 @@ esac
         let json = serde_json::to_value(&login).unwrap();
         assert_eq!(json["persisted_in_keyring"], true);
         assert_eq!(json["cookies"]["myacinfo"], true);
-        assert!(stderr.is_empty());
+        assert_eq!(stderr, [] as [u8; 0]);
         assert!(
             !serde_json::to_string(&login)
                 .unwrap()
@@ -1259,11 +1289,50 @@ esac
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
+    fn accept_fixture_stream(
+        listener: &std::net::TcpListener,
+        deadline: std::time::Instant,
+    ) -> std::net::TcpStream {
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => return stream,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "fixture request timed out"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(err) => panic!("{err}"),
+            }
+        }
+    }
+
+    fn read_fixture_request(stream: &mut std::net::TcpStream) -> (String, Vec<u8>) {
+        use std::io::{BufRead as _, BufReader, Read as _};
+        let mut reader = BufReader::new(stream);
+        let mut headers = String::new();
+        let mut length = 0;
+        for _ in 0..64 {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse().unwrap();
+            }
+            headers.push_str(&line);
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+        (headers, body)
+    }
+
     fn fixture_server(
         requests: usize,
         mut respond: impl FnMut(&str, &[u8]) -> (String, Vec<u8>) + Send + 'static,
     ) -> (String, std::thread::JoinHandle<()>) {
-        use std::io::{BufRead as _, BufReader, Read as _};
         use std::net::TcpListener;
         use std::time::{Duration, Instant};
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1272,35 +1341,11 @@ esac
         let thread = std::thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(10);
             for _ in 0..requests {
-                let mut stream = loop {
-                    match listener.accept() {
-                        Ok((stream, _)) => break stream,
-                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                            assert!(Instant::now() < deadline, "fixture request timed out");
-                            std::thread::sleep(Duration::from_millis(5));
-                        }
-                        Err(err) => panic!("{err}"),
-                    }
-                };
+                let mut stream = accept_fixture_stream(&listener, deadline);
                 stream
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .unwrap();
-                let mut reader = BufReader::new(&mut stream);
-                let mut headers = String::new();
-                let mut length = 0;
-                for _ in 0..64 {
-                    let mut line = String::new();
-                    assert!(reader.read_line(&mut line).unwrap() > 0);
-                    if line == "\r\n" {
-                        break;
-                    }
-                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                        length = value.trim().parse().unwrap();
-                    }
-                    headers.push_str(&line);
-                }
-                let mut body = vec![0; length];
-                reader.read_exact(&mut body).unwrap();
+                let (headers, body) = read_fixture_request(&mut stream);
                 let (response, body) = respond(&headers, &body);
                 write!(stream, "{response}\r\nConnection: close\r\n\r\n").unwrap();
                 stream.write_all(&body).unwrap();

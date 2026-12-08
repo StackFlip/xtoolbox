@@ -495,23 +495,30 @@ impl AscClient {
     ) -> Result<UploadReport, AscError> {
         let file_identity = resolve_live_file_identity(ipa_path, ipa)?;
         let app_id = self.resolve_app_id(auth, &ipa.bundle_id, options, stderr)?;
-        let _ = writeln!(stderr, "Creating buildUpload for app {app_id}...");
+        write_line(
+            stderr,
+            format_args!("Creating buildUpload for app {app_id}..."),
+        );
         let build_upload_id = self.create_build_upload(auth, &app_id, ipa)?;
 
-        let _ = writeln!(
+        write_line(
             stderr,
-            "Reserving buildUploadFile (ASSET, com.apple.ipa, {} bytes)...",
-            ipa.file_size
+            format_args!(
+                "Reserving buildUploadFile (ASSET, com.apple.ipa, {} bytes)...",
+                ipa.file_size
+            ),
         );
         let (file_id, ops) = self.create_build_upload_file(auth, &build_upload_id, ipa)?;
         self.validate_upload_operations(&ops, ipa.file_size)?;
 
         let (chunks_uploaded, bytes_uploaded) =
             self.execute_upload_operations(ipa_path, file_identity, &ops, stderr)?;
-        let _ = writeln!(
+        write_line(
             stderr,
-            "Committing buildUploadFile {file_id} ({})...",
-            options.checksum_algo.as_api_str()
+            format_args!(
+                "Committing buildUploadFile {file_id} ({})...",
+                options.checksum_algo.as_api_str()
+            ),
         );
         self.commit_upload_file(auth, &file_id, options.checksum_algo, &ipa.checksums)?;
 
@@ -554,11 +561,11 @@ impl AscClient {
         stderr: &mut dyn Write,
     ) -> Result<String, AscError> {
         if let Some(id) = options.app_id_override.as_deref() {
-            Ok(id.trim().to_string())
+            Ok(id.trim().to_owned())
         } else {
-            let _ = writeln!(
+            write_line(
                 stderr,
-                "Looking up App Store Connect app for '{bundle_id}'..."
+                format_args!("Looking up App Store Connect app for '{bundle_id}'..."),
             );
             self.lookup_app_id(auth, bundle_id)
         }
@@ -669,7 +676,7 @@ impl AscClient {
 
         if items.is_empty() {
             return Err(AscError::AppNotFound {
-                bundle_id: bundle_id.to_string(),
+                bundle_id: bundle_id.to_owned(),
             });
         }
         let mut exact_ids = Vec::new();
@@ -686,7 +693,7 @@ impl AscClient {
                 .and_then(|attrs| attrs.get("bundleId"))
                 .and_then(serde_json::Value::as_str);
             if item_bundle.is_none_or(|found| found == bundle_id) {
-                exact_ids.push(id.to_string());
+                exact_ids.push(id.to_owned());
             }
         }
         if exact_ids.len() == 1 {
@@ -694,11 +701,11 @@ impl AscClient {
         }
         if exact_ids.is_empty() {
             return Err(AscError::AppNotFound {
-                bundle_id: bundle_id.to_string(),
+                bundle_id: bundle_id.to_owned(),
             });
         }
         Err(AscError::AmbiguousAppLookup {
-            bundle_id: bundle_id.to_string(),
+            bundle_id: bundle_id.to_owned(),
             count: exact_ids.len(),
         })
     }
@@ -853,7 +860,7 @@ impl AscClient {
             }
             drop(log_tx);
             for line in log_rx {
-                let _ = writeln!(stderr, "{line}");
+                write_line(stderr, format_args!("{line}"));
             }
         });
 
@@ -883,21 +890,21 @@ impl AscClient {
         for attempt in 1..=self.config.chunk_retries_max {
             match self.send_single_chunk_put(ipa_path, file_identity, op) {
                 Ok(()) => {
-                    let _ = log_tx.send(format!(
+                    if let Err(_err) = log_tx.send(format!(
                         "Uploaded chunk {}/{total_chunks} (offset={}, bytes={})",
                         chunk_index.saturating_add(1),
                         op.offset,
                         op.length
-                    ));
+                    )) {}
                     return Ok(());
                 }
                 Err(ChunkAttemptError::Fatal(err)) => return Err(err),
                 Err(ChunkAttemptError::Retryable(err)) => {
-                    let _ = log_tx.send(format!(
+                    if let Err(_err) = log_tx.send(format!(
                         "Chunk {}/{total_chunks} attempt {attempt}/{} failed: {err}",
                         chunk_index.saturating_add(1),
                         self.config.chunk_retries_max
-                    ));
+                    )) {}
                     last_err = Some(err);
                     sleep_retry_backoff(
                         self.config.retry_backoff_ms,
@@ -954,7 +961,9 @@ impl AscClient {
             .map_err(|err| map_chunk_transport_error(&err))?;
 
         let status = response.status().as_u16();
-        let _ = read_bounded_bytes(response.into_body().into_reader(), API_RESPONSE_BYTES_MAX);
+        if let Err(_err) =
+            read_bounded_bytes(response.into_body().into_reader(), API_RESPONSE_BYTES_MAX)
+        {}
         if (200..300).contains(&status) {
             if reader.remaining != 0 {
                 return Err(ChunkAttemptError::Retryable(AscError::HttpTransport {
@@ -1012,13 +1021,15 @@ impl AscClient {
             let value = self.send_api_json(auth, ApiMethod::Get, &url, None, "poll buildUpload")?;
             let secrets = auth.secret_fragments();
             let status = parse_build_upload_status(build_upload_id, &value, attempt, &secrets)?;
-            let _ = writeln!(
+            write_line(
                 stderr,
-                "Poll {attempt}/{max_attempts}: state={} (infos={}, warnings={}, errors={})",
-                status.state,
-                status.infos.len(),
-                status.warnings.len(),
-                status.errors.len()
+                format_args!(
+                    "Poll {attempt}/{max_attempts}: state={} (infos={}, warnings={}, errors={})",
+                    status.state,
+                    status.infos.len(),
+                    status.warnings.len(),
+                    status.errors.len()
+                ),
             );
             if status.state == "COMPLETE" || status.state == "FAILED" || status.state == "INVALID" {
                 return Ok(status);
@@ -1424,10 +1435,10 @@ fn normalize_base_url(raw: &str) -> Result<(String, bool), AscError> {
                 message: String::from("base URL host is empty or invalid"),
             });
         }
-        return Ok((trimmed.to_string(), false));
+        return Ok((trimmed.to_owned(), false));
     }
     if is_loopback_http_url(trimmed) {
-        return Ok((trimmed.to_string(), true));
+        return Ok((trimmed.to_owned(), true));
     }
     Err(AscError::InsecureUrl {
         message: format!("base URL '{trimmed}' must use https:// (or loopback http:// for tests)"),
@@ -1524,7 +1535,7 @@ fn apply_presigned_headers(
 fn build_api_plan_headers(auth_summary: &RedactedAuthSummary) -> Vec<RedactedHeader> {
     vec![
         RedactedHeader {
-            name: auth_summary.header_name.to_string(),
+            name: auth_summary.header_name.to_owned(),
             value: auth_summary.header_preview.clone(),
         },
         RedactedHeader {
@@ -1641,7 +1652,7 @@ fn extract_json_api_id(
         .and_then(|d| d.get("id"))
         .and_then(serde_json::Value::as_str)
         .filter(|id| !id.trim().is_empty())
-        .map(str::to_string)
+        .map(str::to_owned)
         .ok_or_else(|| AscError::InvalidResponse {
             operation,
             message: String::from("missing non-empty data.id"),
@@ -1678,7 +1689,7 @@ fn parse_build_upload_status(
                     operation: "poll buildUpload",
                     message: String::from("missing data.attributes.state.state"),
                 })?;
-            (state_str.to_string(), state_field)
+            (state_str.to_owned(), state_field)
         }
         _ => {
             return Err(AscError::InvalidResponse {
@@ -1689,7 +1700,7 @@ fn parse_build_upload_status(
     };
 
     Ok(BuildUploadStatus {
-        build_upload_id: build_upload_id.to_string(),
+        build_upload_id: build_upload_id.to_owned(),
         state,
         infos: parse_state_details(
             detail_container.get("infos").or_else(|| attrs.get("infos")),
@@ -1801,7 +1812,7 @@ fn sanitize_diagnostic_text(raw: &str, secrets: &[String]) -> String {
 
 fn redact_token_after_prefix(input: &str, prefix: &str) -> String {
     let Some(pos) = input.find(prefix) else {
-        return input.to_string();
+        return input.to_owned();
     };
     let head = input.get(..pos).unwrap_or("");
     let after = input.get(pos.saturating_add(prefix.len())..).unwrap_or("");
@@ -1871,16 +1882,28 @@ fn sleep_retry_backoff(base_ms: u64, attempt: u32, max_attempts: u32) {
     }
 }
 
+fn write_line(writer: &mut dyn Write, args: fmt::Arguments<'_>) {
+    if let Err(_err) = writeln!(writer, "{args}") {}
+}
+
 fn percent_encode_component(raw: &str) -> String {
-    use std::fmt::Write as _;
+    const HEX_UPPER: [char; 16] = [
+        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
+    ];
     let mut out = String::with_capacity(raw.len());
-    for byte in raw.as_bytes() {
+    for &byte in raw.as_bytes() {
         let is_unreserved =
             byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
         if is_unreserved {
-            out.push(char::from(*byte));
+            out.push(char::from(byte));
         } else {
-            let _ = write!(out, "%{byte:02X}");
+            out.push('%');
+            if let Some(&hi) = HEX_UPPER.get(usize::from(byte >> 4)) {
+                out.push(hi);
+            }
+            if let Some(&lo) = HEX_UPPER.get(usize::from(byte & 0x0f)) {
+                out.push(lo);
+            }
         }
     }
     out
@@ -1904,7 +1927,7 @@ mod tests {
     use zip::write::{SimpleFileOptions, ZipWriter};
 
     use super::*;
-    use crate::auth::{AscJwtGenerator, AscKey, IrisSession, SecretString};
+    use crate::auth::{AscJwtGenerator, AscKey, IrisSession};
     use crate::ipa::{SignaturePolicy, inspect_ipa};
 
     #[derive(Clone)]
@@ -1939,8 +1962,8 @@ mod tests {
         let mut req_line = String::new();
         reader.read_line(&mut req_line).unwrap();
         let mut parts = req_line.split_whitespace();
-        let method = parts.next().unwrap().to_string();
-        let target = parts.next().unwrap().to_string();
+        let method = parts.next().unwrap().to_owned();
+        let target = parts.next().unwrap().to_owned();
 
         let mut headers = BTreeMap::new();
         let mut content_length: usize = 0;
@@ -1952,7 +1975,7 @@ mod tests {
             }
             if let Some((name, val)) = line.split_once(':') {
                 let lower = name.trim().to_ascii_lowercase();
-                let trimmed_val = val.trim().to_string();
+                let trimmed_val = val.trim().to_owned();
                 if lower == "content-length" {
                     content_length = trimmed_val.parse().unwrap();
                 }
@@ -1970,7 +1993,6 @@ mod tests {
     }
 
     fn write_http_response(stream: &mut TcpStream, resp: MockResponse) {
-        use std::fmt::Write as _;
         let reason = match resp.status {
             200 => "OK",
             201 => "Created",
@@ -1984,12 +2006,17 @@ mod tests {
             resp.body.len()
         );
         for (name, val) in resp.headers {
-            let _ = write!(raw, "{name}: {val}\r\n");
+            raw.push_str(&name);
+            raw.push_str(": ");
+            raw.push_str(&val);
+            raw.push_str("\r\n");
         }
         raw.push_str("\r\n");
-        let _ = stream.write_all(raw.as_bytes());
-        let _ = stream.write_all(&resp.body);
-        let _ = stream.flush();
+        if let Err(_err) = stream
+            .write_all(raw.as_bytes())
+            .and_then(|()| stream.write_all(&resp.body))
+            .and_then(|()| stream.flush())
+        {}
     }
 
     fn spawn_loopback_server<F>(

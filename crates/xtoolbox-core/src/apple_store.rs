@@ -16,7 +16,7 @@ use flate2::read::ZlibDecoder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::atomic::{ensure_dir, read_bounded, write_atomic};
+use crate::atomic::{ensure_dir, read_bounded, remove_file_best_effort, write_atomic};
 use crate::downloader::{DOWNLOAD_BUFFER_BYTES, sha256_file_streaming};
 use crate::manifest::is_valid_sha256_hex;
 use crate::paths::ToolboxPaths;
@@ -647,7 +647,7 @@ fn sanitize_version_token(raw: &str) -> Option<String> {
     let valid = trimmed
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'));
-    valid.then(|| trimmed.to_string())
+    valid.then(|| trimmed.to_owned())
 }
 
 /// Returns the expected blob file path for lowercase hex `sha256`.
@@ -809,7 +809,7 @@ where
         Ok(rec) => rec,
         Err(err) => {
             if placement.mode != ImportMode::SameFsMove {
-                let _ = fs::remove_file(&blob_path);
+                remove_file_best_effort(&blob_path);
             }
             return Err(err);
         }
@@ -879,7 +879,7 @@ fn ensure_index_capacity_for(
                 sha256: detected.sha256.clone(),
                 kind: detected.kind,
                 version: detected.version_hint.clone(),
-                original_filename: filename.to_string(),
+                original_filename: filename.to_owned(),
                 bytes: detected.bytes,
                 imported_at_unix: unix_timestamp_secs(),
                 references: Vec::new(),
@@ -986,7 +986,7 @@ fn try_deduplicate_blob(
         Err(_) => false,
     };
     if !existing_ok {
-        let _ = fs::remove_file(blob_path);
+        remove_file_best_effort(blob_path);
         return Ok(None);
     }
     let record = upsert_index_record(paths, index, detected, filename)?;
@@ -1016,7 +1016,7 @@ fn upsert_index_record(
             sha256: detected.sha256.clone(),
             kind: detected.kind,
             version: detected.version_hint.clone(),
-            original_filename: filename.to_string(),
+            original_filename: filename.to_owned(),
             bytes: detected.bytes,
             imported_at_unix: unix_timestamp_secs(),
             references: Vec::new(),
@@ -1044,15 +1044,15 @@ fn stream_copy_verify_and_commit(
         std::process::id()
     ));
     if let Err(err) = stream_copy_and_hash(source_path, &part_path, detected, expected_source) {
-        let _ = fs::remove_file(&part_path);
+        remove_file_best_effort(&part_path);
         return Err(err);
     }
     if let Err(err) = verify_staged_blob(&part_path, detected) {
-        let _ = fs::remove_file(&part_path);
+        remove_file_best_effort(&part_path);
         return Err(err);
     }
     if let Err(err) = fs::rename(&part_path, blob_path) {
-        let _ = fs::remove_file(&part_path);
+        remove_file_best_effort(&part_path);
         return Err(CoreError::io("commit apple artifact blob", blob_path, &err));
     }
     sync_dir_best_effort(blobs_dir);
@@ -1170,7 +1170,7 @@ pub fn commit_downloaded_artifact(
     if let Some(outcome) =
         try_deduplicate_blob(paths, &mut index, &blob_path, &detected, original_filename)?
     {
-        let _ = fs::remove_file(staged_part_path);
+        remove_file_best_effort(staged_part_path);
         return Ok(outcome);
     }
 
@@ -1186,7 +1186,7 @@ pub fn commit_downloaded_artifact(
         Ok(rec) => rec,
         Err(err) => {
             if mode != ImportMode::SameFsMove {
-                let _ = fs::remove_file(&blob_path);
+                remove_file_best_effort(&blob_path);
             }
             return Err(err);
         }
@@ -1217,7 +1217,7 @@ fn move_or_copy_part(
         Err(err) if is_exdev_error(&err) => {
             ensure_disk_space(blobs_dir, detected.bytes, disk_space_floor_bytes)?;
             stream_copy_verify_and_commit(staged_part_path, blob_path, blobs_dir, detected, None)?;
-            let _ = fs::remove_file(staged_part_path);
+            remove_file_best_effort(staged_part_path);
             Ok(ImportMode::CrossFsCopy)
         }
         Err(err) => Err(CoreError::io("commit downloaded blob", blob_path, &err)),
@@ -1257,7 +1257,7 @@ pub fn resolve_artifact_hash(
         || !query.bytes().all(|b| b.is_ascii_hexdigit())
     {
         return Err(CoreError::ArtifactNotFound {
-            query: hash_or_prefix.to_string(),
+            query: hash_or_prefix.to_owned(),
         });
     }
     let index = load_index(paths)?;
@@ -1266,7 +1266,7 @@ pub fn resolve_artifact_hash(
             Ok(query)
         } else {
             Err(CoreError::ArtifactNotFound {
-                query: hash_or_prefix.to_string(),
+                query: hash_or_prefix.to_owned(),
             })
         };
     }
@@ -1279,11 +1279,11 @@ pub fn resolve_artifact_hash(
         .collect();
     match matches.as_slice() {
         [] => Err(CoreError::ArtifactNotFound {
-            query: hash_or_prefix.to_string(),
+            query: hash_or_prefix.to_owned(),
         }),
         [single] => Ok(single.clone()),
         many => Err(CoreError::ArtifactAmbiguous {
-            prefix: hash_or_prefix.to_string(),
+            prefix: hash_or_prefix.to_owned(),
             match_count: u32::try_from(many.len()).unwrap_or(u32::MAX),
         }),
     }
@@ -1448,7 +1448,7 @@ pub fn remove_artifact(
     let mut index = load_index(paths)?;
     let Some(record) = index.artifacts.get(&full_hash).cloned() else {
         return Err(CoreError::ArtifactNotFound {
-            query: hash_or_prefix.to_string(),
+            query: hash_or_prefix.to_owned(),
         });
     };
     if !record.references.is_empty() {
@@ -1472,7 +1472,7 @@ pub fn remove_artifact(
 fn original_filename_for(path: &Path) -> String {
     path.file_name()
         .and_then(|name| name.to_str())
-        .map_or_else(|| String::from("artifact"), str::to_string)
+        .map_or_else(|| String::from("artifact"), str::to_owned)
 }
 
 fn is_exdev_error(err: &io::Error) -> bool {
@@ -1480,17 +1480,23 @@ fn is_exdev_error(err: &io::Error) -> bool {
 }
 
 fn sync_dir_best_effort(dir: &Path) {
-    if let Ok(handle) = File::open(dir) {
-        let _ = handle.sync_all();
-    }
+    if let Ok(handle) = File::open(dir)
+        && handle.sync_all().is_err()
+    {}
 }
 
 fn encode_lower_hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-
+    const HEX: [char; 16] = [
+        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+    ];
     let mut out = String::with_capacity(bytes.len().saturating_mul(2));
-    for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
+    for &byte in bytes {
+        if let Some(&hi) = HEX.get(usize::from(byte >> 4)) {
+            out.push(hi);
+        }
+        if let Some(&lo) = HEX.get(usize::from(byte & 0x0f)) {
+            out.push(lo);
+        }
     }
     out
 }
@@ -1626,9 +1632,9 @@ mod tests {
         fs::write(&unconfirmed_src, build_synthetic_xip("16.3", b"exdev-1")).unwrap();
 
         let opts_prompt_no = ImportOptions {
-            force_cross_fs: true,
             yes: false,
             disk_space_floor_bytes: 1_024,
+            force_cross_fs: true,
             ..ImportOptions::default()
         };
         let first =
@@ -1642,9 +1648,9 @@ mod tests {
         let confirmed_src = dir.path().join("Xcode_16.4.xip");
         fs::write(&confirmed_src, build_synthetic_xip("16.4", b"exdev-2")).unwrap();
         let opts_yes = ImportOptions {
-            force_cross_fs: true,
             yes: true,
             disk_space_floor_bytes: 1_024,
+            force_cross_fs: true,
             ..ImportOptions::default()
         };
         let second = import_artifact(&paths, &confirmed_src, &opts_yes).unwrap();
@@ -1715,11 +1721,11 @@ mod tests {
         let outcome = commit_downloaded_artifact(&paths, &part, "Xcode_16.6.xip", 1_024).unwrap();
         assert!(!part.exists());
         let sha = outcome.record.sha256;
-        let prefix = &sha[..10];
+        let prefix = sha.get(..10).unwrap();
         assert_eq!(resolve_artifact_hash(&paths, prefix).unwrap(), sha);
 
         let updated = add_reference(&paths, prefix, "xtool-sdk-16.6").unwrap();
-        assert_eq!(updated.references, vec!["xtool-sdk-16.6".to_string()]);
+        assert_eq!(updated.references, vec!["xtool-sdk-16.6".to_owned()]);
 
         let refused = remove_artifact(&paths, prefix).unwrap_err();
         assert!(matches!(refused, CoreError::ArtifactReferenced { .. }));
@@ -1727,7 +1733,10 @@ mod tests {
         remove_reference(&paths, prefix, "xtool-sdk-16.6").unwrap();
         let removed = remove_artifact(&paths, prefix).unwrap();
         assert_eq!(removed.sha256, sha);
-        assert!(list_artifacts(&paths).unwrap().is_empty());
+        assert_eq!(
+            list_artifacts(&paths).unwrap(),
+            Vec::<AppleArtifactRecord>::new()
+        );
     }
 
     #[test]

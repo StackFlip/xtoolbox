@@ -1,6 +1,6 @@
 //! Apple Developer download catalogs and Apple Artifact Store handoff (ADR-002).
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io::{Cursor, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -26,7 +26,7 @@ use crate::artifact_downloader::{
     NativeRangeDownloader, PARALLEL_CONNECTIONS_DEFAULT, is_allowed_apple_cdn_url,
     redact_url_for_diagnostics,
 };
-use crate::atomic::ensure_dir;
+use crate::atomic::{ensure_dir, remove_dir_best_effort};
 use crate::manifest::{ComponentId, is_valid_sha256_hex};
 use crate::paths::ToolboxPaths;
 use crate::store::ComponentStore;
@@ -198,7 +198,7 @@ pub fn fetch_xcode_catalog_with_session(
         {
             return Err(catalog_error("Xcode catalog requires developer.apple.com"));
         }
-        XCODE_CDN_ORIGIN.to_string()
+        XCODE_CDN_ORIGIN.to_owned()
     };
     let header = cookies
         .to_cookie_header()
@@ -459,10 +459,10 @@ fn parse_xcode_entry(
         kind: CatalogArtifactKind::XcodeXip,
         name: name.into(),
         version: version.into(),
-        filename: filename.into(),
         is_prerelease: [name, version, filename]
             .into_iter()
             .any(is_prerelease_label),
+        filename: filename.into(),
         download_method: CatalogDownloadMethod::DirectUrl,
         download_url: Some(url),
         bytes,
@@ -665,7 +665,7 @@ pub fn download_and_import_catalog_entry(
         DEFAULT_DISK_SPACE_FLOOR_BYTES,
     )?;
     drop(lock);
-    let _ = fs::remove_dir_all(&request.destination_dir);
+    remove_dir_best_effort(&request.destination_dir);
     Ok(CatalogDownloadOutcome {
         entry: entry.clone(),
         import,
@@ -737,9 +737,10 @@ pub fn install_xtool_sdk_from_store(
     let newly_reserved =
         apple_store::reserve_reference_if_blob_exists(paths, &record.sha256, XTOOL_SDK_REFERENCE)?;
     if let Err(error) = run_sdk_install(paths, &xtool, &blob_path, provider) {
-        if newly_reserved {
-            let _ = apple_store::remove_reference(paths, &record.sha256, XTOOL_SDK_REFERENCE);
-        }
+        if newly_reserved
+            && let Err(_err) =
+                apple_store::remove_reference(paths, &record.sha256, XTOOL_SDK_REFERENCE)
+        {}
         return Err(error);
     }
     apple_store::replace_exclusive_reference(paths, &record.sha256, XTOOL_SDK_REFERENCE)?;
@@ -771,6 +772,10 @@ fn select_stored_xcode(
         .ok_or_else(|| sdk_error("no matching Xcode.xip in the Apple Artifact Store"))
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "subprocess seam: inherits host PATH while prepending isolated swiftly bin dir"
+)]
 fn run_sdk_install(
     paths: &ToolboxPaths,
     xtool: &Path,
@@ -971,7 +976,7 @@ mod tests {
 <key>fileSize</key><integer>700</integer></dict>
 </array></dict></plist>"#;
         let mut binary = Vec::new();
-        plist::Value::from_reader(std::io::Cursor::new(xml))
+        Value::from_reader(Cursor::new(xml))
             .unwrap()
             .to_writer_binary(&mut binary)
             .unwrap();
@@ -1010,6 +1015,7 @@ mod tests {
 
     #[test]
     fn simulator_catalog_fetch_and_download_commits_exact_bytes() {
+        use std::fs;
         use std::net::TcpListener;
         let temp = tempfile::TempDir::new().unwrap();
         let paths = fixture_paths(temp.path());
@@ -1048,6 +1054,32 @@ mod tests {
         server.join().unwrap();
     }
 
+    fn accept_with_deadline(
+        listener: &std::net::TcpListener,
+        deadline: std::time::Instant,
+    ) -> std::net::TcpStream {
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => return stream,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) => panic!("{err}"),
+            }
+        }
+    }
+
+    fn drain_simulator_headers(reader: &mut std::io::BufReader<&std::net::TcpStream>) {
+        use std::io::BufRead as _;
+        for _ in 0..32 {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                break;
+            }
+        }
+    }
+
     fn spawn_simulator_server(
         listener: std::net::TcpListener,
         index: String,
@@ -1057,28 +1089,14 @@ mod tests {
         std::thread::spawn(move || {
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             for _ in 0..3 {
-                let mut stream = loop {
-                    match listener.accept() {
-                        Ok((stream, _)) => break stream,
-                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                            assert!(std::time::Instant::now() < deadline);
-                            std::thread::sleep(Duration::from_millis(5));
-                        }
-                        Err(err) => panic!("{err}"),
-                    }
-                };
+                let mut stream = accept_with_deadline(&listener, deadline);
                 stream
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .unwrap();
                 let mut reader = BufReader::new(&stream);
                 let mut request = String::new();
                 reader.read_line(&mut request).unwrap();
-                for _ in 0..32 {
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
-                        break;
-                    }
-                }
+                drain_simulator_headers(&mut reader);
                 let body = if request.starts_with("GET /index ") {
                     index.as_bytes()
                 } else {
@@ -1165,14 +1183,14 @@ mod tests {
         assert!(!message.chars().any(char::is_control));
         assert!(message.len() <= "xtool sdk install exited with status Some(1): ".len() + 256);
         let records = apple_store::list_artifacts(&paths).unwrap();
-        assert!(records[0].references.is_empty());
+        assert_eq!(records[0].references, Vec::<String>::new());
 
         fs::write(
             &xtool,
             "#!/bin/sh\ntest \"$1:$2\" = sdk:install && test -f \"$3\"\n",
         )
         .unwrap();
-        let result = install_xtool_sdk_from_store(&paths, Some(&hash[..8])).unwrap();
+        let result = install_xtool_sdk_from_store(&paths, hash.get(..8)).unwrap();
         assert_eq!(result.blob_sha256, hash);
         assert!(matches!(
             apple_store::remove_artifact(&paths, &hash),

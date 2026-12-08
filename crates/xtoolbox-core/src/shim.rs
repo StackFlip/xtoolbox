@@ -184,7 +184,7 @@ impl BypassPolicy {
 
     /// Returns whether the given Shim tool must be bypassed.
     #[must_use]
-    pub const fn is_bypassed(&self, tool: ShimTool) -> bool {
+    pub const fn is_bypassed(self, tool: ShimTool) -> bool {
         if (self.mask & BYPASS_BIT_ALL) != 0 {
             return true;
         }

@@ -84,7 +84,7 @@ mod stage2_cli_tests {
             &["apple", "import", xip.to_str().unwrap(), "--copy", "--json"],
         );
         assert!(copy_out.status.success());
-        assert!(copy_out.stderr.is_empty());
+        assert_eq!(copy_out.stderr, [] as [u8; 0]);
         assert!(xip.exists());
         let copy_json: serde_json::Value = serde_json::from_slice(&copy_out.stdout).unwrap();
         assert_eq!(copy_json["mode"], "copy");
@@ -105,7 +105,7 @@ mod stage2_cli_tests {
             &["apple", "import", bad.to_str().unwrap(), "--json"],
         );
         assert!(!bad_out.status.success());
-        assert!(bad_out.stdout.is_empty());
+        assert_eq!(bad_out.stdout, [] as [u8; 0]);
 
         let list_out = run_cli_isolated(&tb_home, &fake_home, &["apple", "list", "--json"]);
         assert!(list_out.status.success());
@@ -115,7 +115,7 @@ mod stage2_cli_tests {
         let rm_out = run_cli_isolated(
             &tb_home,
             &fake_home,
-            &["apple", "remove", &dmg_sha[..10], "--json"],
+            &["apple", "remove", dmg_sha.get(..10).unwrap(), "--json"],
         );
         assert!(rm_out.status.success());
         let list_after = run_cli_isolated(&tb_home, &fake_home, &["apple", "list", "--json"]);
@@ -139,7 +139,11 @@ mod stage2_cli_tests {
         );
         assert!(imp.status.success());
         let imp_json: serde_json::Value = serde_json::from_slice(&imp.stdout).unwrap();
-        let prefix = &imp_json["record"]["sha256"].as_str().unwrap()[..8];
+        let prefix = imp_json["record"]["sha256"]
+            .as_str()
+            .unwrap()
+            .get(..8)
+            .unwrap();
 
         let paths = ToolboxPaths::resolve(&EnvSnapshot {
             xtoolbox_home: Some(tb_home.clone()),
@@ -151,7 +155,7 @@ mod stage2_cli_tests {
         let refused =
             run_cli_isolated(&tb_home, &fake_home, &["apple", "remove", prefix, "--json"]);
         assert!(!refused.status.success());
-        assert!(refused.stdout.is_empty());
+        assert_eq!(refused.stdout, [] as [u8; 0]);
         assert!(
             String::from_utf8(refused.stderr)
                 .unwrap()
@@ -172,7 +176,7 @@ mod stage2_cli_tests {
 
         let out = run_cli_isolated(&tb_home, &fake_home, &["doctor", "--json"]);
         assert!(out.status.success());
-        assert!(out.stderr.is_empty());
+        assert_eq!(out.stderr, [] as [u8; 0]);
 
         let raw = String::from_utf8(out.stdout.clone()).unwrap();
         let lower = raw.to_ascii_lowercase();
@@ -210,7 +214,7 @@ mod stage2_cli_tests {
             &["setup", "--from-installer", "--json"],
         );
         assert!(first.status.success());
-        assert!(first.stderr.is_empty());
+        assert_eq!(first.stderr, [] as [u8; 0]);
         let first_json: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
         assert_eq!(first_json["ok"], true);
         assert_eq!(first_json["ready"], false);
@@ -245,7 +249,7 @@ mod stage2_cli_tests {
 
         let bad_redo = run_cli_isolated(&tb_home, &fake_home, &["setup", "--redo", "bogus"]);
         assert!(!bad_redo.status.success());
-        assert!(bad_redo.stdout.is_empty());
+        assert_eq!(bad_redo.stdout, [] as [u8; 0]);
     }
 
     #[test]
@@ -334,7 +338,7 @@ mod stage2_cli_tests {
             args.extend(value);
             let output = run_cli_isolated(dir.path(), dir.path(), &args);
             assert!(!output.status.success(), "{flag}");
-            assert!(output.stdout.is_empty());
+            assert_eq!(output.stdout, [] as [u8; 0]);
             assert!(
                 String::from_utf8(output.stderr)
                     .unwrap()
@@ -385,7 +389,12 @@ mod stage2_cli_tests {
 test "$1" = sdk && test "$2" = install && test -f "$3" && test -n "$SWIFTLY_HOME_DIR"
 "#,
         );
-        let installed = successful_json(run(&["apple", "install-sdk", &hash[..8], "--json"]));
+        let installed = successful_json(run(&[
+            "apple",
+            "install-sdk",
+            hash.get(..8).unwrap(),
+            "--json",
+        ]));
         assert_eq!(installed["blob_sha256"], hash);
         let refused = run(&["apple", "remove", hash, "--json"]);
         assert!(!refused.status.success());

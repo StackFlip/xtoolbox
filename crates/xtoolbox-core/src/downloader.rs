@@ -4,7 +4,6 @@
 //! `CACHE/downloads/<component>-<version>.part`, enforcing exact byte caps and
 //! verifying SHA-256 digests against the minisign-verified manifest.
 
-use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -13,7 +12,7 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
-use crate::atomic::{ensure_dir, write_atomic};
+use crate::atomic::{ensure_dir, remove_file_best_effort, write_atomic};
 use crate::manifest::{
     AssetSpec, ComponentId, MANIFEST_BYTES_MAX, MINISIG_BYTES_MAX, SignedManifest,
     is_allowed_download_url, verify_and_parse_manifest,
@@ -142,7 +141,7 @@ impl DownloadClient {
                     }
                     if is_fatal_client_status(status) {
                         return Err(CoreError::DownloadFailed {
-                            url: url.to_string(),
+                            url: url.to_owned(),
                             message: format!("HTTP {status}"),
                         });
                     }
@@ -160,7 +159,7 @@ impl DownloadClient {
         }
 
         Err(CoreError::DownloadFailed {
-            url: url.to_string(),
+            url: url.to_owned(),
             message: format!(
                 "failed after {} attempts: {last_error}",
                 self.config.retries_max
@@ -236,14 +235,14 @@ impl DownloadClient {
                 Ok(()) => match verify_file_digest(&part_path, asset) {
                     Ok(()) => return Ok(part_path),
                     Err(err) => {
-                        let _ = fs::remove_file(&part_path);
+                        remove_file_best_effort(&part_path);
                         last_err = Some(err);
                     }
                 },
                 Err(DownloadAttemptError::Fatal(err)) => return Err(err),
                 Err(DownloadAttemptError::Retryable { error, reset_part }) => {
                     if reset_part {
-                        let _ = fs::remove_file(&part_path);
+                        remove_file_best_effort(&part_path);
                     }
                     last_err = Some(error);
                 }
@@ -268,7 +267,7 @@ impl DownloadClient {
     ) -> Result<(), DownloadAttemptError> {
         let mut existing_bytes = fs::metadata(part_path).map_or(0, |meta| meta.len());
         if existing_bytes > asset.bytes {
-            let _ = fs::remove_file(part_path);
+            remove_file_best_effort(part_path);
             existing_bytes = 0;
         }
 
@@ -302,7 +301,7 @@ fn handle_download_response(
         .headers()
         .get("content-range")
         .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
+        .map(str::to_owned);
 
     match status {
         200 => stream_to_part(
@@ -427,10 +426,10 @@ fn stream_to_part<R: Read>(
     let mut total = start_offset;
     loop {
         let count = reader.read(&mut buffer).map_err(|err| {
-            let _ = file.sync_all();
+            if let Err(_err) = file.sync_all() {}
             DownloadAttemptError::Retryable {
                 error: CoreError::DownloadFailed {
-                    url: url.to_string(),
+                    url: url.to_owned(),
                     message: format!("stream read error: {err}"),
                 },
                 reset_part: false,
@@ -463,12 +462,12 @@ fn read_body_bounded<R: Read>(url: &str, reader: R, max_bytes: u64) -> Result<Ve
         .take(max_bytes.saturating_add(1))
         .read_to_end(&mut out)
         .map_err(|err| CoreError::DownloadFailed {
-            url: url.to_string(),
+            url: url.to_owned(),
             message: err.to_string(),
         })?;
     if (out.len() as u64) > max_bytes {
         return Err(CoreError::DownloadFailed {
-            url: url.to_string(),
+            url: url.to_owned(),
             message: format!("response exceeds {max_bytes}-byte cap"),
         });
     }
@@ -478,7 +477,7 @@ fn read_body_bounded<R: Read>(url: &str, reader: R, max_bytes: u64) -> Result<Ve
 fn ensure_allowed_url(url: &str, allow_loopback_http: bool) -> Result<(), CoreError> {
     if !is_allowed_download_url(url, allow_loopback_http) {
         return Err(CoreError::DownloadFailed {
-            url: url.to_string(),
+            url: url.to_owned(),
             message: String::from("URL must use https://"),
         });
     }
@@ -505,9 +504,17 @@ fn sleep_backoff(base_ms: u64, attempt: u32, max_attempts: u32) {
 }
 
 fn encode_lower_hex(bytes: &[u8]) -> String {
+    const HEX: [char; 16] = [
+        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+    ];
     let mut out = String::with_capacity(bytes.len().saturating_mul(2));
-    for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
+    for &byte in bytes {
+        if let Some(&hi) = HEX.get(usize::from(byte >> 4)) {
+            out.push(hi);
+        }
+        if let Some(&lo) = HEX.get(usize::from(byte & 0x0f)) {
+            out.push(lo);
+        }
     }
     out
 }
@@ -540,6 +547,32 @@ mod tests {
 
     type ResponseHandler = Box<dyn Fn(&str, Option<u64>) -> Vec<u8> + Send + Sync>;
 
+    fn read_request_range_header(reader: &mut BufReader<std::net::TcpStream>) -> Option<u64> {
+        let mut range_start = None;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line.trim().is_empty() {
+                break;
+            }
+            if let Some(rest) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                let start_str = rest.split('-').next().unwrap_or("");
+                range_start = start_str.trim().parse::<u64>().ok();
+            }
+        }
+        range_start
+    }
+
+    fn drain_http_headers(reader: &mut BufReader<std::net::TcpStream>) {
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line.trim().is_empty() {
+                break;
+            }
+        }
+    }
+
     fn spawn_scripted_http(
         responses: Vec<ResponseHandler>,
     ) -> (String, Arc<AtomicUsize>, thread::JoinHandle<()>) {
@@ -555,27 +588,14 @@ mod tests {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut req_line = String::new();
                 reader.read_line(&mut req_line).unwrap();
-                let path = req_line
-                    .split_whitespace()
-                    .nth(1)
-                    .unwrap_or("/")
-                    .to_string();
+                let path = req_line.split_whitespace().nth(1).unwrap_or("/").to_owned();
 
-                let mut range_start = None;
-                loop {
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    if line.trim().is_empty() {
-                        break;
-                    }
-                    if let Some(rest) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
-                        let start_str = rest.split('-').next().unwrap_or("");
-                        range_start = start_str.trim().parse::<u64>().ok();
-                    }
-                }
+                let range_start = read_request_range_header(&mut reader);
                 let raw_response = handler(&path, range_start);
-                let _ = stream.write_all(&raw_response);
-                let _ = stream.flush();
+                if let Err(_err) = stream
+                    .write_all(&raw_response)
+                    .and_then(|()| stream.flush())
+                {}
             }
         });
 
@@ -607,8 +627,7 @@ mod tests {
                 assert_eq!(range, Some(split_at as u64));
                 let tail = &p2[split_at..];
                 let mut resp = format!(
-                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    split_at,
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {split_at}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     p2.len() - 1,
                     p2.len(),
                     tail.len()
@@ -752,7 +771,7 @@ mod tests {
         .unwrap()
         .to_string();
 
-        let m_body = manifest_bytes.clone();
+        let m_body = manifest_bytes;
         let s_body = sig.into_bytes();
         let (base_url, _hits, handle) = spawn_scripted_http(vec![
             Box::new(move |path, _| {
@@ -830,13 +849,7 @@ mod tests {
             for (chunks, total_len, pause_ms) in cases {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
-                loop {
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    if line.trim().is_empty() {
-                        break;
-                    }
-                }
+                drain_http_headers(&mut reader);
                 write_slow_chunks(
                     &mut stream,
                     total_len,

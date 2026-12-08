@@ -50,12 +50,24 @@ enum ParseOutcome {
     Run(CliOptions),
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "CLI entry point captures process argv"
+)]
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let env_snapshot = AuthEnvSnapshot::from_process();
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
     run(&args, &env_snapshot, &mut stdout, &mut stderr)
+}
+
+fn write_line(writer: &mut dyn Write, args: std::fmt::Arguments<'_>) {
+    if let Err(_err) = writeln!(writer, "{args}") {}
+}
+
+fn write_raw(writer: &mut dyn Write, args: std::fmt::Arguments<'_>) {
+    if let Err(_err) = write!(writer, "{args}") {}
 }
 
 fn run(
@@ -66,21 +78,19 @@ fn run(
 ) -> ExitCode {
     let opts = match parse_args(args) {
         Ok(ParseOutcome::Help) => {
-            let _ = write!(stdout, "{}", help_text());
+            write_raw(stdout, format_args!("{}", help_text()));
             return ExitCode::SUCCESS;
         }
         Ok(ParseOutcome::Version) => {
-            let _ = writeln!(
+            write_line(
                 stdout,
-                "{} {}",
-                env!("CARGO_PKG_NAME"),
-                env!("CARGO_PKG_VERSION")
+                format_args!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")),
             );
             return ExitCode::SUCCESS;
         }
         Ok(ParseOutcome::Run(parsed)) => parsed,
         Err(msg) => {
-            let _ = writeln!(stderr, "asc-upload-spike: {msg}");
+            write_line(stderr, format_args!("asc-upload-spike: {msg}"));
             return ExitCode::FAILURE;
         }
     };
@@ -88,7 +98,7 @@ fn run(
     match execute_upload(&opts, env_snapshot, stderr) {
         Ok(report) => emit_report(&report, opts.output, stdout, stderr),
         Err(msg) => {
-            let _ = writeln!(stderr, "asc-upload-spike: {msg}");
+            write_line(stderr, format_args!("asc-upload-spike: {msg}"));
             ExitCode::FAILURE
         }
     }
@@ -100,23 +110,25 @@ fn execute_upload(
     stderr: &mut dyn Write,
 ) -> Result<UploadReport, String> {
     let ipa = inspect_ipa(&opts.ipa_path, opts.signature_policy).map_err(|e| e.to_string())?;
-    let _ = writeln!(
+    write_line(
         stderr,
-        "IPA preflight ok: bundle={} version={} ({}) platform={} size={} signed={} prov={}",
-        ipa.bundle_id,
-        ipa.short_version,
-        ipa.bundle_version,
-        ipa.platform.as_api_str(),
-        ipa.file_size,
-        ipa.has_code_signature,
-        ipa.has_mobileprovision
+        format_args!(
+            "IPA preflight ok: bundle={} version={} ({}) platform={} size={} signed={} prov={}",
+            ipa.bundle_id,
+            ipa.short_version,
+            ipa.bundle_version,
+            ipa.platform.as_api_str(),
+            ipa.file_size,
+            ipa.has_code_signature,
+            ipa.has_mobileprovision
+        ),
     );
 
     let mut auth = resolve_auth(opts, env_snapshot).map_err(|e| e.to_string())?;
     let base_url = opts
         .base_url
         .clone()
-        .unwrap_or_else(|| opts.mode.default_base_url().to_string());
+        .unwrap_or_else(|| opts.mode.default_base_url().to_owned());
     let client = AscClient::new(AscClientConfig {
         base_url,
         concurrency: opts.concurrency,
@@ -208,20 +220,25 @@ fn emit_report(
         OutputFormat::Json => {
             match serde_json::to_string_pretty(report) {
                 Ok(rendered) => {
-                    let _ = writeln!(stdout, "{rendered}");
+                    write_line(stdout, format_args!("{rendered}"));
                 }
                 Err(err) => {
-                    let _ = writeln!(stderr, "asc-upload-spike: JSON serialization error: {err}");
+                    write_line(
+                        stderr,
+                        format_args!("asc-upload-spike: JSON serialization error: {err}"),
+                    );
                     return ExitCode::FAILURE;
                 }
             }
             if let Some(status) = failed_status {
-                let _ = writeln!(
+                write_line(
                     stderr,
-                    "asc-upload-spike: buildUpload '{}' ended in state '{}' ({} error(s))",
-                    status.build_upload_id,
-                    status.state,
-                    status.errors.len()
+                    format_args!(
+                        "asc-upload-spike: buildUpload '{}' ended in state '{}' ({} error(s))",
+                        status.build_upload_id,
+                        status.state,
+                        status.errors.len()
+                    ),
                 );
                 return ExitCode::FAILURE;
             }
@@ -240,55 +257,69 @@ fn emit_report(
 
 fn emit_text_report(report: &UploadReport, stdout: &mut dyn Write) {
     if report.dry_run {
-        let _ = writeln!(
+        write_line(
             stdout,
-            "Dry run succeeded (zero network requests executed)."
+            format_args!("Dry run succeeded (zero network requests executed)."),
         );
     } else {
-        let _ = writeln!(
+        write_line(
             stdout,
-            "Upload committed: buildUpload={} file={} chunks={} bytes={}",
-            report.build_upload_id.as_deref().unwrap_or("none"),
-            report.build_upload_file_id.as_deref().unwrap_or("none"),
-            report.chunks_uploaded,
-            report.bytes_uploaded
+            format_args!(
+                "Upload committed: buildUpload={} file={} chunks={} bytes={}",
+                report.build_upload_id.as_deref().unwrap_or("none"),
+                report.build_upload_file_id.as_deref().unwrap_or("none"),
+                report.chunks_uploaded,
+                report.bytes_uploaded
+            ),
         );
     }
-    let _ = writeln!(
+    write_line(
         stdout,
-        "IPA: {} ({} bytes, bundle={}, version={} [{}], platform={})",
-        report.ipa.file_name,
-        report.ipa.file_size,
-        report.ipa.bundle_id,
-        report.ipa.short_version,
-        report.ipa.bundle_version,
-        report.ipa.platform.as_api_str()
+        format_args!(
+            "IPA: {} ({} bytes, bundle={}, version={} [{}], platform={})",
+            report.ipa.file_name,
+            report.ipa.file_size,
+            report.ipa.bundle_id,
+            report.ipa.short_version,
+            report.ipa.bundle_version,
+            report.ipa.platform.as_api_str()
+        ),
     );
-    let _ = writeln!(stdout, "SHA-256: {}", report.ipa.checksums.sha256_hex);
-    let _ = writeln!(stdout, "MD5:     {}", report.ipa.checksums.md5_hex);
+    write_line(
+        stdout,
+        format_args!("SHA-256: {}", report.ipa.checksums.sha256_hex),
+    );
+    write_line(
+        stdout,
+        format_args!("MD5:     {}", report.ipa.checksums.md5_hex),
+    );
     if let Some(status) = &report.final_status {
-        let _ = writeln!(
+        write_line(
             stdout,
-            "Final status: {} (polls={}, infos={}, warnings={}, errors={})",
-            status.state,
-            status.polls_executed,
-            status.infos.len(),
-            status.warnings.len(),
-            status.errors.len()
+            format_args!(
+                "Final status: {} (polls={}, infos={}, warnings={}, errors={})",
+                status.state,
+                status.polls_executed,
+                status.infos.len(),
+                status.warnings.len(),
+                status.errors.len()
+            ),
         );
     }
 }
 
 fn emit_failed_details(status: &BuildUploadStatus, stderr: &mut dyn Write) {
-    let _ = writeln!(
+    write_line(
         stderr,
-        "asc-upload-spike: buildUpload '{}' failed with state '{}'",
-        status.build_upload_id, status.state
+        format_args!(
+            "asc-upload-spike: buildUpload '{}' failed with state '{}'",
+            status.build_upload_id, status.state
+        ),
     );
     for err in &status.errors {
         let code = err.code.as_deref().unwrap_or("UNKNOWN");
         let desc = err.description.as_deref().unwrap_or("");
-        let _ = writeln!(stderr, "  error [{code}]: {desc}");
+        write_line(stderr, format_args!("  error [{code}]: {desc}"));
     }
 }
 
@@ -488,7 +519,6 @@ fn help_text() -> String {
 #[cfg(test)]
 mod tests {
     use std::fs::{self, File};
-    use std::io::Write as _;
 
     use asc_upload_spike::auth::SecretString;
     use p256::SecretKey;
@@ -614,7 +644,7 @@ mod tests {
             &mut stderr,
         );
         assert_eq!(code, ExitCode::FAILURE);
-        assert!(stdout.is_empty());
+        assert_eq!(stdout, [] as [u8; 0]);
         assert!(String::from_utf8(stderr).unwrap().contains("1..=8"));
     }
 

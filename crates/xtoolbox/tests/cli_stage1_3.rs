@@ -29,12 +29,7 @@ mod stage1_3_tests {
     }
 
     fn sha256_hex(bytes: &[u8]) -> String {
-        use std::fmt::Write as _;
-        let mut out = String::new();
-        for b in Sha256::digest(bytes) {
-            let _ = write!(out, "{b:02x}");
-        }
-        out
+        format!("{:x}", Sha256::digest(bytes))
     }
 
     fn build_tar_gz_script(rel_path: &str, script_body: &str) -> Vec<u8> {
@@ -48,6 +43,34 @@ mod stage1_3_tests {
             .append_data(&mut header, rel_path, script_body.as_bytes())
             .unwrap();
         builder.into_inner().unwrap().finish().unwrap()
+    }
+
+    fn drain_http_headers(reader: &mut BufReader<std::net::TcpStream>) {
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line.trim().is_empty() {
+                break;
+            }
+        }
+    }
+
+    fn write_route_response(stream: &mut std::net::TcpStream, body: Option<&[u8]>) {
+        let res = match body {
+            Some(bytes) => {
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                stream
+                    .write_all(hdr.as_bytes())
+                    .and_then(|()| stream.write_all(bytes))
+            }
+            None => stream.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ),
+        };
+        if let Err(_err) = res.and_then(|()| stream.flush()) {}
     }
 
     fn spawn_server(
@@ -65,26 +88,12 @@ mod stage1_3_tests {
                 let mut req_line = String::new();
                 reader.read_line(&mut req_line).unwrap();
                 let path = req_line.split_whitespace().nth(1).unwrap_or("/");
-                loop {
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    if line.trim().is_empty() {
-                        break;
-                    }
-                }
-                if let Some((_, body)) = routes.iter().find(|(p, _)| p == path) {
-                    let hdr = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = stream.write_all(hdr.as_bytes());
-                    let _ = stream.write_all(body);
-                } else {
-                    let _ = stream.write_all(
-                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    );
-                }
-                let _ = stream.flush();
+                drain_http_headers(&mut reader);
+                let body = routes
+                    .iter()
+                    .find(|(p, _)| p == path)
+                    .map(|(_, b)| b.as_slice());
+                write_route_response(&mut stream, body);
             }
         });
         (hits, handle)
@@ -351,7 +360,7 @@ mod stage1_3_tests {
             .output()
             .unwrap();
         assert!(!refused.status.success());
-        assert!(refused.stdout.is_empty());
+        assert_eq!(refused.stdout, [] as [u8; 0]);
         assert!(
             String::from_utf8(refused.stderr)
                 .unwrap()
@@ -411,7 +420,7 @@ mod stage1_3_tests {
         serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()["status"]
             .as_str()
             .unwrap()
-            .to_string()
+            .to_owned()
     }
 
     #[test]
@@ -481,7 +490,7 @@ mod stage1_3_tests {
 
         let status = run_cli(dir.path(), &["status"]);
         assert!(status.status.success());
-        assert!(status.stderr.is_empty());
+        assert_eq!(status.stderr, [] as [u8; 0]);
     }
 
     #[cfg(unix)]

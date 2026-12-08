@@ -96,6 +96,10 @@ pub struct DoctorContext {
 
 impl DoctorContext {
     /// Captures a [`DoctorContext`] from the current process environment.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "process-environment capture seam for DoctorContext"
+    )]
     #[must_use]
     pub fn from_process(paths: ToolboxPaths) -> Self {
         Self {
@@ -105,10 +109,10 @@ impl DoctorContext {
             fuse_device_path: PathBuf::from(DEFAULT_FUSE_DEVICE),
             usbmuxd_socket_paths: DEFAULT_USBMUXD_SOCKETS.iter().map(PathBuf::from).collect(),
             disk_space_floor_bytes: DEFAULT_DISK_SPACE_FLOOR_BYTES,
-            manifest_pubkey: PRODUCTION_MINISIGN_PUBKEY.to_string(),
+            manifest_pubkey: PRODUCTION_MINISIGN_PUBKEY.to_owned(),
             allow_loopback_http: false,
-            os: env::consts::OS.to_string(),
-            arch: env::consts::ARCH.to_string(),
+            os: env::consts::OS.to_owned(),
+            arch: env::consts::ARCH.to_owned(),
         }
     }
 }
@@ -508,7 +512,7 @@ mod tests {
             fuse_device_path: dir.path().join("no-fuse"),
             usbmuxd_socket_paths: vec![dir.path().join("no-usbmuxd")],
             disk_space_floor_bytes: 1_024,
-            manifest_pubkey: PRODUCTION_MINISIGN_PUBKEY.to_string(),
+            manifest_pubkey: PRODUCTION_MINISIGN_PUBKEY.to_owned(),
             allow_loopback_http: false,
             os: String::from("linux"),
             arch: String::from("x86_64"),

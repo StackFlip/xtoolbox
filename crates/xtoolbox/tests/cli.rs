@@ -20,12 +20,7 @@ mod cli_tests {
     }
 
     fn sha256_hex(bytes: &[u8]) -> String {
-        use std::fmt::Write as _;
-        let mut out = String::new();
-        for b in Sha256::digest(bytes) {
-            let _ = write!(out, "{b:02x}");
-        }
-        out
+        format!("{:x}", Sha256::digest(bytes))
     }
 
     fn build_tar_gz_script(rel_path: &str, script_body: &str) -> Vec<u8> {
@@ -41,6 +36,34 @@ mod cli_tests {
         builder.into_inner().unwrap().finish().unwrap()
     }
 
+    fn drain_http_headers(reader: &mut BufReader<std::net::TcpStream>) {
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line.trim().is_empty() {
+                break;
+            }
+        }
+    }
+
+    fn write_route_response(stream: &mut std::net::TcpStream, body: Option<&[u8]>) {
+        let res = match body {
+            Some(bytes) => {
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                stream
+                    .write_all(header.as_bytes())
+                    .and_then(|()| stream.write_all(bytes))
+            }
+            None => stream.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ),
+        };
+        if let Err(_err) = res.and_then(|()| stream.flush()) {}
+    }
+
     fn spawn_static_server(
         listener: TcpListener,
         routes: Vec<(String, Vec<u8>)>,
@@ -53,26 +76,12 @@ mod cli_tests {
                 let mut req_line = String::new();
                 reader.read_line(&mut req_line).unwrap();
                 let path = req_line.split_whitespace().nth(1).unwrap_or("/");
-                loop {
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    if line.trim().is_empty() {
-                        break;
-                    }
-                }
-                if let Some((_, body)) = routes.iter().find(|(p, _)| p == path) {
-                    let header = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = stream.write_all(header.as_bytes());
-                    let _ = stream.write_all(body);
-                } else {
-                    let _ = stream.write_all(
-                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    );
-                }
-                let _ = stream.flush();
+                drain_http_headers(&mut reader);
+                let body = routes
+                    .iter()
+                    .find(|(p, _)| p == path)
+                    .map(|(_, b)| b.as_slice());
+                write_route_response(&mut stream, body);
             }
         })
     }
@@ -136,12 +145,12 @@ mod cli_tests {
         let handle = spawn_static_server(
             listener,
             vec![
-                ("/v1/manifest.json".to_string(), m1),
-                ("/v1/manifest.json.minisig".to_string(), s1),
-                ("/xtool-1.0.0.tar.gz".to_string(), v1_tar),
-                ("/v2/manifest.json".to_string(), m2),
-                ("/v2/manifest.json.minisig".to_string(), s2),
-                ("/xtool-1.1.0.tar.gz".to_string(), v2_tar),
+                ("/v1/manifest.json".to_owned(), m1),
+                ("/v1/manifest.json.minisig".to_owned(), s1),
+                ("/xtool-1.0.0.tar.gz".to_owned(), v1_tar),
+                ("/v2/manifest.json".to_owned(), m2),
+                ("/v2/manifest.json.minisig".to_owned(), s2),
+                ("/xtool-1.1.0.tar.gz".to_owned(), v2_tar),
             ],
             expected_requests,
         );
@@ -157,7 +166,7 @@ mod cli_tests {
                 .unwrap()
                 .starts_with("xtoolbox ")
         );
-        assert!(version.stderr.is_empty());
+        assert_eq!(version.stderr, [] as [u8; 0]);
 
         let help = Command::new(bin_path()).arg("--help").output().unwrap();
         assert!(help.status.success());
@@ -165,7 +174,7 @@ mod cli_tests {
         assert!(help_text.contains("simctl"));
         assert!(help_text.contains("status"));
         assert!(help_text.contains("rollback"));
-        assert!(help.stderr.is_empty());
+        assert_eq!(help.stderr, [] as [u8; 0]);
     }
 
     #[test]
@@ -173,7 +182,7 @@ mod cli_tests {
         let dir = TempDir::new().unwrap();
         let output = run_cli(dir.path(), &["nonexistent-subcommand"]);
         assert!(!output.status.success());
-        assert!(output.stdout.is_empty());
+        assert_eq!(output.stdout, [] as [u8; 0]);
         assert!(
             String::from_utf8(output.stderr)
                 .unwrap()
@@ -187,7 +196,7 @@ mod cli_tests {
 
         let status = run_cli(dir.path(), &["status", "--json"]);
         assert!(status.status.success());
-        assert!(status.stderr.is_empty());
+        assert_eq!(status.stderr, [] as [u8; 0]);
         let parsed: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
         assert_eq!(parsed["channel"], "stable");
         assert_eq!(parsed["bare_shims"], false);
@@ -341,7 +350,7 @@ mod cli_tests {
         let dir = TempDir::new().unwrap();
         let missing = run_cli(dir.path(), &["swift", "--version"]);
         assert!(!missing.status.success());
-        assert!(missing.stdout.is_empty());
+        assert_eq!(missing.stdout, [] as [u8; 0]);
 
         let swift_bin_dir = dir.path().join("data/tools/swift/bin");
         fs::create_dir_all(&swift_bin_dir).unwrap();
@@ -385,10 +394,10 @@ mod cli_tests {
             listener,
             vec![
                 (
-                    "/manifest.json".to_string(),
+                    "/manifest.json".to_owned(),
                     b"{\"schema\":1,\"evil\":true}".to_vec(),
                 ),
-                ("/manifest.json.minisig".to_string(), sig),
+                ("/manifest.json.minisig".to_owned(), sig),
             ],
             2,
         );
@@ -409,7 +418,7 @@ mod cli_tests {
         handle.join().unwrap();
 
         assert!(!out.status.success());
-        assert!(out.stdout.is_empty());
+        assert_eq!(out.stdout, [] as [u8; 0]);
         assert!(
             String::from_utf8(out.stderr)
                 .unwrap()
@@ -423,7 +432,7 @@ mod cli_tests {
         let dir = TempDir::new().unwrap();
         let subcmd = run_cli(dir.path(), &["simctl", "list", "devices", "--json"]);
         assert!(!subcmd.status.success());
-        assert!(subcmd.stdout.is_empty());
+        assert_eq!(subcmd.stdout, [] as [u8; 0]);
         assert!(
             String::from_utf8(subcmd.stderr)
                 .unwrap()
@@ -432,7 +441,7 @@ mod cli_tests {
 
         let xsim = run_cli(dir.path(), &["xsim", "doctor"]);
         assert!(!xsim.status.success());
-        assert!(xsim.stdout.is_empty());
+        assert_eq!(xsim.stdout, [] as [u8; 0]);
         assert!(String::from_utf8(xsim.stderr).unwrap().contains("Stage 3"));
 
         #[cfg(unix)]
@@ -447,7 +456,7 @@ mod cli_tests {
                 .output()
                 .unwrap();
             assert!(!shim_out.status.success());
-            assert!(shim_out.stdout.is_empty());
+            assert_eq!(shim_out.stdout, [] as [u8; 0]);
             assert!(
                 String::from_utf8(shim_out.stderr)
                     .unwrap()

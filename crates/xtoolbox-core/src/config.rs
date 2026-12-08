@@ -166,7 +166,7 @@ impl ToolboxConfig {
     /// Returns [`CoreError::InvalidVersion`] if `version` is malformed.
     pub fn pin(&mut self, component: ComponentId, version: &str) -> Result<(), CoreError> {
         validate_version_str(version)?;
-        self.pins.insert(component, version.to_string());
+        self.pins.insert(component, version.to_owned());
         Ok(())
     }
 

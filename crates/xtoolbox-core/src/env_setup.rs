@@ -369,7 +369,7 @@ pub fn strip_fenced_block(existing: &str) -> (String, bool) {
 pub fn strip_fenced_block_checked(existing: &str) -> Result<(String, bool), CoreError> {
     let lines: Vec<&str> = existing.lines().collect();
     let Some((start_idx, end_idx)) = validate_fence_structure(&lines)? else {
-        return Ok((existing.to_string(), false));
+        return Ok((existing.to_owned(), false));
     };
     let updated = strip_fence_range(&lines, start_idx, end_idx);
     Ok(finish_stripped_lines(existing, &updated, true))
@@ -393,7 +393,7 @@ fn strip_fence_range<'a>(lines: &[&'a str], start_idx: usize, end_idx: usize) ->
 
 fn finish_stripped_lines(existing: &str, lines: &[&str], changed: bool) -> (String, bool) {
     if !changed {
-        return (existing.to_string(), false);
+        return (existing.to_owned(), false);
     }
     if lines.is_empty() {
         return (String::new(), true);
