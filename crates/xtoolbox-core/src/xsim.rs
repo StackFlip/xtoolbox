@@ -285,6 +285,19 @@ pub fn install_plan_for_distro(distro: DistroFamily) -> EngineInstallPlan {
     }
 }
 
+/// Builds the `sudo` package-manager command to install only `usbmuxd` when Podman is already ready.
+#[must_use]
+pub fn usbmuxd_install_argv_for_distro(distro: DistroFamily) -> Vec<String> {
+    let args: Vec<&str> = match distro {
+        DistroFamily::DebianUbuntu => vec!["apt-get", "install", "-y", "usbmuxd"],
+        DistroFamily::FedoraRhel => vec!["dnf", "install", "-y", "usbmuxd"],
+        DistroFamily::Arch => vec!["pacman", "-S", "--noconfirm", "usbmuxd"],
+        DistroFamily::OpenSuse => vec!["zypper", "--non-interactive", "install", "usbmuxd"],
+        DistroFamily::Unknown => Vec::new(),
+    };
+    prefix_argv("sudo", &args)
+}
+
 fn prefix_argv(prefix: &str, rest: &[&str]) -> Vec<String> {
     if rest.is_empty() {
         return Vec::new();

@@ -122,7 +122,23 @@ fn run_xdev(
     }
     apply_xdev_sibling_env(&mut command, paths, cwd);
 
+    // Fallback automatically when FUSE is absent on Linux containers/hosts so `XTOOLBOX_XTOOL`
+    // AppImage can execute inside `xdev` subprocesses too.
+    #[cfg(target_os = "linux")]
+    set_appimage_extract_env_if_no_fuse(&mut command);
+
     exec_or_status(&mut command, &executable, stderr)
+}
+
+#[cfg(target_os = "linux")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "exec seam: respects user APPIMAGE_EXTRACT_AND_RUN override"
+)]
+fn set_appimage_extract_env_if_no_fuse(command: &mut Command) {
+    if !Path::new("/dev/fuse").exists() && env::var_os("APPIMAGE_EXTRACT_AND_RUN").is_none() {
+        command.env("APPIMAGE_EXTRACT_AND_RUN", "1");
+    }
 }
 
 #[expect(
@@ -130,7 +146,8 @@ fn run_xdev(
     reason = "exec seam: checks XTOOLBOX_DARWIN_SDK override and HOME/.swiftpm darwin.artifactbundle"
 )]
 fn apply_xdev_sibling_env(command: &mut Command, paths: &ToolboxPaths, cwd: Option<&Path>) {
-    command.env("XTOOLBOX_HOME", paths.data_dir());
+    // Keep XTOOLBOX_HOME untouched so nested `xtoolbox which` / `simctl` calls see the root.
+    command.env("XTOOLBOX_DATA_DIR", paths.data_dir());
     command.env("XTOOLBOX_CACHE_DIR", paths.cache_dir());
     if let Ok(Some(xtool_bin)) = resolve_tool_executable(paths, cwd, ComponentId::Xtool) {
         command.env("XTOOLBOX_XTOOL", xtool_bin);
@@ -141,8 +158,14 @@ fn apply_xdev_sibling_env(command: &mut Command, paths: &ToolboxPaths, cwd: Opti
     #[cfg(target_os = "macos")]
     command.env("XTOOLBOX_SIMCTL", "/usr/bin/xcrun");
     #[cfg(not(target_os = "macos"))]
-    if let Ok(Some(xsim_bin)) = resolve_tool_executable(paths, cwd, ComponentId::Xsim) {
-        command.env("XTOOLBOX_SIMCTL", xsim_bin);
+    if matches!(
+        resolve_tool_executable(paths, cwd, ComponentId::Xsim),
+        Ok(Some(_))
+    ) {
+        let simctl_shim = paths.bin_dir().join("simctl");
+        if simctl_shim.exists() {
+            command.env("XTOOLBOX_SIMCTL", simctl_shim);
+        }
     }
     if env::var_os("XTOOLBOX_DARWIN_SDK").is_none()
         && let Some(home) = env::var_os("HOME")
@@ -157,13 +180,6 @@ fn apply_xdev_sibling_env(command: &mut Command, paths: &ToolboxPaths, cwd: Opti
     }
 }
 
-#[cfg_attr(
-    target_os = "linux",
-    expect(
-        clippy::disallowed_methods,
-        reason = "exec seam: respects user APPIMAGE_EXTRACT_AND_RUN override"
-    )
-)]
 fn run_xtool(
     args: &[String],
     paths: &ToolboxPaths,
@@ -200,9 +216,7 @@ fn run_xtool(
 
     // Fallback automatically when FUSE is absent on Linux containers/hosts (ADR-002).
     #[cfg(target_os = "linux")]
-    if !Path::new("/dev/fuse").exists() && env::var_os("APPIMAGE_EXTRACT_AND_RUN").is_none() {
-        command.env("APPIMAGE_EXTRACT_AND_RUN", "1");
-    }
+    set_appimage_extract_env_if_no_fuse(&mut command);
 
     exec_or_status(&mut command, &executable, stderr)
 }

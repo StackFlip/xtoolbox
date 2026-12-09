@@ -13,7 +13,7 @@ use crate::apple_auth::{KeyringBackend, KeyringProbeEnv, OsKeyring};
 use crate::apple_store::{AppleArtifactKind, list_artifacts};
 use crate::atomic::{read_bounded, write_atomic};
 use crate::config::ToolboxConfig;
-use crate::doctor::{DoctorContext, run_doctor};
+use crate::doctor::{DoctorContext, run_doctor, usbmuxd_available};
 use crate::installer::check_xtool_sdk_status;
 use crate::manifest::{ComponentId, PRODUCTION_MINISIGN_PUBKEY, load_cached_manifest};
 use crate::paths::ToolboxPaths;
@@ -21,7 +21,7 @@ use crate::store::ComponentStore;
 use crate::swift::IsolatedSwiftlyProvider;
 use crate::xsim::{
     ContainerEngine, EngineSelection, detect_host_distro, install_plan_for_distro,
-    probe_host_engines, resolve_engine,
+    probe_host_engines, resolve_engine, usbmuxd_install_argv_for_distro,
 };
 use crate::{CoreError, unix_timestamp_secs};
 
@@ -418,10 +418,30 @@ fn run_container_engine_step(
     let probe = probe_host_engines(path_env.as_deref());
     let plan = install_plan_for_distro(detect_host_distro());
     match resolve_engine(options.engine, None, config.container_engine, probe) {
-        EngineSelection::UseEngine(eng) => Ok((
-            StepStatus::Completed,
-            format!("configured OCI container engine: {}", eng.as_str()),
-        )),
+        EngineSelection::UseEngine(eng) => {
+            let doctor_ctx = options
+                .doctor_context
+                .clone()
+                .unwrap_or_else(|| DoctorContext::from_process(paths.clone()));
+            let detail = if usbmuxd_available(&doctor_ctx) {
+                format!("configured OCI container engine: {}", eng.as_str())
+            } else {
+                let usbmuxd_argv = usbmuxd_install_argv_for_distro(detect_host_distro());
+                if usbmuxd_argv.is_empty() {
+                    format!(
+                        "configured OCI container engine: {} (usbmuxd missing; install usbmuxd for USB iOS devices)",
+                        eng.as_str()
+                    )
+                } else {
+                    format!(
+                        "configured OCI container engine: {} (usbmuxd missing; install via '{}' for USB iOS devices)",
+                        eng.as_str(),
+                        usbmuxd_argv.join(" ")
+                    )
+                }
+            };
+            Ok((StepStatus::Completed, detail))
+        }
         EngineSelection::PromptUseDockerOrInstallPodman => Ok((
             StepStatus::ActionRequired,
             String::from(
@@ -1027,6 +1047,32 @@ mod tests {
             ToolboxConfig::load(&paths).unwrap().container_engine,
             Some(ContainerEngine::Docker)
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn setup_notes_missing_usbmuxd_even_when_podman_is_installed() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TempDir::new().unwrap();
+        let (paths, mut options) = make_isolated_setup_options(&dir);
+        let mock_bin = dir.path().join("mock-bin");
+        ensure_dir(&mock_bin).unwrap();
+        let podman = mock_bin.join("podman");
+        fs::write(&podman, "#!/bin/sh\necho 'podman 5.0'\n").unwrap();
+        fs::set_permissions(&podman, fs::Permissions::from_mode(0o755)).unwrap();
+        if let Some(ctx) = &mut options.doctor_context {
+            ctx.path_env = Some(mock_bin.into_os_string());
+            ctx.usbmuxd_socket_paths = vec![dir.path().join("no-usbmuxd.sock")];
+        }
+
+        let report = run_setup(&paths, &options, |_| {}).unwrap();
+        let engine_step = &report.state.steps[&SetupStep::ContainerEngine];
+        assert_eq!(engine_step.status, StepStatus::Completed);
+        if detect_host_distro() != crate::xsim::DistroFamily::Unknown {
+            assert!(engine_step.detail.contains("usbmuxd missing"));
+            assert!(!engine_step.detail.contains("libimobiledevice-utils"));
+        }
     }
 
     #[cfg(unix)]

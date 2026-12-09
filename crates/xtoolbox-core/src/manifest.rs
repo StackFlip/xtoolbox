@@ -703,6 +703,7 @@ fn validate_manifest(
         manifest.components.xtool.as_ref(),
         manifest.components.swift.as_ref(),
         manifest.components.xsim.as_ref(),
+        manifest.components.xdev.as_ref(),
     ]
     .into_iter()
     .flatten()
@@ -1090,5 +1091,42 @@ mod tests {
         assert!(!is_valid_sha256_hex(&"A".repeat(64)));
         assert!(!is_valid_sha256_hex("deadbeef"));
         assert!(is_valid_sha256_hex(&"0123456789abcdef".repeat(4)));
+
+        let mut bad_xdev = serde_json::from_value::<serde_json::Value>(serde_json::json!({
+            "schema": 1,
+            "channel": "stable",
+            "published_at": "2026-12-03T00:00:00Z",
+            "xtoolbox": {
+                "version": "1.0.0",
+                "min_version_to_apply": "0.1.0",
+                "assets": {}
+            },
+            "components": {
+                "xdev": {
+                    "version": "0.1.0",
+                    "assets": {
+                        "linux-x86_64": {
+                            "url": "http://insecure.example/xdev.tar.zst",
+                            "sha256": "a".repeat(64),
+                            "bytes": 100
+                        }
+                    }
+                }
+            },
+            "compat": []
+        }))
+        .unwrap();
+        assert!(matches!(
+            parse_and_validate_manifest(&serde_json::to_vec(&bad_xdev).unwrap(), false),
+            Err(CoreError::ManifestInvalid { .. })
+        ));
+        bad_xdev["components"]["xdev"]["assets"]["linux-x86_64"]["url"] =
+            serde_json::json!("https://releases.stackflip.dev/xdev.tar.zst");
+        bad_xdev["components"]["xdev"]["assets"]["linux-x86_64"]["sha256"] =
+            serde_json::json!("not-sha256");
+        assert!(matches!(
+            parse_and_validate_manifest(&serde_json::to_vec(&bad_xdev).unwrap(), false),
+            Err(CoreError::ManifestInvalid { .. })
+        ));
     }
 }

@@ -527,15 +527,19 @@ mod stage4_cli_tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn cli_stage4_resolves_xdev_which_and_injects_managed_sibling_env() {
-        let dir = TempDir::new().unwrap();
-        let home = dir.path().join("tb");
-        let fake_home = dir.path().join("userhome");
+    fn seed_xdev_sibling_env(
+        dir: &Path,
+    ) -> (
+        std::path::PathBuf,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        ToolboxPaths,
+    ) {
+        let home = dir.join("tb");
+        let fake_home = dir.join("userhome");
         let sdk = fake_home.join(".swiftpm/swift-sdks/darwin.artifactbundle");
         fs::create_dir_all(&sdk).unwrap();
         let paths = resolve_home_paths(&home);
-
         seed_tool_script(
             &paths,
             ComponentId::Xtool,
@@ -544,16 +548,36 @@ mod stage4_cli_tests {
             "#!/bin/sh\necho xtool\n",
             true,
         );
-        let xdev_script = "#!/bin/sh\nprintf 'XTOOLBOX_HOME=%s\\nXTOOLBOX_CACHE_DIR=%s\\nXTOOLBOX_XTOOL=%s\\nXTOOLBOX_DARWIN_SDK=%s\\n' \"$XTOOLBOX_HOME\" \"$XTOOLBOX_CACHE_DIR\" \"$XTOOLBOX_XTOOL\" \"$XTOOLBOX_DARWIN_SDK\"\n";
+        let xdev_script = format!(
+            "#!/bin/sh\nprintf 'XTOOLBOX_HOME=%s\\nXTOOLBOX_DATA_DIR=%s\\nXTOOLBOX_CACHE_DIR=%s\\nXTOOLBOX_XTOOL=%s\\nXTOOLBOX_DARWIN_SDK=%s\\nXTOOLBOX_SIMCTL=%s\\n' \"$XTOOLBOX_HOME\" \"$XTOOLBOX_DATA_DIR\" \"$XTOOLBOX_CACHE_DIR\" \"$XTOOLBOX_XTOOL\" \"$XTOOLBOX_DARWIN_SDK\" \"$XTOOLBOX_SIMCTL\"\n'{}' which xtool --json\n",
+            bin_path()
+        );
         seed_tool_script(
             &paths,
             ComponentId::Xdev,
             "0.1.0-dev",
             "bin/xdev",
-            xdev_script,
+            &xdev_script,
             true,
         );
+        seed_tool_script(
+            &paths,
+            ComponentId::Xsim,
+            "0.1.0-dev",
+            "bin/xsim",
+            "#!/bin/sh\necho xsim\n",
+            true,
+        );
+        fs::create_dir_all(paths.bin_dir()).unwrap();
+        std::os::unix::fs::symlink(bin_path(), paths.bin_dir().join("simctl")).unwrap();
+        (home, fake_home, sdk, paths)
+    }
 
+    #[cfg(unix)]
+    #[test]
+    fn cli_stage4_resolves_xdev_which_and_injects_managed_sibling_env() {
+        let dir = TempDir::new().unwrap();
+        let (home, fake_home, sdk, paths) = seed_xdev_sibling_env(dir.path());
         let which_out = run_cli_in(&home, dir.path(), &["which", "xdev", "--json"]);
         assert!(which_out.status.success());
         let parsed: serde_json::Value = serde_json::from_slice(&which_out.stdout).unwrap();
@@ -581,12 +605,22 @@ mod stage4_cli_tests {
             String::from_utf8_lossy(&exec_out.stderr)
         );
         let stdout = String::from_utf8_lossy(&exec_out.stdout);
-        assert!(stdout.contains(&format!("XTOOLBOX_HOME={}", paths.data_dir().display())));
+        assert!(stdout.contains(&format!("XTOOLBOX_HOME={}", home.display())));
+        assert!(stdout.contains(&format!("XTOOLBOX_DATA_DIR={}", paths.data_dir().display())));
         assert!(stdout.contains(&format!(
             "XTOOLBOX_CACHE_DIR={}",
             paths.cache_dir().display()
         )));
         assert!(stdout.contains("xtool.AppImage"));
         assert!(stdout.contains(&format!("XTOOLBOX_DARWIN_SDK={}", sdk.display())));
+        if cfg!(target_os = "macos") {
+            assert!(stdout.contains("XTOOLBOX_SIMCTL=/usr/bin/xcrun"));
+        } else {
+            assert!(stdout.contains(&format!(
+                "XTOOLBOX_SIMCTL={}",
+                paths.bin_dir().join("simctl").display()
+            )));
+        }
+        assert!(stdout.contains("\"tool\": \"xtool\""));
     }
 }

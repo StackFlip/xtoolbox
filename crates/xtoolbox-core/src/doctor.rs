@@ -300,6 +300,15 @@ fn check_fuse_appimage(ctx: &DoctorContext) -> DoctorCheck {
     }
 }
 
+pub(crate) fn usbmuxd_available(ctx: &DoctorContext) -> bool {
+    ctx.os == "macos"
+        || ctx
+            .usbmuxd_socket_paths
+            .iter()
+            .any(|path| is_unix_socket(path))
+        || find_executable_in_os_path("usbmuxd", ctx.path_env.as_deref()).is_some()
+}
+
 fn check_usbmuxd(ctx: &DoctorContext) -> DoctorCheck {
     if ctx.os == "macos" {
         return DoctorCheck {
