@@ -9,11 +9,13 @@
 
 mod cmd_stage1;
 mod cmd_stage2;
+mod cmd_stage4;
 mod commands;
 mod dispatch;
 
 use std::env;
 use std::io::{self, IsTerminal, Write};
+use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
 
 use xtoolbox_core::config::ToolboxConfig;
@@ -34,11 +36,12 @@ use crate::dispatch::EXIT_UNAVAILABLE;
 struct RunContext {
     is_stderr_tty: bool,
     update_env: UpdateCheckEnv,
+    cwd: Option<PathBuf>,
 }
 
 #[expect(
     clippy::disallowed_methods,
-    reason = "process entry point captures CLI argv and bypass env var"
+    reason = "process entry point captures CLI argv, cwd for .xtool-version, and bypass env var"
 )]
 fn main() -> ExitCode {
     let mut raw_args = env::args();
@@ -49,6 +52,7 @@ fn main() -> ExitCode {
     let ctx = RunContext {
         is_stderr_tty: io::stderr().is_terminal(),
         update_env: UpdateCheckEnv::from_process(),
+        cwd: env::current_dir().ok(),
     };
 
     let mut stdout = io::stdout().lock();
@@ -105,7 +109,9 @@ fn run(
     };
 
     match mode {
-        InvocationMode::Shim(tool) => dispatch::run_shim(tool, args, bypass, &paths, stderr),
+        InvocationMode::Shim(tool) => {
+            dispatch::run_shim(tool, args, bypass, &paths, ctx.cwd.as_deref(), stderr)
+        }
         InvocationMode::Toolbox => run_toolbox(args, &paths, ctx, stdout, stderr),
     }
 }
@@ -138,12 +144,12 @@ fn run_toolbox(
     let tail = args.get(1..).unwrap_or(&[]);
 
     if let Some(tool) = resolve_prefixed_subcommand(Some(subcommand)) {
-        return dispatch::run_prefixed(tool, tail, paths, stderr);
+        return dispatch::run_prefixed(tool, tail, paths, ctx.cwd.as_deref(), stderr);
     }
 
     let exit = match subcommand {
-        "status" => commands::cmd_status(tail, paths, stdout, stderr),
-        "which" => commands::cmd_which(tail, paths, stdout, stderr),
+        "status" => commands::cmd_status(tail, paths, ctx.cwd.as_deref(), stdout, stderr),
+        "which" => commands::cmd_which(tail, paths, ctx.cwd.as_deref(), stdout, stderr),
         "pin" => commands::cmd_pin(tail, paths, stdout, stderr),
         "unpin" => commands::cmd_unpin(tail, paths, stdout, stderr),
         "rollback" => commands::cmd_rollback(tail, paths, stdout, stderr),
@@ -154,6 +160,8 @@ fn run_toolbox(
         "apple" => cmd_stage2::cmd_apple(tail, paths, stdout, stderr),
         "doctor" => cmd_stage2::cmd_doctor(tail, paths, stdout, stderr),
         "setup" => cmd_stage2::cmd_setup(tail, paths, stdout, stderr),
+        "run" => cmd_stage4::cmd_run(tail, paths, ctx.cwd.as_deref(), stdout, stderr),
+        "serve" => cmd_stage4::cmd_serve(tail, paths, stdout, stderr),
         other => {
             write_line(
                 stderr,
@@ -174,7 +182,7 @@ fn run_toolbox(
 }
 
 fn should_emit_update_notice(subcommand: &str, tail: &[String]) -> bool {
-    if subcommand == "implode" {
+    if matches!(subcommand, "implode" | "serve") {
         return false;
     }
     if tail.iter().any(|arg| arg == "--json") {
@@ -195,7 +203,9 @@ fn should_spawn_background_check(
     if !is_stderr_tty || is_update_check_suppressed(env_vars) {
         return false;
     }
-    if matches!(subcommand, "update" | "implode") || tail.iter().any(|arg| arg == "--json") {
+    if matches!(subcommand, "update" | "implode" | "serve")
+        || tail.iter().any(|arg| arg == "--json")
+    {
         return false;
     }
     is_check_due_for_channel(record, channel, now_unix)
@@ -282,6 +292,8 @@ fn help_text() -> String {
          \x20   doctor [--json]                     Run host, component, OCI engine, and runtime checks\n\
          \x20   setup [--engine podman|docker] [--redo <step>] [--json]  Run idempotent onboarding\n\
          \x20   apple <command> [--help]            Sign in, browse, download, or manage Apple Artifacts\n\
+         \x20   run --app <path.app> [--device <sel>] [--dry-run] [--json]  Boot, install & launch .app\n\
+         \x20   serve [--socket <path>] [--max-requests <N>] [--json]       Run local JSON RPC socket\n\
          \n\
          GLOBAL FLAGS:\n\
          \x20   -h, --help              Show this help message\n\

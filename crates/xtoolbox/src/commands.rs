@@ -2,7 +2,7 @@
 //! `rollback`, `install`, `update`), each supporting `--json` output.
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use serde::Serialize;
@@ -17,13 +17,14 @@ use xtoolbox_core::manifest::{
     Channel, ComponentId, PRODUCTION_MINISIGN_PUBKEY, SignedManifest, load_cached_manifest,
 };
 use xtoolbox_core::paths::ToolboxPaths;
+use xtoolbox_core::project::{ProjectPins, discover_project_pins};
 use xtoolbox_core::store::{ComponentStore, ComponentStoreReport, RollbackResult};
 use xtoolbox_core::swift::{IsolatedSwiftlyProvider, SwiftProvider};
 use xtoolbox_core::update_check::{UpdateCheckEnv, run_background_update_check};
 use xtoolbox_core::xsim::ContainerEngine;
 use xtoolbox_core::{CoreError, PRODUCT_NAME, TOOLBOX_VERSION, unix_timestamp_secs};
 
-use crate::dispatch::EXIT_UNAVAILABLE;
+use crate::dispatch::{EXIT_UNAVAILABLE, resolve_tool_executable};
 use crate::write_line;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +69,8 @@ struct StatusOutput {
     bare_shims: bool,
     swift_provider: &'static str,
     container_engine: Option<ContainerEngine>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_pins: Option<ProjectPins>,
     paths: StatusPaths,
     components: Vec<ComponentStatusLine>,
     compat_warnings: Vec<String>,
@@ -120,6 +123,7 @@ struct UpdateCheckOutput {
 pub fn cmd_status(
     args: &[String],
     paths: &ToolboxPaths,
+    cwd: Option<&Path>,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> ExitCode {
@@ -127,7 +131,7 @@ pub fn cmd_status(
         Ok(flag) => flag,
         Err(msg) => return fail_msg(stderr, &msg),
     };
-    match build_status(paths) {
+    match build_status(paths, cwd) {
         Ok(report) => emit_status(&report, json, stdout, stderr),
         Err(err) => fail_err(stderr, &err),
     }
@@ -137,6 +141,7 @@ pub fn cmd_status(
 pub fn cmd_which(
     args: &[String],
     paths: &ToolboxPaths,
+    cwd: Option<&Path>,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> ExitCode {
@@ -145,7 +150,7 @@ pub fn cmd_which(
         Err(msg) => return fail_msg(stderr, &msg),
     };
 
-    let resolved = match resolve_which_path(paths, &tool_name) {
+    let resolved = match resolve_which_path(paths, cwd, &tool_name) {
         Ok(path) => path,
         Err(err) => return fail_err(stderr, &err),
     };
@@ -301,11 +306,15 @@ pub fn cmd_update(
     }
 }
 
-fn build_status(paths: &ToolboxPaths) -> Result<StatusOutput, CoreError> {
+fn build_status(paths: &ToolboxPaths, cwd: Option<&Path>) -> Result<StatusOutput, CoreError> {
     let config = ToolboxConfig::load(paths)?;
     let store = ComponentStore::new(paths);
     let swift_provider = IsolatedSwiftlyProvider;
     let channel = config.effective_channel(TOOLBOX_VERSION);
+    let project_pins = match cwd {
+        Some(dir) => discover_project_pins(dir)?,
+        None => None,
+    };
 
     let mut components = Vec::with_capacity(4);
     for id in [
@@ -331,6 +340,7 @@ fn build_status(paths: &ToolboxPaths) -> Result<StatusOutput, CoreError> {
         bare_shims: config.bare_shims,
         swift_provider: swift_provider.provider_name(),
         container_engine: config.container_engine,
+        project_pins,
         paths: StatusPaths {
             data: paths.data_dir().to_path_buf(),
             cache: paths.cache_dir().to_path_buf(),
@@ -342,7 +352,11 @@ fn build_status(paths: &ToolboxPaths) -> Result<StatusOutput, CoreError> {
     })
 }
 
-fn resolve_which_path(paths: &ToolboxPaths, tool_name: &str) -> Result<PathBuf, CoreError> {
+fn resolve_which_path(
+    paths: &ToolboxPaths,
+    cwd: Option<&Path>,
+    tool_name: &str,
+) -> Result<PathBuf, CoreError> {
     let component = match tool_name {
         #[cfg(target_os = "macos")]
         "simctl" => return Ok(PathBuf::from("/usr/bin/xcrun")),
@@ -352,11 +366,7 @@ fn resolve_which_path(paths: &ToolboxPaths, tool_name: &str) -> Result<PathBuf, 
             message: format!("unknown tool '{tool_name}'"),
         })?,
     };
-    let store = ComponentStore::new(paths);
-    let provider = IsolatedSwiftlyProvider;
-    store
-        .active_executable_path(component, &provider)?
-        .ok_or(CoreError::NoActiveVersion { component })
+    resolve_tool_executable(paths, cwd, component)?.ok_or(CoreError::NoActiveVersion { component })
 }
 
 fn apply_pin_change(
@@ -739,6 +749,12 @@ fn emit_status(
         ),
     );
     write_line(stdout, format_args!("bare shims: {}", report.bare_shims));
+    if let Some(pins) = &report.project_pins {
+        write_line(
+            stdout,
+            format_args!("project pins: {}", pins.source_path.display()),
+        );
+    }
     write_line(
         stdout,
         format_args!("data dir: {}", report.paths.data.display()),

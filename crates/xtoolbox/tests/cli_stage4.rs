@@ -1,0 +1,350 @@
+#![forbid(unsafe_code)]
+
+#[cfg(test)]
+mod stage4_cli_tests {
+    use std::fs;
+    use std::io::{BufRead, BufReader, Write as _};
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::net::UnixStream;
+    use std::path::Path;
+    use std::process::{Command, Output, Stdio};
+    use std::thread;
+    use std::time::Duration;
+
+    use tempfile::TempDir;
+    use xtoolbox_core::manifest::ComponentId;
+    use xtoolbox_core::paths::{EnvSnapshot, ToolboxPaths};
+    use xtoolbox_core::store::{ComponentStore, InstallSentinel};
+
+    fn bin_path() -> &'static str {
+        env!("CARGO_BIN_EXE_xtoolbox")
+    }
+
+    fn resolve_home_paths(home: &Path) -> ToolboxPaths {
+        ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(home.to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap()
+    }
+
+    fn seed_tool_script(
+        paths: &ToolboxPaths,
+        component: ComponentId,
+        version: &str,
+        rel_bin: &str,
+        body: &str,
+        activate: bool,
+    ) {
+        let store = ComponentStore::new(paths);
+        let lock = store.acquire_lock(component).unwrap();
+        let staging = paths
+            .component_dir(component)
+            .join(format!(".stage-{version}"));
+        let exe = staging.join(rel_bin);
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, body).unwrap();
+        let mut perms = fs::metadata(&exe).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&exe, perms).unwrap();
+        let sentinel = InstallSentinel {
+            version: version.to_owned(),
+            sha256: "a".repeat(64),
+            bytes: body.len() as u64,
+            source_url: format!("https://example.invalid/{version}"),
+            installed_at_unix: 1_700_000_000,
+        };
+        store
+            .commit_staged_dir(&lock, component, &staging, &sentinel)
+            .unwrap();
+        if activate {
+            store.activate(&lock, component, version, 4, false).unwrap();
+        }
+    }
+
+    fn run_cli_in(home: &Path, cwd: &Path, args: &[&str]) -> Output {
+        Command::new(bin_path())
+            .current_dir(cwd)
+            .env("XTOOLBOX_HOME", home)
+            .env_remove("CI")
+            .env_remove("XTOOLBOX_NO_UPDATE_CHECK")
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn write_sample_app(dir: &Path, bundle_id: &str) -> std::path::PathBuf {
+        let app = dir.join("Sample.app");
+        fs::create_dir_all(&app).unwrap();
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
+             \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+             <plist version=\"1.0\"><dict>\n\
+             <key>CFBundleIdentifier</key><string>{bundle_id}</string>\n\
+             </dict></plist>\n"
+        );
+        fs::write(app.join("Info.plist"), xml).unwrap();
+        app
+    }
+
+    fn build_mock_xsim_script(calls_log: &Path, initial_state: &str) -> String {
+        format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> '{}'\n\
+             if [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"list\" ] && [ \"$3\" = \"devices\" ]; then\n\
+               printf '{{\"devices\":{{\"iOS-26-5\":[{{\"udid\":\"U-MOCK-1\",\"name\":\"iPhone 17e\",\"state\":\"{initial_state}\",\"isAvailable\":true}}]}}}}\\n'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"launch\" ]; then\n\
+               printf '%s: 4242\\n' \"$4\"\n\
+               exit 0\n\
+             fi\n\
+             exit 0\n",
+            calls_log.display()
+        )
+    }
+
+    #[test]
+    fn cli_stage4_project_pins_switch_versions_and_surface_in_status() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("tb");
+        let paths = resolve_home_paths(&home);
+        seed_tool_script(
+            &paths,
+            ComponentId::Xtool,
+            "1.23.0",
+            "xtool",
+            "#!/bin/sh\necho xtool-1.23.0\n",
+            false,
+        );
+        seed_tool_script(
+            &paths,
+            ComponentId::Xtool,
+            "1.24.0",
+            "xtool",
+            "#!/bin/sh\necho xtool-1.24.0\n",
+            true,
+        );
+
+        let proj = dir.path().join("workspace/sub");
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(dir.path().join("workspace/.xtool-version"), "1.23.0\n").unwrap();
+
+        let status: serde_json::Value =
+            serde_json::from_slice(&run_cli_in(&home, &proj, &["status", "--json"]).stdout)
+                .unwrap();
+        assert_eq!(status["project_pins"]["pins"]["xtool"], "1.23.0");
+
+        let which = run_cli_in(&home, &proj, &["which", "xtool"]);
+        assert!(which.status.success());
+        assert!(
+            String::from_utf8(which.stdout)
+                .unwrap()
+                .contains("1.23.0/xtool")
+        );
+
+        let exec_pinned = run_cli_in(&home, &proj, &["xtool"]);
+        assert_eq!(
+            String::from_utf8(exec_pinned.stdout).unwrap().trim(),
+            "xtool-1.23.0"
+        );
+
+        let unpinned_dir = dir.path().join("other");
+        fs::create_dir_all(&unpinned_dir).unwrap();
+        let exec_active = run_cli_in(&home, &unpinned_dir, &["xtool"]);
+        assert_eq!(
+            String::from_utf8(exec_active.stdout).unwrap().trim(),
+            "xtool-1.24.0"
+        );
+
+        let missing_proj = dir.path().join("missing");
+        fs::create_dir_all(&missing_proj).unwrap();
+        fs::write(missing_proj.join(".xtool-version"), "xtool = 9.9.9\n").unwrap();
+        let err_out = run_cli_in(&home, &missing_proj, &["which", "xtool"]);
+        assert!(!err_out.status.success());
+        assert!(String::from_utf8(err_out.stderr).unwrap().contains("9.9.9"));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn cli_stage4_run_plans_dry_run_and_executes_boot_install_launch() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("tb");
+        let paths = resolve_home_paths(&home);
+        let calls_log = dir.path().join("calls.log");
+        seed_tool_script(
+            &paths,
+            ComponentId::Xsim,
+            "0.1.0-dev",
+            "bin/xsim",
+            &build_mock_xsim_script(&calls_log, "Shutdown"),
+            true,
+        );
+        let app = write_sample_app(dir.path(), "dev.stackflip.Sample");
+
+        let dry = run_cli_in(
+            &home,
+            dir.path(),
+            &["run", "--app", app.to_str().unwrap(), "--dry-run", "--json"],
+        );
+        assert!(
+            dry.status.success(),
+            "{}",
+            String::from_utf8_lossy(&dry.stderr)
+        );
+        let dry_json: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+        assert_eq!(dry_json["dry_run"], true);
+        assert_eq!(dry_json["bundle_id"], "dev.stackflip.Sample");
+        assert_eq!(dry_json["steps"].as_array().unwrap().len(), 4);
+
+        fs::write(&calls_log, "").unwrap();
+        let live = run_cli_in(
+            &home,
+            dir.path(),
+            &[
+                "run",
+                "--app",
+                app.to_str().unwrap(),
+                "--json",
+                "--",
+                "--demo",
+            ],
+        );
+        assert!(
+            live.status.success(),
+            "{}",
+            String::from_utf8_lossy(&live.stderr)
+        );
+        let live_json: serde_json::Value = serde_json::from_slice(&live.stdout).unwrap();
+        assert_eq!(live_json["dry_run"], false);
+        assert_eq!(live_json["pid"], 4242);
+
+        let recorded = fs::read_to_string(&calls_log).unwrap();
+        let lines: Vec<&str> = recorded.lines().collect();
+        assert_eq!(lines.len(), 5);
+        assert!(lines[1].starts_with("simctl boot U-MOCK-1"));
+        assert!(lines[2].starts_with("simctl bootstatus U-MOCK-1"));
+        assert!(lines[3].starts_with("simctl install U-MOCK-1"));
+        assert!(lines[4].contains("simctl launch U-MOCK-1 dev.stackflip.Sample --demo"));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn cli_stage4_run_retries_transient_cold_boot_fbs_launch_error() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("tb");
+        let paths = resolve_home_paths(&home);
+        let state_flag = dir.path().join("retried");
+        let retry_script = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"list\" ]; then\n\
+               printf '{{\"devices\":{{\"iOS-26-5\":[{{\"udid\":\"U-RETRY\",\"name\":\"iPhone 17e\",\"state\":\"Booted\",\"isAvailable\":true}}]}}}}\\n'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"launch\" ]; then\n\
+               if [ ! -f '{}' ]; then\n\
+                 : > '{}'\n\
+                 printf 'FBSOpenApplicationService err=timeout\\n' >&2\n\
+                 exit 1\n\
+               fi\n\
+               printf '%s: 5151\\n' \"$4\"\n\
+               exit 0\n\
+             fi\n\
+             exit 0\n",
+            state_flag.display(),
+            state_flag.display()
+        );
+        seed_tool_script(
+            &paths,
+            ComponentId::Xsim,
+            "0.1.0-dev",
+            "bin/xsim",
+            &retry_script,
+            true,
+        );
+        let app = write_sample_app(dir.path(), "dev.stackflip.RetryApp");
+
+        let out = run_cli_in(
+            &home,
+            dir.path(),
+            &["run", "--app", app.to_str().unwrap(), "--json"],
+        );
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(json["pid"], 5151);
+        assert!(state_flag.is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_stage4_serve_exposes_0600_rpc_socket_and_cleanly_shuts_down() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("tb");
+        let sock = dir.path().join("custom/rpc.sock");
+
+        let child = Command::new(bin_path())
+            .env("XTOOLBOX_HOME", &home)
+            .env_remove("CI")
+            .args([
+                "serve",
+                "--socket",
+                sock.to_str().unwrap(),
+                "--max-requests",
+                "4",
+                "--json",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        for _ in 0..100 {
+            if sock.exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(sock.exists());
+        let mode = fs::symlink_metadata(&sock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let rpc = |line: &str| -> serde_json::Value {
+            let mut stream = UnixStream::connect(&sock).unwrap();
+            stream.write_all(line.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            let mut resp = String::new();
+            BufReader::new(stream).read_line(&mut resp).unwrap();
+            serde_json::from_str(&resp).unwrap()
+        };
+
+        assert_eq!(
+            rpc("{\"id\":1,\"method\":\"ping\"}\n")["result"]["pong"],
+            true
+        );
+        assert_eq!(rpc("{\"id\":2,\"method\":\"status\"}\n")["ok"], true);
+        assert_eq!(
+            rpc("{\"id\":3,\"method\":\"engine.plan\"}\n")["result"]["polkit_action"],
+            "dev.stackflip.xsim.install-engine"
+        );
+        assert_eq!(
+            rpc("{\"id\":4,\"method\":\"shutdown\"}\n")["result"]["shutting_down"],
+            true
+        );
+
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["requests_served"], 4);
+        assert_eq!(report["shutdown_requested"], true);
+        assert!(!sock.exists());
+    }
+}

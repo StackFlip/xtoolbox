@@ -10,19 +10,59 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-use xtoolbox_core::PRODUCT_NAME;
 use xtoolbox_core::config::ToolboxConfig;
 use xtoolbox_core::manifest::ComponentId;
 use xtoolbox_core::paths::ToolboxPaths;
+use xtoolbox_core::project::discover_project_pins;
 use xtoolbox_core::shim::{BypassPolicy, PrefixedTool, ShimTool};
 use xtoolbox_core::store::ComponentStore;
 use xtoolbox_core::swift::{IsolatedSwiftlyProvider, SwiftProvider};
 use xtoolbox_core::xsim::{ENV_XSIM_CONFIG_DIR, ENV_XSIM_ENGINE};
+use xtoolbox_core::{CoreError, PRODUCT_NAME};
 
 use crate::write_line;
 
 /// Non-zero exit code used when a tool is unavailable or fails pre-flight lookup.
 pub const EXIT_UNAVAILABLE: u8 = 2;
+
+/// Resolves `component` using the nearest `.xtool-version` in `cwd` if present,
+/// falling back to the global active version pointer.
+pub(crate) fn resolve_tool_executable(
+    paths: &ToolboxPaths,
+    cwd: Option<&Path>,
+    component: ComponentId,
+) -> Result<Option<PathBuf>, CoreError> {
+    let project_pins = match cwd {
+        Some(dir) => discover_project_pins(dir)?,
+        None => None,
+    };
+    let pin = project_pins
+        .as_ref()
+        .and_then(|pins| pins.version_for(component));
+    let store = ComponentStore::new(paths);
+    let provider = IsolatedSwiftlyProvider;
+    store.resolve_effective_executable(component, pin, &provider)
+}
+
+/// Applies the `xsim` directory and container-engine environment seam onto `command`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "exec seam: checks whether caller already supplied XSIM_ENGINE before applying config"
+)]
+pub(crate) fn apply_xsim_env(command: &mut Command, paths: &ToolboxPaths) {
+    let contract = paths.xsim_env_contract();
+    for (key, value) in contract.as_env_pairs() {
+        command.env(key, value);
+    }
+    command.env(ENV_XSIM_CONFIG_DIR, paths.xsim_config_dir());
+
+    if env::var_os(ENV_XSIM_ENGINE).is_none()
+        && let Ok(cfg) = ToolboxConfig::load(paths)
+        && let Some(engine) = cfg.container_engine
+    {
+        command.env(ENV_XSIM_ENGINE, engine.as_str());
+    }
+}
 
 /// Dispatches an optional `argv[0]` symlink Shim invocation.
 pub fn run_shim(
@@ -30,6 +70,7 @@ pub fn run_shim(
     args: &[String],
     bypass: BypassPolicy,
     paths: &ToolboxPaths,
+    cwd: Option<&Path>,
     stderr: &mut dyn Write,
 ) -> ExitCode {
     if bypass.is_bypassed(tool) {
@@ -40,7 +81,7 @@ pub fn run_shim(
         ShimTool::Swift => PrefixedTool::Swift,
         ShimTool::Simctl => PrefixedTool::Simctl,
     };
-    run_prefixed(prefixed, args, paths, stderr)
+    run_prefixed(prefixed, args, paths, cwd, stderr)
 }
 
 /// Dispatches a prefixed tool command (`xtoolbox xtool/swift/simctl/xsim ...`).
@@ -48,13 +89,14 @@ pub fn run_prefixed(
     tool: PrefixedTool,
     args: &[String],
     paths: &ToolboxPaths,
+    cwd: Option<&Path>,
     stderr: &mut dyn Write,
 ) -> ExitCode {
     match tool {
-        PrefixedTool::Xtool => run_xtool(args, paths, stderr),
-        PrefixedTool::Swift => run_swift(args, paths, stderr),
-        PrefixedTool::Simctl => run_simctl(args, paths, stderr),
-        PrefixedTool::Xsim => run_xsim(args, paths, stderr),
+        PrefixedTool::Xtool => run_xtool(args, paths, cwd, stderr),
+        PrefixedTool::Swift => run_swift(args, paths, cwd, stderr),
+        PrefixedTool::Simctl => run_simctl(args, paths, cwd, stderr),
+        PrefixedTool::Xsim => run_xsim(args, paths, cwd, stderr),
     }
 }
 
@@ -65,10 +107,14 @@ pub fn run_prefixed(
         reason = "exec seam: respects user APPIMAGE_EXTRACT_AND_RUN override"
     )
 )]
-fn run_xtool(args: &[String], paths: &ToolboxPaths, stderr: &mut dyn Write) -> ExitCode {
-    let store = ComponentStore::new(paths);
+fn run_xtool(
+    args: &[String],
+    paths: &ToolboxPaths,
+    cwd: Option<&Path>,
+    stderr: &mut dyn Write,
+) -> ExitCode {
     let swift_provider = IsolatedSwiftlyProvider;
-    let executable = match store.active_executable_path(ComponentId::Xtool, &swift_provider) {
+    let executable = match resolve_tool_executable(paths, cwd, ComponentId::Xtool) {
         Ok(Some(path)) => path,
         Ok(None) => {
             write_line(
@@ -104,20 +150,32 @@ fn run_xtool(args: &[String], paths: &ToolboxPaths, stderr: &mut dyn Write) -> E
     exec_or_status(&mut command, &executable, stderr)
 }
 
-fn run_swift(args: &[String], paths: &ToolboxPaths, stderr: &mut dyn Write) -> ExitCode {
+fn run_swift(
+    args: &[String],
+    paths: &ToolboxPaths,
+    cwd: Option<&Path>,
+    stderr: &mut dyn Write,
+) -> ExitCode {
     let swift_provider = IsolatedSwiftlyProvider;
-    let swift_bin = swift_provider.swift_binary_path(paths);
-    if !swift_bin.is_file() {
-        write_line(
-            stderr,
-            format_args!(
-                "{PRODUCT_NAME}: managed Swift toolchain is not installed under '{}'. \
-                 Run 'xtoolbox install swift'.",
-                swift_bin.display()
-            ),
-        );
-        return ExitCode::from(EXIT_UNAVAILABLE);
-    }
+    let swift_bin = match resolve_tool_executable(paths, cwd, ComponentId::Swift) {
+        Ok(Some(path)) => path,
+        Ok(None) => {
+            let expected = swift_provider.swift_binary_path(paths);
+            write_line(
+                stderr,
+                format_args!(
+                    "{PRODUCT_NAME}: managed Swift toolchain is not installed under '{}'. \
+                     Run 'xtoolbox install swift'.",
+                    expected.display()
+                ),
+            );
+            return ExitCode::from(EXIT_UNAVAILABLE);
+        }
+        Err(err) => {
+            write_line(stderr, format_args!("{PRODUCT_NAME}: {err}"));
+            return ExitCode::from(EXIT_UNAVAILABLE);
+        }
+    };
 
     let mut command = Command::new(&swift_bin);
     command.args(args);
@@ -133,40 +191,55 @@ fn run_swift(args: &[String], paths: &ToolboxPaths, stderr: &mut dyn Write) -> E
 }
 
 #[cfg(target_os = "macos")]
-fn run_simctl(args: &[String], _paths: &ToolboxPaths, stderr: &mut dyn Write) -> ExitCode {
+fn run_simctl(
+    args: &[String],
+    _paths: &ToolboxPaths,
+    _cwd: Option<&Path>,
+    stderr: &mut dyn Write,
+) -> ExitCode {
     let mut command = Command::new("xcrun");
     command.arg("simctl").args(args);
     exec_or_status(&mut command, Path::new("xcrun"), stderr)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn run_simctl(args: &[String], paths: &ToolboxPaths, stderr: &mut dyn Write) -> ExitCode {
-    exec_xsim_target(Some("simctl"), args, paths, stderr)
+fn run_simctl(
+    args: &[String],
+    paths: &ToolboxPaths,
+    cwd: Option<&Path>,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    exec_xsim_target(Some("simctl"), args, paths, cwd, stderr)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn run_xsim(args: &[String], paths: &ToolboxPaths, stderr: &mut dyn Write) -> ExitCode {
-    exec_xsim_target(None, args, paths, stderr)
+fn run_xsim(
+    args: &[String],
+    paths: &ToolboxPaths,
+    cwd: Option<&Path>,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    exec_xsim_target(None, args, paths, cwd, stderr)
 }
 
 #[cfg(target_os = "macos")]
-fn run_xsim(args: &[String], paths: &ToolboxPaths, stderr: &mut dyn Write) -> ExitCode {
-    exec_xsim_target(None, args, paths, stderr)
+fn run_xsim(
+    args: &[String],
+    paths: &ToolboxPaths,
+    cwd: Option<&Path>,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    exec_xsim_target(None, args, paths, cwd, stderr)
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "exec seam: checks whether caller already supplied XSIM_ENGINE before applying config"
-)]
 fn exec_xsim_target(
     mode_subcommand: Option<&str>,
     args: &[String],
     paths: &ToolboxPaths,
+    cwd: Option<&Path>,
     stderr: &mut dyn Write,
 ) -> ExitCode {
-    let store = ComponentStore::new(paths);
-    let provider = IsolatedSwiftlyProvider;
-    let xsim_bin = match store.active_executable_path(ComponentId::Xsim, &provider) {
+    let xsim_bin = match resolve_tool_executable(paths, cwd, ComponentId::Xsim) {
         Ok(Some(path)) => path,
         Ok(None) => {
             write_line(
@@ -186,19 +259,7 @@ fn exec_xsim_target(
         command.arg(sub);
     }
     command.args(args);
-
-    let contract = paths.xsim_env_contract();
-    for (key, value) in contract.as_env_pairs() {
-        command.env(key, value);
-    }
-    command.env(ENV_XSIM_CONFIG_DIR, paths.xsim_config_dir());
-
-    if env::var_os(ENV_XSIM_ENGINE).is_none()
-        && let Ok(cfg) = ToolboxConfig::load(paths)
-        && let Some(engine) = cfg.container_engine
-    {
-        command.env(ENV_XSIM_ENGINE, engine.as_str());
-    }
+    apply_xsim_env(&mut command, paths);
 
     exec_or_status(&mut command, &xsim_bin, stderr)
 }

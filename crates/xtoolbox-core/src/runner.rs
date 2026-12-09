@@ -1,0 +1,408 @@
+//! One-command `xtoolbox run` device planning, `Info.plist` inspection, and launch helpers.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::CoreError;
+use crate::atomic::read_bounded;
+
+/// Maximum `Info.plist` size accepted when extracting `CFBundleIdentifier` (1 MiB).
+pub const INFO_PLIST_BYTES_MAX: u64 = 1_048_576;
+
+/// Summary of one simulator device parsed from `simctl list devices --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimDeviceSummary {
+    /// Device UDID.
+    pub udid: String,
+    /// Human-readable device name.
+    pub name: String,
+    /// Current state (`Booted`, `Shutdown`, etc.).
+    pub state: String,
+    /// Owning `CoreSimulator` runtime identifier key.
+    pub runtime_id: String,
+    /// Whether the device is marked available.
+    pub available: bool,
+}
+
+/// One planned `simctl` subcommand invocation inside `xtoolbox run`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunStepAction {
+    /// Logical step label (`boot`, `bootstatus`, `install`, `launch`).
+    pub step: String,
+    /// Subcommand arguments starting with `"simctl"`.
+    pub argv: Vec<String>,
+}
+
+/// Machine-readable report produced by `xtoolbox run [--dry-run] [--json]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunOutcome {
+    /// `true` when planning or execution completed without errors.
+    pub ok: bool,
+    /// `true` when only dry-run step planning was performed.
+    pub dry_run: bool,
+    /// Path to the target `.app` bundle.
+    pub app_path: PathBuf,
+    /// Extracted or caller-supplied `CFBundleIdentifier`.
+    pub bundle_id: String,
+    /// Selected simulator device.
+    pub device: SimDeviceSummary,
+    /// Ordered `simctl` steps planned or executed.
+    pub steps: Vec<RunStepAction>,
+    /// Launched app process `PID`, if parsed from `simctl launch` output.
+    pub pid: Option<u32>,
+}
+
+/// Parses `simctl list devices --json` payload into normalized [`SimDeviceSummary`] records.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Json`] if `bytes` is not valid JSON or misses the `devices` map.
+pub fn parse_simctl_devices_json(bytes: &[u8]) -> Result<Vec<SimDeviceSummary>, CoreError> {
+    let root: serde_json::Value = serde_json::from_slice(bytes).map_err(|err| CoreError::Json {
+        context: "parse simctl list devices --json",
+        message: err.to_string(),
+    })?;
+    let Some(devices_obj) = root.get("devices").and_then(serde_json::Value::as_object) else {
+        return Err(CoreError::Json {
+            context: "parse simctl list devices --json",
+            message: String::from("missing 'devices' object"),
+        });
+    };
+
+    let mut out = Vec::new();
+    for (runtime_id, list_val) in devices_obj {
+        let Some(entries) = list_val.as_array() else {
+            continue;
+        };
+        for item in entries {
+            if let Some(summary) = parse_device_entry(runtime_id, item) {
+                out.push(summary);
+            }
+        }
+    }
+    out.sort_by(|left, right| {
+        left.runtime_id
+            .cmp(&right.runtime_id)
+            .then_with(|| left.name.cmp(&right.name))
+            .then_with(|| left.udid.cmp(&right.udid))
+    });
+    Ok(out)
+}
+
+fn parse_device_entry(runtime_id: &str, item: &serde_json::Value) -> Option<SimDeviceSummary> {
+    let udid = item.get("udid")?.as_str()?.trim();
+    if udid.is_empty() {
+        return None;
+    }
+    let name = item
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let state = item
+        .get("state")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("Shutdown")
+        .to_owned();
+    let available = item
+        .get("isAvailable")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    Some(SimDeviceSummary {
+        udid: udid.to_owned(),
+        name,
+        state,
+        runtime_id: runtime_id.to_owned(),
+        available,
+    })
+}
+
+/// Selects the target simulator device from `devices`.
+///
+/// When `selector` is `None`, prefers the first booted available device, falling
+/// back to the first available device. When `selector` is `"booted"`, requires
+/// a booted available device. Otherwise matches exact `udid` or `name` (preferring booted).
+///
+/// # Errors
+///
+/// Returns [`CoreError::ConfigInvalid`] if no matching available device exists.
+pub fn select_target_device(
+    devices: &[SimDeviceSummary],
+    selector: Option<&str>,
+) -> Result<SimDeviceSummary, CoreError> {
+    let available: Vec<&SimDeviceSummary> = devices.iter().filter(|dev| dev.available).collect();
+    if available.is_empty() {
+        return Err(CoreError::ConfigInvalid {
+            message: String::from(
+                "no available simulator devices found; create one via 'xtoolbox simctl create ...'",
+            ),
+        });
+    }
+
+    match selector.map(str::trim).filter(|s| !s.is_empty()) {
+        None => available
+            .iter()
+            .copied()
+            .find(|dev| dev.state == "Booted")
+            .or_else(|| available.first().copied())
+            .cloned()
+            .ok_or_else(|| CoreError::ConfigInvalid {
+                message: String::from("no available simulator devices found"),
+            }),
+        Some("booted") => available
+            .iter()
+            .copied()
+            .find(|dev| dev.state == "Booted")
+            .cloned()
+            .ok_or_else(|| CoreError::ConfigInvalid {
+                message: String::from("no booted simulator device is currently running"),
+            }),
+        Some(target) => {
+            if let Some(by_udid) = available.iter().copied().find(|dev| dev.udid == target) {
+                return Ok(by_udid.clone());
+            }
+            let by_name: Vec<&SimDeviceSummary> = available
+                .iter()
+                .copied()
+                .filter(|dev| dev.name == target)
+                .collect();
+            by_name
+                .iter()
+                .copied()
+                .find(|dev| dev.state == "Booted")
+                .or_else(|| by_name.first().copied())
+                .cloned()
+                .ok_or_else(|| CoreError::ConfigInvalid {
+                    message: format!("no available simulator device matched '{target}'"),
+                })
+        }
+    }
+}
+
+/// Reads `CFBundleIdentifier` from `<app_dir>/Info.plist` (XML or binary plist).
+///
+/// # Errors
+///
+/// Returns [`CoreError::Io`], [`CoreError::FileTooLarge`], or [`CoreError::ConfigInvalid`]
+/// if `Info.plist` cannot be parsed or lacks `CFBundleIdentifier`.
+pub fn read_app_bundle_id(app_dir: &Path) -> Result<String, CoreError> {
+    let plist_path = app_dir.join("Info.plist");
+    let raw = read_bounded(&plist_path, INFO_PLIST_BYTES_MAX)?;
+    let value: plist::Value = plist::from_bytes(&raw).map_err(|err| CoreError::ConfigInvalid {
+        message: format!("invalid Info.plist '{}': {err}", plist_path.display()),
+    })?;
+    let Some(dict) = value.as_dictionary() else {
+        return Err(CoreError::ConfigInvalid {
+            message: format!(
+                "Info.plist '{}' root must be a dictionary",
+                plist_path.display()
+            ),
+        });
+    };
+    let Some(bundle_id) = dict
+        .get("CFBundleIdentifier")
+        .and_then(plist::Value::as_string)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(CoreError::ConfigInvalid {
+            message: format!(
+                "Info.plist '{}' missing non-empty CFBundleIdentifier",
+                plist_path.display()
+            ),
+        });
+    };
+    Ok(bundle_id.to_owned())
+}
+
+/// Builds the ordered `simctl` command plan for installing and launching `app_path`.
+#[must_use]
+pub fn build_run_steps(
+    app_path: &Path,
+    bundle_id: &str,
+    device: &SimDeviceSummary,
+    launch_args: &[String],
+) -> Vec<RunStepAction> {
+    let mut steps = Vec::new();
+    if device.state != "Booted" {
+        steps.push(RunStepAction {
+            step: String::from("boot"),
+            argv: vec![
+                String::from("simctl"),
+                String::from("boot"),
+                device.udid.clone(),
+            ],
+        });
+        steps.push(RunStepAction {
+            step: String::from("bootstatus"),
+            argv: vec![
+                String::from("simctl"),
+                String::from("bootstatus"),
+                device.udid.clone(),
+            ],
+        });
+    }
+    steps.push(RunStepAction {
+        step: String::from("install"),
+        argv: vec![
+            String::from("simctl"),
+            String::from("install"),
+            device.udid.clone(),
+            app_path.display().to_string(),
+        ],
+    });
+    let mut cmd_args = vec![
+        String::from("simctl"),
+        String::from("launch"),
+        device.udid.clone(),
+        bundle_id.to_owned(),
+    ];
+    cmd_args.extend(launch_args.iter().cloned());
+    steps.push(RunStepAction {
+        step: String::from("launch"),
+        argv: cmd_args,
+    });
+    steps
+}
+
+/// Backoff delays (in seconds) between transient `FBSOpenApplicationService` cold-boot launch retries.
+pub const LAUNCH_RETRY_DELAYS_SECS: [u64; 5] = [2, 5, 8, 10, 10];
+
+/// Returns `true` when `detail` indicates a transient cold-boot launch race in `SpringBoard` / `FrontBoard`.
+#[must_use]
+pub fn is_transient_launch_error(detail: &str) -> bool {
+    detail.contains("FBSOpenApplicationService")
+        || detail.contains("FBSSystemService")
+        || detail.contains("Service not available")
+        || detail.to_ascii_lowercase().contains("timeout")
+}
+
+/// Parses a launched process ID (`<bundle_id>: <pid>`) from `simctl launch` stdout.
+#[must_use]
+pub fn parse_launch_pid(stdout: &str, bundle_id: &str) -> Option<u32> {
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix(bundle_id)
+            && let Some(pid_part) = rest.strip_prefix(':')
+            && let Ok(pid) = pid_part.trim().parse::<u32>()
+        {
+            return Some(pid);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn parses_simctl_devices_and_selects_booted_then_shutdown_or_named() {
+        let json = br#"{
+          "devices": {
+            "com.apple.CoreSimulator.SimRuntime.iOS-26-5": [
+              { "udid": "UDID-SHUT", "name": "iPhone 17e", "state": "Shutdown", "isAvailable": true },
+              { "udid": "UDID-BOOT", "name": "iPhone 17e", "state": "Booted", "isAvailable": true },
+              { "udid": "UDID-BAD", "name": "OldPhone", "state": "Shutdown", "isAvailable": false }
+            ]
+          }
+        }"#;
+        let devs = parse_simctl_devices_json(json).unwrap();
+        assert_eq!(devs.len(), 3);
+        assert_eq!(select_target_device(&devs, None).unwrap().udid, "UDID-BOOT");
+        assert_eq!(
+            select_target_device(&devs, Some("booted")).unwrap().udid,
+            "UDID-BOOT"
+        );
+        assert_eq!(
+            select_target_device(&devs, Some("UDID-SHUT")).unwrap().udid,
+            "UDID-SHUT"
+        );
+        assert_eq!(
+            select_target_device(&devs, Some("iPhone 17e"))
+                .unwrap()
+                .udid,
+            "UDID-BOOT"
+        );
+        assert!(select_target_device(&devs, Some("UDID-BAD")).is_err());
+    }
+
+    #[test]
+    fn reads_xml_and_binary_info_plist_bundle_id() {
+        let dir = TempDir::new().unwrap();
+        let xml_app = dir.path().join("Xml.app");
+        let bin_app = dir.path().join("Bin.app");
+        fs::create_dir_all(&xml_app).unwrap();
+        fs::create_dir_all(&bin_app).unwrap();
+
+        let mut dict = plist::Dictionary::new();
+        dict.insert(
+            String::from("CFBundleIdentifier"),
+            plist::Value::String(String::from("dev.stackflip.Sample")),
+        );
+        let val = plist::Value::Dictionary(dict);
+        val.to_file_xml(xml_app.join("Info.plist")).unwrap();
+        val.to_file_binary(bin_app.join("Info.plist")).unwrap();
+
+        assert_eq!(
+            read_app_bundle_id(&xml_app).unwrap(),
+            "dev.stackflip.Sample"
+        );
+        assert_eq!(
+            read_app_bundle_id(&bin_app).unwrap(),
+            "dev.stackflip.Sample"
+        );
+    }
+
+    #[test]
+    fn plans_steps_for_shutdown_vs_booted_and_parses_launch_pid() {
+        let shutdown = SimDeviceSummary {
+            udid: String::from("U1"),
+            name: String::from("Phone"),
+            state: String::from("Shutdown"),
+            runtime_id: String::from("iOS-26-5"),
+            available: true,
+        };
+        let s_steps = build_run_steps(
+            Path::new("/tmp/App.app"),
+            "dev.stackflip.App",
+            &shutdown,
+            &[String::from("--flag")],
+        );
+        assert_eq!(s_steps.len(), 4);
+        assert_eq!(s_steps[0].step, "boot");
+        assert_eq!(s_steps[1].step, "bootstatus");
+        assert_eq!(s_steps[2].step, "install");
+        assert_eq!(s_steps[3].step, "launch");
+        assert_eq!(s_steps[3].argv.last().unwrap(), "--flag");
+
+        let booted = SimDeviceSummary {
+            state: String::from("Booted"),
+            ..shutdown
+        };
+        let b_steps = build_run_steps(Path::new("/tmp/App.app"), "dev.stackflip.App", &booted, &[]);
+        assert_eq!(b_steps.len(), 2);
+        assert_eq!(b_steps[0].step, "install");
+        assert_eq!(b_steps[1].step, "launch");
+
+        assert_eq!(
+            parse_launch_pid("dev.stackflip.App: 4219\n", "dev.stackflip.App"),
+            Some(4219)
+        );
+        assert_eq!(parse_launch_pid("other: 123\n", "dev.stackflip.App"), None);
+
+        assert!(is_transient_launch_error(
+            "FBSOpenApplicationService err=timeout"
+        ));
+        assert!(is_transient_launch_error(
+            "FBSSystemService openApplication err=Code=3"
+        ));
+        assert!(is_transient_launch_error("Service not available yet"));
+        assert!(is_transient_launch_error("request Timeout waiting"));
+        assert!(!is_transient_launch_error("binary not found in bundle"));
+    }
+}

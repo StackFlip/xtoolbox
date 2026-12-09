@@ -440,41 +440,115 @@ impl<'a> ComponentStore<'a> {
                 let candidate = self.paths.current_link().join("bin").join("xtoolbox");
                 Ok(candidate.is_file().then_some(candidate))
             }
-            ComponentId::Xtool => {
-                let Some(version) = self.active_version(ComponentId::Xtool)? else {
-                    return Ok(None);
-                };
-                let dir = self
-                    .paths
-                    .component_version_dir(ComponentId::Xtool, &version)?;
-                for rel in ["xtool.AppImage", "xtool", "bin/xtool"] {
-                    let candidate = dir.join(rel);
-                    if candidate.is_file() {
-                        return Ok(Some(candidate));
-                    }
-                }
-                Ok(None)
-            }
             ComponentId::Swift => {
                 let candidate = swift_provider.swift_binary_path(self.paths);
                 Ok(candidate.is_file().then_some(candidate))
             }
-            ComponentId::Xsim => {
-                let Some(version) = self.active_version(ComponentId::Xsim)? else {
+            ComponentId::Xtool | ComponentId::Xsim => {
+                let Some(version) = self.active_version(component)? else {
                     return Ok(None);
                 };
-                let dir = self
-                    .paths
-                    .component_version_dir(ComponentId::Xsim, &version)?;
-                for rel in ["bin/xsim", "xsim"] {
-                    let candidate = dir.join(rel);
-                    if candidate.is_file() {
-                        return Ok(Some(candidate));
-                    }
-                }
-                Ok(None)
+                self.executable_in_version_dir(component, &version)
             }
         }
+    }
+
+    /// Resolves the executable path for an explicitly requested `version` of `component`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidVersion`], [`CoreError::ConfigInvalid`] (if the version
+    /// directory is a symlink), or store read errors.
+    pub fn executable_path_for_version(
+        self,
+        component: ComponentId,
+        version: &str,
+        swift_provider: &dyn SwiftProvider,
+    ) -> Result<Option<PathBuf>, CoreError> {
+        validate_version_str(version)?;
+        if component == ComponentId::Swift {
+            let tc_bin = self
+                .paths
+                .swiftly_home_dir()
+                .join("toolchains")
+                .join(version)
+                .join("usr")
+                .join("bin")
+                .join("swift");
+            if tc_bin.is_file() {
+                return Ok(Some(tc_bin));
+            }
+            if self.active_version(ComponentId::Swift)?.as_deref() == Some(version) {
+                let active_bin = swift_provider.swift_binary_path(self.paths);
+                return Ok(active_bin.is_file().then_some(active_bin));
+            }
+            return self.executable_in_version_dir(ComponentId::Swift, version);
+        }
+        self.executable_in_version_dir(component, version)
+    }
+
+    /// Resolves the effective executable for `component`, preferring an explicit
+    /// `project_pin` version (from `.xtool-version`) over the global active pointer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::ConfigInvalid`] if `project_pin` specifies a version
+    /// that is not installed, or propagates store/version validation errors.
+    pub fn resolve_effective_executable(
+        self,
+        component: ComponentId,
+        project_pin: Option<&str>,
+        swift_provider: &dyn SwiftProvider,
+    ) -> Result<Option<PathBuf>, CoreError> {
+        match project_pin {
+            Some(version) => {
+                let resolved =
+                    self.executable_path_for_version(component, version, swift_provider)?;
+                let name = component.as_str();
+                resolved.map(Some).ok_or_else(|| CoreError::ConfigInvalid {
+                    message: format!(
+                        ".xtool-version pins {name} '{version}' which is not installed; \
+                         run 'xtoolbox install {name} {version}'"
+                    ),
+                })
+            }
+            None => self.active_executable_path(component, swift_provider),
+        }
+    }
+
+    fn executable_in_version_dir(
+        self,
+        component: ComponentId,
+        version: &str,
+    ) -> Result<Option<PathBuf>, CoreError> {
+        let dir = self.paths.component_version_dir(component, version)?;
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(CoreError::ConfigInvalid {
+                        message: format!(
+                            "refusing symlinked version directory '{}'",
+                            dir.display()
+                        ),
+                    });
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(CoreError::io("stat component version dir", &dir, &err)),
+        }
+        let candidates: &[&str] = match component {
+            ComponentId::Xtoolbox => &["bin/xtoolbox", "xtoolbox"],
+            ComponentId::Xtool => &["xtool.AppImage", "xtool", "bin/xtool"],
+            ComponentId::Swift => &["usr/bin/swift", "bin/swift"],
+            ComponentId::Xsim => &["bin/xsim", "xsim"],
+        };
+        for rel in candidates {
+            let candidate = dir.join(rel);
+            if candidate.is_file() {
+                return Ok(Some(candidate));
+            }
+        }
+        Ok(None)
     }
 
     fn write_active_pointer(self, component: ComponentId, version: &str) -> Result<(), CoreError> {
@@ -739,5 +813,36 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(active.ends_with("tools/xsim/0.1.0-dev/bin/xsim"));
+    }
+
+    #[test]
+    fn resolve_effective_executable_honors_project_pin_and_rejects_missing_pin() {
+        let (_dir, paths) = make_store();
+        let store = ComponentStore::new(&paths);
+        let provider = crate::swift::IsolatedSwiftlyProvider;
+        let lock = store.acquire_lock(ComponentId::Xtool).unwrap();
+
+        stage_dummy(&paths, store, &lock, ComponentId::Xtool, "1.23.0", 10);
+        stage_dummy(&paths, store, &lock, ComponentId::Xtool, "1.24.0", 20);
+        store
+            .activate(&lock, ComponentId::Xtool, "1.24.0", 3, false)
+            .unwrap();
+
+        let active = store
+            .resolve_effective_executable(ComponentId::Xtool, None, &provider)
+            .unwrap()
+            .unwrap();
+        assert!(active.ends_with("1.24.0/xtool.AppImage"));
+
+        let pinned = store
+            .resolve_effective_executable(ComponentId::Xtool, Some("1.23.0"), &provider)
+            .unwrap()
+            .unwrap();
+        assert!(pinned.ends_with("1.23.0/xtool.AppImage"));
+
+        let missing = store
+            .resolve_effective_executable(ComponentId::Xtool, Some("9.9.9"), &provider)
+            .unwrap_err();
+        assert!(missing.to_string().contains("xtoolbox install xtool 9.9.9"));
     }
 }

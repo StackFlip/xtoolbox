@@ -18,3 +18,7 @@ consequences. Start here for why `xtoolbox` is shaped the way it is.
   OCI release pin contract, `Podman`/`Docker` engine onboarding, Linux
   `simctl`/`xsim` dispatch seam, `doctor` checks, and `apple stage-runtime` DMG
   reference protection.
+- [0005](0005-project-pins-run-and-rpc-daemon.md): Stage 5.1 per-project
+  `.xtool-version` pins, one-command `xtoolbox run` (with bounded cold-boot
+  `FBSOpenApplicationService` retry), and `xtoolbox serve` (`0600`
+  `STATE/rpc.sock` JSON RPC daemon).

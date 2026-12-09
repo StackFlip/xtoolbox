@@ -3,16 +3,16 @@
 A single-binary iOS development toolbox manager for Linux (with macOS passthrough),
 built in Rust by [StackFlip](https://stackflip.dev) (`xtoolbox.dev`).
 
-> **Status:** Stages 1, 2.1–2.2, and 3 complete + locally rehearsed with `xsim`
-> `0.1.0-dev` (versioned store, locks, atomic activation/rollback, signed
-> manifests, isolated `swiftly`, `env`/`implode`, background update check,
-> `install.sh`, Apple Artifact Store + `apple stage-runtime`, OS keyring +
-> Apple catalog downloads/SDK install, `doctor` w/ OCI & runtime checks,
-> resumable `setup` w/ `--engine podman|docker`, shared IDMSA auth core,
-> parallel `ArtifactDownloader`, live Linux `simctl`/`xsim` dispatch, standalone
-> release/manifest CLI & CI workflows, and Stage 2.2 ASC `ASSET`-only upload
-> spike). Public v1.0 awaits production signing key setup, hosted CI runs, and
-> Stage 2.3 native `xtoolbox upload`.
+> **Status:** Stages 1, 2.1–2.2, 3, and 5.1 complete + locally rehearsed with
+> `xsim` `0.1.0-dev` (versioned store, `.xtool-version` pins, locks, atomic
+> activation/rollback, signed manifests, isolated `swiftly`, `env`/`implode`,
+> background update check, `install.sh`, Apple Artifact Store + `apple stage-runtime`,
+> OS keyring + Apple catalog downloads/SDK install, `doctor` w/ OCI & runtime
+> checks, resumable `setup` w/ `--engine podman|docker`, shared IDMSA auth core,
+> parallel `ArtifactDownloader`, live Linux `simctl`/`xsim` dispatch, one-command
+> `xtoolbox run`, `xtoolbox serve` RPC daemon, standalone release/manifest CLI &
+> CI workflows, and Stage 2.2 ASC `ASSET`-only upload spike). Public v1.0 awaits
+> production signing key setup, hosted CI runs, and Stage 2.3 native `xtoolbox upload`.
 
 ## Goal
 
@@ -98,8 +98,8 @@ See [docs/roadmap.md](docs/roadmap.md) for per-substage details, operator checkl
 | **Stage 2.2** | **Spike ready** | Standalone ASC `ASSET`-only upload spike (`spikes/asc-upload-spike/`) | Apple Developer account + throwaway `.ipa` |
 | **Stage 2.3** | **Pending** | Native `xtoolbox upload` (`Transporter.app` UX, IPA preflight, 3-tier auth, chunked upload, TestFlight polling) | Gated on Stage 2.2 empirical findings |
 | **Stage 3 (3.1–3.2)** | **Done** | Signed `xsim` OCI release contract ([ADR-004](docs/adr/0004-xsim-oci-release-contract-and-linux-simctl.md)), `Podman`/`Docker` onboarding (`setup --engine`), `doctor` checks, Linux `simctl`/`xsim` dispatch, `apple stage-runtime` | Passed offline checks + live Joint v1.0 iOS 26.5 rehearsal |
-| **Stage 4** | **Linux rehearsed** | StackFlip Joint v1.0 release (`xtoolbox` + `xsim` together) | Production signing key, hosted CI runs, Stage 2.2/2.3 `upload`, macOS packaging |
-| **Post-v1** | **Deferred** | GPUI desktop app over `xtoolbox serve` RPC socket, `.xtool-version` pins, nightly promotion, `xtoolbox run`, `.zsync` deltas, store signing | After Joint v1.0 stabilizes |
+| **Stage 4** | **Linux rehearsed** | StackFlip Joint v1.0 release (`xtoolbox` + `xsim` together: `Podman` + `Docker` `KingfisherApp.app`, `.xtool-version`, `xtoolbox run`, `xtoolbox serve`, [ADR-005](docs/adr/0005-project-pins-run-and-rpc-daemon.md)) | Production signing key, hosted CI runs, Stage 2.2/2.3 `upload`, macOS packaging |
+| **Post-v1** | **In progress** | `.xtool-version` pins (`Done`), `xtoolbox run` (`Done`), `xtoolbox serve` (`Done`); remaining: GPUI desktop app client, nightly promotion, `.zsync` deltas, store signing | GPUI frontend & remaining items after Joint v1.0 |
 
 ## Development
 

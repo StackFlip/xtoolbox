@@ -297,6 +297,12 @@ impl ToolboxPaths {
         self.state.join("xsim").join("prefixes")
     }
 
+    /// Local UNIX domain RPC socket served by `xtoolbox serve` (`STATE/rpc.sock`).
+    #[must_use]
+    pub fn rpc_socket_path(&self) -> PathBuf {
+        self.state.join("rpc.sock")
+    }
+
     /// Per-component advisory lock directory (`STATE/locks`).
     #[must_use]
     pub fn locks_dir(&self) -> PathBuf {
@@ -596,6 +602,10 @@ mod tests {
         assert_eq!(
             paths.xsim_prefixes_dir(),
             Path::new("/tmp/xt-root/state/xsim/prefixes")
+        );
+        assert_eq!(
+            paths.rpc_socket_path(),
+            Path::new("/tmp/xt-root/state/rpc.sock")
         );
         assert_eq!(
             paths.ios_runtime_dir("26.5").unwrap(),
