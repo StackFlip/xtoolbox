@@ -3,9 +3,9 @@
 //! Release packaging, minisign key generation, signed manifest construction, and
 //! release-directory verification for `xtoolbox` (ADR-001 & ADR-002).
 //!
-//! Enforces the Hard Boundary with `xsim-linux` (ADR-001) and the zero-Apple-hosting
-//! invariant (ADR-002): `xsim` stays strictly `"status": "preview"`, and release
-//! specs/manifests reject `.xip` or `.dmg` URLs.
+//! Enforces the Hard Boundary and signed OCI contract (ADR-001 & ADR-004) plus the
+//! zero-Apple-hosting invariant (ADR-002): release specs/manifests reject `.xip` or
+//! `.dmg` URLs and enforce verified digests on all managed components.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -325,6 +325,61 @@ pub struct VerifyReleaseReport {
     /// Number of verified `SHA256SUMS` entries.
     pub sha256sums_entries: usize,
     /// Always `true` when verification succeeds.
+    pub ok: bool,
+}
+
+/// Verification options shared between `verify-release` checks during promotion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PromoteVerifyOptions {
+    /// Permit `http://127.0.0.1:*` / `localhost` URLs for offline local release tests.
+    pub allow_loopback_http: bool,
+    /// Verify extracted `bin/xtoolbox` executable format matches each target.
+    pub verify_binary_format: bool,
+    /// Require Linux target executables to be static (ELF64 without `PT_INTERP`).
+    pub require_static_linux: bool,
+}
+
+/// Options for [`run_promote_release`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromoteReleaseOptions {
+    /// Verified `nightly` release directory containing `manifest.json`, `.minisig`, `SHA256SUMS`,
+    /// `nightly/latest`, and target tarballs.
+    pub from_dir: PathBuf,
+    /// Distinct destination directory for the promoted `stable` release bundle.
+    pub out_dir: PathBuf,
+    /// Base64 (or `PublicKeyBox`) minisign public key used to verify the `nightly` source release.
+    pub verify_pubkey: String,
+    /// Source of the unencrypted minisign secret key used to sign the promoted `stable` manifest.
+    pub secret_key: SecretKeySource,
+    /// Optional RFC 3339 UTC publication timestamp override; defaults to current UTC time.
+    pub published_at: Option<String>,
+    /// Require the signing key's derived public key to match compiled-in
+    /// [`xtoolbox_core::manifest::PRODUCTION_MINISIGN_PUBKEY`].
+    pub require_production_pubkey: bool,
+    /// URL and binary-format verification checks applied to both source `nightly` and promoted `stable`.
+    pub verify: PromoteVerifyOptions,
+}
+
+/// Output metadata returned by [`run_promote_release`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromoteReleaseReport {
+    /// Source `nightly` release directory.
+    pub source_dir: PathBuf,
+    /// Promoted `stable` release directory.
+    pub out_dir: PathBuf,
+    /// Source channel (`nightly`).
+    pub from_channel: Channel,
+    /// Promoted destination channel (`stable`).
+    pub to_channel: Channel,
+    /// Promoted `xtoolbox` version preserved from the verified `nightly` manifest.
+    pub version: String,
+    /// RFC 3339 UTC publication timestamp recorded in the promoted `stable` manifest.
+    pub published_at: String,
+    /// Sorted verified target keys copied and signed into `stable`.
+    pub promoted_targets: Vec<String>,
+    /// Base64 minisign public key derived from the signing key.
+    pub public_key_base64: String,
+    /// Always `true` when both source verification and destination self-verification succeed.
     pub ok: bool,
 }
 
@@ -668,6 +723,163 @@ pub fn run_verify_release(
         sha256sums_entries: sums.len(),
         ok: true,
     })
+}
+
+/// Promotes an already-verified `nightly` release directory to `stable` in a distinct
+/// `options.out_dir`, re-signing `manifest.json`, `SHA256SUMS`, and `stable/latest` and
+/// immediately self-verifying the promoted directory.
+///
+/// Preserves the exact verified target tarballs, `xtoolbox` release entry, managed
+/// component pins (including `xsim.oci`), and `compat` matrix while promoting `channel`
+/// from `nightly` to `stable`.
+///
+/// # Errors
+///
+/// Returns [`ReleaseError`] on unsafe paths, matching `from_dir`/`out_dir`, failed source
+/// `nightly` verification, policy violation, signing error, or destination self-verification failure.
+pub fn run_promote_release(
+    options: &PromoteReleaseOptions,
+) -> Result<PromoteReleaseReport, ReleaseError> {
+    validate_promote_dirs(&options.from_dir, &options.out_dir)?;
+    let verified_nightly = run_verify_release(&VerifyReleaseOptions {
+        dir: options.from_dir.clone(),
+        channel: Channel::Nightly,
+        pubkey: options.verify_pubkey.clone(),
+        allow_loopback_http: options.verify.allow_loopback_http,
+        verify_binary_format: options.verify.verify_binary_format,
+        require_static_linux: options.verify.require_static_linux,
+    })?;
+
+    let promoted = build_promoted_manifest(
+        &options.from_dir,
+        options.published_at.as_deref(),
+        options.verify.allow_loopback_http,
+    )?;
+    let mut manifest_bytes = serde_json::to_vec_pretty(&promoted).map_err(|err| {
+        ReleaseError::SpecInvalid(format!("encode promoted manifest JSON: {err}"))
+    })?;
+    manifest_bytes.push(b'\n');
+
+    let secret_key = load_unencrypted_secret_key(&options.secret_key)?;
+    let (signature_text, public_key_base64) = sign_and_verify_manifest(
+        &secret_key,
+        &manifest_bytes,
+        Channel::Stable,
+        &promoted.xtoolbox.version,
+        options.verify.allow_loopback_http,
+        options.require_production_pubkey,
+    )?;
+
+    let tarballs = collect_promoted_tarballs(
+        &options.from_dir,
+        &verified_nightly.verified_targets,
+        &promoted,
+    )?;
+    let _report = write_release_bundle(
+        &options.out_dir,
+        Channel::Stable,
+        &promoted,
+        &manifest_bytes,
+        &signature_text,
+        &tarballs,
+        public_key_base64.clone(),
+    )?;
+
+    let verify_out_pubkey = if options.require_production_pubkey {
+        String::from(PRODUCTION_MINISIGN_PUBKEY)
+    } else {
+        public_key_base64.clone()
+    };
+    let verified_stable = run_verify_release(&VerifyReleaseOptions {
+        dir: options.out_dir.clone(),
+        channel: Channel::Stable,
+        pubkey: verify_out_pubkey,
+        allow_loopback_http: options.verify.allow_loopback_http,
+        verify_binary_format: options.verify.verify_binary_format,
+        require_static_linux: options.verify.require_static_linux,
+    })?;
+
+    Ok(PromoteReleaseReport {
+        source_dir: options.from_dir.clone(),
+        out_dir: options.out_dir.clone(),
+        from_channel: Channel::Nightly,
+        to_channel: Channel::Stable,
+        version: verified_stable.version,
+        published_at: verified_stable.published_at,
+        promoted_targets: verified_stable.verified_targets,
+        public_key_base64,
+        ok: true,
+    })
+}
+
+fn validate_promote_dirs(from_dir: &Path, out_dir: &Path) -> Result<(), ReleaseError> {
+    refuse_symlink_if_present(from_dir, "source nightly directory")?;
+    refuse_symlink_if_present(out_dir, "promoted output directory")?;
+    let from_canon = fs::canonicalize(from_dir)
+        .map_err(|err| ReleaseError::io("canonicalize source nightly dir", from_dir, &err))?;
+    if out_dir.exists() {
+        let out_canon = fs::canonicalize(out_dir)
+            .map_err(|err| ReleaseError::io("canonicalize promoted output dir", out_dir, &err))?;
+        if from_canon == out_canon {
+            return Err(ReleaseError::InvalidArgument(String::from(
+                "promote requires distinct --from-dir and --out-dir directories",
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn build_promoted_manifest(
+    from_dir: &Path,
+    published_at_override: Option<&str>,
+    allow_loopback_http: bool,
+) -> Result<SignedManifest, ReleaseError> {
+    let raw = read_bounded(&from_dir.join("manifest.json"), MANIFEST_BYTES_MAX)?;
+    let src: SignedManifest = serde_json::from_slice(&raw)
+        .map_err(|err| ReleaseError::VerificationFailed(format!("parse source manifest: {err}")))?;
+    let mut url_errors = Vec::new();
+    for (target, asset) in &src.xtoolbox.assets {
+        if !is_allowed_download_url(&asset.url, allow_loopback_http) {
+            url_errors.push(format!("{target}: {}", asset.url));
+        }
+    }
+    if let Some(bad) = url_errors.first() {
+        return Err(ReleaseError::SpecInvalid(format!(
+            "disallowed URL in source manifest asset '{bad}'"
+        )));
+    }
+    let promoted = SignedManifest {
+        schema: src.schema,
+        channel: Channel::Stable,
+        published_at: resolve_published_at(published_at_override)?,
+        xtoolbox: src.xtoolbox,
+        components: src.components,
+        compat: src.compat,
+    };
+    enforce_manifest_policy(&promoted)?;
+    Ok(promoted)
+}
+
+fn collect_promoted_tarballs(
+    from_dir: &Path,
+    targets: &[String],
+    manifest: &SignedManifest,
+) -> Result<Vec<DiscoveredTarball>, ReleaseError> {
+    let mut out = Vec::with_capacity(targets.len());
+    for target in targets {
+        let asset = manifest.xtoolbox.assets.get(target).ok_or_else(|| {
+            ReleaseError::VerificationFailed(format!(
+                "source manifest missing promoted target '{target}'"
+            ))
+        })?;
+        let filename = format!("xtoolbox-{target}.tar.gz");
+        out.push(DiscoveredTarball {
+            filename: filename.clone(),
+            source_path: from_dir.join(filename),
+            sha256: asset.sha256.clone(),
+        });
+    }
+    Ok(out)
 }
 
 /// Formats a UNIX epoch timestamp in seconds as an RFC 3339 UTC string (`YYYY-MM-DDTHH:MM:SSZ`).
@@ -1456,10 +1668,30 @@ fn write_release_outputs(
     discovered: &[DiscoveredTarball],
     public_key_base64: String,
 ) -> Result<BuildManifestReport, ReleaseError> {
-    ensure_dir(&options.out_dir)?;
-    let manifest_path = options.out_dir.join("manifest.json");
-    let signature_path = options.out_dir.join("manifest.json.minisig");
-    let channel_dir = options.out_dir.join(options.channel.as_str());
+    write_release_bundle(
+        &options.out_dir,
+        options.channel,
+        manifest,
+        manifest_bytes,
+        signature_text,
+        discovered,
+        public_key_base64,
+    )
+}
+
+fn write_release_bundle(
+    out_dir: &Path,
+    channel: Channel,
+    manifest: &SignedManifest,
+    manifest_bytes: &[u8],
+    signature_text: &str,
+    discovered: &[DiscoveredTarball],
+    public_key_base64: String,
+) -> Result<BuildManifestReport, ReleaseError> {
+    ensure_dir(out_dir)?;
+    let manifest_path = out_dir.join("manifest.json");
+    let signature_path = out_dir.join("manifest.json.minisig");
+    let channel_dir = out_dir.join(channel.as_str());
     refuse_symlink_if_present(&channel_dir, "channel directory")?;
     let latest_path = channel_dir.join("latest");
     refuse_symlink_if_present(&manifest_path, "manifest.json")?;
@@ -1471,13 +1703,13 @@ fn write_release_outputs(
     } else {
         let mut sums_text = String::new();
         for item in discovered {
-            copy_artifact_if_needed(&item.source_path, &options.out_dir.join(&item.filename))?;
+            copy_artifact_if_needed(&item.source_path, &out_dir.join(&item.filename))?;
             sums_text.push_str(&item.sha256);
             sums_text.push_str("  ");
             sums_text.push_str(&item.filename);
             sums_text.push('\n');
         }
-        let sums_path = options.out_dir.join("SHA256SUMS");
+        let sums_path = out_dir.join("SHA256SUMS");
         refuse_symlink_if_present(&sums_path, "SHA256SUMS")?;
         write_atomic(&sums_path, sums_text.as_bytes())?;
         Some(sums_path)
@@ -3093,5 +3325,139 @@ mod tests {
         fs::write(&bad_sk, [0xffu8, 0xfe, 0x00, 0x80]).unwrap();
         let err = load_unencrypted_secret_key(&SecretKeySource::File(bad_sk)).unwrap_err();
         assert!(matches!(err, ReleaseError::Crypto(_)), "{err}");
+    }
+
+    fn setup_nightly_promote_fixture(dir: &Path) -> (KeygenReport, PathBuf) {
+        let keys = run_keygen(&KeygenOptions {
+            out_dir: dir.join("keys"),
+            force: false,
+        })
+        .unwrap();
+        let artifacts = dir.join("artifacts");
+        fs::create_dir_all(&artifacts).unwrap();
+        let bin = dir.path_helper_join(dir);
+        let spec_path = dir.join("spec.json");
+        let spec = sample_spec_json("https://xtoolbox.dev/releases", &["linux-x86_64"]);
+        fs::write(&spec_path, serde_json::to_vec_pretty(&spec).unwrap()).unwrap();
+        let nightly_dir = dir.join("nightly");
+        run_package_tarball(&PackageTarballOptions {
+            bin_path: bin,
+            out_path: artifacts.join("xtoolbox-linux-x86_64.tar.gz"),
+        })
+        .unwrap();
+        run_build_manifest(&BuildManifestOptions {
+            spec_path,
+            channel: Channel::Nightly,
+            out_dir: nightly_dir.clone(),
+            artifacts_dir: Some(artifacts),
+            secret_key: SecretKeySource::File(keys.secret_key_path.clone()),
+            allow_loopback_http: false,
+            require_production_pubkey: false,
+        })
+        .unwrap();
+        (keys, nightly_dir)
+    }
+
+    trait TempPromoteBinHelper {
+        fn path_helper_join(&self, dir: &Path) -> PathBuf;
+    }
+
+    impl TempPromoteBinHelper for Path {
+        fn path_helper_join(&self, dir: &Path) -> PathBuf {
+            let bin = dir.join("bin-x86");
+            write_fake_binary(&bin, &synthetic_elf64(ELF_MACHINE_X86_64, false));
+            bin
+        }
+    }
+
+    #[test]
+    fn promotes_verified_nightly_to_stable_roundtrip() {
+        let dir = TempDir::new().unwrap();
+        let (keys, nightly_dir) = setup_nightly_promote_fixture(dir.path());
+        let stable_dir = dir.path().join("stable");
+        let strict = PromoteVerifyOptions {
+            allow_loopback_http: false,
+            verify_binary_format: true,
+            require_static_linux: true,
+        };
+
+        let promoted = run_promote_release(&PromoteReleaseOptions {
+            from_dir: nightly_dir,
+            out_dir: stable_dir.clone(),
+            verify_pubkey: keys.public_key_base64,
+            secret_key: SecretKeySource::File(keys.secret_key_path),
+            published_at: Some(String::from("2026-12-09T12:00:00Z")),
+            require_production_pubkey: false,
+            verify: strict,
+        })
+        .unwrap();
+        assert!(promoted.ok);
+        assert_eq!(promoted.from_channel, Channel::Nightly);
+        assert_eq!(promoted.to_channel, Channel::Stable);
+        assert_eq!(promoted.version, "1.2.3");
+        assert_eq!(promoted.published_at, "2026-12-09T12:00:00Z");
+        assert_eq!(promoted.promoted_targets, vec!["linux-x86_64"]);
+        assert!(stable_dir.join("stable/latest").is_file());
+        assert!(stable_dir.join("xtoolbox-linux-x86_64.tar.gz").is_file());
+    }
+
+    #[test]
+    fn promote_rejects_same_dir_wrong_pubkey_and_tampered_nightly() {
+        let dir = TempDir::new().unwrap();
+        let (keys, nightly_dir) = setup_nightly_promote_fixture(dir.path());
+        let other_keys = run_keygen(&KeygenOptions {
+            out_dir: dir.path().join("other-keys"),
+            force: false,
+        })
+        .unwrap();
+        let strict = PromoteVerifyOptions {
+            allow_loopback_http: false,
+            verify_binary_format: true,
+            require_static_linux: true,
+        };
+
+        assert!(matches!(
+            run_promote_release(&PromoteReleaseOptions {
+                from_dir: nightly_dir.clone(),
+                out_dir: nightly_dir.clone(),
+                verify_pubkey: keys.public_key_base64.clone(),
+                secret_key: SecretKeySource::File(keys.secret_key_path.clone()),
+                published_at: None,
+                require_production_pubkey: false,
+                verify: strict,
+            }),
+            Err(ReleaseError::InvalidArgument(_))
+        ));
+
+        assert!(
+            run_promote_release(&PromoteReleaseOptions {
+                from_dir: nightly_dir.clone(),
+                out_dir: dir.path().join("stable-badkey"),
+                verify_pubkey: other_keys.public_key_base64,
+                secret_key: SecretKeySource::File(keys.secret_key_path.clone()),
+                published_at: None,
+                require_production_pubkey: false,
+                verify: strict,
+            })
+            .is_err()
+        );
+
+        fs::write(
+            nightly_dir.join("xtoolbox-linux-x86_64.tar.gz"),
+            b"tampered",
+        )
+        .unwrap();
+        assert!(
+            run_promote_release(&PromoteReleaseOptions {
+                from_dir: nightly_dir,
+                out_dir: dir.path().join("stable-tampered"),
+                verify_pubkey: keys.public_key_base64,
+                secret_key: SecretKeySource::File(keys.secret_key_path),
+                published_at: None,
+                require_production_pubkey: false,
+                verify: strict,
+            })
+            .is_err()
+        );
     }
 }

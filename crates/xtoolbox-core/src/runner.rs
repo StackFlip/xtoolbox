@@ -34,6 +34,17 @@ pub struct RunStepAction {
     pub argv: Vec<String>,
 }
 
+/// Optional pre/post actions layered onto `xtoolbox run` planning.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RunStepOptions<'a> {
+    /// Attempt `simctl terminate` before `install` (useful when iterating on a running app).
+    pub terminate_existing: bool,
+    /// Optional URL opened after launch via `simctl openurl`.
+    pub open_url: Option<&'a str>,
+    /// Optional screenshot output path captured after launch/`openurl` via `simctl io screenshot`.
+    pub screenshot_path: Option<&'a Path>,
+}
+
 /// Machine-readable report produced by `xtoolbox run [--dry-run] [--json]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunOutcome {
@@ -51,6 +62,12 @@ pub struct RunOutcome {
     pub steps: Vec<RunStepAction>,
     /// Launched app process `PID`, if parsed from `simctl launch` output.
     pub pid: Option<u32>,
+    /// Screenshot output path when `--screenshot` was supplied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screenshot_path: Option<PathBuf>,
+    /// URL opened after launch when `--open-url` was supplied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opened_url: Option<String>,
 }
 
 /// Parses `simctl list devices --json` payload into normalized [`SimDeviceSummary`] records.
@@ -224,46 +241,72 @@ pub fn build_run_steps(
     device: &SimDeviceSummary,
     launch_args: &[String],
 ) -> Vec<RunStepAction> {
+    build_run_steps_with_options(
+        app_path,
+        bundle_id,
+        device,
+        launch_args,
+        &RunStepOptions::default(),
+    )
+}
+
+/// Builds the ordered `simctl` command plan including optional pre-terminate, post-launch
+/// `openurl`, and post-launch `screenshot` steps.
+#[must_use]
+pub fn build_run_steps_with_options(
+    app_path: &Path,
+    bundle_id: &str,
+    device: &SimDeviceSummary,
+    launch_args: &[String],
+    options: &RunStepOptions<'_>,
+) -> Vec<RunStepAction> {
     let mut steps = Vec::new();
+    let udid = device.udid.as_str();
     if device.state != "Booted" {
-        steps.push(RunStepAction {
-            step: String::from("boot"),
-            argv: vec![
-                String::from("simctl"),
-                String::from("boot"),
-                device.udid.clone(),
-            ],
-        });
-        steps.push(RunStepAction {
-            step: String::from("bootstatus"),
-            argv: vec![
-                String::from("simctl"),
-                String::from("bootstatus"),
-                device.udid.clone(),
-            ],
-        });
+        push_step(&mut steps, "boot", ["simctl", "boot", udid]);
+        push_step(&mut steps, "bootstatus", ["simctl", "bootstatus", udid]);
     }
-    steps.push(RunStepAction {
-        step: String::from("install"),
-        argv: vec![
-            String::from("simctl"),
-            String::from("install"),
-            device.udid.clone(),
-            app_path.display().to_string(),
-        ],
-    });
-    let mut cmd_args = vec![
+    if options.terminate_existing {
+        push_step(
+            &mut steps,
+            "terminate",
+            ["simctl", "terminate", udid, bundle_id],
+        );
+    }
+    let app_str = app_path.display().to_string();
+    push_step(&mut steps, "install", ["simctl", "install", udid, &app_str]);
+
+    let mut cmd_tokens = vec![
         String::from("simctl"),
         String::from("launch"),
         device.udid.clone(),
         bundle_id.to_owned(),
     ];
-    cmd_args.extend(launch_args.iter().cloned());
+    cmd_tokens.extend(launch_args.iter().cloned());
     steps.push(RunStepAction {
         step: String::from("launch"),
-        argv: cmd_args,
+        argv: cmd_tokens,
     });
+
+    if let Some(url) = options.open_url {
+        push_step(&mut steps, "openurl", ["simctl", "openurl", udid, url]);
+    }
+    if let Some(shot) = options.screenshot_path {
+        let shot_str = shot.display().to_string();
+        push_step(
+            &mut steps,
+            "screenshot",
+            ["simctl", "io", udid, "screenshot", &shot_str],
+        );
+    }
     steps
+}
+
+fn push_step<const N: usize>(steps: &mut Vec<RunStepAction>, step: &str, argv: [&str; N]) {
+    steps.push(RunStepAction {
+        step: step.to_owned(),
+        argv: argv.into_iter().map(str::to_owned).collect(),
+    });
 }
 
 /// Backoff delays (in seconds) between transient `FBSOpenApplicationService` cold-boot launch retries.
@@ -404,5 +447,24 @@ mod tests {
         assert!(is_transient_launch_error("Service not available yet"));
         assert!(is_transient_launch_error("request Timeout waiting"));
         assert!(!is_transient_launch_error("binary not found in bundle"));
+
+        let ext_steps = build_run_steps_with_options(
+            Path::new("/tmp/App.app"),
+            "dev.stackflip.App",
+            &booted,
+            &[],
+            &RunStepOptions {
+                terminate_existing: true,
+                open_url: Some("https://stackflip.dev"),
+                screenshot_path: Some(Path::new("/tmp/shot.png")),
+            },
+        );
+        let labels: Vec<&str> = ext_steps.iter().map(|s| s.step.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec!["terminate", "install", "launch", "openurl", "screenshot"]
+        );
+        assert_eq!(ext_steps[3].argv[3], "https://stackflip.dev");
+        assert_eq!(ext_steps[4].argv[4], "/tmp/shot.png");
     }
 }

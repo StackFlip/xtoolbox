@@ -347,4 +347,182 @@ mod stage4_cli_tests {
         assert_eq!(report["shutdown_requested"], true);
         assert!(!sock.exists());
     }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn cli_stage4_run_supports_terminate_openurl_and_screenshot_tolerating_unrunning_terminate() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("tb");
+        let paths = resolve_home_paths(&home);
+        let calls_log = dir.path().join("calls.log");
+        let script = format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> '{}'\n\
+             if [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"list\" ]; then\n\
+               printf '{{\"devices\":{{\"iOS-26-5\":[{{\"udid\":\"U-EXT\",\"name\":\"iPhone 17e\",\"state\":\"Booted\",\"isAvailable\":true}}]}}}}\\n'\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"terminate\" ]; then\n\
+               exit 1\n\
+             fi\n\
+             if [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"launch\" ]; then\n\
+               printf '%s: 6161\\n' \"$4\"\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"io\" ] && [ \"$4\" = \"screenshot\" ]; then\n\
+               printf 'png-placeholder' > \"$5\"\n\
+               exit 0\n\
+             fi\n\
+             exit 0\n",
+            calls_log.display()
+        );
+        seed_tool_script(
+            &paths,
+            ComponentId::Xsim,
+            "0.1.0-dev",
+            "bin/xsim",
+            &script,
+            true,
+        );
+        let app = write_sample_app(dir.path(), "dev.stackflip.ExtApp");
+        let shot = dir.path().join("out/shot.png");
+        fs::create_dir_all(shot.parent().unwrap()).unwrap();
+
+        let out = run_cli_in(
+            &home,
+            dir.path(),
+            &[
+                "run",
+                "--app",
+                app.to_str().unwrap(),
+                "--terminate-existing",
+                "--open-url",
+                "https://stackflip.dev",
+                "--screenshot",
+                shot.to_str().unwrap(),
+                "--json",
+            ],
+        );
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(json["pid"], 6161);
+        assert_eq!(json["opened_url"], "https://stackflip.dev");
+        assert_eq!(json["screenshot_path"], shot.to_str().unwrap());
+        assert!(shot.is_file());
+
+        let logged = fs::read_to_string(&calls_log).unwrap();
+        assert!(logged.contains("simctl terminate U-EXT dev.stackflip.ExtApp"));
+        assert!(logged.contains("simctl install U-EXT"));
+        assert!(logged.contains("simctl launch U-EXT dev.stackflip.ExtApp"));
+        assert!(logged.contains("simctl openurl U-EXT https://stackflip.dev"));
+        assert!(logged.contains("simctl io U-EXT screenshot"));
+    }
+
+    #[cfg(unix)]
+    #[cfg(not(target_os = "macos"))]
+    fn setup_rpc_mock_server(
+        dir: &Path,
+        max_reqs: &str,
+    ) -> (std::path::PathBuf, std::path::PathBuf, std::process::Child) {
+        let home = dir.join("tb");
+        let paths = resolve_home_paths(&home);
+        let calls_log = dir.join("rpc-sim.log");
+        let script = format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> '{}'\n\
+             if [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"list\" ] && [ \"$3\" = \"devices\" ]; then\n\
+               printf '{{\"devices\":{{\"iOS-26-5\":[{{\"udid\":\"U-RPC\",\"name\":\"Phone\",\"state\":\"Shutdown\",\"isAvailable\":true}}]}}}}\\n'\n\
+             elif [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"list\" ] && [ \"$3\" = \"runtimes\" ]; then\n\
+               printf '{{\"runtimes\":[{{\"version\":\"26.5\",\"name\":\"iOS 26.5\"}}]}}\\n'\n\
+             fi\n",
+            calls_log.display()
+        );
+        seed_tool_script(
+            &paths,
+            ComponentId::Xsim,
+            "0.1.0-dev",
+            "bin/xsim",
+            &script,
+            true,
+        );
+        let sock = paths.rpc_socket_path();
+        let child = Command::new(bin_path())
+            .env("XTOOLBOX_HOME", &home)
+            .env_remove("CI")
+            .args(["serve", "--max-requests", max_reqs, "--json"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        for _ in 0..100 {
+            if sock.exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(sock.exists());
+        (home, calls_log, child)
+    }
+
+    #[cfg(unix)]
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn cli_stage4_rpc_drives_live_serve_simulator_control_methods() {
+        let dir = TempDir::new().unwrap();
+        let (home, calls_log, child) = setup_rpc_mock_server(dir.path(), "9");
+
+        let call_rpc = |method: &str, params: Option<&str>| -> serde_json::Value {
+            let mut args = vec!["rpc", method, "--json"];
+            if let Some(p) = params {
+                args.push("--params");
+                args.push(p);
+            }
+            let out = run_cli_in(&home, dir.path(), &args);
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            serde_json::from_slice(&out.stdout).unwrap()
+        };
+
+        assert_eq!(call_rpc("ping", None)["result"]["pong"], true);
+        let eng = call_rpc("engine.set", Some(r#"{"engine":"podman"}"#));
+        assert_eq!(eng["result"]["container_engine"], "podman");
+        let devs = call_rpc("sim.devices", None);
+        assert_eq!(devs["result"]["devices"]["iOS-26-5"][0]["udid"], "U-RPC");
+        let rts = call_rpc("sim.runtimes", None);
+        assert_eq!(rts["result"]["runtimes"][0]["version"], "26.5");
+        assert_eq!(
+            call_rpc("sim.boot", Some(r#"{"device":"U-RPC"}"#))["result"]["booted"],
+            true
+        );
+        let open_p = r#"{"device":"U-RPC","url":"https://stackflip.dev"}"#;
+        assert_eq!(
+            call_rpc("sim.openurl", Some(open_p))["result"]["opened"],
+            true
+        );
+        let term_p = r#"{"device":"U-RPC","bundle_id":"dev.stackflip.App"}"#;
+        assert_eq!(
+            call_rpc("sim.terminate", Some(term_p))["result"]["terminated"],
+            true
+        );
+        assert_eq!(
+            call_rpc("sim.shutdown", Some(r#"{"device":"U-RPC"}"#))["result"]["shutdown"],
+            true
+        );
+        assert_eq!(call_rpc("shutdown", None)["result"]["shutting_down"], true);
+
+        let srv_out = child.wait_with_output().unwrap();
+        assert!(srv_out.status.success());
+        let logged = fs::read_to_string(&calls_log).unwrap();
+        assert!(logged.contains("simctl boot U-RPC"));
+        assert!(logged.contains("simctl openurl U-RPC https://stackflip.dev"));
+        assert!(logged.contains("simctl terminate U-RPC dev.stackflip.App"));
+        assert!(logged.contains("simctl shutdown U-RPC"));
+    }
 }

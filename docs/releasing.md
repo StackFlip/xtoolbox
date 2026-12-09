@@ -14,10 +14,13 @@ Every release MUST uphold these non-negotiable invariants (enforced by
    files. `xtoolbox-release build-manifest` and `verify-release` strip both
    `?` query strings and `#` fragments and inspect `url`, `zsync`, and `sig`
    across all components, failing hard if any URL ends with `.xip` or `.dmg`.
-2. **Hard Boundary with `xsim` (ADR-001):** Prior to Stage 3, the `xsim` slot
-   in `manifest.json` MUST remain `"status": "preview"` with an empty `assets`
-   map. `xtoolbox-release` rejects any spec that marks `xsim` as `"stable"` or
-   populates `xsim.assets`.
+2. **Hard Boundary & `xsim` policy (ADR-001 & ADR-004):** Prior to Stage 3,
+   the `xsim` slot in `manifest.json` remained `"status": "preview"` with an
+   empty `assets` map. Starting in Stage 3 (ADR-004), `"xsim"` is `"stable"`
+   with host binaries and an `oci` pin (`repository`, `tag`, `digest`,
+   `image_id`, `platform`, plus `gpl_source_*`), and `xtoolbox-release` enforces
+   `validate_xsim_policy` (valid host digests/sizes and non-placeholder OCI +
+   GPL source fields whenever `xsim` is `"stable"`).
 3. **No placeholder component pins:** `release/components.template.json` pins
    verified Linux `xtool` (`1.24.0`) and immutable `swiftly` (`1.2.0` / Swift
    `6.4.3`) assets. Both `xtoolbox-release build-manifest` and `verify-release`
@@ -113,7 +116,9 @@ component pins follow the Linux-first Joint v1.0 release):
    - Set `components.swift.version` and `components.swift.assets.<target>.{url,sha256,bytes}`.
    - Update `compat` rows (`SemVer` `VersionReq` rules) to record tested
      `(xtool, swift)` pairs and any known incompatibilities.
-   - Keep `components.xsim.status` set to `"preview"` and `components.xsim.assets` empty (`{}`).
+   - Set `components.xsim` (`version`, `status: "stable"`, `assets.<target>`, and
+     matching `oci` digest/image ID/GPL source pin from `xsim` Stage 4.4) when
+     cutting Joint v1.0 releases.
    - Bump `min_version_to_apply` only when a manifest schema or bootstrap
      behavior requires users to re-run `install.sh` first.
 
@@ -262,11 +267,40 @@ XTOOLBOX_SKIP_SETUP=1 \
 
 ### Promoting to `stable`
 
-Promote only commits and component pins that have soaked on `nightly`:
+Promote only commits and component pins that have soaked on `nightly`.
+
+### Automated Promotion (`xtoolbox-release promote` & `.github/workflows/promote.yml`)
+
+1. Download or stage the verified `nightly` release directory (containing
+   `manifest.json`, `manifest.json.minisig`, `SHA256SUMS`, `SHA256SUMS.sig`,
+   `xtoolbox-*` tarballs, `nightly/latest`, and `0.1.0-dev/...` assets).
+2. Run `xtoolbox-release promote` (or trigger `.github/workflows/promote.yml` via
+   `workflow_dispatch`, which downloads a verified `nightly` workflow run's
+   `release-bundle` artifact):
+   ```sh
+   xtoolbox-release promote \
+     --from-dir <nightly-dir> \
+     --out-dir <stable-dir> \
+     --use-production-pubkey \
+     --verify-binary-format \
+     --require-static-linux \
+     --json
+   ```
+   `promote` verifies the source `nightly` manifest signature, `SHA256SUMS`,
+   tarball digests, and ELF/Mach-O formats before copying the exact verified
+   tarballs (never rebuilding binaries), preserves `xtoolbox` / `components`
+   (including `xsim` + `oci`) / `compat`, stamps `"channel": "stable"` and a
+   fresh `"published_at"` UTC timestamp, writes `stable/latest` + updated
+   `SHA256SUMS`, signs with `XTOOLBOX_MINISIGN_SECRET_KEY`, and runs full
+   `verify-release` on `<stable-dir>` with `--channel stable`.
+
+### Direct Stable Tagging (`release.yml`)
+
+Alternatively, to cut a `stable` release directly from a git tag:
 
 1. Ensure `release/components.template.json` has verified production hashes,
-   immutable URLs, and exact byte lengths for every `xtool` and `swift` asset
-   (no placeholder `0000...` digests or `bytes: 1` entries, which
+   immutable URLs, and exact byte lengths for every `xtool`, `swift`, and
+   `xsim` asset (no placeholder `0000...` digests or `bytes: 1` entries, which
    `build-manifest` rejects).
 2. Confirm CI (`.github/workflows/ci.yml`) is green on `main`, including the
    `musl-static` job.

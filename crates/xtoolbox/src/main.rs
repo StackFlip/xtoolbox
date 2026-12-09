@@ -162,6 +162,7 @@ fn run_toolbox(
         "setup" => cmd_stage2::cmd_setup(tail, paths, stdout, stderr),
         "run" => cmd_stage4::cmd_run(tail, paths, ctx.cwd.as_deref(), stdout, stderr),
         "serve" => cmd_stage4::cmd_serve(tail, paths, stdout, stderr),
+        "rpc" => cmd_stage4::cmd_rpc(tail, paths, stdout, stderr),
         other => {
             write_line(
                 stderr,
@@ -182,7 +183,7 @@ fn run_toolbox(
 }
 
 fn should_emit_update_notice(subcommand: &str, tail: &[String]) -> bool {
-    if matches!(subcommand, "implode" | "serve") {
+    if matches!(subcommand, "implode" | "serve" | "rpc") {
         return false;
     }
     if tail.iter().any(|arg| arg == "--json") {
@@ -203,7 +204,7 @@ fn should_spawn_background_check(
     if !is_stderr_tty || is_update_check_suppressed(env_vars) {
         return false;
     }
-    if matches!(subcommand, "update" | "implode" | "serve")
+    if matches!(subcommand, "update" | "implode" | "serve" | "rpc")
         || tail.iter().any(|arg| arg == "--json")
     {
         return false;
@@ -292,8 +293,9 @@ fn help_text() -> String {
          \x20   doctor [--json]                     Run host, component, OCI engine, and runtime checks\n\
          \x20   setup [--engine podman|docker] [--redo <step>] [--json]  Run idempotent onboarding\n\
          \x20   apple <command> [--help]            Sign in, browse, download, or manage Apple Artifacts\n\
-         \x20   run --app <path.app> [--device <sel>] [--dry-run] [--json]  Boot, install & launch .app\n\
+         \x20   run --app <path.app> [--device <sel>] [--terminate-existing] [--screenshot <path>] [--open-url <url>] [--json]  Boot, install & launch .app\n\
          \x20   serve [--socket <path>] [--max-requests <N>] [--json]       Run local JSON RPC socket\n\
+         \x20   rpc <method> [--params <json>] [--socket <path>] [--json]   Call local xtoolbox serve RPC\n\
          \n\
          GLOBAL FLAGS:\n\
          \x20   -h, --help              Show this help message\n\

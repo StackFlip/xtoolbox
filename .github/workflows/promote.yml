@@ -1,0 +1,104 @@
+name: Promote Nightly to Stable
+
+on:
+  workflow_dispatch:
+    inputs:
+      nightly_tag:
+        description: "Verified nightly tag to promote (e.g. v0.1.0-nightly.42)"
+        required: true
+        type: string
+      verify_binary_format:
+        description: "Verify static Linux ELF64 and Mach-O headers during promotion"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  promote:
+    name: Promote Nightly Release to Stable
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate nightly tag input
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.nightly_tag }}
+          VERIFY_FORMAT: ${{ inputs.verify_binary_format }}
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import os
+          import re
+          import sys
+
+          tag = os.environ["INPUT_TAG"].strip()
+          if not re.match(r"\Av[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z.-]+\Z", tag):
+              sys.exit(f"nightly_tag must be a pre-release SemVer tag (vX.Y.Z-...): {tag!r}")
+          out_path = os.environ["GITHUB_OUTPUT"]
+          with open(out_path, "a", encoding="utf-8") as fh:
+              fh.write(f"nightly_tag={tag}\n")
+              fh.write(f"verify_binary_format={os.environ['VERIFY_FORMAT']}\n")
+          PY
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Download nightly release bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NIGHTLY_TAG: ${{ steps.meta.outputs.nightly_tag }}
+        run: |
+          set -eu
+          mkdir -p nightly-in/nightly
+          gh release download "${NIGHTLY_TAG}" --dir nightly-in
+          if [ -f nightly-in/latest ]; then
+            mv nightly-in/latest nightly-in/nightly/latest
+          else
+            printf '%s\n' "${NIGHTLY_TAG#v}" > nightly-in/nightly/latest
+          fi
+
+      - name: Build xtoolbox-release signer without signing secret
+        run: |
+          cargo build --manifest-path tools/xtoolbox-release/Cargo.toml --release --locked
+
+      - name: Promote verified nightly bundle to stable
+        env:
+          XTOOLBOX_MINISIGN_SECRET_KEY: ${{ secrets.XTOOLBOX_MINISIGN_SECRET_KEY }}
+          VERIFY_FORMAT: ${{ steps.meta.outputs.verify_binary_format }}
+        run: |
+          set -eu
+          if [ -z "${XTOOLBOX_MINISIGN_SECRET_KEY}" ]; then
+            echo "XTOOLBOX_MINISIGN_SECRET_KEY secret is not configured" >&2
+            exit 1
+          fi
+          extra_flags=""
+          if [ "${VERIFY_FORMAT}" = "true" ]; then
+            extra_flags="--verify-binary-format --require-static-linux"
+          fi
+          ./tools/xtoolbox-release/target/release/xtoolbox-release promote \
+            --from-dir nightly-in \
+            --out-dir stable-out \
+            --use-production-pubkey \
+            --secret-key-env XTOOLBOX_MINISIGN_SECRET_KEY \
+            --require-production-pubkey \
+            ${extra_flags} \
+            --json
+
+      - name: Upload promoted stable release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: promoted-stable-${{ steps.meta.outputs.nightly_tag }}
+          path: stable-out
+          if-no-files-found: error

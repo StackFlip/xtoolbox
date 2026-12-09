@@ -12,10 +12,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::apple_store::{AppleArtifactKind, add_reference, list_artifacts, resolve_artifact_hash};
 use crate::atomic::{ensure_dir, read_bounded};
+use crate::config::ToolboxConfig;
 use crate::doctor::find_executable_in_os_path;
-use crate::manifest::MANIFEST_BYTES_MAX;
+use crate::manifest::{ComponentId, MANIFEST_BYTES_MAX};
 use crate::paths::ToolboxPaths;
-use crate::swift::run_command_bounded;
+use crate::project::discover_project_pins;
+use crate::store::ComponentStore;
+use crate::swift::{IsolatedSwiftlyProvider, run_command_bounded};
 use crate::{CoreError, validate_version_str};
 
 /// Environment variable selecting or overriding the `xsim` OCI container engine.
@@ -464,6 +467,73 @@ pub fn stage_runtime_from_apple_store(
         runtime_dir,
         prefix_dir,
     })
+}
+
+/// Applies the `xsim` directory contract and container engine environment onto `command`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "exec seam: respects caller XSIM_ENGINE override before applying persisted config"
+)]
+pub fn apply_xsim_command_env(
+    command: &mut Command,
+    paths: &ToolboxPaths,
+    configured_engine: Option<ContainerEngine>,
+) {
+    let contract = paths.xsim_env_contract();
+    for (key, value) in contract.as_env_pairs() {
+        command.env(key, value);
+    }
+    command.env(ENV_XSIM_CONFIG_DIR, paths.xsim_config_dir());
+
+    if std::env::var_os(ENV_XSIM_ENGINE).is_none()
+        && let Some(engine) = configured_engine
+    {
+        command.env(ENV_XSIM_ENGINE, engine.as_str());
+    }
+}
+
+/// Builds a configured [`Command`] targeting `xsim` (respecting `.xtool-version` pins on
+/// Linux) or `xcrun` on macOS.
+///
+/// # Errors
+///
+/// Returns [`CoreError::NoActiveVersion`] when `xsim` is not installed on non-macOS hosts,
+/// or propagates config/pin/store lookup errors.
+#[cfg(target_os = "macos")]
+pub fn build_xsim_command(
+    _paths: &ToolboxPaths,
+    _cwd: Option<&Path>,
+) -> Result<Command, CoreError> {
+    Ok(Command::new("xcrun"))
+}
+
+/// Builds a configured [`Command`] targeting the resolved `xsim` executable and environment
+/// seam (`XSIM_APPLE_STORE`, `XSIM_RUNTIMES_DIR`, `XSIM_STATE_DIR`, `XSIM_CONFIG_DIR`, `XSIM_ENGINE`).
+///
+/// # Errors
+///
+/// Returns [`CoreError::NoActiveVersion`] when `xsim` is not installed, or propagates
+/// project-pin/store/config errors.
+#[cfg(not(target_os = "macos"))]
+pub fn build_xsim_command(paths: &ToolboxPaths, cwd: Option<&Path>) -> Result<Command, CoreError> {
+    let project_pins = match cwd {
+        Some(dir) => discover_project_pins(dir)?,
+        None => None,
+    };
+    let pin = project_pins
+        .as_ref()
+        .and_then(|pins| pins.version_for(ComponentId::Xsim));
+    let store = ComponentStore::new(paths);
+    let provider = IsolatedSwiftlyProvider;
+    let xsim_bin = store
+        .resolve_effective_executable(ComponentId::Xsim, pin, &provider)?
+        .ok_or(CoreError::NoActiveVersion {
+            component: ComponentId::Xsim,
+        })?;
+    let cfg = ToolboxConfig::load(paths)?;
+    let mut command = Command::new(xsim_bin);
+    apply_xsim_command_env(&mut command, paths, cfg.container_engine);
+    Ok(command)
 }
 
 #[cfg(test)]

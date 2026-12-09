@@ -17,7 +17,7 @@ use xtoolbox_core::project::discover_project_pins;
 use xtoolbox_core::shim::{BypassPolicy, PrefixedTool, ShimTool};
 use xtoolbox_core::store::ComponentStore;
 use xtoolbox_core::swift::{IsolatedSwiftlyProvider, SwiftProvider};
-use xtoolbox_core::xsim::{ENV_XSIM_CONFIG_DIR, ENV_XSIM_ENGINE};
+use xtoolbox_core::xsim::apply_xsim_command_env;
 use xtoolbox_core::{CoreError, PRODUCT_NAME};
 
 use crate::write_line;
@@ -45,23 +45,11 @@ pub(crate) fn resolve_tool_executable(
 }
 
 /// Applies the `xsim` directory and container-engine environment seam onto `command`.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "exec seam: checks whether caller already supplied XSIM_ENGINE before applying config"
-)]
 pub(crate) fn apply_xsim_env(command: &mut Command, paths: &ToolboxPaths) {
-    let contract = paths.xsim_env_contract();
-    for (key, value) in contract.as_env_pairs() {
-        command.env(key, value);
-    }
-    command.env(ENV_XSIM_CONFIG_DIR, paths.xsim_config_dir());
-
-    if env::var_os(ENV_XSIM_ENGINE).is_none()
-        && let Ok(cfg) = ToolboxConfig::load(paths)
-        && let Some(engine) = cfg.container_engine
-    {
-        command.env(ENV_XSIM_ENGINE, engine.as_str());
-    }
+    let configured = ToolboxConfig::load(paths)
+        .ok()
+        .and_then(|cfg| cfg.container_engine);
+    apply_xsim_command_env(command, paths, configured);
 }
 
 /// Dispatches an optional `argv[0]` symlink Shim invocation.

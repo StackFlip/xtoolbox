@@ -11,8 +11,9 @@ use std::process::ExitCode;
 use serde::Serialize;
 use xtoolbox_core::manifest::{Channel, PRODUCTION_MINISIGN_PUBKEY};
 use xtoolbox_release::{
-    BuildManifestOptions, KeygenOptions, PackageTarballOptions, ReleaseError, SecretKeySource,
-    VerifyReleaseOptions, run_build_manifest, run_keygen, run_package_tarball, run_verify_release,
+    BuildManifestOptions, KeygenOptions, PackageTarballOptions, PromoteReleaseOptions,
+    PromoteVerifyOptions, ReleaseError, SecretKeySource, VerifyReleaseOptions, run_build_manifest,
+    run_keygen, run_package_tarball, run_promote_release, run_verify_release,
 };
 
 const USAGE: &str = "\
@@ -24,6 +25,11 @@ Usage:
       [--require-production-pubkey] [--allow-loopback-http] [--json]
   xtoolbox-release verify-release --dir <release-dir> --channel <stable|nightly>
       (--pubkey <base64> | --use-production-pubkey)
+      [--verify-binary-format] [--require-static-linux] [--allow-loopback-http] [--json]
+  xtoolbox-release promote --from-dir <nightly-dir> --out-dir <stable-dir>
+      (--pubkey <base64> | --use-production-pubkey)
+      (--secret-key <path> | --secret-key-env <VAR>)
+      [--published-at <RFC3339-UTC>] [--require-production-pubkey]
       [--verify-binary-format] [--require-static-linux] [--allow-loopback-http] [--json]
 ";
 
@@ -44,6 +50,10 @@ enum ParsedCommand {
     },
     VerifyRelease {
         options: VerifyReleaseOptions,
+        json: bool,
+    },
+    Promote {
+        options: PromoteReleaseOptions,
         json: bool,
     },
 }
@@ -140,6 +150,18 @@ fn execute_command(cmd: ParsedCommand, stdout: &mut impl Write) -> Result<(), Re
             );
             emit_output(stdout, json, &report, &text)
         }
+        ParsedCommand::Promote { options, json } => {
+            let report = run_promote_release(&options)?;
+            let text = format!(
+                "promoted {} release {} -> {} ({} tarballs) in {}",
+                report.from_channel.as_str(),
+                report.version,
+                report.to_channel.as_str(),
+                report.promoted_targets.len(),
+                report.out_dir.display()
+            );
+            emit_output(stdout, json, &report, &text)
+        }
     }
 }
 
@@ -170,6 +192,7 @@ fn parse_command(args: &[String]) -> Result<ParsedCommand, ReleaseError> {
         "package-tarball" => parse_package_tarball(rest),
         "build-manifest" => parse_build_manifest(rest),
         "verify-release" => parse_verify_release(rest),
+        "promote" => parse_promote(rest),
         other => Err(ReleaseError::InvalidArgument(format!(
             "unknown subcommand '{other}'"
         ))),
@@ -427,6 +450,105 @@ fn finish_verify_release(
     })
 }
 
+#[derive(Default)]
+struct PromoteFlags {
+    from_dir: Option<PathBuf>,
+    out_dir: Option<PathBuf>,
+    pubkey: Option<String>,
+    use_production_pubkey: bool,
+    secret_key_file: Option<PathBuf>,
+    secret_key_env: Option<String>,
+    published_at: Option<String>,
+    verify: VerifyFlags,
+    require_production_pubkey: bool,
+    json: bool,
+}
+
+fn parse_promote(args: &[String]) -> Result<ParsedCommand, ReleaseError> {
+    let mut b = PromoteFlags::default();
+    let mut idx = 0;
+
+    while let Some(arg) = args.get(idx).map(String::as_str) {
+        match arg {
+            "-h" | "--help" => return Ok(ParsedCommand::Help),
+            "--use-production-pubkey" => b.use_production_pubkey = true,
+            "--allow-loopback-http" => b.verify.allow_loopback_http = true,
+            "--require-production-pubkey" => b.require_production_pubkey = true,
+            "--verify-binary-format" => b.verify.verify_binary_format = true,
+            "--require-static-linux" => b.verify.require_static_linux = true,
+            "--json" => b.json = true,
+            "--from-dir" => {
+                b.from_dir = Some(PathBuf::from(next_flag_value(args, &mut idx, arg)?));
+            }
+            "--out-dir" => {
+                b.out_dir = Some(PathBuf::from(next_flag_value(args, &mut idx, arg)?));
+            }
+            "--pubkey" => b.pubkey = Some(next_flag_value(args, &mut idx, arg)?.to_owned()),
+            "--secret-key" => {
+                b.secret_key_file = Some(PathBuf::from(next_flag_value(args, &mut idx, arg)?));
+            }
+            "--secret-key-env" => {
+                b.secret_key_env = Some(next_flag_value(args, &mut idx, arg)?.to_owned());
+            }
+            "--published-at" => {
+                b.published_at = Some(next_flag_value(args, &mut idx, arg)?.to_owned());
+            }
+            other => {
+                return Err(ReleaseError::InvalidArgument(format!(
+                    "unknown promote flag '{other}'"
+                )));
+            }
+        }
+        idx += 1;
+    }
+
+    finish_promote(b)
+}
+
+fn finish_promote(b: PromoteFlags) -> Result<ParsedCommand, ReleaseError> {
+    let Some(from_dir) = b.from_dir else {
+        return Err(ReleaseError::InvalidArgument(String::from(
+            "promote requires --from-dir <nightly-dir>",
+        )));
+    };
+    let Some(out_dir) = b.out_dir else {
+        return Err(ReleaseError::InvalidArgument(String::from(
+            "promote requires --out-dir <stable-dir>",
+        )));
+    };
+    let verify_pubkey = resolve_verify_pubkey(b.pubkey, b.use_production_pubkey)?;
+    let secret_key = match (b.secret_key_file, b.secret_key_env) {
+        (Some(path), None) => SecretKeySource::File(path),
+        (None, Some(var)) => SecretKeySource::EnvVar(var),
+        (Some(_), Some(_)) => {
+            return Err(ReleaseError::InvalidArgument(String::from(
+                "pass either --secret-key or --secret-key-env, not both",
+            )));
+        }
+        (None, None) => {
+            return Err(ReleaseError::InvalidArgument(String::from(
+                "promote requires --secret-key <path> or --secret-key-env <VAR>",
+            )));
+        }
+    };
+    Ok(ParsedCommand::Promote {
+        options: PromoteReleaseOptions {
+            from_dir,
+            out_dir,
+            verify_pubkey,
+            secret_key,
+            published_at: b.published_at,
+            require_production_pubkey: b.require_production_pubkey,
+            verify: PromoteVerifyOptions {
+                allow_loopback_http: b.verify.allow_loopback_http,
+                verify_binary_format: b.verify.verify_binary_format,
+                require_static_linux: b.verify.require_static_linux,
+            },
+        },
+        json: b.json,
+    })
+}
+
 fn next_flag_value<'a>(
     args: &'a [String],
     idx: &mut usize,
@@ -539,6 +661,44 @@ mod tests {
             "--json",
         ]);
         assert_eq!(vr["ok"], true);
+    }
+
+    #[test]
+    fn cli_promote_subcommand_promotes_nightly_to_stable_json() {
+        let dir = TempDir::new().unwrap();
+        let (sk_path, pubkey, rel_dir, spec_path) = setup_cli_release_fixture(dir.path());
+        run_json_ok(&[
+            "build-manifest",
+            "--spec",
+            spec_path.to_str().unwrap(),
+            "--channel",
+            "nightly",
+            "--out-dir",
+            rel_dir.to_str().unwrap(),
+            "--artifacts-dir",
+            rel_dir.to_str().unwrap(),
+            "--secret-key",
+            &sk_path,
+            "--json",
+        ]);
+
+        let stable_dir = dir.path().join("stable-out");
+        let promoted = run_json_ok(&[
+            "promote",
+            "--from-dir",
+            rel_dir.to_str().unwrap(),
+            "--out-dir",
+            stable_dir.to_str().unwrap(),
+            "--pubkey",
+            &pubkey,
+            "--secret-key",
+            &sk_path,
+            "--json",
+        ]);
+        assert_eq!(promoted["ok"], true);
+        assert_eq!(promoted["from_channel"], "nightly");
+        assert_eq!(promoted["to_channel"], "stable");
+        assert_eq!(promoted["version"], "0.2.0");
     }
 
     #[test]
