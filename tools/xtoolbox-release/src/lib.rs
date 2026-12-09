@@ -2862,6 +2862,13 @@ mod tests {
             assert_eq!(oci.repository, "ghcr.io/stackflip/xsim-runtime");
             assert!(oci.digest.starts_with("sha256:"));
         }
+        let xdev = spec
+            .components
+            .xdev
+            .as_ref()
+            .expect("components.template.json must pin xdev");
+        assert_eq!(xdev.status, ComponentStatus::Stable);
+        assert!(xdev.assets.contains_key("linux-x86_64"));
 
         let keys = run_keygen(&KeygenOptions {
             out_dir: dir.path().join("keys"),
@@ -3010,6 +3017,50 @@ mod tests {
             serde_json::json!("https://example.invalid/Xcode.xip#sig");
 
         assert_specs_rejected(&[xsim_bad_gpl, xsim_missing_oci, frag_xip, zsync_dmg, sig_xip]);
+    }
+
+    #[test]
+    fn rejects_invalid_xdev_pins_and_apple_urls() {
+        let mut bad_bytes = sample_spec_json("https://xtoolbox.dev/releases", &["linux-x86_64"]);
+        bad_bytes["components"]["xdev"] = serde_json::json!({
+            "version": "0.1.0-dev",
+            "status": "stable",
+            "assets": {
+                "linux-x86_64": {
+                    "url": "https://releases.stackflip.dev/xdev/0.1.0-dev/xdev-linux-x86_64.tar.gz",
+                    "sha256": "c".repeat(64),
+                    "bytes": 1
+                }
+            }
+        });
+
+        let mut bad_hash = sample_spec_json("https://xtoolbox.dev/releases", &["linux-x86_64"]);
+        bad_hash["components"]["xdev"] = serde_json::json!({
+            "version": "0.1.0-dev",
+            "status": "stable",
+            "assets": {
+                "linux-x86_64": {
+                    "url": "https://releases.stackflip.dev/xdev/0.1.0-dev/xdev-linux-x86_64.tar.gz",
+                    "sha256": format!("{}{}", "0".repeat(48), "a".repeat(16)),
+                    "bytes": 4096
+                }
+            }
+        });
+
+        let mut bad_url = sample_spec_json("https://xtoolbox.dev/releases", &["linux-x86_64"]);
+        bad_url["components"]["xdev"] = serde_json::json!({
+            "version": "0.1.0-dev",
+            "status": "stable",
+            "assets": {
+                "linux-x86_64": {
+                    "url": "https://example.invalid/Xcode.xip",
+                    "sha256": "c".repeat(64),
+                    "bytes": 4096
+                }
+            }
+        });
+
+        assert_specs_rejected(&[bad_bytes, bad_hash, bad_url]);
     }
 
     #[test]

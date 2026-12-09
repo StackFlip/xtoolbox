@@ -3,20 +3,22 @@
 A single-binary iOS development toolbox manager for Linux (with macOS passthrough),
 built in Rust by [StackFlip](https://stackflip.dev) (`xtoolbox.dev`).
 
-> **Status:** Stages 1, 2.1–2.2, 3, and 5.1–5.2 complete + locally rehearsed with
-> `xsim` `0.1.0-dev` (versioned store, `.xtool-version` pins, locks, atomic
+> **Status:** Stages 1, 2.1–2.2, 3, 4.1 (`xdev` sibling integration), and
+> 5.1–5.2 complete + locally rehearsed with `xsim` `0.1.0-dev` and `xdev`
+> `0.1.0-dev` (versioned store, `.xtool-version` pins, locks, atomic
 > activation/rollback, signed manifests, `xtoolbox-release promote` (`nightly` ->
 > `stable`), isolated `swiftly`, `env`/`implode`, background update check,
 > `install.sh`, Apple Artifact Store + `apple stage-runtime`, OS keyring + Apple
 > catalog downloads/SDK install, `doctor` w/ OCI & runtime checks, resumable
-> `setup` w/ `--engine podman|docker`, shared IDMSA auth core, parallel
-> `ArtifactDownloader`, live Linux `simctl`/`xsim` dispatch, `xtoolbox run`
-> (`--terminate-existing` / `--screenshot` / `--open-url`), `xtoolbox serve` +
-> `xtoolbox rpc` simulator control over `0600` `STATE/rpc.sock`, `simctl io
-> recordVideo`, `simctl openurl`, standalone release/promotion CLI & CI
-> workflows, and Stage 2.2 ASC `ASSET`-only upload spike). Public v1.0 awaits
-> production signing key setup, hosted CI runs, and Stage 2.3 native `xtoolbox
-> upload`.
+> `setup` w/ `--engine podman|docker` + `usbmuxd`-only Linux host prep, shared
+> IDMSA auth core, parallel `ArtifactDownloader`, live Linux `simctl`/`xsim`
+> dispatch, managed `xdev` sibling (`install xdev` / `xtoolbox xdev`),
+> `xtoolbox run` (`--terminate-existing` / `--screenshot` / `--open-url`),
+> `xtoolbox serve` + `xtoolbox rpc` simulator control over `0600`
+> `STATE/rpc.sock`, `simctl io recordVideo`, `simctl openurl`, standalone
+> release/promotion CLI & CI workflows, and Stage 2.2 ASC `ASSET`-only upload
+> spike). Public v1.0 awaits `xsim` Stages B–D, production signing key setup,
+> hosted CI runs, and Stage 2.3 native `xtoolbox upload`.
 
 ## Goal
 
@@ -102,7 +104,7 @@ See [docs/roadmap.md](docs/roadmap.md) for per-substage details, operator checkl
 | **Stage 2.2** | **Spike ready** | Standalone ASC `ASSET`-only upload spike (`spikes/asc-upload-spike/`) | Apple Developer account + throwaway `.ipa` |
 | **Stage 2.3** | **Pending** | Native `xtoolbox upload` (`Transporter.app` UX, IPA preflight, 3-tier auth, chunked upload, TestFlight polling) | Gated on Stage 2.2 empirical findings |
 | **Stage 3 (3.1–3.2)** | **Done** | Signed `xsim` OCI release contract ([ADR-004](docs/adr/0004-xsim-oci-release-contract-and-linux-simctl.md)), `Podman`/`Docker` onboarding (`setup --engine`), `doctor` checks, Linux `simctl`/`xsim` dispatch, `apple stage-runtime` | Passed offline checks + live Joint v1.0 iOS 26.5 rehearsal |
-| **Stage 4** | **Linux rehearsed** | StackFlip Joint v1.0 release (`xtoolbox` + `xsim` together: `Podman` + `Docker` `KingfisherApp.app`, `.xtool-version`, `xtoolbox run`, `xtoolbox serve`/`rpc`, `promote`, `recordVideo`, `openurl`, [ADR-005](docs/adr/0005-project-pins-run-and-rpc-daemon.md)) | Production signing key, hosted CI runs, Stage 2.2/2.3 `upload`, macOS packaging |
+| **Stage 4** | **4.1 Done · Joint v1.0 Linux rehearsed (`xsim` B–D active)** | StackFlip Joint v1.0 release: **Stage 4.1 Done** (`xdev` sibling integration: `install xdev`, `xtoolbox xdev`, optional `doctor`, `usbmuxd`-only setup, pinned `components.template.json`, verified loopback rehearsal); joint `xtoolbox` + `xsim` (`Podman` + `Docker` `KingfisherApp.app`, `.xtool-version`, `xtoolbox run`, `serve`/`rpc`, `promote`, `recordVideo`, `openurl`, [ADR-005](docs/adr/0005-project-pins-run-and-rpc-daemon.md)) | `xsim` Stages B–D, production signing key, hosted CI runs, Stage 2.2/2.3 `upload`, macOS packaging |
 | **Post-v1** | **In progress** | `.xtool-version` pins (`Done`), `xtoolbox run` (`Done`), `xtoolbox serve` + `xtoolbox rpc` (`Done`), `nightly` -> `stable` promotion (`Done`); remaining: GPUI desktop app client, `.zsync` deltas, store signing | GPUI frontend & remaining items after Joint v1.0 |
 
 ## Development

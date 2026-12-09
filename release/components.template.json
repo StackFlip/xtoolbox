@@ -62,6 +62,17 @@
         "gpl_source_sha256": "b41296c11067a46411ba808990dc9a8156eb30be4ec7616d1ed696ffdc97c73e",
         "gpl_source_bytes": 25540420
       }
+    },
+    "xdev": {
+      "version": "0.1.0-dev",
+      "status": "stable",
+      "assets": {
+        "linux-x86_64": {
+          "url": "https://releases.stackflip.dev/xdev/0.1.0-dev/xdev-linux-x86_64.tar.gz",
+          "sha256": "d433ad2295312cc927e367270826bb3a3cf93baa6b77b7f57a0f5a7ec921d084",
+          "bytes": 1821727
+        }
+      }
     }
   },
   "compat": [
