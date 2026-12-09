@@ -444,7 +444,7 @@ impl<'a> ComponentStore<'a> {
                 let candidate = swift_provider.swift_binary_path(self.paths);
                 Ok(candidate.is_file().then_some(candidate))
             }
-            ComponentId::Xtool | ComponentId::Xsim => {
+            ComponentId::Xtool | ComponentId::Xsim | ComponentId::Xdev => {
                 let Some(version) = self.active_version(component)? else {
                     return Ok(None);
                 };
@@ -541,6 +541,7 @@ impl<'a> ComponentStore<'a> {
             ComponentId::Xtool => &["xtool.AppImage", "xtool", "bin/xtool"],
             ComponentId::Swift => &["usr/bin/swift", "bin/swift"],
             ComponentId::Xsim => &["bin/xsim", "xsim"],
+            ComponentId::Xdev => &["bin/xdev", "xdev"],
         };
         for rel in candidates {
             let candidate = dir.join(rel);
@@ -676,6 +677,9 @@ mod tests {
         } else if component == ComponentId::Xsim {
             ensure_dir(&staging.join("bin")).unwrap();
             write_atomic(&staging.join("bin").join("xsim"), b"#!/bin/sh\n").unwrap();
+        } else if component == ComponentId::Xdev {
+            ensure_dir(&staging.join("bin")).unwrap();
+            write_atomic(&staging.join("bin").join("xdev"), b"#!/bin/sh\n").unwrap();
         } else {
             write_atomic(&staging.join("xtool.AppImage"), b"dummy").unwrap();
         }

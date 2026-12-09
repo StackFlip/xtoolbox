@@ -92,6 +92,8 @@ pub enum ComponentId {
     Swift,
     /// Managed `xsim` simulator runtime host package.
     Xsim,
+    /// Managed sibling `xdev` React Native / Expo / `NitroUI` builder CLI.
+    Xdev,
 }
 
 impl ComponentId {
@@ -103,6 +105,7 @@ impl ComponentId {
             Self::Xtool => "xtool",
             Self::Swift => "swift",
             Self::Xsim => "xsim",
+            Self::Xdev => "xdev",
         }
     }
 
@@ -119,6 +122,7 @@ impl ComponentId {
             "xtool" => Some(Self::Xtool),
             "swift" => Some(Self::Swift),
             "xsim" => Some(Self::Xsim),
+            "xdev" => Some(Self::Xdev),
             _ => None,
         };
         if let Some(component) = parsed {
@@ -168,7 +172,7 @@ pub struct ComponentSlot {
 }
 
 /// Canonical component slots reserved in the manifest schema (ADR-001 & ADR-002).
-pub const RESERVED_COMPONENT_SLOTS: [ComponentSlot; 4] = [
+pub const RESERVED_COMPONENT_SLOTS: [ComponentSlot; 5] = [
     ComponentSlot {
         id: ComponentId::Xtoolbox,
         status: ComponentStatus::Stable,
@@ -185,15 +189,21 @@ pub const RESERVED_COMPONENT_SLOTS: [ComponentSlot; 4] = [
         id: ComponentId::Xsim,
         status: ComponentStatus::Stable,
     },
+    ComponentSlot {
+        id: ComponentId::Xdev,
+        status: ComponentStatus::Stable,
+    },
 ];
 
 /// Looks up the default manifest slot for a component.
 #[must_use]
 pub const fn slot_for(component: ComponentId) -> ComponentSlot {
     let status = match component {
-        ComponentId::Xtoolbox | ComponentId::Xtool | ComponentId::Swift | ComponentId::Xsim => {
-            ComponentStatus::Stable
-        }
+        ComponentId::Xtoolbox
+        | ComponentId::Xtool
+        | ComponentId::Swift
+        | ComponentId::Xsim
+        | ComponentId::Xdev => ComponentStatus::Stable,
     };
     ComponentSlot {
         id: component,
@@ -293,6 +303,9 @@ pub struct ManifestComponents {
     /// Managed `xsim` simulator host entry (optional).
     #[serde(default)]
     pub xsim: Option<ComponentEntry>,
+    /// Managed sibling `xdev` CLI release (optional).
+    #[serde(default)]
+    pub xdev: Option<ComponentEntry>,
 }
 
 /// Compatibility classification in the manifest's `compat` matrix.
@@ -402,6 +415,11 @@ impl SignedManifest {
             ComponentId::Xsim => resolve_entry(
                 ComponentId::Xsim,
                 self.components.xsim.as_ref(),
+                allow_preview,
+            ),
+            ComponentId::Xdev => resolve_entry(
+                ComponentId::Xdev,
+                self.components.xdev.as_ref(),
                 allow_preview,
             ),
         }
@@ -917,6 +935,7 @@ mod tests {
             ComponentId::Xtool,
             ComponentId::Swift,
             ComponentId::Xsim,
+            ComponentId::Xdev,
         ] {
             assert_eq!(ComponentId::parse(component.as_str()), Some(component));
         }

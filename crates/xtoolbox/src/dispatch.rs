@@ -72,7 +72,7 @@ pub fn run_shim(
     run_prefixed(prefixed, args, paths, cwd, stderr)
 }
 
-/// Dispatches a prefixed tool command (`xtoolbox xtool/swift/simctl/xsim ...`).
+/// Dispatches a prefixed tool command (`xtoolbox xtool/swift/simctl/xsim/xdev ...`).
 pub fn run_prefixed(
     tool: PrefixedTool,
     args: &[String],
@@ -85,6 +85,75 @@ pub fn run_prefixed(
         PrefixedTool::Swift => run_swift(args, paths, cwd, stderr),
         PrefixedTool::Simctl => run_simctl(args, paths, cwd, stderr),
         PrefixedTool::Xsim => run_xsim(args, paths, cwd, stderr),
+        PrefixedTool::Xdev => run_xdev(args, paths, cwd, stderr),
+    }
+}
+
+fn run_xdev(
+    args: &[String],
+    paths: &ToolboxPaths,
+    cwd: Option<&Path>,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let executable = match resolve_tool_executable(paths, cwd, ComponentId::Xdev) {
+        Ok(Some(path)) => path,
+        Ok(None) => {
+            write_line(
+                stderr,
+                format_args!("{PRODUCT_NAME}: xdev is not installed. Run 'xtoolbox install xdev'."),
+            );
+            return ExitCode::from(EXIT_UNAVAILABLE);
+        }
+        Err(err) => {
+            write_line(stderr, format_args!("{PRODUCT_NAME}: {err}"));
+            return ExitCode::from(EXIT_UNAVAILABLE);
+        }
+    };
+
+    let swift_provider = IsolatedSwiftlyProvider;
+    let mut command = Command::new(&executable);
+    command.args(args);
+    command.env(
+        "PATH",
+        prepend_path_dir(&swift_provider.path_prepend_dir(paths)),
+    );
+    for (key, value) in swift_provider.env_pairs(paths) {
+        command.env(key, value);
+    }
+    apply_xdev_sibling_env(&mut command, paths, cwd);
+
+    exec_or_status(&mut command, &executable, stderr)
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "exec seam: checks XTOOLBOX_DARWIN_SDK override and HOME/.swiftpm darwin.artifactbundle"
+)]
+fn apply_xdev_sibling_env(command: &mut Command, paths: &ToolboxPaths, cwd: Option<&Path>) {
+    command.env("XTOOLBOX_HOME", paths.data_dir());
+    command.env("XTOOLBOX_CACHE_DIR", paths.cache_dir());
+    if let Ok(Some(xtool_bin)) = resolve_tool_executable(paths, cwd, ComponentId::Xtool) {
+        command.env("XTOOLBOX_XTOOL", xtool_bin);
+    }
+    if let Ok(Some(swift_bin)) = resolve_tool_executable(paths, cwd, ComponentId::Swift) {
+        command.env("XTOOLBOX_SWIFT", swift_bin);
+    }
+    #[cfg(target_os = "macos")]
+    command.env("XTOOLBOX_SIMCTL", "/usr/bin/xcrun");
+    #[cfg(not(target_os = "macos"))]
+    if let Ok(Some(xsim_bin)) = resolve_tool_executable(paths, cwd, ComponentId::Xsim) {
+        command.env("XTOOLBOX_SIMCTL", xsim_bin);
+    }
+    if env::var_os("XTOOLBOX_DARWIN_SDK").is_none()
+        && let Some(home) = env::var_os("HOME")
+    {
+        let bundle = PathBuf::from(home)
+            .join(".swiftpm")
+            .join("swift-sdks")
+            .join("darwin.artifactbundle");
+        if bundle.is_dir() {
+            command.env("XTOOLBOX_DARWIN_SDK", bundle);
+        }
     }
 }
 

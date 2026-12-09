@@ -1459,6 +1459,7 @@ fn enforce_manifest_policy(manifest: &SignedManifest) -> Result<(), ReleaseError
         ("xtool", manifest.components.xtool.as_ref()),
         ("swift", manifest.components.swift.as_ref()),
         ("xsim", manifest.components.xsim.as_ref()),
+        ("xdev", manifest.components.xdev.as_ref()),
     ] {
         if let Some(entry) = entry {
             for (target, asset) in &entry.assets {

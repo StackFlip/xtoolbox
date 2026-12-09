@@ -413,6 +413,14 @@ fn resolve_update_targets(
     {
         list.push(ComponentId::Xsim);
     }
+    if manifest
+        .components
+        .xdev
+        .as_ref()
+        .is_some_and(|entry| entry.status.is_visible(allow_preview))
+    {
+        list.push(ComponentId::Xdev);
+    }
     list
 }
 
@@ -520,6 +528,7 @@ fn stage_asset(
         ComponentId::Xtool => Path::new("xtool.AppImage"),
         ComponentId::Swift => Path::new("bin/swiftly"),
         ComponentId::Xsim => Path::new("bin/xsim"),
+        ComponentId::Xdev => Path::new("bin/xdev"),
     };
     let _ = stage_single_executable(part_path, staging_dir, rel_dest)?;
     Ok(())
@@ -847,6 +856,7 @@ fn find_staged_binary(staging_dir: &Path, component: ComponentId) -> Option<Path
         ComponentId::Xtool => &["xtool.AppImage", "xtool", "bin/xtool"],
         ComponentId::Swift => &["bin/swift", "bin/swiftly", "swiftly"],
         ComponentId::Xsim => &["bin/xsim", "xsim"],
+        ComponentId::Xdev => &["bin/xdev", "xdev"],
     };
     for rel in candidates {
         let candidate = staging_dir.join(rel);

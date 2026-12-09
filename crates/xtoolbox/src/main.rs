@@ -279,6 +279,7 @@ fn help_text() -> String {
          \x20   swift [ARGS...]         Run the isolated managed Swift toolchain\n\
          \x20   simctl [ARGS...]        Apple simctl interface via xsim on Linux (macOS passthrough)\n\
          \x20   xsim [ARGS...]          Managed xsim container lifecycle and compat maintenance\n\
+         \x20   xdev [ARGS...]          Managed sibling xdev CLI with exported toolbox paths\n\
          \n\
          MANAGEMENT COMMANDS:\n\
          \x20   status [--json]                     Show active versions, pins, channel, and paths\n\

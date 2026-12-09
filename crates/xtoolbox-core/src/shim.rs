@@ -87,6 +87,8 @@ pub enum PrefixedTool {
     Simctl,
     /// `xtoolbox xsim ...` (reserved for Stage 3 simulator maintenance)
     Xsim,
+    /// `xtoolbox xdev ...` (Managed Sibling execution with exported `XTOOLBOX_*` paths)
+    Xdev,
 }
 
 impl PrefixedTool {
@@ -98,6 +100,7 @@ impl PrefixedTool {
             Self::Swift => "swift",
             Self::Simctl => "simctl",
             Self::Xsim => "xsim",
+            Self::Xdev => "xdev",
         }
     }
 
@@ -108,7 +111,7 @@ impl PrefixedTool {
             Self::Xtool => Some(ShimTool::Xtool),
             Self::Swift => Some(ShimTool::Swift),
             Self::Simctl => Some(ShimTool::Simctl),
-            Self::Xsim => None,
+            Self::Xsim | Self::Xdev => None,
         }
     }
 }
@@ -121,6 +124,7 @@ pub fn resolve_prefixed_subcommand(subcommand: Option<&str>) -> Option<PrefixedT
         Some("swift") => Some(PrefixedTool::Swift),
         Some("simctl") => Some(PrefixedTool::Simctl),
         Some("xsim") => Some(PrefixedTool::Xsim),
+        Some("xdev") => Some(PrefixedTool::Xdev),
         _ => None,
     }
 }
@@ -275,6 +279,10 @@ mod tests {
             resolve_prefixed_subcommand(Some("xsim")),
             Some(PrefixedTool::Xsim)
         );
+        assert_eq!(
+            resolve_prefixed_subcommand(Some("xdev")),
+            Some(PrefixedTool::Xdev)
+        );
         assert_eq!(resolve_prefixed_subcommand(Some("status")), None);
         assert_eq!(resolve_prefixed_subcommand(None), None);
 
@@ -291,6 +299,7 @@ mod tests {
             Some(ShimTool::Swift)
         );
         assert_eq!(resolve_toolbox_subcommand(Some("xsim")), None);
+        assert_eq!(resolve_toolbox_subcommand(Some("xdev")), None);
         assert_eq!(resolve_toolbox_subcommand(None), None);
     }
 

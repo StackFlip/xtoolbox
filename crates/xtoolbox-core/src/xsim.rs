@@ -193,9 +193,9 @@ pub struct EngineInstallPlan {
     pub distro_family: DistroFamily,
     /// Distro package manager name (`apt-get`, `dnf`, `pacman`, `zypper`, or `manual`).
     pub package_manager: String,
-    /// Debian/Ubuntu alternative package dependency string (`podman | docker.io`).
+    /// Debian/Ubuntu package dependency string (`podman | docker.io, usbmuxd`).
     pub debian_depends: String,
-    /// RPM boolean dependency string (`(podman or docker-ce or moby-engine)`).
+    /// RPM boolean dependency string (`(podman or docker-ce or moby-engine), usbmuxd`).
     pub rpm_requires: String,
     /// Arch optional dependency description string.
     pub arch_optdepends: String,
@@ -247,12 +247,24 @@ pub fn detect_host_distro() -> DistroFamily {
 #[must_use]
 pub fn install_plan_for_distro(distro: DistroFamily) -> EngineInstallPlan {
     let (pkg_mgr, args): (&str, Vec<&str>) = match distro {
-        DistroFamily::DebianUbuntu => ("apt-get", vec!["apt-get", "install", "-y", "podman"]),
-        DistroFamily::FedoraRhel => ("dnf", vec!["dnf", "install", "-y", "podman"]),
-        DistroFamily::Arch => ("pacman", vec!["pacman", "-S", "--noconfirm", "podman"]),
+        DistroFamily::DebianUbuntu => (
+            "apt-get",
+            vec!["apt-get", "install", "-y", "podman", "usbmuxd"],
+        ),
+        DistroFamily::FedoraRhel => ("dnf", vec!["dnf", "install", "-y", "podman", "usbmuxd"]),
+        DistroFamily::Arch => (
+            "pacman",
+            vec!["pacman", "-S", "--noconfirm", "podman", "usbmuxd"],
+        ),
         DistroFamily::OpenSuse => (
             "zypper",
-            vec!["zypper", "--non-interactive", "install", "podman"],
+            vec![
+                "zypper",
+                "--non-interactive",
+                "install",
+                "podman",
+                "usbmuxd",
+            ],
         ),
         DistroFamily::Unknown => ("manual", Vec::new()),
     };
@@ -261,10 +273,10 @@ pub fn install_plan_for_distro(distro: DistroFamily) -> EngineInstallPlan {
     EngineInstallPlan {
         distro_family: distro,
         package_manager: pkg_mgr.to_owned(),
-        debian_depends: String::from("podman | docker.io"),
-        rpm_requires: String::from("(podman or docker-ce or moby-engine)"),
+        debian_depends: String::from("podman | docker.io, usbmuxd"),
+        rpm_requires: String::from("(podman or docker-ce or moby-engine), usbmuxd"),
         arch_optdepends: String::from(
-            "podman: default rootless OCI container engine; docker: optional OCI container engine",
+            "podman: default rootless OCI container engine; docker: optional OCI container engine; usbmuxd: USB iOS device daemon",
         ),
         polkit_action: String::from(POLKIT_INSTALL_ENGINE_ACTION),
         cli_sudo_argv,
@@ -623,15 +635,23 @@ mod tests {
 
         let deb = install_plan_for_distro(DistroFamily::DebianUbuntu);
         assert_eq!(deb.package_manager, "apt-get");
-        assert_eq!(deb.debian_depends, "podman | docker.io");
+        assert_eq!(deb.debian_depends, "podman | docker.io, usbmuxd");
         assert_eq!(deb.polkit_action, POLKIT_INSTALL_ENGINE_ACTION);
         assert_eq!(
             deb.cli_sudo_argv,
-            vec!["sudo", "apt-get", "install", "-y", "podman"]
+            vec!["sudo", "apt-get", "install", "-y", "podman", "usbmuxd"]
         );
         assert_eq!(
             deb.gpui_pkexec_argv,
-            vec!["pkexec", "apt-get", "install", "-y", "podman"]
+            vec!["pkexec", "apt-get", "install", "-y", "podman", "usbmuxd"]
+        );
+
+        let arch = install_plan_for_distro(DistroFamily::Arch);
+        assert!(arch.cli_sudo_argv.contains(&String::from("usbmuxd")));
+        assert!(
+            !arch
+                .cli_sudo_argv
+                .contains(&String::from("libimobiledevice-utils"))
         );
 
         let unk = install_plan_for_distro(DistroFamily::Unknown);

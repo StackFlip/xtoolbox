@@ -243,7 +243,7 @@ impl ToolboxPaths {
     pub fn component_dir(&self, component: ComponentId) -> PathBuf {
         let dir = match component {
             ComponentId::Xtoolbox => self.versions_dir(),
-            ComponentId::Xtool | ComponentId::Swift | ComponentId::Xsim => {
+            ComponentId::Xtool | ComponentId::Swift | ComponentId::Xsim | ComponentId::Xdev => {
                 self.data.join("tools").join(component.as_str())
             }
         };

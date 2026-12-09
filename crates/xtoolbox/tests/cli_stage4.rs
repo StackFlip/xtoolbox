@@ -525,4 +525,68 @@ mod stage4_cli_tests {
         assert!(logged.contains("simctl terminate U-RPC dev.stackflip.App"));
         assert!(logged.contains("simctl shutdown U-RPC"));
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_stage4_resolves_xdev_which_and_injects_managed_sibling_env() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("tb");
+        let fake_home = dir.path().join("userhome");
+        let sdk = fake_home.join(".swiftpm/swift-sdks/darwin.artifactbundle");
+        fs::create_dir_all(&sdk).unwrap();
+        let paths = resolve_home_paths(&home);
+
+        seed_tool_script(
+            &paths,
+            ComponentId::Xtool,
+            "1.24.0",
+            "xtool.AppImage",
+            "#!/bin/sh\necho xtool\n",
+            true,
+        );
+        let xdev_script = "#!/bin/sh\nprintf 'XTOOLBOX_HOME=%s\\nXTOOLBOX_CACHE_DIR=%s\\nXTOOLBOX_XTOOL=%s\\nXTOOLBOX_DARWIN_SDK=%s\\n' \"$XTOOLBOX_HOME\" \"$XTOOLBOX_CACHE_DIR\" \"$XTOOLBOX_XTOOL\" \"$XTOOLBOX_DARWIN_SDK\"\n";
+        seed_tool_script(
+            &paths,
+            ComponentId::Xdev,
+            "0.1.0-dev",
+            "bin/xdev",
+            xdev_script,
+            true,
+        );
+
+        let which_out = run_cli_in(&home, dir.path(), &["which", "xdev", "--json"]);
+        assert!(which_out.status.success());
+        let parsed: serde_json::Value = serde_json::from_slice(&which_out.stdout).unwrap();
+        assert_eq!(parsed["tool"], "xdev");
+        assert!(
+            parsed["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("tools/xdev/0.1.0-dev/bin/xdev")
+        );
+
+        let exec_out = Command::new(bin_path())
+            .current_dir(dir.path())
+            .env("HOME", &fake_home)
+            .env("XTOOLBOX_HOME", &home)
+            .env_remove("XTOOLBOX_DARWIN_SDK")
+            .env_remove("CI")
+            .env_remove("XTOOLBOX_NO_UPDATE_CHECK")
+            .args(["xdev", "doctor"])
+            .output()
+            .unwrap();
+        assert!(
+            exec_out.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&exec_out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&exec_out.stdout);
+        assert!(stdout.contains(&format!("XTOOLBOX_HOME={}", paths.data_dir().display())));
+        assert!(stdout.contains(&format!(
+            "XTOOLBOX_CACHE_DIR={}",
+            paths.cache_dir().display()
+        )));
+        assert!(stdout.contains("xtool.AppImage"));
+        assert!(stdout.contains(&format!("XTOOLBOX_DARWIN_SDK={}", sdk.display())));
+    }
 }

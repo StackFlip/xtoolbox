@@ -316,12 +316,13 @@ fn build_status(paths: &ToolboxPaths, cwd: Option<&Path>) -> Result<StatusOutput
         None => None,
     };
 
-    let mut components = Vec::with_capacity(4);
+    let mut components = Vec::with_capacity(5);
     for id in [
         ComponentId::Xtoolbox,
         ComponentId::Xtool,
         ComponentId::Swift,
         ComponentId::Xsim,
+        ComponentId::Xdev,
     ] {
         components.push(ComponentStatusLine {
             store: store.report(id)?,

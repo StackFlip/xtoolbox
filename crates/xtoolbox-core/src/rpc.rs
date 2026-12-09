@@ -417,12 +417,13 @@ pub fn send_rpc_request(
 fn build_rpc_status(paths: &ToolboxPaths) -> Result<RpcStatusResult, CoreError> {
     let config = ToolboxConfig::load(paths)?;
     let store = ComponentStore::new(paths);
-    let mut components = Vec::with_capacity(4);
+    let mut components = Vec::with_capacity(5);
     for id in [
         ComponentId::Xtoolbox,
         ComponentId::Xtool,
         ComponentId::Swift,
         ComponentId::Xsim,
+        ComponentId::Xdev,
     ] {
         components.push(store.report(id)?);
     }

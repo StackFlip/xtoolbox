@@ -430,6 +430,18 @@ fn check_components(ctx: &DoctorContext) -> DoctorCheck {
             }
         }
     }
+    match store.active_version(ComponentId::Xdev) {
+        Ok(Some(ver)) => active_parts.push(format!("xdev={ver}")),
+        Ok(None) => {}
+        Err(err) => {
+            return DoctorCheck {
+                id: String::from("components"),
+                status: CheckStatus::Fail,
+                summary: String::from("failed reading active xdev pointer"),
+                detail: err.to_string(),
+            };
+        }
+    }
     if missing.is_empty() {
         DoctorCheck {
             id: String::from("components"),

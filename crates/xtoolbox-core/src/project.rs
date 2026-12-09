@@ -161,11 +161,12 @@ fn insert_kv_pin(
         "xtool" => ComponentId::Xtool,
         "swift" => ComponentId::Swift,
         "xsim" => ComponentId::Xsim,
+        "xdev" => ComponentId::Xdev,
         other => {
             return Err(CoreError::ConfigInvalid {
                 message: format!(
                     "{}:{line_no}: unknown component key '{other}' in .xtool-version \
-                     (expected xtool, swift, or xsim)",
+                     (expected xtool, swift, xsim, or xdev)",
                     source_path.display()
                 ),
             });
