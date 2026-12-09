@@ -275,6 +275,28 @@ impl ToolboxPaths {
         self.data.join("runtimes")
     }
 
+    /// Stage 3 extracted iOS runtime directory (`DATA/runtimes/ios/<version>`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidVersion`] if `version` is unsafe as a directory component.
+    pub fn ios_runtime_dir(&self, version: &str) -> Result<PathBuf, CoreError> {
+        validate_version_str(version)?;
+        Ok(self.runtimes_dir().join("ios").join(version))
+    }
+
+    /// Per-user `xsim` configuration directory (`CONFIG/xsim`).
+    #[must_use]
+    pub fn xsim_config_dir(&self) -> PathBuf {
+        self.config.join("xsim")
+    }
+
+    /// Stage 3 per-runtime `xsim` prefix directory (`STATE/xsim/prefixes`).
+    #[must_use]
+    pub fn xsim_prefixes_dir(&self) -> PathBuf {
+        self.state.join("xsim").join("prefixes")
+    }
+
     /// Per-component advisory lock directory (`STATE/locks`).
     #[must_use]
     pub fn locks_dir(&self) -> PathBuf {
@@ -567,6 +589,18 @@ mod tests {
         assert_eq!(pairs[0].0, "XSIM_APPLE_STORE");
         assert_eq!(pairs[1].0, "XSIM_RUNTIMES_DIR");
         assert_eq!(pairs[2].0, "XSIM_STATE_DIR");
+        assert_eq!(
+            paths.xsim_config_dir(),
+            Path::new("/tmp/xt-root/config/xsim")
+        );
+        assert_eq!(
+            paths.xsim_prefixes_dir(),
+            Path::new("/tmp/xt-root/state/xsim/prefixes")
+        );
+        assert_eq!(
+            paths.ios_runtime_dir("26.5").unwrap(),
+            Path::new("/mnt/fast-nvme/xtoolbox-data/runtimes/ios/26.5")
+        );
     }
 
     #[test]

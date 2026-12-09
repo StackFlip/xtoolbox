@@ -1,0 +1,724 @@
+//! `xsim` Stage 3 integration: OCI container engine onboarding (`Podman` default, `Docker`
+//! first-class option), distro install planning (`sudo` / `pkexec`), and iOS runtime staging.
+
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde::{Deserialize, Serialize};
+
+use crate::apple_store::{AppleArtifactKind, add_reference, list_artifacts, resolve_artifact_hash};
+use crate::atomic::{ensure_dir, read_bounded};
+use crate::doctor::find_executable_in_os_path;
+use crate::manifest::MANIFEST_BYTES_MAX;
+use crate::paths::ToolboxPaths;
+use crate::swift::run_command_bounded;
+use crate::{CoreError, validate_version_str};
+
+/// Environment variable selecting or overriding the `xsim` OCI container engine.
+pub const ENV_XSIM_ENGINE: &str = "XSIM_ENGINE";
+
+/// Environment variable pointing `xsim` at persisted config under `CONFIG/xsim`.
+pub const ENV_XSIM_CONFIG_DIR: &str = "XSIM_CONFIG_DIR";
+
+/// `PolicyKit` action ID authorizing 1-click GUI container engine installation.
+pub const POLKIT_INSTALL_ENGINE_ACTION: &str = "dev.stackflip.xsim.install-engine";
+
+/// Bounded timeout in seconds for host OCI engine availability probes (`podman`/`docker`).
+pub const ENGINE_PROBE_TIMEOUT_SECS: u64 = 5;
+
+/// Maximum directories scanned per runtimes root during `xsim` runtime discovery.
+pub const RUNTIME_SCAN_MAX: usize = 64;
+
+/// Supported upstream OCI container engines for running `xsim` containers.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ContainerEngine {
+    /// Rootless `podman` (default engine).
+    #[default]
+    Podman,
+    /// `docker` engine running the exact same signed OCI runtime image.
+    Docker,
+}
+
+impl ContainerEngine {
+    /// Returns the canonical lowercase engine name used in CLI flags and config files.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Podman => "podman",
+            Self::Docker => "docker",
+        }
+    }
+
+    /// Parses a canonical engine identifier (`podman` or `docker`).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "podman" => Some(Self::Podman),
+            "docker" => Some(Self::Docker),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for ContainerEngine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Live availability probe result for host OCI container engines.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineProbe {
+    /// Whether `podman --version` succeeds cleanly on `PATH`.
+    pub podman_available: bool,
+    /// Whether the `docker` daemon responds cleanly to `docker info`.
+    pub docker_daemon_reachable: bool,
+}
+
+/// Resolution result for selecting a container engine or prompting onboarding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineSelection {
+    /// Proceed with the resolved OCI container engine.
+    UseEngine(ContainerEngine),
+    /// `podman` is missing while `docker` daemon is reachable; ask to use Docker or install Podman.
+    PromptUseDockerOrInstallPodman,
+    /// Neither engine is available; prompt to install `podman` (`sudo` CLI / `pkexec` GUI).
+    PromptInstallPodman,
+}
+
+impl EngineSelection {
+    /// Returns the canonical kebab-case status label emitted in `--json` diagnostics.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UseEngine(ContainerEngine::Podman) => "use-podman",
+            Self::UseEngine(ContainerEngine::Docker) => "use-docker",
+            Self::PromptUseDockerOrInstallPodman => "prompt-docker-or-podman",
+            Self::PromptInstallPodman => "prompt-install-podman",
+        }
+    }
+}
+
+/// Resolves the active container engine using `cli -> env -> config -> podman -> docker` precedence.
+#[must_use]
+pub const fn resolve_engine(
+    cli_override: Option<ContainerEngine>,
+    env_override: Option<ContainerEngine>,
+    configured: Option<ContainerEngine>,
+    probe: EngineProbe,
+) -> EngineSelection {
+    if let Some(engine) = cli_override {
+        return EngineSelection::UseEngine(engine);
+    }
+    if let Some(engine) = env_override {
+        return EngineSelection::UseEngine(engine);
+    }
+    if let Some(engine) = configured {
+        return EngineSelection::UseEngine(engine);
+    }
+    if probe.podman_available {
+        return EngineSelection::UseEngine(ContainerEngine::Podman);
+    }
+    if probe.docker_daemon_reachable {
+        return EngineSelection::PromptUseDockerOrInstallPodman;
+    }
+    EngineSelection::PromptInstallPodman
+}
+
+/// Probes `podman --version` and `docker info` on `path_env` with a bounded timeout.
+#[must_use]
+pub fn probe_host_engines(path_env: Option<&OsStr>) -> EngineProbe {
+    let podman_available = check_engine_binary("podman", "--version", path_env);
+    let docker_daemon_reachable = check_engine_binary("docker", "info", path_env);
+    EngineProbe {
+        podman_available,
+        docker_daemon_reachable,
+    }
+}
+
+fn check_engine_binary(binary: &str, arg: &str, path_env: Option<&OsStr>) -> bool {
+    let Some(bin_path) = find_executable_in_os_path(binary, path_env) else {
+        return false;
+    };
+    let mut cmd = Command::new(bin_path);
+    cmd.arg(arg);
+    match run_command_bounded(&mut cmd, ENGINE_PROBE_TIMEOUT_SECS) {
+        Ok(out) => !out.timed_out && out.success,
+        Err(_) => false,
+    }
+}
+
+/// Linux distribution family recognized for OCI engine onboarding plans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DistroFamily {
+    /// Debian, Ubuntu, `Pop!_OS`, Linux Mint, or derivative using `apt-get`.
+    DebianUbuntu,
+    /// Fedora, RHEL, `CentOS`, Rocky, `AlmaLinux`, or derivative using `dnf`.
+    FedoraRhel,
+    /// Arch Linux or derivative using `pacman`.
+    Arch,
+    /// openSUSE or SUSE Linux Enterprise using `zypper`.
+    OpenSuse,
+    /// Unrecognized distribution requiring manual container engine installation.
+    Unknown,
+}
+
+impl DistroFamily {
+    /// Returns the canonical kebab-case distro family identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DebianUbuntu => "debian-ubuntu",
+            Self::FedoraRhel => "fedora-rhel",
+            Self::Arch => "arch",
+            Self::OpenSuse => "opensuse",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Distro-aware CLI (`sudo`) and GUI (`pkexec`) `podman` onboarding plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineInstallPlan {
+    /// Classified host distribution family.
+    pub distro_family: DistroFamily,
+    /// Distro package manager name (`apt-get`, `dnf`, `pacman`, `zypper`, or `manual`).
+    pub package_manager: String,
+    /// Debian/Ubuntu alternative package dependency string (`podman | docker.io`).
+    pub debian_depends: String,
+    /// RPM boolean dependency string (`(podman or docker-ce or moby-engine)`).
+    pub rpm_requires: String,
+    /// Arch optional dependency description string.
+    pub arch_optdepends: String,
+    /// `PolicyKit` action ID for elevated GUI onboarding (`dev.stackflip.xsim.install-engine`).
+    pub polkit_action: String,
+    /// Command vector run by CLI onboarding (`sudo ...`).
+    pub cli_sudo_argv: Vec<String>,
+    /// Command vector run by GUI onboarding (`pkexec ...`).
+    pub gpui_pkexec_argv: Vec<String>,
+    /// Verification command vector (`podman --version`).
+    pub verify_argv: Vec<String>,
+}
+
+/// Parses `/etc/os-release` contents into a [`DistroFamily`].
+#[must_use]
+pub fn parse_os_release(content: &str) -> DistroFamily {
+    let mut id_val = String::new();
+    let mut id_like_val = String::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(raw) = trimmed.strip_prefix("ID=") {
+            id_val = unquote_os_release(raw);
+        } else if let Some(raw) = trimmed.strip_prefix("ID_LIKE=") {
+            id_like_val = unquote_os_release(raw);
+        }
+    }
+    if let Some(family) = classify_distro_token(&id_val) {
+        return family;
+    }
+    for tok in id_like_val.split_whitespace() {
+        if let Some(family) = classify_distro_token(tok) {
+            return family;
+        }
+    }
+    DistroFamily::Unknown
+}
+
+/// Reads `/etc/os-release` if available and returns the classified [`DistroFamily`].
+#[must_use]
+pub fn detect_host_distro() -> DistroFamily {
+    let Ok(raw) = read_bounded(Path::new("/etc/os-release"), 65_536) else {
+        return DistroFamily::Unknown;
+    };
+    let text = String::from_utf8_lossy(&raw);
+    parse_os_release(&text)
+}
+
+/// Builds the CLI (`sudo`) and GUI (`pkexec`) onboarding plan for `distro`.
+#[must_use]
+pub fn install_plan_for_distro(distro: DistroFamily) -> EngineInstallPlan {
+    let (pkg_mgr, args): (&str, Vec<&str>) = match distro {
+        DistroFamily::DebianUbuntu => ("apt-get", vec!["apt-get", "install", "-y", "podman"]),
+        DistroFamily::FedoraRhel => ("dnf", vec!["dnf", "install", "-y", "podman"]),
+        DistroFamily::Arch => ("pacman", vec!["pacman", "-S", "--noconfirm", "podman"]),
+        DistroFamily::OpenSuse => (
+            "zypper",
+            vec!["zypper", "--non-interactive", "install", "podman"],
+        ),
+        DistroFamily::Unknown => ("manual", Vec::new()),
+    };
+    let cli_sudo_argv = prefix_argv("sudo", &args);
+    let gpui_pkexec_argv = prefix_argv("pkexec", &args);
+    EngineInstallPlan {
+        distro_family: distro,
+        package_manager: pkg_mgr.to_owned(),
+        debian_depends: String::from("podman | docker.io"),
+        rpm_requires: String::from("(podman or docker-ce or moby-engine)"),
+        arch_optdepends: String::from(
+            "podman: default rootless OCI container engine; docker: optional OCI container engine",
+        ),
+        polkit_action: String::from(POLKIT_INSTALL_ENGINE_ACTION),
+        cli_sudo_argv,
+        gpui_pkexec_argv,
+        verify_argv: vec![String::from("podman"), String::from("--version")],
+    }
+}
+
+fn prefix_argv(prefix: &str, rest: &[&str]) -> Vec<String> {
+    if rest.is_empty() {
+        return Vec::new();
+    }
+    std::iter::once(prefix)
+        .chain(rest.iter().copied())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn unquote_os_release(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+        })
+        .unwrap_or(trimmed);
+    inner.to_ascii_lowercase()
+}
+
+fn classify_distro_token(tok: &str) -> Option<DistroFamily> {
+    match tok {
+        "debian" | "ubuntu" | "pop" | "linuxmint" | "elementary" | "zorin" | "kali"
+        | "raspbian" => Some(DistroFamily::DebianUbuntu),
+        "fedora" | "rhel" | "centos" | "rocky" | "almalinux" | "nobara" => {
+            Some(DistroFamily::FedoraRhel)
+        }
+        "arch" | "manjaro" | "endeavouros" | "cachyos" | "garuda" | "steamos" => {
+            Some(DistroFamily::Arch)
+        }
+        "opensuse" | "opensuse-tumbleweed" | "opensuse-leap" | "suse" | "sles" => {
+            Some(DistroFamily::OpenSuse)
+        }
+        _ => None,
+    }
+}
+
+/// Metadata summary for a prepared iOS simulator runtime directory under `DATA/runtimes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreparedRuntimeInfo {
+    /// Directory identifier relative to scanning root (for example `ios-26.5`).
+    pub id: String,
+    /// iOS runtime version string from `prepared-manifest.json`.
+    pub version: String,
+    /// iOS build identifier string from `prepared-manifest.json`.
+    pub build_version: String,
+    /// Path to the prepared runtime directory on disk.
+    pub path: PathBuf,
+    /// Reserved per-runtime prefix storage directory under `STATE/xsim/prefixes`.
+    pub prefix_dir: PathBuf,
+}
+
+#[derive(Deserialize)]
+struct PreparedManifestStub {
+    runtime_version: String,
+    #[serde(default)]
+    runtime_build: String,
+}
+
+/// Discovers prepared iOS runtimes under `DATA/runtimes/` and `DATA/runtimes/ios/`.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Io`] only on unexpected read errors while reading existing directories.
+pub fn discover_ios_runtimes(paths: &ToolboxPaths) -> Result<Vec<PreparedRuntimeInfo>, CoreError> {
+    let runtimes_root = paths.runtimes_dir();
+    let prefixes_root = paths.xsim_prefixes_dir();
+    let mut found = Vec::new();
+    let mut seen_paths = BTreeSet::new();
+
+    for scan_root in [runtimes_root.clone(), runtimes_root.join("ios")] {
+        scan_runtimes_dir(&scan_root, &prefixes_root, &mut seen_paths, &mut found)?;
+    }
+
+    found.sort_by(|left, right| {
+        left.version
+            .cmp(&right.version)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    Ok(found)
+}
+
+fn scan_runtimes_dir(
+    dir: &Path,
+    prefixes_root: &Path,
+    seen_paths: &mut BTreeSet<PathBuf>,
+    out: &mut Vec<PreparedRuntimeInfo>,
+) -> Result<(), CoreError> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let entries = fs::read_dir(dir).map_err(|err| CoreError::io("read runtimes dir", dir, &err))?;
+    for (idx, entry_res) in entries.enumerate() {
+        if idx >= RUNTIME_SCAN_MAX {
+            break;
+        }
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let path = entry.path();
+        if !path.is_dir() || !seen_paths.insert(path.clone()) {
+            continue;
+        }
+        let manifest_path = path.join("prepared-manifest.json");
+        if !manifest_path.is_file() {
+            continue;
+        }
+        let Ok(raw) = read_bounded(&manifest_path, MANIFEST_BYTES_MAX) else {
+            continue;
+        };
+        let Ok(stub) = serde_json::from_slice::<PreparedManifestStub>(&raw) else {
+            continue;
+        };
+        if stub.runtime_version.trim().is_empty() {
+            continue;
+        }
+        let id = entry
+            .file_name()
+            .to_str()
+            .map_or_else(|| format!("ios-{}", stub.runtime_version), str::to_owned);
+        let prefix_dir = prefixes_root.join(&id);
+        out.push(PreparedRuntimeInfo {
+            id,
+            version: stub.runtime_version,
+            build_version: stub.runtime_build,
+            path,
+            prefix_dir,
+        });
+    }
+    Ok(())
+}
+
+/// Receipt produced when staging an iOS simulator runtime DMG reference for `xsim`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagedRuntimeReference {
+    /// Clean runtime version string (for example `26.5`).
+    pub runtime_version: String,
+    /// Full lowercase hex SHA-256 of the backing DMG blob in `DATA/apple/blobs/sha256`.
+    pub artifact_sha256: String,
+    /// Reference tag registered on the blob (`xsim-runtime-<version>`).
+    pub reference_id: String,
+    /// Provisioned runtime extraction directory under `DATA/runtimes/ios/<version>`.
+    pub runtime_dir: PathBuf,
+    /// Provisioned per-runtime prefix directory under `STATE/xsim/prefixes/ios-<version>`.
+    pub prefix_dir: PathBuf,
+}
+
+/// Validates and registers a stored simulator runtime DMG for `DATA/runtimes/ios/<ver>` staging.
+///
+/// # Errors
+///
+/// Returns [`CoreError::InvalidVersion`], [`CoreError::ArtifactNotFound`],
+/// [`CoreError::ArtifactAmbiguous`], [`CoreError::ArtifactInvalid`] (if the referenced blob
+/// is not a simulator runtime DMG), or filesystem persistence errors.
+pub fn stage_runtime_from_apple_store(
+    paths: &ToolboxPaths,
+    dmg_hash_or_prefix: &str,
+    runtime_version: &str,
+) -> Result<StagedRuntimeReference, CoreError> {
+    validate_version_str(runtime_version)?;
+    let full_hash = resolve_artifact_hash(paths, dmg_hash_or_prefix)?;
+    let records = list_artifacts(paths)?;
+    let Some(record) = records.into_iter().find(|r| r.sha256 == full_hash) else {
+        return Err(CoreError::ArtifactNotFound {
+            query: dmg_hash_or_prefix.to_owned(),
+        });
+    };
+    if record.kind != AppleArtifactKind::SimulatorRuntimeDmg {
+        return Err(CoreError::ArtifactInvalid {
+            path: paths.apple_blobs_dir().join(&full_hash),
+            message: String::from("staged artifact must be a simulator runtime DMG"),
+        });
+    }
+
+    let runtime_dir = paths.ios_runtime_dir(runtime_version)?;
+    let prefix_dir = paths
+        .xsim_prefixes_dir()
+        .join(format!("ios-{runtime_version}"));
+    ensure_dir(&runtime_dir)?;
+    ensure_dir(&prefix_dir)?;
+
+    let reference_id = format!("xsim-runtime-{runtime_version}");
+    let _ = add_reference(paths, &full_hash, &reference_id)?;
+    Ok(StagedRuntimeReference {
+        runtime_version: runtime_version.to_owned(),
+        artifact_sha256: full_hash,
+        reference_id,
+        runtime_dir,
+        prefix_dir,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::io::Write as _;
+
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::apple_store::{ImportOptions, import_artifact, remove_artifact};
+    use crate::paths::EnvSnapshot;
+
+    #[test]
+    fn resolves_container_engine_precedence_and_parses_names() {
+        assert_eq!(ContainerEngine::default(), ContainerEngine::Podman);
+        assert_eq!(
+            ContainerEngine::parse(" podman "),
+            Some(ContainerEngine::Podman)
+        );
+        assert_eq!(
+            ContainerEngine::parse("docker"),
+            Some(ContainerEngine::Docker)
+        );
+        assert_eq!(ContainerEngine::parse("bwrap"), None);
+
+        let both = EngineProbe {
+            podman_available: true,
+            docker_daemon_reachable: true,
+        };
+        assert_eq!(
+            resolve_engine(
+                Some(ContainerEngine::Docker),
+                Some(ContainerEngine::Podman),
+                Some(ContainerEngine::Podman),
+                both
+            ),
+            EngineSelection::UseEngine(ContainerEngine::Docker)
+        );
+        assert_eq!(
+            resolve_engine(
+                None,
+                Some(ContainerEngine::Docker),
+                Some(ContainerEngine::Podman),
+                both
+            ),
+            EngineSelection::UseEngine(ContainerEngine::Docker)
+        );
+        assert_eq!(
+            resolve_engine(None, None, Some(ContainerEngine::Docker), both),
+            EngineSelection::UseEngine(ContainerEngine::Docker)
+        );
+        assert_eq!(
+            resolve_engine(None, None, None, both),
+            EngineSelection::UseEngine(ContainerEngine::Podman)
+        );
+
+        let docker_only = EngineProbe {
+            podman_available: false,
+            docker_daemon_reachable: true,
+        };
+        assert_eq!(
+            resolve_engine(None, None, None, docker_only),
+            EngineSelection::PromptUseDockerOrInstallPodman
+        );
+        assert_eq!(
+            resolve_engine(None, None, None, EngineProbe::default()),
+            EngineSelection::PromptInstallPodman
+        );
+    }
+
+    #[test]
+    fn parses_distros_and_builds_sudo_pkexec_install_plans() {
+        assert_eq!(
+            parse_os_release("ID=pop\nID_LIKE=\"ubuntu debian\"\n"),
+            DistroFamily::DebianUbuntu
+        );
+        assert_eq!(parse_os_release("ID=fedora\n"), DistroFamily::FedoraRhel);
+        assert_eq!(parse_os_release("ID=arch\n"), DistroFamily::Arch);
+        assert_eq!(
+            parse_os_release("ID=\"opensuse-tumbleweed\"\n"),
+            DistroFamily::OpenSuse
+        );
+        assert_eq!(parse_os_release("ID=void\n"), DistroFamily::Unknown);
+
+        let deb = install_plan_for_distro(DistroFamily::DebianUbuntu);
+        assert_eq!(deb.package_manager, "apt-get");
+        assert_eq!(deb.debian_depends, "podman | docker.io");
+        assert_eq!(deb.polkit_action, POLKIT_INSTALL_ENGINE_ACTION);
+        assert_eq!(
+            deb.cli_sudo_argv,
+            vec!["sudo", "apt-get", "install", "-y", "podman"]
+        );
+        assert_eq!(
+            deb.gpui_pkexec_argv,
+            vec!["pkexec", "apt-get", "install", "-y", "podman"]
+        );
+
+        let unk = install_plan_for_distro(DistroFamily::Unknown);
+        assert_eq!(unk.cli_sudo_argv, [] as [String; 0]);
+        assert_eq!(unk.gpui_pkexec_argv, [] as [String; 0]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probes_mock_podman_and_docker_on_isolated_path() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        assert_eq!(
+            probe_host_engines(Some(OsStr::new(""))),
+            EngineProbe::default()
+        );
+
+        let dir = TempDir::new().unwrap();
+        let podman = dir.path().join("podman");
+        let docker = dir.path().join("docker");
+        fs::write(&podman, "#!/bin/sh\necho 'podman version 5.0.0'\n").unwrap();
+        fs::write(&docker, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&podman, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let probe = probe_host_engines(Some(dir.path().as_os_str()));
+        assert_eq!(
+            probe,
+            EngineProbe {
+                podman_available: true,
+                docker_daemon_reachable: false,
+            }
+        );
+
+        fs::write(&docker, "#!/bin/sh\nexit 0\n").unwrap();
+        let both = probe_host_engines(Some(OsString::from(dir.path()).as_os_str()));
+        assert_eq!(
+            both,
+            EngineProbe {
+                podman_available: true,
+                docker_daemon_reachable: true,
+            }
+        );
+    }
+
+    fn synthetic_dmg(version: &str, body: &[u8]) -> Vec<u8> {
+        let plist = format!(
+            "<plist><dict><key>CFBundleShortVersionString</key><string>{version}</string></dict></plist>"
+        );
+        let mut trailer = [0u8; 512];
+        trailer[0..4].copy_from_slice(b"koly");
+        trailer[4..8].copy_from_slice(&4u32.to_be_bytes());
+        trailer[8..12].copy_from_slice(&512u32.to_be_bytes());
+        trailer[216..224].copy_from_slice(&(body.len() as u64).to_be_bytes());
+        trailer[224..232].copy_from_slice(&(plist.len() as u64).to_be_bytes());
+
+        let mut out = Vec::with_capacity(body.len() + plist.len() + 512);
+        out.extend_from_slice(body);
+        out.extend_from_slice(plist.as_bytes());
+        out.extend_from_slice(&trailer);
+        out
+    }
+
+    fn synthetic_xip(version: &str, body: &[u8]) -> Vec<u8> {
+        let toc = format!("<xar><toc><version>{version}</version></toc></xar>");
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(toc.as_bytes()).unwrap();
+        let comp = enc.finish().unwrap();
+
+        let mut out = Vec::with_capacity(28 + comp.len() + body.len());
+        out.extend_from_slice(b"xar!");
+        out.extend_from_slice(&28u16.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&(comp.len() as u64).to_be_bytes());
+        out.extend_from_slice(&(toc.len() as u64).to_be_bytes());
+        out.extend_from_slice(&1u32.to_be_bytes());
+        out.extend_from_slice(&comp);
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[test]
+    fn discovers_runtimes_and_protects_staged_dmg_reference() {
+        let dir = TempDir::new().unwrap();
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(dir.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+
+        let direct_rt = paths.runtimes_dir().join("ios-26.5");
+        let nested_rt = paths.runtimes_dir().join("ios/26.4");
+        fs::create_dir_all(&direct_rt).unwrap();
+        fs::create_dir_all(&nested_rt).unwrap();
+        fs::write(
+            direct_rt.join("prepared-manifest.json"),
+            r#"{"runtime_version":"26.5","runtime_build":"23F77"}"#,
+        )
+        .unwrap();
+        fs::write(
+            nested_rt.join("prepared-manifest.json"),
+            r#"{"runtime_version":"26.4","runtime_build":"23E10"}"#,
+        )
+        .unwrap();
+
+        let found = discover_ios_runtimes(&paths).unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].version, "26.4");
+        assert_eq!(found[1].version, "26.5");
+        assert_eq!(
+            found[1].prefix_dir,
+            paths.xsim_prefixes_dir().join("ios-26.5")
+        );
+
+        let dmg_path = dir.path().join("iOS_26.5_Simulator_Runtime.dmg");
+        fs::write(&dmg_path, synthetic_dmg("26.5", b"dmg-payload")).unwrap();
+        let dmg_res = import_artifact(
+            &paths,
+            &dmg_path,
+            &ImportOptions {
+                copy: true,
+                yes: true,
+                ..ImportOptions::default()
+            },
+        )
+        .unwrap();
+
+        let xip_path = dir.path().join("Xcode_16.3.xip");
+        fs::write(&xip_path, synthetic_xip("16.3", b"xip-payload")).unwrap();
+        let xip_res = import_artifact(
+            &paths,
+            &xip_path,
+            &ImportOptions {
+                copy: true,
+                yes: true,
+                ..ImportOptions::default()
+            },
+        )
+        .unwrap();
+
+        assert!(
+            stage_runtime_from_apple_store(&paths, &xip_res.record.sha256, "16.3").is_err(),
+            "Xcode.xip must not stage as a simulator runtime DMG"
+        );
+
+        let staged = stage_runtime_from_apple_store(
+            &paths,
+            dmg_res.record.sha256.get(..12).unwrap(),
+            "26.5",
+        )
+        .unwrap();
+        assert!(staged.runtime_dir.is_dir());
+        assert!(staged.prefix_dir.is_dir());
+        assert_eq!(staged.reference_id, "xsim-runtime-26.5");
+        assert!(matches!(
+            remove_artifact(&paths, &dmg_res.record.sha256),
+            Err(CoreError::ArtifactReferenced { .. })
+        ));
+    }
+}

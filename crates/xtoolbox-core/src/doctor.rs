@@ -1,10 +1,9 @@
-//! Fast (`< 2 s`) non-`xsim` host and toolbox diagnostics (ADR-001 & ADR-002).
+//! Fast (`< 2 s`) host, OCI engine, and toolbox diagnostics (ADR-001..004).
 //!
-//! Enforces the Hard Boundary: performs zero container, GPU, or simulator
-//! runtime checks prior to Stage 3. Inspects `/dev/fuse` strictly for `xtool`
-//! `AppImage` direct-mount vs `APPIMAGE_EXTRACT_AND_RUN=1` fallback, and reads
-//! upstream tool state directories (`~/.config/xtool`, `~/.swiftpm`) strictly
-//! read-only.
+//! Performs zero slow VM or container boots: inspects `/dev/fuse` for `xtool`
+//! `AppImage`, probes `podman --version` / `docker info` with bounded timeout,
+//! scans `DATA/runtimes` for prepared iOS runtimes, and reads `~/.config/xtool`
+//! and `~/.swiftpm` strictly read-only.
 
 use std::env;
 use std::ffi::OsString;
@@ -14,10 +13,15 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::apple_store::{DEFAULT_DISK_SPACE_FLOOR_BYTES, available_disk_space_bytes};
+use crate::config::ToolboxConfig;
 use crate::installer::collect_compat_warnings;
 use crate::manifest::{ComponentId, PRODUCTION_MINISIGN_PUBKEY, load_cached_manifest};
 use crate::paths::ToolboxPaths;
 use crate::store::ComponentStore;
+use crate::xsim::{
+    EngineSelection, detect_host_distro, discover_ios_runtimes, install_plan_for_distro,
+    probe_host_engines, resolve_engine,
+};
 
 /// Maximum `PATH` entries inspected when searching for external binaries.
 pub const PATH_ENTRIES_MAX: usize = 256;
@@ -56,7 +60,7 @@ pub struct DoctorCheck {
     pub detail: String,
 }
 
-/// Aggregated non-`xsim` diagnostic report returned by [`run_doctor`].
+/// Aggregated diagnostic report returned by [`run_doctor`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DoctorReport {
     /// `true` when zero checks reported [`CheckStatus::Fail`].
@@ -178,7 +182,7 @@ fn is_unix_socket(path: &Path) -> bool {
     path.exists()
 }
 
-/// Executes all fast non-`xsim` diagnostic checks using `ctx`.
+/// Executes all fast host, container-engine, and toolbox diagnostic checks using `ctx`.
 ///
 /// # Panics
 ///
@@ -203,9 +207,11 @@ pub fn run_doctor(ctx: &DoctorContext) -> DoctorReport {
         ),
         check_components(ctx),
         check_compat(ctx),
+        check_container_engine(ctx),
+        check_xsim_runtime(ctx),
     ];
     let ok = checks.iter().all(|check| check.status != CheckStatus::Fail);
-    assert_eq!(checks.len(), 9);
+    assert_eq!(checks.len(), 11);
     DoctorReport {
         ok,
         os: ctx.os.clone(),
@@ -491,6 +497,98 @@ fn check_compat(ctx: &DoctorContext) -> DoctorCheck {
     }
 }
 
+fn check_container_engine(ctx: &DoctorContext) -> DoctorCheck {
+    if ctx.os == "macos" {
+        return DoctorCheck {
+            id: String::from("container_engine"),
+            status: CheckStatus::Ok,
+            summary: String::from("not required on macOS"),
+            detail: String::from("macOS dispatches simctl directly to xcrun simctl"),
+        };
+    }
+    let configured = match ToolboxConfig::load(&ctx.paths) {
+        Ok(cfg) => cfg.container_engine,
+        Err(err) => {
+            return DoctorCheck {
+                id: String::from("container_engine"),
+                status: CheckStatus::Fail,
+                summary: String::from("failed reading configured container_engine"),
+                detail: err.to_string(),
+            };
+        }
+    };
+    let probe = probe_host_engines(ctx.path_env.as_deref());
+    let plan = install_plan_for_distro(detect_host_distro());
+    match resolve_engine(None, None, configured, probe) {
+        EngineSelection::UseEngine(eng) => DoctorCheck {
+            id: String::from("container_engine"),
+            status: CheckStatus::Ok,
+            summary: format!("OCI engine ready ({})", eng.as_str()),
+            detail: format!(
+                "podman={}, docker={}, deps={}",
+                probe.podman_available, probe.docker_daemon_reachable, plan.debian_depends
+            ),
+        },
+        EngineSelection::PromptUseDockerOrInstallPodman => DoctorCheck {
+            id: String::from("container_engine"),
+            status: CheckStatus::Warn,
+            summary: String::from("podman missing while docker daemon is reachable"),
+            detail: String::from("run 'xtoolbox setup --engine docker' or install podman"),
+        },
+        EngineSelection::PromptInstallPodman => {
+            let cmd_hint = if plan.cli_sudo_argv.is_empty() {
+                String::from("install podman or docker via your package manager")
+            } else {
+                format!("run '{}'", plan.cli_sudo_argv.join(" "))
+            };
+            DoctorCheck {
+                id: String::from("container_engine"),
+                status: CheckStatus::Warn,
+                summary: String::from("neither podman nor docker daemon detected"),
+                detail: format!("{cmd_hint} (polkit: {})", plan.polkit_action),
+            }
+        }
+    }
+}
+
+fn check_xsim_runtime(ctx: &DoctorContext) -> DoctorCheck {
+    if ctx.os == "macos" {
+        return DoctorCheck {
+            id: String::from("xsim_runtime"),
+            status: CheckStatus::Ok,
+            summary: String::from("native xcrun simctl available on macOS"),
+            detail: String::from("xtoolbox simctl passes through to Apple xcrun simctl"),
+        };
+    }
+    let store = ComponentStore::new(&ctx.paths);
+    let xsim_ver = match store.active_version(ComponentId::Xsim) {
+        Ok(ver) => ver,
+        Err(err) => {
+            return DoctorCheck {
+                id: String::from("xsim_runtime"),
+                status: CheckStatus::Fail,
+                summary: String::from("corrupt active xsim pointer"),
+                detail: err.to_string(),
+            };
+        }
+    };
+    let runtimes = discover_ios_runtimes(&ctx.paths).unwrap_or_default();
+    match (xsim_ver, runtimes.len()) {
+        (Some(ver), rt_count) => DoctorCheck {
+            id: String::from("xsim_runtime"),
+            status: CheckStatus::Ok,
+            summary: format!("xsim={ver}, prepared_runtimes={rt_count}"),
+            detail: format!("XSIM_RUNTIMES_DIR={}", ctx.paths.runtimes_dir().display()),
+        },
+        (None, rt_count) => DoctorCheck {
+            id: String::from("xsim_runtime"),
+            status: CheckStatus::Warn,
+            summary: format!("xsim not installed (prepared_runtimes={rt_count})"),
+            detail: String::from("run 'xtoolbox install xsim' to enable Linux simctl"),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -527,24 +625,35 @@ mod tests {
 
         let report = run_doctor(&ctx);
         assert!(report.ok);
-        assert_eq!(report.checks.len(), 9);
+        assert_eq!(report.checks.len(), 11);
         assert!(!fake_home.join(".config/xtool").exists());
         assert!(!fake_home.join(".swiftpm").exists());
 
         let json_lower = serde_json::to_string(&report).unwrap().to_ascii_lowercase();
-        for forbidden in [
-            "podman",
-            "docker",
-            "vulkan",
-            "lavapipe",
-            "darling",
-            "/mnt/data",
-        ] {
+        for forbidden in ["darling", "vulkan", "lavapipe"] {
             assert!(
                 !json_lower.contains(forbidden),
-                "doctor JSON violated Hard Boundary by mentioning {forbidden}"
+                "doctor JSON leaked forbidden term {forbidden}"
             );
         }
+        assert_eq!(
+            report
+                .checks
+                .iter()
+                .find(|c| c.id == "container_engine")
+                .unwrap()
+                .status,
+            CheckStatus::Warn
+        );
+        assert_eq!(
+            report
+                .checks
+                .iter()
+                .find(|c| c.id == "xsim_runtime")
+                .unwrap()
+                .status,
+            CheckStatus::Warn
+        );
 
         let fuse = report
             .checks

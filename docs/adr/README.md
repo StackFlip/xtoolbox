@@ -14,3 +14,7 @@ consequences. Start here for why `xtoolbox` is shaped the way it is.
   Connect uploader (`xtoolbox upload`), Transporter.app UX, three-tier auth
   (`APP_MANAGER` auto-mint `.p8`, `myacinfo` `iris` fallback, CI `.p8`), and
   the Stage 2.2 `ASSET`-only validation spike.
+- [0004](0004-xsim-oci-release-contract-and-linux-simctl.md): Stage 3 `xsim`
+  OCI release pin contract, `Podman`/`Docker` engine onboarding, Linux
+  `simctl`/`xsim` dispatch seam, `doctor` checks, and `apple stage-runtime` DMG
+  reference protection.

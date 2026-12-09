@@ -3,10 +3,8 @@
 //! Core domain types, versioned component store, signed manifest verification,
 //! and resumable installer for `xtoolbox`.
 //!
-//! Enforces the Hard Boundary with `xsim-linux` (ADR-001): zero coupling to
-//! `xsim-linux` containers, Darling prefixes, or `/mnt/DATA`. Only the
-//! `simctl` dispatch seam, `XSIM_*` environment contract, and hidden `preview`
-//! `xsim` manifest slot exist before Stage 3.
+//! `xsim` Stage 3 integration (`container_engine`, `xsim` manifest contract,
+//! and Linux `simctl` / `xsim` dispatch) alongside core store & artifact services.
 
 pub mod apple_auth;
 pub mod apple_catalog;
@@ -26,6 +24,7 @@ pub mod shim;
 pub mod store;
 pub mod swift;
 pub mod update_check;
+pub mod xsim;
 
 use std::fmt;
 use std::path::PathBuf;

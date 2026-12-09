@@ -180,14 +180,7 @@ mod stage2_cli_tests {
 
         let raw = String::from_utf8(out.stdout.clone()).unwrap();
         let lower = raw.to_ascii_lowercase();
-        for forbidden in [
-            "podman",
-            "docker",
-            "vulkan",
-            "lavapipe",
-            "darling",
-            "/mnt/data",
-        ] {
+        for forbidden in ["vulkan", "lavapipe", "darling"] {
             assert!(
                 !lower.contains(forbidden),
                 "unexpected {forbidden} in doctor output"
@@ -196,7 +189,10 @@ mod stage2_cli_tests {
 
         let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(parsed["ok"], true);
-        assert_eq!(parsed["checks"].as_array().unwrap().len(), 9);
+        let checks = parsed["checks"].as_array().unwrap();
+        assert_eq!(checks.len(), 11);
+        assert!(checks.iter().any(|c| c["id"] == "container_engine"));
+        assert!(checks.iter().any(|c| c["id"] == "xsim_runtime"));
         assert!(!fake_home.join(".config/xtool").exists());
         assert!(!fake_home.join(".swiftpm").exists());
     }

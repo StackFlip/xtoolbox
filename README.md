@@ -3,15 +3,16 @@
 A single-binary iOS development toolbox manager for Linux (with macOS passthrough),
 built in Rust by [StackFlip](https://stackflip.dev) (`xtoolbox.dev`).
 
-> **Status:** Stages 1 & 2.1–2.2 + release tooling (versioned store, locks,
-> atomic activation/rollback, signed manifests, isolated `swiftly`,
-> `env`/`implode`, background update check, `install.sh`, Apple Artifact Store,
-> OS keyring + Apple catalog downloads/SDK install, non-`xsim` `doctor`,
-> resumable `setup`, shared IDMSA auth core, parallel `ArtifactDownloader`,
-> standalone release/manifest CLI & CI workflows, and Stage 2.2 ASC
-> `ASSET`-only upload spike).
-> Public v1.0 is a Linux-first joint release with `xsim` once Metal-backed
-> simulator rendering and the refreshed `xsim` release contract are locked.
+> **Status:** Stages 1, 2.1–2.2, and 3 complete + locally rehearsed with `xsim`
+> `0.1.0-dev` (versioned store, locks, atomic activation/rollback, signed
+> manifests, isolated `swiftly`, `env`/`implode`, background update check,
+> `install.sh`, Apple Artifact Store + `apple stage-runtime`, OS keyring +
+> Apple catalog downloads/SDK install, `doctor` w/ OCI & runtime checks,
+> resumable `setup` w/ `--engine podman|docker`, shared IDMSA auth core,
+> parallel `ArtifactDownloader`, live Linux `simctl`/`xsim` dispatch, standalone
+> release/manifest CLI & CI workflows, and Stage 2.2 ASC `ASSET`-only upload
+> spike). Public v1.0 awaits production signing key setup, hosted CI runs, and
+> Stage 2.3 native `xtoolbox upload`.
 
 ## Goal
 
@@ -20,8 +21,8 @@ built in Rust by [StackFlip](https://stackflip.dev) (`xtoolbox.dev`).
   minisign-verified manifests, atomic activation swaps, and offline rollback.
 - **Pinned, tested combinations:** manages `xtool`, the Swift toolchain (always
   managed via isolated `swiftly` in v1 behind a swappable internal interface),
-  and—once Stage 3 lands—`xsim` as one tested release set with per-component
-  pins and compatibility checks.
+  and `xsim` (host binaries + digest-pinned OCI image + GPL source pin) as one
+  tested release set with per-component pins and compatibility checks.
 - **Content-addressed Apple Artifact Store & seamless onboarding:** acquires
   `Xcode.xip` and iOS simulator runtime DMGs directly from Apple's official CDN
   using the user's own Apple Account session (`xcodes` model, with parallel
@@ -36,8 +37,9 @@ built in Rust by [StackFlip](https://stackflip.dev) (`xtoolbox.dev`).
   `xtoolbox` (`xtoolbox xtool ...`, `xtoolbox swift ...`, `xtoolbox simctl ...`,
   `xtoolbox xsim ...`), while `xtoolbox-core` retains `argv[0]` symlink dispatch
   for optional bare shims. `simctl` matches Apple's `xcrun simctl` inputs and
-  outputs, passing straight through to Apple's real `xcrun simctl` on macOS and
-  dispatching to `xsim` on Linux once Stage 3 is wired.
+  and Apple's real `xcrun simctl` on macOS while dispatching to managed `xsim`
+  on Linux with `XSIM_APPLE_STORE`, `XSIM_RUNTIMES_DIR`, `XSIM_STATE_DIR`,
+  `XSIM_CONFIG_DIR`, and `XSIM_ENGINE` exported.
 - **CLI first, GUI second:** every command supports `--json`; the post-v1
   JetBrains-Toolbox-style GPUI desktop app is a thin client over `xtoolbox serve`
   with zero logic absent from the CLI (adding 1-click `pkexec` setup UX).
@@ -95,8 +97,8 @@ See [docs/roadmap.md](docs/roadmap.md) for per-substage details, operator checkl
 | **Stage 2.1** | **Done (fixture-tested)** | Apple Artifact Store, OS keyring, shared IDMSA auth, parallel downloader, catalogs/SDK install, non-`xsim` `doctor`/`setup` | Live Apple IDMSA/SRP, real OS keyrings & `mobileAsset` runtimes await live Apple Account verification |
 | **Stage 2.2** | **Spike ready** | Standalone ASC `ASSET`-only upload spike (`spikes/asc-upload-spike/`) | Apple Developer account + throwaway `.ipa` |
 | **Stage 2.3** | **Pending** | Native `xtoolbox upload` (`Transporter.app` UX, IPA preflight, 3-tier auth, chunked upload, TestFlight polling) | Gated on Stage 2.2 empirical findings |
-| **Stage 3 (3.1–3.2)** | **Gated on `xsim`** | Refreshed `xsim` release contract (`Podman` default + `Docker` option, engine setup), `doctor`, Linux `simctl` shim wiring, runtime extraction | Gated on `xsim` Metal Step 2+ & clean self-boot |
-| **Stage 4** | **Target** | StackFlip Joint v1.0 release (`xtoolbox` + `xsim` together) | Converges with `xsim` Stage 5 |
+| **Stage 3 (3.1–3.2)** | **Done** | Signed `xsim` OCI release contract ([ADR-004](docs/adr/0004-xsim-oci-release-contract-and-linux-simctl.md)), `Podman`/`Docker` onboarding (`setup --engine`), `doctor` checks, Linux `simctl`/`xsim` dispatch, `apple stage-runtime` | Passed offline checks + live Joint v1.0 iOS 26.5 rehearsal |
+| **Stage 4** | **Linux rehearsed** | StackFlip Joint v1.0 release (`xtoolbox` + `xsim` together) | Production signing key, hosted CI runs, Stage 2.2/2.3 `upload`, macOS packaging |
 | **Post-v1** | **Deferred** | GPUI desktop app over `xtoolbox serve` RPC socket, `.xtool-version` pins, nightly promotion, `xtoolbox run`, `.zsync` deltas, store signing | After Joint v1.0 stabilizes |
 
 ## Development

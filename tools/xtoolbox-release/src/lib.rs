@@ -1238,16 +1238,7 @@ fn collect_xtoolbox_assets(
 
 fn enforce_manifest_policy(manifest: &SignedManifest) -> Result<(), ReleaseError> {
     if let Some(xsim) = &manifest.components.xsim {
-        if xsim.status != ComponentStatus::Preview {
-            return Err(ReleaseError::SpecInvalid(String::from(
-                "xsim component must remain status \"preview\" prior to Stage 3 (ADR-001)",
-            )));
-        }
-        if !xsim.assets.is_empty() {
-            return Err(ReleaseError::SpecInvalid(String::from(
-                "xsim component must keep an empty assets map prior to Stage 3 (ADR-001)",
-            )));
-        }
+        validate_xsim_policy(xsim)?;
     }
     for (target, asset) in &manifest.xtoolbox.assets {
         validate_manifest_asset("xtoolbox", target, asset)?;
@@ -1261,6 +1252,42 @@ fn enforce_manifest_policy(manifest: &SignedManifest) -> Result<(), ReleaseError
             for (target, asset) in &entry.assets {
                 validate_manifest_asset(component, target, asset)?;
             }
+        }
+    }
+    Ok(())
+}
+
+fn validate_xsim_policy(
+    xsim: &xtoolbox_core::manifest::ComponentEntry,
+) -> Result<(), ReleaseError> {
+    if xsim.status == ComponentStatus::Stable {
+        if xsim.assets.is_empty() {
+            return Err(ReleaseError::SpecInvalid(String::from(
+                "stable xsim component must include platform host assets",
+            )));
+        }
+        if xsim.oci.is_none() {
+            return Err(ReleaseError::SpecInvalid(String::from(
+                "stable xsim component must include pinned oci metadata",
+            )));
+        }
+    }
+    if let Some(oci) = &xsim.oci {
+        let hex_digest = oci.digest.strip_prefix("sha256:").unwrap_or("");
+        if is_placeholder_sha256(hex_digest) || is_placeholder_sha256(&oci.image_id) {
+            return Err(ReleaseError::SpecInvalid(String::from(
+                "xsim.oci contains placeholder digest or image_id",
+            )));
+        }
+        if let Some(url) = &oci.gpl_source_url {
+            reject_apple_artifact_url("xsim.oci.gpl_source_url", url)?;
+        }
+        if let Some(sha) = &oci.gpl_source_sha256
+            && is_placeholder_sha256(sha)
+        {
+            return Err(ReleaseError::SpecInvalid(String::from(
+                "xsim.oci.gpl_source_sha256 contains placeholder digest",
+            )));
         }
     }
     Ok(())
@@ -2593,8 +2620,14 @@ mod tests {
         assert!(!swift.assets.contains_key("macos-x86_64"));
         assert!(!swift.assets.contains_key("macos-aarch64"));
         if let Some(xsim) = &spec.components.xsim {
-            assert_eq!(xsim.status, ComponentStatus::Preview);
-            assert!(xsim.assets.is_empty());
+            assert_eq!(xsim.status, ComponentStatus::Stable);
+            assert!(xsim.assets.contains_key("linux-x86_64"));
+            let oci = xsim
+                .oci
+                .as_ref()
+                .expect("components.template.json must pin xsim OCI image");
+            assert_eq!(oci.repository, "ghcr.io/stackflip/xsim-runtime");
+            assert!(oci.digest.starts_with("sha256:"));
         }
 
         let keys = run_keygen(&KeygenOptions {
@@ -2695,13 +2728,39 @@ mod tests {
     }
 
     #[test]
-    fn rejects_xsim_assets_and_apple_urls_in_zsync_sig_and_fragments() {
-        let mut xsim_assets = sample_spec_json("https://xtoolbox.dev/releases", &["linux-x86_64"]);
-        xsim_assets["components"]["xsim"]["assets"] = serde_json::json!({
-            "linux-x86_64": {
-                "url": "https://xtoolbox.dev/xsim.tar.gz",
-                "sha256": "d".repeat(64),
-                "bytes": 4096
+    fn rejects_invalid_xsim_policy_and_apple_urls_in_zsync_sig_and_fragments() {
+        let mut xsim_bad_gpl = sample_spec_json("https://xtoolbox.dev/releases", &["linux-x86_64"]);
+        xsim_bad_gpl["components"]["xsim"] = serde_json::json!({
+            "version": "0.1.0-dev",
+            "status": "stable",
+            "assets": {
+                "linux-x86_64": {
+                    "url": "https://xtoolbox.dev/xsim.tar.gz",
+                    "sha256": "d".repeat(64),
+                    "bytes": 4096
+                }
+            },
+            "oci": {
+                "repository": "ghcr.io/stackflip/xsim-runtime",
+                "tag": "wave6.27e",
+                "digest": format!("sha256:{}", "d".repeat(64)),
+                "image_id": "e".repeat(64),
+                "platform": "linux/amd64",
+                "gpl_source_url": "https://example.invalid/runtime.dmg"
+            }
+        });
+
+        let mut xsim_missing_oci =
+            sample_spec_json("https://xtoolbox.dev/releases", &["linux-x86_64"]);
+        xsim_missing_oci["components"]["xsim"] = serde_json::json!({
+            "version": "0.1.0-dev",
+            "status": "stable",
+            "assets": {
+                "linux-x86_64": {
+                    "url": "https://xtoolbox.dev/xsim.tar.gz",
+                    "sha256": "d".repeat(64),
+                    "bytes": 4096
+                }
             }
         });
 
@@ -2717,7 +2776,7 @@ mod tests {
         sig_xip["components"]["swift"]["assets"]["linux-x86_64"]["sig"] =
             serde_json::json!("https://example.invalid/Xcode.xip#sig");
 
-        assert_specs_rejected(&[xsim_assets, frag_xip, zsync_dmg, sig_xip]);
+        assert_specs_rejected(&[xsim_bad_gpl, xsim_missing_oci, frag_xip, zsync_dmg, sig_xip]);
     }
 
     #[test]

@@ -266,8 +266,8 @@ fn help_text() -> String {
          WRAPPED TOOLS (prefixed default in v1; argv[0] shims retained in core):\n\
          \x20   xtool [ARGS...]         Run the active managed xtool AppImage\n\
          \x20   swift [ARGS...]         Run the isolated managed Swift toolchain\n\
-         \x20   simctl [ARGS...]        Apple simctl interface (macOS passthrough; Linux Stage 3)\n\
-         \x20   xsim [ARGS...]          Reserved simulator maintenance (Linux Stage 3)\n\
+         \x20   simctl [ARGS...]        Apple simctl interface via xsim on Linux (macOS passthrough)\n\
+         \x20   xsim [ARGS...]          Managed xsim container lifecycle and compat maintenance\n\
          \n\
          MANAGEMENT COMMANDS:\n\
          \x20   status [--json]                     Show active versions, pins, channel, and paths\n\
@@ -279,8 +279,8 @@ fn help_text() -> String {
          \x20   unpin <component> [--json]          Remove a component version pin\n\
          \x20   env <setup|on|off> [--json]         Configure shell PATH snippets and bare shims\n\
          \x20   implode [-y|--yes] [--json]         Remove xtoolbox directories cleanly\n\
-         \x20   doctor [--json]                     Run fast non-xsim host and toolbox checks\n\
-         \x20   setup [--redo <step>] [--json]      Run idempotent resumable onboarding\n\
+         \x20   doctor [--json]                     Run host, component, OCI engine, and runtime checks\n\
+         \x20   setup [--engine podman|docker] [--redo <step>] [--json]  Run idempotent onboarding\n\
          \x20   apple <command> [--help]            Sign in, browse, download, or manage Apple Artifacts\n\
          \n\
          GLOBAL FLAGS:\n\

@@ -405,7 +405,12 @@ fn resolve_update_targets(
     if manifest.components.swift.is_some() {
         list.push(ComponentId::Swift);
     }
-    if allow_preview && manifest.components.xsim.is_some() {
+    if manifest
+        .components
+        .xsim
+        .as_ref()
+        .is_some_and(|entry| entry.status.is_visible(allow_preview))
+    {
         list.push(ComponentId::Xsim);
     }
     list
@@ -540,7 +545,11 @@ fn run_version_smoke_check(
     };
 
     let mut command = Command::new(&binary);
-    command.arg("--version");
+    if component == ComponentId::Xsim {
+        command.args(["version", "--json"]);
+    } else {
+        command.arg("--version");
+    }
     #[cfg(target_os = "linux")]
     if component == ComponentId::Xtool
         && !Path::new("/dev/fuse").exists()
@@ -1412,5 +1421,77 @@ mod tests {
             timed_out: false,
         };
         assert!(evaluate_sdk_status_output(&legacy).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn xsim_install_smoke_check_update_and_offline_rollback() {
+        let dir = TempDir::new().unwrap();
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(dir.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+
+        let make_xsim_tar = |ver: &str| {
+            let script = format!(
+                "#!/bin/sh\nif [ \"$1\" = \"version\" ] && [ \"$2\" = \"--json\" ]; then echo '{{\"name\":\"xsim\",\"version\":\"{ver}\"}}'; exit 0; fi\nexit 1\n"
+            );
+            make_tar_gz_raw("bin/xsim", &script)
+        };
+        let t1 = make_xsim_tar("0.1.0-dev");
+        let t2 = make_xsim_tar("0.2.0-dev");
+        let (base_url, handle) = serve_files(vec![
+            ("/xsim-1.tar.gz", t1.clone()),
+            ("/xsim-2.tar.gz", t2.clone()),
+        ]);
+
+        let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let m1 =
+            build_component_manifest(&kp, "xsim", &base_url, "0.1.0-dev", &t1, "/xsim-1.tar.gz");
+        let m2 =
+            build_component_manifest(&kp, "xsim", &base_url, "0.2.0-dev", &t2, "/xsim-2.tar.gz");
+        let opts = InstallOptions::default();
+        let cfg = ToolboxConfig::default();
+
+        let out1 = install_from_manifest(
+            &paths,
+            &cfg,
+            &test_client(),
+            &m1,
+            ComponentId::Xsim,
+            None,
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(out1.version, "0.1.0-dev");
+        let out2 = install_from_manifest(
+            &paths,
+            &cfg,
+            &test_client(),
+            &m2,
+            ComponentId::Xsim,
+            None,
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(out2.version, "0.2.0-dev");
+        handle.join().unwrap();
+
+        let store = ComponentStore::new(&paths);
+        let provider = IsolatedSwiftlyProvider;
+        let active_bin = store
+            .active_executable_path(ComponentId::Xsim, &provider)
+            .unwrap()
+            .unwrap();
+        assert!(active_bin.ends_with("tools/xsim/0.2.0-dev/bin/xsim"));
+
+        let rb = rollback_component(&paths, &cfg, ComponentId::Xsim).unwrap();
+        assert_eq!(rb.restored_version, "0.1.0-dev");
+        let rb_bin = store
+            .active_executable_path(ComponentId::Xsim, &provider)
+            .unwrap()
+            .unwrap();
+        assert!(rb_bin.ends_with("tools/xsim/0.1.0-dev/bin/xsim"));
     }
 }

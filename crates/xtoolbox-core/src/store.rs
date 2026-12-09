@@ -459,7 +459,21 @@ impl<'a> ComponentStore<'a> {
                 let candidate = swift_provider.swift_binary_path(self.paths);
                 Ok(candidate.is_file().then_some(candidate))
             }
-            ComponentId::Xsim => Ok(None),
+            ComponentId::Xsim => {
+                let Some(version) = self.active_version(ComponentId::Xsim)? else {
+                    return Ok(None);
+                };
+                let dir = self
+                    .paths
+                    .component_version_dir(ComponentId::Xsim, &version)?;
+                for rel in ["bin/xsim", "xsim"] {
+                    let candidate = dir.join(rel);
+                    if candidate.is_file() {
+                        return Ok(Some(candidate));
+                    }
+                }
+                Ok(None)
+            }
         }
     }
 
@@ -585,6 +599,9 @@ mod tests {
         if component == ComponentId::Xtoolbox {
             ensure_dir(&staging.join("bin")).unwrap();
             write_atomic(&staging.join("bin").join("xtoolbox"), b"#!/bin/sh\n").unwrap();
+        } else if component == ComponentId::Xsim {
+            ensure_dir(&staging.join("bin")).unwrap();
+            write_atomic(&staging.join("bin").join("xsim"), b"#!/bin/sh\n").unwrap();
         } else {
             write_atomic(&staging.join("xtool.AppImage"), b"dummy").unwrap();
         }
@@ -698,5 +715,29 @@ mod tests {
         assert!(!paths.shim_path("xtool").exists());
         assert!(!paths.shim_path("swift").exists());
         assert!(!paths.shim_path("simctl").exists());
+    }
+
+    #[test]
+    fn active_executable_path_resolves_installed_xsim_binary() {
+        let (_dir, paths) = make_store();
+        let store = ComponentStore::new(&paths);
+        let provider = crate::swift::IsolatedSwiftlyProvider;
+        assert_eq!(
+            store
+                .active_executable_path(ComponentId::Xsim, &provider)
+                .unwrap(),
+            None
+        );
+
+        let lock = store.acquire_lock(ComponentId::Xsim).unwrap();
+        stage_dummy(&paths, store, &lock, ComponentId::Xsim, "0.1.0-dev", 50);
+        store
+            .activate(&lock, ComponentId::Xsim, "0.1.0-dev", 2, false)
+            .unwrap();
+        let active = store
+            .active_executable_path(ComponentId::Xsim, &provider)
+            .unwrap()
+            .unwrap();
+        assert!(active.ends_with("tools/xsim/0.1.0-dev/bin/xsim"));
     }
 }

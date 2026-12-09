@@ -30,6 +30,7 @@ use xtoolbox_core::paths::ToolboxPaths;
 use xtoolbox_core::setup::{SetupEvent, SetupOptions, SetupReport, SetupStep, run_setup};
 
 use xtoolbox_core::swift::{BoundedProcessOutput, run_command_bounded};
+use xtoolbox_core::xsim::{ContainerEngine, stage_runtime_from_apple_store};
 
 use crate::dispatch::EXIT_UNAVAILABLE;
 use crate::{write_line, write_raw};
@@ -46,6 +47,7 @@ struct AppleImportFlags {
 struct SetupFlags {
     redo: Option<SetupStep>,
     from_installer: bool,
+    engine: Option<ContainerEngine>,
     json: bool,
 }
 
@@ -72,6 +74,7 @@ pub fn cmd_apple(
         "import" => cmd_apple_import(tail, paths, stdout, stderr),
         "list" => cmd_apple_list(tail, paths, stdout, stderr),
         "remove" => cmd_apple_remove(tail, paths, stdout, stderr),
+        "stage-runtime" => cmd_apple_stage_runtime(tail, paths, stdout, stderr),
         "login" | "logout" | "status" | "catalog" | "download" | "install-sdk" => {
             cmd_apple_online(subcommand, tail, paths, stdout, stderr)
         }
@@ -94,6 +97,7 @@ usage: xtoolbox apple <command> [options]
   catalog [--kind simulator|xip|all] [--account <email>]
   download <version-or-id|latest> [--kind simulator|xip] [--account <email>] [--connections <N>]
   install-sdk [<hash-prefix>]
+  stage-runtime <hash> <version>
 
 All commands accept --json.
 ";
@@ -769,6 +773,69 @@ fn cmd_apple_remove(
     }
 }
 
+fn cmd_apple_stage_runtime(
+    args: &[String],
+    paths: &ToolboxPaths,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let (hash_or_prefix, version, json) = match parse_stage_runtime_args(args) {
+        Ok(parsed) => parsed,
+        Err(msg) => return fail_msg(stderr, &msg),
+    };
+    match stage_runtime_from_apple_store(paths, &hash_or_prefix, &version) {
+        Ok(staged) => {
+            if json {
+                return emit_json(&staged, stdout, stderr);
+            }
+            let prefix = staged
+                .artifact_sha256
+                .get(..12)
+                .unwrap_or(&staged.artifact_sha256);
+            write_line(
+                stdout,
+                format_args!(
+                    "Staged iOS {} runtime dir {} (ref {} -> {prefix})",
+                    staged.runtime_version,
+                    staged.runtime_dir.display(),
+                    staged.reference_id,
+                ),
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => fail_msg(stderr, &err.to_string()),
+    }
+}
+
+fn parse_stage_runtime_args(args: &[String]) -> Result<(String, String, bool), String> {
+    let mut json = false;
+    let mut hash: Option<String> = None;
+    let mut version: Option<String> = None;
+    for arg in args {
+        if arg == "--json" {
+            json = true;
+        } else if arg.starts_with('-') {
+            return Err(format!(
+                "unknown option '{arg}'; usage: {PRODUCT_NAME} apple stage-runtime <hash> <version> [--json]"
+            ));
+        } else if hash.is_none() {
+            hash = Some(arg.clone());
+        } else if version.is_none() {
+            version = Some(arg.clone());
+        } else {
+            return Err(format!(
+                "unexpected extra argument '{arg}'; usage: {PRODUCT_NAME} apple stage-runtime <hash> <version> [--json]"
+            ));
+        }
+    }
+    let (Some(dmg_hash), Some(runtime_version)) = (hash, version) else {
+        return Err(format!(
+            "usage: {PRODUCT_NAME} apple stage-runtime <hash> <version> [--json]"
+        ));
+    };
+    Ok((dmg_hash, runtime_version, json))
+}
+
 /// Executes `xtoolbox doctor [--json]`.
 pub fn cmd_doctor(
     args: &[String],
@@ -785,7 +852,7 @@ pub fn cmd_doctor(
     emit_doctor(&report, json, stdout, stderr)
 }
 
-/// Executes `xtoolbox setup [--redo <step>] [--from-installer] [--json]`.
+/// Executes `xtoolbox setup [--engine podman|docker] [--redo <step>] [--from-installer] [--json]`.
 pub fn cmd_setup(
     args: &[String],
     paths: &ToolboxPaths,
@@ -799,6 +866,7 @@ pub fn cmd_setup(
     let options = SetupOptions {
         redo: flags.redo,
         from_installer: flags.from_installer,
+        engine: flags.engine,
         ..SetupOptions::default()
     };
 
@@ -846,6 +914,12 @@ fn parse_apple_import_args(args: &[String]) -> Result<AppleImportFlags, String> 
     Ok(flags)
 }
 
+fn parse_engine_value(raw: &str) -> Result<ContainerEngine, String> {
+    ContainerEngine::parse(raw).ok_or_else(|| {
+        format!("unknown container engine '{raw}' for --engine (expected podman or docker)")
+    })
+}
+
 fn parse_setup_args(args: &[String]) -> Result<SetupFlags, String> {
     let mut flags = SetupFlags::default();
     let mut idx = 0usize;
@@ -853,11 +927,18 @@ fn parse_setup_args(args: &[String]) -> Result<SetupFlags, String> {
         match arg {
             "--json" => flags.json = true,
             "--from-installer" => flags.from_installer = true,
+            "--engine" => {
+                idx = idx.saturating_add(1);
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| String::from("--engine requires 'podman' or 'docker'"))?;
+                flags.engine = Some(parse_engine_value(val)?);
+            }
             "--redo" => {
                 idx = idx.saturating_add(1);
                 let val = args.get(idx).ok_or_else(|| {
                     String::from(
-                        "--redo requires a step (doctor|components|shell|apple|apple_login|verify)",
+                        "--redo requires a step (doctor|components|container_engine|shell|apple|apple_login|verify)",
                     )
                 })?;
                 flags.redo = Some(
@@ -865,7 +946,13 @@ fn parse_setup_args(args: &[String]) -> Result<SetupFlags, String> {
                         .ok_or_else(|| format!("unknown setup step '{val}' for --redo"))?,
                 );
             }
-            other => return Err(format!("unknown option '{other}' for setup")),
+            _ => {
+                if let Some(raw) = arg.strip_prefix("--engine=") {
+                    flags.engine = Some(parse_engine_value(raw)?);
+                } else {
+                    return Err(format!("unknown option '{arg}' for setup"));
+                }
+            }
         }
         idx = idx.saturating_add(1);
     }

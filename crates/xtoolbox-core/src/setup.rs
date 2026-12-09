@@ -12,12 +12,17 @@ use serde::{Deserialize, Serialize};
 use crate::apple_auth::{KeyringBackend, KeyringProbeEnv, OsKeyring};
 use crate::apple_store::{AppleArtifactKind, list_artifacts};
 use crate::atomic::{read_bounded, write_atomic};
+use crate::config::ToolboxConfig;
 use crate::doctor::{DoctorContext, run_doctor};
 use crate::installer::check_xtool_sdk_status;
 use crate::manifest::{ComponentId, PRODUCTION_MINISIGN_PUBKEY, load_cached_manifest};
 use crate::paths::ToolboxPaths;
 use crate::store::ComponentStore;
 use crate::swift::IsolatedSwiftlyProvider;
+use crate::xsim::{
+    ContainerEngine, EngineSelection, detect_host_distro, install_plan_for_distro,
+    probe_host_engines, resolve_engine,
+};
 use crate::{CoreError, unix_timestamp_secs};
 
 /// Schema version for `STATE/setup.json`.
@@ -34,6 +39,8 @@ pub enum SetupStep {
     Doctor,
     /// Managed `xtool` and Swift component verification.
     Components,
+    /// Linux OCI container engine check and config persistence (`podman` default / `docker` option).
+    ContainerEngine,
     /// Atomic `CONFIG/env` and `CONFIG/env.fish` shell snippet generation.
     Shell,
     /// Apple Artifact Store (`Xcode.xip`) availability check.
@@ -45,9 +52,10 @@ pub enum SetupStep {
 }
 
 /// Canonical ordered list of setup steps.
-pub const ALL_SETUP_STEPS: [SetupStep; 6] = [
+pub const ALL_SETUP_STEPS: [SetupStep; 7] = [
     SetupStep::Doctor,
     SetupStep::Components,
+    SetupStep::ContainerEngine,
     SetupStep::Shell,
     SetupStep::Apple,
     SetupStep::AppleLogin,
@@ -61,6 +69,7 @@ impl SetupStep {
         match self {
             Self::Doctor => "doctor",
             Self::Components => "components",
+            Self::ContainerEngine => "container_engine",
             Self::Shell => "shell",
             Self::Apple => "apple",
             Self::AppleLogin => "apple_login",
@@ -74,6 +83,7 @@ impl SetupStep {
         match raw.trim().to_ascii_lowercase().as_str() {
             "doctor" => Some(Self::Doctor),
             "components" => Some(Self::Components),
+            "container_engine" | "container-engine" | "engine" => Some(Self::ContainerEngine),
             "shell" => Some(Self::Shell),
             "apple" => Some(Self::Apple),
             "apple_login" | "apple-login" => Some(Self::AppleLogin),
@@ -177,6 +187,8 @@ pub struct SetupOptions {
     pub redo: Option<SetupStep>,
     /// Marks this run as handed off from `install.sh` (`--from-installer`).
     pub from_installer: bool,
+    /// Optional explicit container engine preference (`podman` or `docker`) to persist in `CONFIG/config.toml`.
+    pub engine: Option<ContainerEngine>,
     /// Optional injectable [`DoctorContext`] for offline deterministic tests.
     pub doctor_context: Option<DoctorContext>,
     /// Optional injectable [`KeyringProbeEnv`] for offline keyring availability checks.
@@ -328,6 +340,9 @@ fn should_skip_completed_step(
     if options.redo == Some(step) {
         return false;
     }
+    if step == SetupStep::ContainerEngine && options.engine.is_some() {
+        return false;
+    }
     let Some(existing) = state.steps.get(&step) else {
         return false;
     };
@@ -367,10 +382,64 @@ fn execute_step(
     match step {
         SetupStep::Doctor => Ok(run_doctor_step(paths, options)),
         SetupStep::Components => Ok(run_components_step(paths, options)),
+        SetupStep::ContainerEngine => run_container_engine_step(paths, options),
         SetupStep::Shell => run_shell_step(paths),
         SetupStep::Apple => Ok(run_apple_step(paths)),
         SetupStep::AppleLogin => Ok(run_apple_login_step(paths, options)),
         SetupStep::Verify => Ok(run_verify_step(paths, state)),
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "fallback process PATH lookup when SetupOptions omits an explicit DoctorContext"
+)]
+fn run_container_engine_step(
+    paths: &ToolboxPaths,
+    options: &SetupOptions,
+) -> Result<(StepStatus, String), CoreError> {
+    let mut config = ToolboxConfig::load(paths)?;
+    if let Some(engine) = options.engine {
+        config.container_engine = Some(engine);
+        config.save(paths)?;
+    }
+    let is_macos = options
+        .doctor_context
+        .as_ref()
+        .map_or(cfg!(target_os = "macos"), |ctx| ctx.os == "macos");
+    if is_macos {
+        return Ok((StepStatus::Completed, String::from("not required on macOS")));
+    }
+
+    let path_env = options
+        .doctor_context
+        .as_ref()
+        .map_or_else(|| std::env::var_os("PATH"), |ctx| ctx.path_env.clone());
+    let probe = probe_host_engines(path_env.as_deref());
+    let plan = install_plan_for_distro(detect_host_distro());
+    match resolve_engine(options.engine, None, config.container_engine, probe) {
+        EngineSelection::UseEngine(eng) => Ok((
+            StepStatus::Completed,
+            format!("configured OCI container engine: {}", eng.as_str()),
+        )),
+        EngineSelection::PromptUseDockerOrInstallPodman => Ok((
+            StepStatus::ActionRequired,
+            String::from(
+                "podman unavailable while docker daemon is reachable; pass 'xtoolbox setup --engine docker' or install podman",
+            ),
+        )),
+        EngineSelection::PromptInstallPodman => {
+            let cmd_hint = if plan.cli_sudo_argv.is_empty() {
+                String::from("install podman or docker via your package manager")
+            } else {
+                format!(
+                    "install podman via '{}' (or GUI pkexec '{}')",
+                    plan.cli_sudo_argv.join(" "),
+                    plan.gpui_pkexec_argv.join(" ")
+                )
+            };
+            Ok((StepStatus::ActionRequired, cmd_hint))
+        }
     }
 }
 
@@ -701,6 +770,7 @@ mod tests {
         let options = SetupOptions {
             redo: None,
             from_installer: true,
+            engine: None,
             doctor_context: Some(doctor_ctx),
             keyring_probe_env: Some(keyring_env),
         };
@@ -883,8 +953,21 @@ mod tests {
     #[test]
     fn setup_completes_all_steps_once_components_and_xcode_xip_exist() {
         let dir = TempDir::new().unwrap();
-        let (paths, options) = make_setup_with_xcode(&dir);
+        let (paths, mut options) = make_setup_with_xcode(&dir);
         write_xtool_sdk_status(&paths, "Darwin SDK is installed");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let mock_bin = dir.path().join("mock-bin");
+            ensure_dir(&mock_bin).unwrap();
+            let podman = mock_bin.join("podman");
+            fs::write(&podman, "#!/bin/sh\necho 'podman 5.0'\n").unwrap();
+            fs::set_permissions(&podman, fs::Permissions::from_mode(0o755)).unwrap();
+            if let Some(ctx) = &mut options.doctor_context {
+                ctx.path_env = Some(mock_bin.into_os_string());
+            }
+        }
 
         let report = run_setup(&paths, &options, |_| {}).unwrap();
         assert!(report.ok);
@@ -912,6 +995,38 @@ mod tests {
                 }
             )
         }));
+    }
+
+    #[test]
+    fn setup_persists_container_engine_and_prompts_when_missing() {
+        let dir = TempDir::new().unwrap();
+        let (paths, options) = make_isolated_setup_options(&dir);
+
+        let missing = run_setup(&paths, &options, |_| {}).unwrap();
+        assert!(missing.ok);
+        assert_eq!(
+            missing.state.steps[&SetupStep::ContainerEngine].status,
+            StepStatus::ActionRequired
+        );
+
+        let persist = run_setup(
+            &paths,
+            &SetupOptions {
+                engine: Some(ContainerEngine::Docker),
+                ..options
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert!(persist.ok);
+        assert_eq!(
+            persist.state.steps[&SetupStep::ContainerEngine].status,
+            StepStatus::Completed
+        );
+        assert_eq!(
+            ToolboxConfig::load(&paths).unwrap().container_engine,
+            Some(ContainerEngine::Docker)
+        );
     }
 
     #[cfg(unix)]

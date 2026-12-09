@@ -436,13 +436,17 @@ mod cli_tests {
         assert!(
             String::from_utf8(subcmd.stderr)
                 .unwrap()
-                .contains("Stage 3")
+                .contains("xsim is not installed")
         );
 
         let xsim = run_cli(dir.path(), &["xsim", "doctor"]);
         assert!(!xsim.status.success());
         assert_eq!(xsim.stdout, [] as [u8; 0]);
-        assert!(String::from_utf8(xsim.stderr).unwrap().contains("Stage 3"));
+        assert!(
+            String::from_utf8(xsim.stderr)
+                .unwrap()
+                .contains("xsim is not installed")
+        );
 
         #[cfg(unix)]
         {
@@ -460,7 +464,7 @@ mod cli_tests {
             assert!(
                 String::from_utf8(shim_out.stderr)
                     .unwrap()
-                    .contains("Stage 3")
+                    .contains("xsim is not installed")
             );
         }
     }

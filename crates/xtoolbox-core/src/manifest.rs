@@ -1,8 +1,5 @@
 //! Signed manifest schema v1, minisign signature verification, `min_version_to_apply`
-//! checks, and compatibility matrix evaluation (ADR-001 & ADR-002).
-//!
-//! Per ADR-001, `xsim` is reserved as a hidden `preview` slot in the manifest
-//! model until Stage 3 locks the refreshed `xsim` release contract.
+//! checks, `xsim` OCI release pins, and compatibility matrix evaluation (ADR-001..004).
 
 use std::collections::BTreeMap;
 
@@ -93,7 +90,7 @@ pub enum ComponentId {
     Xtool,
     /// Managed Swift toolchain (isolated `swiftly` in v1).
     Swift,
-    /// Reserved `xsim` simulator slot (hidden `preview` until Stage 3).
+    /// Managed `xsim` simulator runtime host package.
     Xsim,
 }
 
@@ -186,7 +183,7 @@ pub const RESERVED_COMPONENT_SLOTS: [ComponentSlot; 4] = [
     },
     ComponentSlot {
         id: ComponentId::Xsim,
-        status: ComponentStatus::Preview,
+        status: ComponentStatus::Stable,
     },
 ];
 
@@ -194,8 +191,9 @@ pub const RESERVED_COMPONENT_SLOTS: [ComponentSlot; 4] = [
 #[must_use]
 pub const fn slot_for(component: ComponentId) -> ComponentSlot {
     let status = match component {
-        ComponentId::Xtoolbox | ComponentId::Xtool | ComponentId::Swift => ComponentStatus::Stable,
-        ComponentId::Xsim => ComponentStatus::Preview,
+        ComponentId::Xtoolbox | ComponentId::Xtool | ComponentId::Swift | ComponentId::Xsim => {
+            ComponentStatus::Stable
+        }
     };
     ComponentSlot {
         id: component,
@@ -231,17 +229,52 @@ pub struct ToolboxReleaseEntry {
     pub assets: BTreeMap<String, AssetSpec>,
 }
 
+/// Pinned upstream OCI runtime container image and matching GPL-3.0 corresponding source metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OciRuntimePin {
+    /// Upstream OCI image repository (`ghcr.io/stackflip/xsim-runtime`).
+    pub repository: String,
+    /// Release tag (`wave6.27e`).
+    pub tag: String,
+    /// Immutable OCI manifest digest (`sha256:<64 hex>`).
+    pub digest: String,
+    /// Verified OCI image ID (64 lowercase hex characters).
+    pub image_id: String,
+    /// Container platform (`linux/amd64`).
+    pub platform: String,
+    /// Optional URL to the corresponding GPL-3.0 fork source archive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpl_source_url: Option<String>,
+    /// Optional SHA-256 of the corresponding GPL-3.0 fork source archive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpl_source_sha256: Option<String>,
+    /// Optional exact byte size of the corresponding GPL-3.0 fork source archive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpl_source_bytes: Option<u64>,
+}
+
+impl OciRuntimePin {
+    /// Returns the immutable OCI image reference (`<repository>@<digest>`).
+    #[must_use]
+    pub fn pinned_ref(&self) -> String {
+        format!("{}@{}", self.repository, self.digest)
+    }
+}
+
 /// Managed component entry inside `manifest.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComponentEntry {
     /// Pinned component version for this channel.
     pub version: String,
-    /// Visibility status; defaults to `stable` (except `xsim`, which stays `preview`).
+    /// Visibility status; defaults to `stable` (`preview` requires explicit `--preview`).
     #[serde(default = "default_stable_status")]
     pub status: ComponentStatus,
     /// Target platform key to asset spec.
     #[serde(default)]
     pub assets: BTreeMap<String, AssetSpec>,
+    /// Pinned OCI runtime image metadata (populated for Stage 3+ `xsim`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oci: Option<OciRuntimePin>,
 }
 
 const fn default_stable_status() -> ComponentStatus {
@@ -257,7 +290,7 @@ pub struct ManifestComponents {
     /// Pinned Swift toolchain / `swiftly` release.
     #[serde(default)]
     pub swift: Option<ComponentEntry>,
-    /// Reserved `xsim` slot (hidden `preview` until Stage 3).
+    /// Managed `xsim` simulator host entry (optional).
     #[serde(default)]
     pub xsim: Option<ComponentEntry>,
 }
@@ -366,14 +399,11 @@ impl SignedManifest {
                 self.components.swift.as_ref(),
                 allow_preview,
             ),
-            ComponentId::Xsim => {
-                if !allow_preview {
-                    return Err(CoreError::PreviewRequired {
-                        component: ComponentId::Xsim,
-                    });
-                }
-                resolve_entry(ComponentId::Xsim, self.components.xsim.as_ref(), true)
-            }
+            ComponentId::Xsim => resolve_entry(
+                ComponentId::Xsim,
+                self.components.xsim.as_ref(),
+                allow_preview,
+            ),
         }
     }
 
@@ -661,6 +691,9 @@ fn validate_manifest(
     {
         validate_version_str(&entry.version)?;
         validate_assets(&entry.assets, allow_loopback_http)?;
+        if let Some(oci) = &entry.oci {
+            validate_oci_pin(oci, allow_loopback_http)?;
+        }
     }
 
     if manifest.compat.len() > COMPAT_RULES_MAX {
@@ -671,6 +704,56 @@ fn validate_manifest(
     for rule in &manifest.compat {
         parse_compat_req(&rule.xtool)?;
         parse_compat_req(&rule.swift)?;
+    }
+    Ok(())
+}
+
+fn validate_oci_pin(oci: &OciRuntimePin, allow_loopback_http: bool) -> Result<(), CoreError> {
+    for (field, value) in [
+        ("oci.repository", oci.repository.as_str()),
+        ("oci.tag", oci.tag.as_str()),
+        ("oci.platform", oci.platform.as_str()),
+    ] {
+        if value.trim().is_empty() {
+            return Err(CoreError::ManifestInvalid {
+                message: format!("{field} must not be empty"),
+            });
+        }
+    }
+    let valid_digest = oci
+        .digest
+        .strip_prefix("sha256:")
+        .is_some_and(is_valid_sha256_hex);
+    if !valid_digest {
+        return Err(CoreError::ManifestInvalid {
+            message: format!("invalid oci.digest '{}'", oci.digest),
+        });
+    }
+    if !is_valid_sha256_hex(&oci.image_id) {
+        return Err(CoreError::ManifestInvalid {
+            message: format!("invalid oci.image_id '{}'", oci.image_id),
+        });
+    }
+    if let Some(url) = &oci.gpl_source_url
+        && !is_allowed_download_url(url, allow_loopback_http)
+    {
+        return Err(CoreError::ManifestInvalid {
+            message: format!("disallowed oci.gpl_source_url '{url}'"),
+        });
+    }
+    if let Some(sha) = &oci.gpl_source_sha256
+        && !is_valid_sha256_hex(sha)
+    {
+        return Err(CoreError::ManifestInvalid {
+            message: format!("invalid oci.gpl_source_sha256 '{sha}'"),
+        });
+    }
+    if let Some(bytes) = oci.gpl_source_bytes
+        && (bytes == 0 || bytes > ASSET_BYTES_MAX)
+    {
+        return Err(CoreError::ManifestInvalid {
+            message: format!("oci.gpl_source_bytes ({bytes}) must be in 1..={ASSET_BYTES_MAX}"),
+        });
     }
     Ok(())
 }
@@ -842,11 +925,62 @@ mod tests {
     }
 
     #[test]
-    fn xsim_slot_is_hidden_preview_until_stage3() {
+    fn xsim_slot_defaults_stable_and_validates_oci_pins() {
         let xsim_slot = slot_for(ComponentId::Xsim);
-        assert_eq!(xsim_slot.status, ComponentStatus::Preview);
-        assert!(!xsim_slot.status.is_visible(false));
-        assert!(xsim_slot.status.is_visible(true));
+        assert_eq!(xsim_slot.status, ComponentStatus::Stable);
+        assert!(xsim_slot.status.is_visible(false));
+
+        let stable_bytes = serde_json::to_vec(&serde_json::json!({
+            "schema": 1,
+            "channel": "stable",
+            "published_at": "2026-12-09T00:00:00Z",
+            "xtoolbox": { "version": "1.0.0", "min_version_to_apply": "0.1.0", "assets": {} },
+            "components": {
+                "xsim": {
+                    "version": "0.1.0-dev",
+                    "status": "stable",
+                    "assets": {
+                        "linux-x86_64": {
+                            "url": "https://releases.stackflip.dev/xsim/0.1.0-dev/xsim.tar.gz",
+                            "sha256": "e".repeat(64),
+                            "bytes": 4096
+                        }
+                    },
+                    "oci": {
+                        "repository": "ghcr.io/stackflip/xsim-runtime",
+                        "tag": "wave6.27e",
+                        "digest": format!("sha256:{}", "a".repeat(64)),
+                        "image_id": "b".repeat(64),
+                        "platform": "linux/amd64",
+                        "gpl_source_url": "https://releases.stackflip.dev/xsim/0.1.0-dev/src.tar.zst",
+                        "gpl_source_sha256": "c".repeat(64),
+                        "gpl_source_bytes": 1024
+                    }
+                }
+            },
+            "compat": []
+        }))
+        .unwrap();
+        let manifest = parse_and_validate_manifest(&stable_bytes, false).unwrap();
+        assert!(manifest.component_release(ComponentId::Xsim, false).is_ok());
+        assert_eq!(
+            manifest
+                .components
+                .xsim
+                .as_ref()
+                .unwrap()
+                .oci
+                .as_ref()
+                .unwrap()
+                .pinned_ref(),
+            format!("ghcr.io/stackflip/xsim-runtime@sha256:{}", "a".repeat(64))
+        );
+
+        let mut bad_oci = serde_json::from_slice::<serde_json::Value>(&stable_bytes).unwrap();
+        bad_oci["components"]["xsim"]["oci"]["digest"] = serde_json::json!("bad");
+        assert!(
+            parse_and_validate_manifest(&serde_json::to_vec(&bad_oci).unwrap(), false).is_err()
+        );
     }
 
     #[test]

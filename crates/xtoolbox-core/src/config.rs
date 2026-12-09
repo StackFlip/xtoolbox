@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::atomic::{read_bounded, write_atomic};
 use crate::manifest::{Channel, ComponentId};
 use crate::paths::ToolboxPaths;
+use crate::xsim::ContainerEngine;
 use crate::{CoreError, validate_version_str};
 
 /// Maximum size accepted for `CONFIG/config.toml` (64 KiB).
@@ -48,6 +49,9 @@ pub struct ToolboxConfig {
     /// Per-component version pins set via `xtoolbox pin <component> <version>`.
     #[serde(default)]
     pub pins: BTreeMap<ComponentId, String>,
+    /// Persisted OCI container engine preference for Linux `xsim` (`podman` or `docker`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_engine: Option<ContainerEngine>,
 }
 
 const fn default_keep_versions() -> u32 {
@@ -62,6 +66,7 @@ impl Default for ToolboxConfig {
             keep_versions: DEFAULT_KEEP_VERSIONS,
             bare_shims: false,
             pins: BTreeMap::new(),
+            container_engine: None,
         }
     }
 }
@@ -212,11 +217,13 @@ mod tests {
         );
 
         config.channel = Some(Channel::Nightly);
+        config.container_engine = Some(ContainerEngine::Docker);
         config.pin(ComponentId::Xtool, "1.22.2").unwrap();
         config.save(&paths).unwrap();
 
         let reloaded = ToolboxConfig::load(&paths).unwrap();
         assert_eq!(reloaded.effective_channel("1.0.0"), Channel::Nightly);
+        assert_eq!(reloaded.container_engine, Some(ContainerEngine::Docker));
         assert_eq!(reloaded.pinned_version(ComponentId::Xtool), Some("1.22.2"));
         assert!(reloaded.pins.contains_key(&ComponentId::Xtool));
 

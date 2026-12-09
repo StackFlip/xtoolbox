@@ -1,5 +1,5 @@
 //! Prefixed wrapped tool dispatch (`xtoolbox xtool/swift/simctl/xsim`) and
-//! optional `argv[0]` Shim dispatch (ADR-001 & ADR-002).
+//! optional `argv[0]` Shim dispatch (ADR-001..004).
 //!
 //! Stdout belongs exclusively to the wrapped tool; all `xtoolbox` diagnostics
 //! write to stderr.
@@ -11,15 +11,17 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use xtoolbox_core::PRODUCT_NAME;
+use xtoolbox_core::config::ToolboxConfig;
 use xtoolbox_core::manifest::ComponentId;
 use xtoolbox_core::paths::ToolboxPaths;
 use xtoolbox_core::shim::{BypassPolicy, PrefixedTool, ShimTool};
 use xtoolbox_core::store::ComponentStore;
 use xtoolbox_core::swift::{IsolatedSwiftlyProvider, SwiftProvider};
+use xtoolbox_core::xsim::{ENV_XSIM_CONFIG_DIR, ENV_XSIM_ENGINE};
 
 use crate::write_line;
 
-/// Non-zero exit code used when a tool is unavailable, uninstalled, or Stage 3 gated.
+/// Non-zero exit code used when a tool is unavailable or fails pre-flight lookup.
 pub const EXIT_UNAVAILABLE: u8 = 2;
 
 /// Dispatches an optional `argv[0]` symlink Shim invocation.
@@ -51,17 +53,8 @@ pub fn run_prefixed(
     match tool {
         PrefixedTool::Xtool => run_xtool(args, paths, stderr),
         PrefixedTool::Swift => run_swift(args, paths, stderr),
-        PrefixedTool::Simctl => run_simctl(args, stderr),
-        PrefixedTool::Xsim => {
-            write_line(
-                stderr,
-                format_args!(
-                    "{PRODUCT_NAME}: 'xsim' maintenance commands are gated on Stage 3 \
-                     (xsim Metal Step 2+ release contract; see ADR-001)."
-                ),
-            );
-            ExitCode::from(EXIT_UNAVAILABLE)
-        }
+        PrefixedTool::Simctl => run_simctl(args, paths, stderr),
+        PrefixedTool::Xsim => run_xsim(args, paths, stderr),
     }
 }
 
@@ -140,23 +133,74 @@ fn run_swift(args: &[String], paths: &ToolboxPaths, stderr: &mut dyn Write) -> E
 }
 
 #[cfg(target_os = "macos")]
-fn run_simctl(args: &[String], stderr: &mut dyn Write) -> ExitCode {
+fn run_simctl(args: &[String], _paths: &ToolboxPaths, stderr: &mut dyn Write) -> ExitCode {
     let mut command = Command::new("xcrun");
     command.arg("simctl").args(args);
     exec_or_status(&mut command, Path::new("xcrun"), stderr)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn run_simctl(args: &[String], stderr: &mut dyn Write) -> ExitCode {
-    let _ = args;
-    write_line(
-        stderr,
-        format_args!(
-            "{PRODUCT_NAME}: Linux 'simctl' backend is gated on Stage 3 \
-             (xsim Metal Step 2+ release contract; see ADR-001)."
-        ),
-    );
-    ExitCode::from(EXIT_UNAVAILABLE)
+fn run_simctl(args: &[String], paths: &ToolboxPaths, stderr: &mut dyn Write) -> ExitCode {
+    exec_xsim_target(Some("simctl"), args, paths, stderr)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn run_xsim(args: &[String], paths: &ToolboxPaths, stderr: &mut dyn Write) -> ExitCode {
+    exec_xsim_target(None, args, paths, stderr)
+}
+
+#[cfg(target_os = "macos")]
+fn run_xsim(args: &[String], paths: &ToolboxPaths, stderr: &mut dyn Write) -> ExitCode {
+    exec_xsim_target(None, args, paths, stderr)
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "exec seam: checks whether caller already supplied XSIM_ENGINE before applying config"
+)]
+fn exec_xsim_target(
+    mode_subcommand: Option<&str>,
+    args: &[String],
+    paths: &ToolboxPaths,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let store = ComponentStore::new(paths);
+    let provider = IsolatedSwiftlyProvider;
+    let xsim_bin = match store.active_executable_path(ComponentId::Xsim, &provider) {
+        Ok(Some(path)) => path,
+        Ok(None) => {
+            write_line(
+                stderr,
+                format_args!("{PRODUCT_NAME}: xsim is not installed. Run 'xtoolbox install xsim'."),
+            );
+            return ExitCode::from(EXIT_UNAVAILABLE);
+        }
+        Err(err) => {
+            write_line(stderr, format_args!("{PRODUCT_NAME}: {err}"));
+            return ExitCode::from(EXIT_UNAVAILABLE);
+        }
+    };
+
+    let mut command = Command::new(&xsim_bin);
+    if let Some(sub) = mode_subcommand {
+        command.arg(sub);
+    }
+    command.args(args);
+
+    let contract = paths.xsim_env_contract();
+    for (key, value) in contract.as_env_pairs() {
+        command.env(key, value);
+    }
+    command.env(ENV_XSIM_CONFIG_DIR, paths.xsim_config_dir());
+
+    if env::var_os(ENV_XSIM_ENGINE).is_none()
+        && let Ok(cfg) = ToolboxConfig::load(paths)
+        && let Some(engine) = cfg.container_engine
+    {
+        command.env(ENV_XSIM_ENGINE, engine.as_str());
+    }
+
+    exec_or_status(&mut command, &xsim_bin, stderr)
 }
 
 fn run_bypassed_from_path(

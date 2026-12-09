@@ -20,6 +20,7 @@ use xtoolbox_core::paths::ToolboxPaths;
 use xtoolbox_core::store::{ComponentStore, ComponentStoreReport, RollbackResult};
 use xtoolbox_core::swift::{IsolatedSwiftlyProvider, SwiftProvider};
 use xtoolbox_core::update_check::{UpdateCheckEnv, run_background_update_check};
+use xtoolbox_core::xsim::ContainerEngine;
 use xtoolbox_core::{CoreError, PRODUCT_NAME, TOOLBOX_VERSION, unix_timestamp_secs};
 
 use crate::dispatch::EXIT_UNAVAILABLE;
@@ -66,6 +67,7 @@ struct StatusOutput {
     channel: Channel,
     bare_shims: bool,
     swift_provider: &'static str,
+    container_engine: Option<ContainerEngine>,
     paths: StatusPaths,
     components: Vec<ComponentStatusLine>,
     compat_warnings: Vec<String>,
@@ -328,6 +330,7 @@ fn build_status(paths: &ToolboxPaths) -> Result<StatusOutput, CoreError> {
         channel,
         bare_shims: config.bare_shims,
         swift_provider: swift_provider.provider_name(),
+        container_engine: config.container_engine,
         paths: StatusPaths {
             data: paths.data_dir().to_path_buf(),
             cache: paths.cache_dir().to_path_buf(),
@@ -340,20 +343,15 @@ fn build_status(paths: &ToolboxPaths) -> Result<StatusOutput, CoreError> {
 }
 
 fn resolve_which_path(paths: &ToolboxPaths, tool_name: &str) -> Result<PathBuf, CoreError> {
-    if tool_name == "simctl" {
+    let component = match tool_name {
         #[cfg(target_os = "macos")]
-        return Ok(PathBuf::from("/usr/bin/xcrun"));
+        "simctl" => return Ok(PathBuf::from("/usr/bin/xcrun")),
         #[cfg(not(target_os = "macos"))]
-        return Err(CoreError::Stage3Gated { feature: "simctl" });
-    }
-    let Some(component) = ComponentId::parse(tool_name) else {
-        return Err(CoreError::ConfigInvalid {
+        "simctl" => ComponentId::Xsim,
+        other => ComponentId::parse(other).ok_or_else(|| CoreError::ConfigInvalid {
             message: format!("unknown tool '{tool_name}'"),
-        });
+        })?,
     };
-    if component == ComponentId::Xsim {
-        return Err(CoreError::Stage3Gated { feature: "xsim" });
-    }
     let store = ComponentStore::new(paths);
     let provider = IsolatedSwiftlyProvider;
     store
@@ -730,6 +728,15 @@ fn emit_status(
     write_line(
         stdout,
         format_args!("swift provider: {}", report.swift_provider),
+    );
+    write_line(
+        stdout,
+        format_args!(
+            "container engine: {}",
+            report
+                .container_engine
+                .map_or("default (podman)", ContainerEngine::as_str)
+        ),
     );
     write_line(stdout, format_args!("bare shims: {}", report.bare_shims));
     write_line(
