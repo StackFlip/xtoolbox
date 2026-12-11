@@ -57,11 +57,37 @@ jobs:
           cargo test --locked
           RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items --locked
 
+      - name: Install Linux desktop dev libraries
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libxcb1-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libwayland-dev
+
+      - name: Check apps/xtoolbox-desktop (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: apps/xtoolbox-desktop
+        run: |
+          cargo fmt --check
+          cargo check --all-targets --locked
+          CLIPPY_CONF_DIR=../.. cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
+          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items --locked
+
+      - name: Check actions/setup-xsim tests
+        run: node --test actions/setup-xsim/scripts/setup-xsim.test.mjs
+
       - name: Verify POSIX shell scripts and lint discipline
         run: |
           sh -n install.sh
           sh -n scripts/build-release.sh
-          ! grep -rn '#\[allow(' crates/ spikes/asc-upload-spike/src/ tools/xtoolbox-release/src/
+          ! grep -rn '#\[allow(' crates/ apps/xtoolbox-desktop/src/ spikes/asc-upload-spike/src/ tools/xtoolbox-release/src/
 
   musl-static:
     name: Static Linux musl build

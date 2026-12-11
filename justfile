@@ -26,11 +26,23 @@ spike-check:
     cd spikes/asc-upload-spike && RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items --offline
     cd spikes/asc-upload-spike && cargo test --offline
 
+# Check standalone GPUI desktop client offline
+desktop-check:
+    cd apps/xtoolbox-desktop && cargo fmt --check
+    cd apps/xtoolbox-desktop && cargo check --all-targets --offline
+    cd apps/xtoolbox-desktop && CLIPPY_CONF_DIR=../.. cargo clippy --all-targets --offline -- -D warnings
+    cd apps/xtoolbox-desktop && RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items --offline
+    cd apps/xtoolbox-desktop && cargo test --offline
+
+# Check setup-xsim GitHub Action tests offline
+actions-check:
+    node --test actions/setup-xsim/scripts/setup-xsim.test.mjs
+
 # Verify POSIX shell scripts and lint-suppression hygiene
 scripts-check:
     sh -n install.sh
     sh -n scripts/build-release.sh
-    ! grep -rn '#\[allow(' crates/ spikes/asc-upload-spike/src/ tools/xtoolbox-release/src/
+    ! grep -rn '#\[allow(' crates/ apps/xtoolbox-desktop/src/ spikes/asc-upload-spike/src/ tools/xtoolbox-release/src/
 
 # Run full offline verification suite
-check: rust-check tools-check spike-check scripts-check
+check: rust-check tools-check spike-check desktop-check actions-check scripts-check

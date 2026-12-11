@@ -3,22 +3,26 @@
 A single-binary iOS development toolbox manager for Linux (with macOS passthrough),
 built in Rust by [StackFlip](https://stackflip.dev) (`xtoolbox.dev`).
 
-> **Status:** Stages 1, 2.1–2.2, 3, 4.1 (`xdev` sibling integration), and
-> 5.1–5.2 complete + locally rehearsed with `xsim` `0.1.0-dev` and `xdev`
-> `0.1.0-dev` (versioned store, `.xtool-version` pins, locks, atomic
-> activation/rollback, signed manifests, `xtoolbox-release promote` (`nightly` ->
-> `stable`), isolated `swiftly`, `env`/`implode`, background update check,
-> `install.sh`, Apple Artifact Store + `apple stage-runtime`, OS keyring + Apple
-> catalog downloads/SDK install, `doctor` w/ OCI & runtime checks, resumable
-> `setup` w/ `--engine podman|docker` + `usbmuxd`-only Linux host prep, shared
-> IDMSA auth core, parallel `ArtifactDownloader`, live Linux `simctl`/`xsim`
-> dispatch, managed `xdev` sibling (`install xdev` / `xtoolbox xdev`),
-> `xtoolbox run` (`--terminate-existing` / `--screenshot` / `--open-url`),
-> `xtoolbox serve` + `xtoolbox rpc` simulator control over `0600`
-> `STATE/rpc.sock`, `simctl io recordVideo`, `simctl openurl`, standalone
-> release/promotion CLI & CI workflows, and Stage 2.2 ASC `ASSET`-only upload
-> spike). Public v1.0 awaits `xsim` Stages B–D, production signing key setup,
-> hosted CI runs, and Stage 2.3 native `xtoolbox upload`.
+> **Status:** Stages 1, 2.1–2.2, 3, 4.1–4.4, and Stage 4.5 local prep are
+> complete and verified offline/loopback (`just check` passes across the
+> workspace, `tools/xtoolbox-release`, `spikes/asc-upload-spike`,
+> `apps/xtoolbox-desktop`, and `actions/setup-xsim`): versioned store,
+> `.xtool-version` pins, locks, atomic activation/rollback, signed manifests,
+> `xtoolbox-release promote` + `build-zsync`, `.zsync` delta transfers layered
+> onto `NativeRangeDownloader`, isolated `swiftly`, `env`/`implode`, background
+> update check, `install.sh`, Apple Artifact Store + `apple stage-runtime`,
+> unauthenticated MobileAsset/Pallas resolver with fail-closed SHA-256 checks
+> (`--arch`), OS keyring + shared IDMSA auth, Linux Swift/LLDB shadow setup,
+> pure-Rust `.ips` symbolication, USB/iOS 27 Tailnet + multi-distro onboarding,
+> experimental `no-xcode` mode, unified 27-command `COMMAND_TABLE` (`schema` /
+> `rpc` / stdio `mcp` / loopback `hub`), standalone GPUI `0.2.2` desktop client
+> (`apps/xtoolbox-desktop/`), clean-room App Store distribution codesign
+> (`xtoolbox sign`), `actions/setup-xsim`, and 4-target `--emit-zsync` release
+> packaging prep.
+> **Parked external gates:** Stage 4.5 `xsim`/`xdev` final re-sync, committing
+> `PRODUCTION_MINISIGN_PUBKEY`, live hosted GitHub Actions CI & `setup-xsim`
+> runs, and Stage 2.2/2.3 `xtoolbox upload` once an Apple Developer Account is
+> ready.
 
 ## Goal
 
@@ -46,9 +50,12 @@ built in Rust by [StackFlip](https://stackflip.dev) (`xtoolbox.dev`).
   and Apple's real `xcrun simctl` on macOS while dispatching to managed `xsim`
   on Linux with `XSIM_APPLE_STORE`, `XSIM_RUNTIMES_DIR`, `XSIM_STATE_DIR`,
   `XSIM_CONFIG_DIR`, and `XSIM_ENGINE` exported.
-- **CLI first, GUI second:** every command supports `--json`; the post-v1
-  JetBrains-Toolbox-style GPUI desktop app is a thin client over `xtoolbox serve`
-  with zero logic absent from the CLI (adding 1-click `pkexec` setup UX).
+- **CLI first, unified interfaces second:** the declarative `COMMAND_TABLE`
+  drives `--json` CLI output, `0600 STATE/rpc.sock` JSON RPC, stdio MCP
+  (`xtoolbox mcp`), loopback Browser Hub + Streamable HTTP MCP (`xtoolbox hub`),
+  and the standalone excluded GPUI desktop client (`apps/xtoolbox-desktop/`,
+  adding validated `pkexec` setup UX while keeping core `xtoolbox` static-musl
+  clean).
 
 ## Hard Boundary with `xsim`
 
@@ -80,6 +87,10 @@ xtoolbox/
     releasing.md          Release keygen, pinning, and promotion runbook
     adr/                  Architecture Decision Records (start here)
   .github/workflows/      Linux/macOS CI and 4-target signed release workflows
+  actions/
+    setup-xsim/           Composite GitHub Action (offline ESM driver + tests)
+  apps/
+    xtoolbox-desktop/     Standalone GPUI 0.2.2 desktop client over rpc.sock (excluded)
   release/                Component pin spec template for releases
   scripts/
     build-release.sh      Reproducible release build & static musl tarball script
@@ -104,10 +115,19 @@ See [docs/roadmap.md](docs/roadmap.md) for per-substage details, operator checkl
 | **Stage 2.2** | **Spike ready** | Standalone ASC `ASSET`-only upload spike (`spikes/asc-upload-spike/`) | Apple Developer account + throwaway `.ipa` |
 | **Stage 2.3** | **Pending** | Native `xtoolbox upload` (`Transporter.app` UX, IPA preflight, 3-tier auth, chunked upload, TestFlight polling) | Gated on Stage 2.2 empirical findings |
 | **Stage 3 (3.1–3.2)** | **Done** | Signed `xsim` OCI release contract ([ADR-004](docs/adr/0004-xsim-oci-release-contract-and-linux-simctl.md)), `Podman`/`Docker` onboarding (`setup --engine`), `doctor` checks, Linux `simctl`/`xsim` dispatch, `apple stage-runtime` | Passed offline checks + live Joint v1.0 iOS 26.5 rehearsal |
-| **Stage 4** | **4.1 Done · Joint v1.0 Linux rehearsed (`xsim` B–D active)** | StackFlip Joint v1.0 release: **Stage 4.1 Done** (`xdev` sibling integration: `install xdev`, `xtoolbox xdev`, optional `doctor`, `usbmuxd`-only setup, pinned `components.template.json`, verified loopback rehearsal); joint `xtoolbox` + `xsim` (`Podman` + `Docker` `KingfisherApp.app`, `.xtool-version`, `xtoolbox run`, `serve`/`rpc`, `promote`, `recordVideo`, `openurl`, [ADR-005](docs/adr/0005-project-pins-run-and-rpc-daemon.md)) | `xsim` Stages B–D, production signing key, hosted CI runs, Stage 2.2/2.3 `upload`, macOS packaging |
-| **Post-v1** | **In progress** | `.xtool-version` pins (`Done`), `xtoolbox run` (`Done`), `xtoolbox serve` + `xtoolbox rpc` (`Done`), `nightly` -> `stable` promotion (`Done`); remaining: GPUI desktop app client, `.zsync` deltas, store signing | GPUI frontend & remaining items after Joint v1.0 |
+| **Stage 4.1** | **Done** | `xdev` sibling integration (`install xdev`, `xtoolbox xdev`, optional `doctor`, `usbmuxd`-only setup), `.xtool-version` pins, `xtoolbox run`, `serve`/`rpc`, `promote`, [ADR-005](docs/adr/0005-project-pins-run-and-rpc-daemon.md) | Locally rehearsed |
+| **Stage 4.2** | **Done (offline/loopback)** | Unauthenticated MobileAsset/Pallas resolver with fail-closed SHA-256 + `--arch`, Linux Swift/LLDB shadow (`lldb-setup`), pure-Rust `.ips` symbolication (`symbolicate`), USB/iOS 27 Tailnet (`device`), multi-distro onboarding (`distro`), experimental `no-xcode` mode | Live Apple CDN / LLDB / iOS 27 device runs |
+| **Stage 4.3** | **Done (offline/loopback)** | Unified 27-command `COMMAND_TABLE` (`schema`), `rpc.rs` Stage G/I parity, stdio `mcp`, loopback HTTP `hub`, standalone excluded GPUI `0.2.2` desktop client (`apps/xtoolbox-desktop/`) | Live GPUI window & `xsim` Stage 4.5 sync |
+| **Stage 4.4** | **Done (offline/loopback)** | Pure-Rust `.zsync` rolling delta upgrades (`zsync.rs`, `xtoolbox-release build-zsync`) + clean-room App Store distribution codesign (`codesign.rs`, `xtoolbox sign`) | Live CDN `.zsync` & real Apple Dev cert |
+| **Stage 4.5** | **Local prep done · Release gate** | `actions/setup-xsim` composite action + 4-target `--emit-zsync` release prep (`scripts/build-release.sh`, `.github/workflows/release.yml`) | `xsim`/`xdev` re-sync, `PRODUCTION_MINISIGN_PUBKEY`, live hosted CI / `setup-xsim` / 4-target releases, Stage 2.2/2.3 `upload` |
 
 ## Development
+
+```bash
+just check
+```
+
+Or check workspace crates directly:
 
 ```bash
 cargo fmt --check
