@@ -14,6 +14,8 @@ OUT_DIR="dist"
 SKIP_STATIC_CHECK=0
 ALLOW_GLIBC_DEV=0
 EXPECTED_VERSION=""
+EMIT_ZSYNC=0
+DRY_RUN_MATRIX=0
 
 TMP_SUMS=""
 TMP_SUMS_SORTED=""
@@ -33,6 +35,7 @@ usage() {
     cat >&2 <<'EOF'
 Usage: scripts/build-release.sh [--target <triple>] [--out-dir <dir>]
        [--expected-version <ver>] [--allow-glibc-dev] [--skip-static-check]
+       [--emit-zsync] [--dry-run-matrix]
 
 Options:
   --target <triple>          Rust release target triple (x86_64-unknown-linux-musl,
@@ -44,6 +47,9 @@ Options:
   --allow-glibc-dev          Allow local Linux *-unknown-linux-gnu targets for offline
                              development dry runs (emits warning; never for releases).
   --skip-static-check        Skip static linkage verification on *-unknown-linux-musl targets.
+  --emit-zsync               Emit a deterministic <archive>.zsync delta control file.
+  --dry-run-matrix           Validate all 4 release target keys and ADR-002 guardrails offline
+                             without invoking cargo build.
   -h, --help                 Show this help message.
 EOF
 }
@@ -246,6 +252,14 @@ parse_args() {
                 SKIP_STATIC_CHECK=1
                 shift
                 ;;
+            --emit-zsync)
+                EMIT_ZSYNC=1
+                shift
+                ;;
+            --dry-run-matrix)
+                DRY_RUN_MATRIX=1
+                shift
+                ;;
             -h|--help)
                 usage
                 exit 0
@@ -257,8 +271,40 @@ parse_args() {
     done
 }
 
+run_dry_run_matrix() {
+    grep -q 'PRODUCTION_MINISIGN_PUBKEY' "${REPO_ROOT}/crates/xtoolbox-core/src/manifest.rs" \
+        || die "missing PRODUCTION_MINISIGN_PUBKEY guardrail in manifest.rs"
+
+    if [ -d "${OUT_DIR}" ]; then
+        if find "${OUT_DIR}" -type f \( -iname '*.xip' -o -iname '*.dmg' \) | grep -q .; then
+            die "refusing Apple artifact (.xip/.dmg) in release output directory '${OUT_DIR}'"
+        fi
+    fi
+
+    for triple in \
+        x86_64-unknown-linux-musl \
+        aarch64-unknown-linux-musl \
+        x86_64-apple-darwin \
+        aarch64-apple-darwin
+    do
+        key=$(map_target_to_asset_key "${triple}")
+        zsync_note=""
+        if [ "${EMIT_ZSYNC}" -eq 1 ]; then
+            zsync_note=" (+ xtoolbox-${key}.tar.gz.zsync)"
+        fi
+        printf 'matrix target=%s asset_key=%s artifact=xtoolbox-%s.tar.gz%s\n' \
+            "${triple}" "${key}" "${key}" "${zsync_note}"
+    done
+    return 0
+}
+
 main() {
     parse_args "$@"
+
+    if [ "${DRY_RUN_MATRIX}" -eq 1 ]; then
+        run_dry_run_matrix
+        exit 0
+    fi
 
     explicit_target=0
     if [ -n "${TARGET}" ]; then
@@ -310,6 +356,13 @@ main() {
 
     digest=$(compute_sha256 "${tarball_path}")
     update_sha256sums "${abs_out_dir}" "${archive_name}" "${digest}"
+
+    if [ "${EMIT_ZSYNC}" -eq 1 ]; then
+        cargo run --manifest-path "${REPO_ROOT}/tools/xtoolbox-release/Cargo.toml" --locked --quiet -- \
+            build-zsync --in "${tarball_path}" --out "${tarball_path}.zsync" \
+            --url "${archive_name}" --filename "${archive_name}"
+        printf 'Emitted zsync control %s.zsync\n' "${tarball_path}" >&2
+    fi
 
     printf 'Built and packaged %s (%s)\n' "${tarball_path}" "${digest}" >&2
 }

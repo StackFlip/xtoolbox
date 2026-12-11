@@ -1,0 +1,81 @@
+# `stackflip/setup-xsim`
+
+Official composite GitHub Action for provisioning `xtoolbox`, Linux OCI `xsim`
+runtimes (`Podman` or `Docker`), or macOS `xcrun simctl` passthrough in CI.
+
+## Design Guarantees
+
+- **4-Target Coverage:** Supports `linux-x86_64` (`ubuntu-latest`),
+  `linux-aarch64` (`ubuntu-24.04-arm`), `macos-aarch64`, and `macos-x86_64`
+  passthrough.
+- **Read-Only DMG Reference (`read-only-dmg: true`):** Simulator runtime DMGs
+  are stored content-addressed under `DATA/apple/blobs/sha256/<sha256>` and
+  referenced with `xtoolbox apple stage-runtime`. The 45 GB DMG is never unpacked
+  on runners.
+- **Zero `Xcode.xip` & Zero Interactive Auth (`no-xcode-touch: true`):** Runs
+  with `CI=true` and `XTOOLBOX_NO_UPDATE_CHECK=1`, using either unauthenticated
+  MobileAsset/Pallas simulator runtime downloads (`xtoolbox apple download`) or
+  a pre-staged DMG (`runtime-dmg-path`).
+
+## Usage Examples
+
+### Linux `x86_64` (`ubuntu-latest`)
+
+```yaml
+- uses: stackflip/setup-xsim@v1
+  with:
+    engine: podman
+    ios-runtime: "26.5"
+    runtime-arch: universal
+    read-only-dmg: "true"
+    no-xcode-touch: "true"
+```
+
+### Linux ARM64 (`ubuntu-24.04-arm`)
+
+```yaml
+- uses: stackflip/setup-xsim@v1
+  with:
+    engine: podman
+    ios-runtime: "26.5"
+    runtime-arch: arm64
+    read-only-dmg: "true"
+    no-xcode-touch: "true"
+```
+
+### macOS Passthrough (`macos-latest`)
+
+```yaml
+- uses: stackflip/setup-xsim@v1
+  with:
+    engine: auto
+    no-xcode-touch: "true"
+```
+
+## Inputs
+
+| Input | Default | Description |
+| --- | --- | --- |
+| `version` | `latest` | `xtoolbox` release version to install. |
+| `channel` | `stable` | Manifest channel (`stable` or `nightly`). |
+| `engine` | `auto` | Linux OCI engine (`auto`, `podman`, `docker`). Uses `macos-passthrough` on macOS. |
+| `ios-runtime` | `""` | Optional iOS simulator runtime version (e.g. `26.5`). |
+| `runtime-arch` | `auto` | Architecture filter (`auto`, `universal`, `arm64`, `x86_64`). |
+| `runtime-dmg-path` | `""` | Optional pre-staged `.dmg` path imported read-only (`--copy`). |
+| `read-only-dmg` | `true` | Must remain `true` (refuses 45 GB DMG unpacking). |
+| `no-xcode-touch` | `true` | Must remain `true` (refuses `Xcode.xip` or interactive Apple ID login). |
+| `xtoolbox-home` | `""` | Override `XTOOLBOX_HOME` root. |
+| `cache-runtimes` | `true` | Cache `DATA/apple/blobs/sha256` and `DATA/runtimes`. |
+| `dry-run` | `false` | Emit JSON plan without network calls or container launches. |
+
+## Outputs
+
+| Output | Description |
+| --- | --- |
+| `xtoolbox-path` | Resolved `xtoolbox` binary path. |
+| `simctl-path` | `DATA/bin/simctl` on Linux or `/usr/bin/xcrun` on macOS. |
+| `engine` | `podman`, `docker`, or `macos-passthrough`. |
+| `runtime-path` | Staged `DATA/runtimes/ios/<version>` path (when requested). |
+| `platform` | `linux-x86_64`, `linux-aarch64`, `macos-aarch64`, or `macos-x86_64`. |
+| `read-only-dmg-mount` | Always `"true"`. |
+| `zero-xcode-input` | Always `"true"`. |

@@ -12,6 +12,7 @@ pub mod apple_store;
 pub mod archive;
 pub mod artifact_downloader;
 pub mod atomic;
+pub mod codesign;
 pub mod command_schema;
 pub mod config;
 pub mod dev_onboarding;
@@ -33,6 +34,7 @@ pub mod store;
 pub mod swift;
 pub mod update_check;
 pub mod xsim;
+pub mod zsync;
 
 use std::fmt;
 use std::path::PathBuf;
@@ -289,6 +291,11 @@ pub enum CoreError {
         /// Failure detail.
         message: String,
     },
+    /// App Store distribution codesigning or signature verification failed.
+    CodesignFailed {
+        /// Failure detail (never contains key material or secrets).
+        message: String,
+    },
 }
 
 impl CoreError {
@@ -496,6 +503,9 @@ fn write_install_error(err: &CoreError, f: &mut fmt::Formatter<'_>) -> Result<bo
             f,
             "'{feature}' is gated on Stage 3 (xsim Metal Step 2+ release contract; see ADR-001)"
         )?,
+        CoreError::CodesignFailed { message } => {
+            write!(f, "App Store codesign failed: {message}")?;
+        }
         _ => return Ok(false),
     }
     Ok(true)

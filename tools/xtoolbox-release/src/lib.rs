@@ -29,6 +29,10 @@ use xtoolbox_core::manifest::{
     MINISIG_BYTES_MAX, ManifestComponents, PRODUCTION_MINISIGN_PUBKEY, SignedManifest,
     ToolboxReleaseEntry, is_allowed_download_url, is_valid_sha256_hex, verify_and_parse_manifest,
 };
+use xtoolbox_core::zsync::{
+    ZSYNC_CONTROL_BYTES_MAX, ZSYNC_DEFAULT_BLOCKSIZE, ZsyncBuildOptions, ZsyncControl,
+    ZsyncHashLengths, write_zsync_file,
+};
 use xtoolbox_core::{CoreError, unix_timestamp_secs, validate_version_str};
 use zeroize::Zeroizing;
 
@@ -210,6 +214,42 @@ pub struct PackageTarballReport {
     pub bytes: u64,
     /// Exact uncompressed byte size of the packaged binary.
     pub binary_bytes: u64,
+}
+
+/// Options for [`run_build_zsync`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildZsyncOptions {
+    /// Input packaged artifact path (e.g. `dist/xtoolbox-linux-x86_64.tar.gz`).
+    pub in_path: PathBuf,
+    /// Destination `.zsync` control file path.
+    pub out_path: PathBuf,
+    /// Optional `Filename:` header override (defaults to `in_path` basename).
+    pub filename: Option<String>,
+    /// Optional `URL:` header override (defaults to `filename`).
+    pub url: Option<String>,
+    /// Power-of-two zsync block size (`512..=65536`; defaults to `4096`).
+    pub blocksize: u32,
+}
+
+/// Output metadata returned by [`run_build_zsync`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildZsyncReport {
+    /// Source artifact path.
+    pub in_path: PathBuf,
+    /// Generated `.zsync` control file path.
+    pub out_path: PathBuf,
+    /// `Filename:` header embedded in the `.zsync` control file.
+    pub filename: String,
+    /// `URL:` header embedded in the `.zsync` control file.
+    pub url: String,
+    /// Block size in bytes.
+    pub blocksize: u32,
+    /// Target artifact length in bytes.
+    pub length: u64,
+    /// Lowercase SHA-1 digest of the target artifact.
+    pub sha1: String,
+    /// Number of block hash entries in the `.zsync` table.
+    pub blocks: usize,
 }
 
 /// Source for the unencrypted CI minisign secret key used by [`run_build_manifest`].
@@ -597,6 +637,73 @@ pub fn run_package_tarball(
     })
 }
 
+/// Generates a deterministic `.zsync` (`0.6.2`) control file for a packaged artifact.
+///
+/// Refuses symlinks and prohibited Apple artifact formats (`.xip` / `.dmg` per ADR-002).
+///
+/// # Errors
+///
+/// Returns [`ReleaseError`] on unsafe paths, prohibited Apple extensions, invalid
+/// blocksize/URL metadata, or I/O failures.
+pub fn run_build_zsync(options: &BuildZsyncOptions) -> Result<BuildZsyncReport, ReleaseError> {
+    refuse_symlink_if_present(&options.in_path, "input artifact")?;
+    refuse_symlink_if_present(&options.out_path, "output zsync")?;
+    reject_apple_artifact_path(&options.in_path)?;
+    reject_apple_artifact_path(&options.out_path)?;
+
+    let fallback_name = options
+        .in_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            ReleaseError::InvalidArgument(String::from("input artifact lacks valid UTF-8 filename"))
+        })?
+        .to_owned();
+    let filename = options.filename.clone().unwrap_or(fallback_name);
+    let url = options.url.clone().unwrap_or_else(|| filename.clone());
+    let blocksize = if options.blocksize == 0 {
+        ZSYNC_DEFAULT_BLOCKSIZE
+    } else {
+        options.blocksize
+    };
+
+    let parent = parent_dir(&options.out_path)?;
+    ensure_dir(parent)?;
+    let control = write_zsync_file(
+        &options.in_path,
+        &options.out_path,
+        &ZsyncBuildOptions {
+            filename: Some(filename),
+            url,
+            blocksize,
+            hash_lengths: ZsyncHashLengths::default(),
+        },
+    )?;
+    Ok(BuildZsyncReport {
+        in_path: options.in_path.clone(),
+        out_path: options.out_path.clone(),
+        filename: control.filename,
+        url: control.url,
+        blocksize: control.blocksize,
+        length: control.length,
+        sha1: control.sha1,
+        blocks: control.blocks.len(),
+    })
+}
+
+fn reject_apple_artifact_path(path: &Path) -> Result<(), ReleaseError> {
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        let lower = ext.to_ascii_lowercase();
+        if matches!(lower.as_str(), "xip" | "dmg") {
+            return Err(ReleaseError::SpecInvalid(format!(
+                "refusing Apple artifact path '{}' in release pipeline (ADR-002)",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Builds, signs, self-verifies, and atomically writes `manifest.json`,
 /// `manifest.json.minisig`, `<channel>/latest`, and (when `--artifacts-dir` is given)
 /// `SHA256SUMS` plus verified release tarballs.
@@ -681,7 +788,7 @@ pub fn run_verify_release(
     options: &VerifyReleaseOptions,
 ) -> Result<VerifyReleaseReport, ReleaseError> {
     refuse_symlink_if_present(&options.dir, "release directory")?;
-    let dir_tarballs = verify_release_dir_entries(&options.dir, options.channel)?;
+    let (dir_tarballs, dir_zsyncs) = verify_release_dir_entries(&options.dir, options.channel)?;
 
     let manifest_path = options.dir.join("manifest.json");
     let sig_path = options.dir.join("manifest.json.minisig");
@@ -712,6 +819,7 @@ pub fn run_verify_release(
     let sums = read_and_parse_sha256sums(&options.dir.join("SHA256SUMS"))?;
     let verified_targets =
         verify_tarballs_against_manifest(options, &manifest, &sums, &dir_tarballs)?;
+    verify_zsync_sidecars(options, &manifest, &dir_zsyncs)?;
     assert_eq!(verified_targets.len(), sums.len());
 
     Ok(VerifyReleaseReport {
@@ -873,10 +981,13 @@ fn collect_promoted_tarballs(
             ))
         })?;
         let filename = format!("xtoolbox-{target}.tar.gz");
+        let zsync_candidate = from_dir.join(format!("{filename}.zsync"));
+        let zsync_source_path = zsync_candidate.is_file().then_some(zsync_candidate);
         out.push(DiscoveredTarball {
             filename: filename.clone(),
             source_path: from_dir.join(filename),
             sha256: asset.sha256.clone(),
+            zsync_source_path,
         });
     }
     Ok(out)
@@ -1380,6 +1491,7 @@ struct DiscoveredTarball {
     filename: String,
     source_path: PathBuf,
     sha256: String,
+    zsync_source_path: Option<PathBuf>,
 }
 
 fn collect_xtoolbox_assets(
@@ -1405,13 +1517,20 @@ fn collect_xtoolbox_assets(
                     }
                     let (sha256, bytes) = verify_packaged_tarball(&candidate, None)?;
                     let url = format!("{base_url}/{}/{filename}", spec.version);
+                    let (zsync_url, zsync_source_path) = inspect_optional_zsync_sidecar(
+                        dir,
+                        &filename,
+                        base_url,
+                        &spec.version,
+                        bytes,
+                    )?;
                     assets.insert(
                         target.to_owned(),
                         AssetSpec {
                             url,
                             sha256: sha256.clone(),
                             bytes,
-                            zsync: None,
+                            zsync: zsync_url,
                             sig: None,
                         },
                     );
@@ -1419,6 +1538,7 @@ fn collect_xtoolbox_assets(
                         filename,
                         source_path: candidate,
                         sha256,
+                        zsync_source_path,
                     });
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -1705,6 +1825,12 @@ fn write_release_bundle(
         let mut sums_text = String::new();
         for item in discovered {
             copy_artifact_if_needed(&item.source_path, &out_dir.join(&item.filename))?;
+            if let Some(zsync_src) = &item.zsync_source_path {
+                copy_artifact_if_needed(
+                    zsync_src,
+                    &out_dir.join(format!("{}.zsync", item.filename)),
+                )?;
+            }
             sums_text.push_str(&item.sha256);
             sums_text.push_str("  ");
             sums_text.push_str(&item.filename);
@@ -1928,10 +2054,11 @@ fn verify_single_release_tarball(
 fn verify_release_dir_entries(
     release_dir: &Path,
     channel: Channel,
-) -> Result<BTreeSet<String>, ReleaseError> {
+) -> Result<(BTreeSet<String>, BTreeSet<String>), ReleaseError> {
     let entries = fs::read_dir(release_dir)
         .map_err(|err| ReleaseError::io("list release dir", release_dir, &err))?;
-    let mut found = BTreeSet::new();
+    let mut found_tarballs = BTreeSet::new();
+    let mut found_zsyncs = BTreeSet::new();
     for (count, entry_res) in entries.enumerate() {
         if count >= 256 {
             return Err(ReleaseError::VerificationFailed(String::from(
@@ -1954,9 +2081,16 @@ fn verify_release_dir_entries(
                 "release directory contains non-UTF-8 entry name",
             )));
         };
-        classify_release_entry(release_dir, &name, file_type, channel, &mut found)?;
+        classify_release_entry(
+            release_dir,
+            &name,
+            file_type,
+            channel,
+            &mut found_tarballs,
+            &mut found_zsyncs,
+        )?;
     }
-    Ok(found)
+    Ok((found_tarballs, found_zsyncs))
 }
 
 fn classify_release_entry(
@@ -1965,6 +2099,7 @@ fn classify_release_entry(
     file_type: fs::FileType,
     channel: Channel,
     found_tarballs: &mut BTreeSet<String>,
+    found_zsyncs: &mut BTreeSet<String>,
 ) -> Result<(), ReleaseError> {
     match name {
         "manifest.json" | "manifest.json.minisig" | "SHA256SUMS" => {
@@ -1993,6 +2128,16 @@ fn classify_release_entry(
                 )));
             }
             found_tarballs.insert(other.to_owned());
+            Ok(())
+        }
+        other if target_from_zsync_filename(other).is_some() => {
+            if !file_type.is_file() {
+                return Err(ReleaseError::VerificationFailed(format!(
+                    "expected zsync file '{other}' in '{}' to be a regular file",
+                    release_dir.display()
+                )));
+            }
+            found_zsyncs.insert(other.to_owned());
             Ok(())
         }
         unexpected => Err(ReleaseError::VerificationFailed(format!(
@@ -2278,6 +2423,80 @@ fn target_from_archive_filename(filename: &str) -> Option<&'static str> {
         .iter()
         .copied()
         .find(|target| *target == middle)
+}
+
+fn target_from_zsync_filename(filename: &str) -> Option<&'static str> {
+    let archive_name = filename.strip_suffix(".zsync")?;
+    target_from_archive_filename(archive_name)
+}
+
+fn inspect_optional_zsync_sidecar(
+    dir: &Path,
+    archive_filename: &str,
+    base_url: &str,
+    version: &str,
+    expected_bytes: u64,
+) -> Result<(Option<String>, Option<PathBuf>), ReleaseError> {
+    let zsync_name = format!("{archive_filename}.zsync");
+    let zsync_path = dir.join(&zsync_name);
+    match fs::symlink_metadata(&zsync_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(ReleaseError::PathUnsafe {
+                    path: zsync_path,
+                    reason: String::from("zsync sidecar must be a regular non-symlink"),
+                });
+            }
+            let raw = read_bounded(&zsync_path, ZSYNC_CONTROL_BYTES_MAX)?;
+            let ctrl = ZsyncControl::parse(&raw)?;
+            if ctrl.length != expected_bytes {
+                return Err(ReleaseError::VerificationFailed(format!(
+                    "zsync length {} for '{zsync_name}' does not match tarball size {expected_bytes}",
+                    ctrl.length
+                )));
+            }
+            let zsync_url = format!("{base_url}/{version}/{zsync_name}");
+            Ok((Some(zsync_url), Some(zsync_path)))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok((None, None)),
+        Err(err) => Err(ReleaseError::io("stat zsync sidecar", &zsync_path, &err)),
+    }
+}
+
+fn verify_zsync_sidecars(
+    options: &VerifyReleaseOptions,
+    manifest: &SignedManifest,
+    dir_zsyncs: &BTreeSet<String>,
+) -> Result<(), ReleaseError> {
+    for zsync_name in dir_zsyncs {
+        let target = target_from_zsync_filename(zsync_name).ok_or_else(|| {
+            ReleaseError::VerificationFailed(format!("invalid zsync filename '{zsync_name}'"))
+        })?;
+        let asset = manifest.xtoolbox.assets.get(target).ok_or_else(|| {
+            ReleaseError::VerificationFailed(format!(
+                "zsync file '{zsync_name}' present without target '{target}' in manifest"
+            ))
+        })?;
+        let path = options.dir.join(zsync_name);
+        refuse_symlink_if_present(&path, zsync_name)?;
+        let raw = read_bounded(&path, ZSYNC_CONTROL_BYTES_MAX)?;
+        let ctrl = ZsyncControl::parse(&raw)?;
+        if ctrl.length != asset.bytes {
+            return Err(ReleaseError::VerificationFailed(format!(
+                "zsync sidecar '{zsync_name}' length {} mismatches manifest bytes {}",
+                ctrl.length, asset.bytes
+            )));
+        }
+        if let Some(url) = &asset.zsync
+            && (!is_allowed_download_url(url, options.allow_loopback_http)
+                || !url.ends_with(zsync_name.as_str()))
+        {
+            return Err(ReleaseError::VerificationFailed(format!(
+                "manifest zsync URL '{url}' for '{target}' is invalid"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn parent_dir(path: &Path) -> Result<&Path, ReleaseError> {
@@ -3508,6 +3727,120 @@ mod tests {
                 published_at: None,
                 require_production_pubkey: false,
                 verify: strict,
+            })
+            .is_err()
+        );
+    }
+
+    fn create_four_target_artifacts_with_zsync(base_dir: &Path, artifacts_dir: &Path) {
+        fs::create_dir_all(artifacts_dir).unwrap();
+        for target in RELEASE_TARGETS {
+            let bin = base_dir.join(format!("xtoolbox-bin-{target}"));
+            let body = format!("#!/bin/sh\necho 'xtoolbox {target}'\n");
+            write_fake_binary(&bin, body.as_bytes());
+            let tarball = artifacts_dir.join(format!("xtoolbox-{target}.tar.gz"));
+            run_package_tarball(&PackageTarballOptions {
+                bin_path: bin,
+                out_path: tarball.clone(),
+            })
+            .unwrap();
+            let report = run_build_zsync(&BuildZsyncOptions {
+                in_path: tarball,
+                out_path: artifacts_dir.join(format!("xtoolbox-{target}.tar.gz.zsync")),
+                filename: None,
+                url: None,
+                blocksize: 512,
+            })
+            .unwrap();
+            assert!(report.blocks >= 1);
+            assert!(report.length > 0);
+        }
+    }
+
+    #[test]
+    fn build_zsync_all_four_targets_manifest_and_verify() {
+        let dir = TempDir::new().unwrap();
+        let keys = run_keygen(&KeygenOptions {
+            out_dir: dir.path().join("keys"),
+            force: false,
+        })
+        .unwrap();
+        let artifacts_dir = dir.path().join("artifacts");
+        create_four_target_artifacts_with_zsync(dir.path(), &artifacts_dir);
+
+        let spec_path = dir.path().join("spec.json");
+        let spec_json = sample_spec_json("https://xtoolbox.dev/releases", &RELEASE_TARGETS);
+        fs::write(&spec_path, serde_json::to_vec_pretty(&spec_json).unwrap()).unwrap();
+        let release_dir = dir.path().join("release");
+        let manifest_rep = run_build_manifest(&BuildManifestOptions {
+            spec_path,
+            channel: Channel::Nightly,
+            out_dir: release_dir.clone(),
+            artifacts_dir: Some(artifacts_dir),
+            secret_key: SecretKeySource::File(keys.secret_key_path),
+            allow_loopback_http: false,
+            require_production_pubkey: false,
+        })
+        .unwrap();
+        assert_eq!(
+            manifest_rep.xtoolbox_targets,
+            vec![
+                "linux-aarch64",
+                "linux-x86_64",
+                "macos-aarch64",
+                "macos-x86_64",
+            ]
+        );
+        let verified = run_verify_release(&VerifyReleaseOptions {
+            dir: release_dir.clone(),
+            channel: Channel::Nightly,
+            pubkey: keys.public_key_base64.clone(),
+            allow_loopback_http: false,
+            verify_binary_format: false,
+            require_static_linux: false,
+        })
+        .unwrap();
+        assert_eq!(verified.verified_targets.len(), 4);
+
+        let bad_zsync = release_dir.join("xtoolbox-linux-x86_64.tar.gz.zsync");
+        fs::write(bad_zsync, b"bad zsync").unwrap();
+        assert!(
+            run_verify_release(&VerifyReleaseOptions {
+                dir: release_dir,
+                channel: Channel::Nightly,
+                pubkey: keys.public_key_base64,
+                allow_loopback_http: false,
+                verify_binary_format: false,
+                require_static_linux: false,
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn build_zsync_rejects_apple_xip_and_dmg_artifacts() {
+        let dir = TempDir::new().unwrap();
+        let apple_xip = dir.path().join("Xcode.xip");
+        let apple_dmg = dir.path().join("iOS_Simulator_Runtime.dmg");
+        write_fake_binary(&apple_xip, b"xip");
+        write_fake_binary(&apple_dmg, b"dmg");
+        assert!(
+            run_build_zsync(&BuildZsyncOptions {
+                in_path: apple_xip,
+                out_path: dir.path().join("Xcode.xip.zsync"),
+                filename: None,
+                url: None,
+                blocksize: 512,
+            })
+            .is_err()
+        );
+        assert!(
+            run_build_zsync(&BuildZsyncOptions {
+                in_path: apple_dmg,
+                out_path: dir.path().join("runtime.dmg.zsync"),
+                filename: None,
+                url: None,
+                blocksize: 512,
             })
             .is_err()
         );

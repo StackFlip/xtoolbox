@@ -130,20 +130,27 @@ negative_feature_names = "warn"
 redundant_feature_names = "warn"
 
 [workspace.dependencies]
+base64 = "=0.23.1"
+der = { version = "=0.7.10", default-features = false, features = ["alloc", "oid", "pem"] }
 flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
 minisign = "=0.10.0"
 minisign-verify = "=0.3.0"
+p256 = { version = "=0.13.2", default-features = false, features = ["ecdsa", "pkcs8", "pem"] }
+pem-rfc7468 = { version = "=0.7.0", default-features = false, features = ["alloc"] }
 plist = { version = "=1.10.5", default-features = false, features = ["serde"] }
 rustix = { version = "=1.1.6", default-features = false, features = ["fs", "std"] }
 semver = "=1.0.28"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
+sha1 = "=0.10.6"
 sha2 = "=0.10.9"
+spki = { version = "=0.7.3", default-features = false, features = ["alloc"] }
 tar = { version = "=0.4.46", default-features = false }
 tempfile = "=3.27.0"
 toml = "=1.1.2"
 ureq = { version = "=3.4.0", default-features = false, features = ["rustls", "gzip"] }
 zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
+zip = { version = "=8.6.0", default-features = false, features = ["deflate"] }
 
 [profile.dev]
 panic = "abort"

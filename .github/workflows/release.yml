@@ -178,18 +178,20 @@ jobs:
             ./scripts/build-release.sh \
               --target "${TARGET}" \
               --out-dir dist \
+              --emit-zsync \
               --expected-version "${RELEASE_VERSION}"
           else
             ./scripts/build-release.sh \
               --target "${TARGET}" \
-              --out-dir dist
+              --out-dir dist \
+              --emit-zsync
           fi
 
-      - name: Upload target tarball
+      - name: Upload target tarball and zsync sidecar
         uses: actions/upload-artifact@v4
         with:
           name: tarball-${{ matrix.asset_key }}
-          path: dist/xtoolbox-${{ matrix.asset_key }}.tar.gz
+          path: dist/xtoolbox-${{ matrix.asset_key }}.tar.gz*
           if-no-files-found: error
 
   sign-and-verify:
@@ -309,9 +311,13 @@ jobs:
           gh release create "${GITHUB_REF_NAME}" \
             --repo "${GITHUB_REPOSITORY}" \
             release-out/xtoolbox-linux-x86_64.tar.gz \
+            release-out/xtoolbox-linux-x86_64.tar.gz.zsync \
             release-out/xtoolbox-linux-aarch64.tar.gz \
+            release-out/xtoolbox-linux-aarch64.tar.gz.zsync \
             release-out/xtoolbox-macos-x86_64.tar.gz \
+            release-out/xtoolbox-macos-x86_64.tar.gz.zsync \
             release-out/xtoolbox-macos-aarch64.tar.gz \
+            release-out/xtoolbox-macos-aarch64.tar.gz.zsync \
             release-out/SHA256SUMS \
             release-out/manifest.json \
             release-out/manifest.json.minisig \

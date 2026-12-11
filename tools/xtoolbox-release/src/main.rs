@@ -11,15 +11,18 @@ use std::process::ExitCode;
 use serde::Serialize;
 use xtoolbox_core::manifest::{Channel, PRODUCTION_MINISIGN_PUBKEY};
 use xtoolbox_release::{
-    BuildManifestOptions, KeygenOptions, PackageTarballOptions, PromoteReleaseOptions,
-    PromoteVerifyOptions, ReleaseError, SecretKeySource, VerifyReleaseOptions, run_build_manifest,
-    run_keygen, run_package_tarball, run_promote_release, run_verify_release,
+    BuildManifestOptions, BuildZsyncOptions, KeygenOptions, PackageTarballOptions,
+    PromoteReleaseOptions, PromoteVerifyOptions, ReleaseError, SecretKeySource,
+    VerifyReleaseOptions, run_build_manifest, run_build_zsync, run_keygen, run_package_tarball,
+    run_promote_release, run_verify_release,
 };
 
 const USAGE: &str = "\
 Usage:
   xtoolbox-release keygen --out-dir <dir> [--force] [--json]
   xtoolbox-release package-tarball --bin <path> --out <path.tar.gz> [--json]
+  xtoolbox-release build-zsync --in <path> --out <path.zsync>
+      [--filename <name>] [--url <url>] [--blocksize <N>] [--json]
   xtoolbox-release build-manifest --spec <spec.json> --channel <stable|nightly> --out-dir <dir>
       [--artifacts-dir <dir>] (--secret-key <path> | --secret-key-env <VAR>)
       [--require-production-pubkey] [--allow-loopback-http] [--json]
@@ -42,6 +45,10 @@ enum ParsedCommand {
     },
     PackageTarball {
         options: PackageTarballOptions,
+        json: bool,
+    },
+    BuildZsync {
+        options: BuildZsyncOptions,
         json: bool,
     },
     BuildManifest {
@@ -128,6 +135,17 @@ fn execute_command(cmd: ParsedCommand, stdout: &mut impl Write) -> Result<(), Re
             );
             emit_output(stdout, json, &report, &text)
         }
+        ParsedCommand::BuildZsync { options, json } => {
+            let report = run_build_zsync(&options)?;
+            let text = format!(
+                "built zsync {} ({} bytes, {} blocks) -> {}",
+                report.filename,
+                report.length,
+                report.blocks,
+                report.out_path.display()
+            );
+            emit_output(stdout, json, &report, &text)
+        }
         ParsedCommand::BuildManifest { options, json } => {
             let report = run_build_manifest(&options)?;
             let text = format!(
@@ -190,6 +208,7 @@ fn parse_command(args: &[String]) -> Result<ParsedCommand, ReleaseError> {
         "-h" | "--help" | "help" => Ok(ParsedCommand::Help),
         "keygen" => parse_keygen(rest),
         "package-tarball" => parse_package_tarball(rest),
+        "build-zsync" => parse_build_zsync(rest),
         "build-manifest" => parse_build_manifest(rest),
         "verify-release" => parse_verify_release(rest),
         "promote" => parse_promote(rest),
@@ -264,6 +283,60 @@ fn parse_package_tarball(args: &[String]) -> Result<ParsedCommand, ReleaseError>
     };
     Ok(ParsedCommand::PackageTarball {
         options: PackageTarballOptions { bin_path, out_path },
+        json,
+    })
+}
+
+fn parse_build_zsync(args: &[String]) -> Result<ParsedCommand, ReleaseError> {
+    let mut in_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut filename: Option<String> = None;
+    let mut url: Option<String> = None;
+    let mut blocksize: u32 = 0;
+    let mut json = false;
+    let mut idx = 0;
+
+    while let Some(arg) = args.get(idx).map(String::as_str) {
+        match arg {
+            "-h" | "--help" => return Ok(ParsedCommand::Help),
+            "--json" => json = true,
+            "--in" => in_path = Some(PathBuf::from(next_flag_value(args, &mut idx, arg)?)),
+            "--out" => out_path = Some(PathBuf::from(next_flag_value(args, &mut idx, arg)?)),
+            "--filename" => filename = Some(next_flag_value(args, &mut idx, arg)?.to_owned()),
+            "--url" => url = Some(next_flag_value(args, &mut idx, arg)?.to_owned()),
+            "--blocksize" => {
+                let raw = next_flag_value(args, &mut idx, arg)?;
+                blocksize = raw.parse::<u32>().map_err(|_| {
+                    ReleaseError::InvalidArgument(format!("invalid blocksize '{raw}'"))
+                })?;
+            }
+            other => {
+                return Err(ReleaseError::InvalidArgument(format!(
+                    "unknown build-zsync flag '{other}'"
+                )));
+            }
+        }
+        idx += 1;
+    }
+
+    let Some(in_path) = in_path else {
+        return Err(ReleaseError::InvalidArgument(String::from(
+            "build-zsync requires --in <path>",
+        )));
+    };
+    let Some(out_path) = out_path else {
+        return Err(ReleaseError::InvalidArgument(String::from(
+            "build-zsync requires --out <path.zsync>",
+        )));
+    };
+    Ok(ParsedCommand::BuildZsync {
+        options: BuildZsyncOptions {
+            in_path,
+            out_path,
+            filename,
+            url,
+            blocksize,
+        },
         json,
     })
 }
@@ -895,5 +968,43 @@ mod tests {
         );
         assert_eq!(code, ExitCode::FAILURE);
         assert!(String::from_utf8(err).unwrap().contains("ELF"));
+    }
+
+    #[test]
+    fn cli_build_zsync_generates_control_and_rejects_apple_dmg() {
+        let dir = TempDir::new().unwrap();
+        let artifact = dir.path().join("xtoolbox-linux-x86_64.tar.gz");
+        fs::write(&artifact, vec![0x5a; 4_096]).unwrap();
+        let zsync_out = dir.path().join("xtoolbox-linux-x86_64.tar.gz.zsync");
+        let parsed = run_json_ok(&[
+            "build-zsync",
+            "--in",
+            artifact.to_str().unwrap(),
+            "--out",
+            zsync_out.to_str().unwrap(),
+            "--blocksize",
+            "1024",
+            "--json",
+        ]);
+        assert_eq!(parsed["length"], 4_096);
+        assert_eq!(parsed["blocks"], 4);
+        assert!(zsync_out.is_file());
+
+        let dmg = dir.path().join("Runtime.dmg");
+        fs::write(&dmg, b"dmg").unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_args(
+            &vec_args(&[
+                "build-zsync",
+                "--in",
+                dmg.to_str().unwrap(),
+                "--out",
+                dir.path().join("bad.zsync").to_str().unwrap(),
+            ]),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, ExitCode::FAILURE);
     }
 }

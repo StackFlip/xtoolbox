@@ -20,7 +20,14 @@ Rust TLS and crypto over OpenSSL/C toolchains).
 | `plist` `=1.10.5` (`serde`, no default features) | `xtoolbox-core` | XML/binary `dvtdownloadableindex` parsing for Apple simulator catalogs. |
 | `tar` `=0.4.46` (no default features) | `xtoolbox-core` | Pure-Rust tar extraction with bounded path-traversal and symlink-escape validation. |
 | `rustix` `=1.1.6` (`fs`, `std`, no default features) | `xtoolbox-core` | Safe `statvfs` filesystem capacity inspection and nonblocking pipe configuration for bounded OS keyring subprocesses (already locked via `tempfile`). |
-| `zeroize` `=1.9.2` (`alloc`, no default features) | `xtoolbox-core` | Securely wiping Apple Account passwords, 2FA codes, and session cookies (`myacinfo`, `itctx`, `ADCDownloadAuth`) in memory on drop (already locked via `ring`/`scrypt`). |
+| `zeroize` `=1.9.2` (`alloc`, no default features) | `xtoolbox-core` | Securely wiping Apple Account passwords, 2FA codes, session cookies (`myacinfo`, `itctx`, `ADCDownloadAuth`), and distribution signing keys in memory on drop (already locked via `ring`/`scrypt`). |
+| `p256` `=0.13.2` (`ecdsa`, `pkcs8`, `pem`, no default features) | `xtoolbox-core` | Pure-Rust ECDSA P-256 signing and verification for native App Store distribution code signatures (`LC_CODE_SIGNATURE` CMS `SignedData`). |
+| `der` `=0.7.10` (`alloc`, `oid`, `pem`, no default features) | `xtoolbox-core` | Pure-Rust ASN.1 DER parsing and encoding for `.mobileprovision` CMS envelopes, X.509 certificates, CMS `SignedData`, and DER entitlements. |
+| `spki` `=0.7.3` (`alloc`, no default features) | `xtoolbox-core` | Extracting and encoding X.509 `SubjectPublicKeyInfo` structures when verifying distribution signing certificates. |
+| `pem-rfc7468` `=0.7.0` (`alloc`, no default features) | `xtoolbox-core` | Pure-Rust RFC 7468 PEM decoding and encoding for X.509 distribution certificates. |
+| `base64` `=0.23.1` | `xtoolbox-core` | Base64 encoding and decoding for code-signing metadata and certificate payloads (already locked via `ureq`/`plist`). |
+| `zip` `=8.6.0` (`deflate`, no default features) | `xtoolbox-core` | Pure-Rust bounded `.ipa` (`Payload/<App>.app`) ZIP assembly after distribution code signing. |
+| `sha1` `=0.10.6` | `xtoolbox-core` | Pure-Rust SHA-1 digest for `.zsync` control file `SHA-1` verification and v1 `CodeResources` manifest entries. |
 
 File locks (`STATE/locks/<component>.lock`) and Unix `exec` use Rust's standard
 library (`std::fs::File::lock`, `std::os::unix::process::CommandExt::exec`) with

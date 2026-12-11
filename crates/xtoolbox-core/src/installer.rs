@@ -6,7 +6,8 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 
 use crate::archive::{extract_tar_gz_safe, stage_single_executable};
-use crate::atomic::{remove_dir_best_effort, remove_file_best_effort};
+use crate::artifact_downloader::NativeRangeDownloader;
+use crate::atomic::{ensure_dir, remove_dir_best_effort, remove_file_best_effort};
 use crate::config::ToolboxConfig;
 use crate::downloader::DownloadClient;
 use crate::env_setup::write_env_snippets;
@@ -16,6 +17,9 @@ use crate::store::{ActivationResult, ComponentStore, InstallSentinel, RollbackRe
 use crate::swift::{
     IsolatedSwiftlyProvider, POST_INSTALL_HOOK_TIMEOUT_SECS, SUBPROCESS_TIMEOUT_SECS,
     SwiftProvider, build_isolated_path, run_command_bounded,
+};
+use crate::zsync::{
+    ZsyncAttemptOutcome, ZsyncDownloadRequest, is_safe_seed_file, try_zsync_delta_download,
 };
 use crate::{CoreError, TOOLBOX_VERSION, unix_timestamp_secs, validate_version_str};
 
@@ -454,12 +458,7 @@ struct StageRequest<'a> {
 }
 
 fn download_stage_and_commit(req: &StageRequest<'_>) -> Result<(), CoreError> {
-    let part_path = req.downloader.download_asset_resumable(
-        req.paths,
-        req.component,
-        req.version,
-        req.asset,
-    )?;
+    let part_path = download_component_part(req)?;
     let staging_dir = req.paths.component_staging_dir(
         req.component,
         req.version,
@@ -504,6 +503,41 @@ fn download_stage_and_commit(req: &StageRequest<'_>) -> Result<(), CoreError> {
         .commit_staged_dir(req.lock, req.component, &staging_dir, &sentinel)?;
     remove_file_best_effort(&part_path);
     Ok(())
+}
+
+fn download_component_part(req: &StageRequest<'_>) -> Result<PathBuf, CoreError> {
+    if req.component == ComponentId::Xtool
+        && let Some(zsync_url) = req.asset.zsync.as_deref()
+        && let Ok(Some(seed_path)) = req
+            .store
+            .active_executable_path(ComponentId::Xtool, &IsolatedSwiftlyProvider)
+        && is_safe_seed_file(&seed_path)
+    {
+        validate_version_str(req.version)?;
+        let downloads_dir = req.paths.downloads_dir();
+        ensure_dir(&downloads_dir)?;
+        let part_path =
+            downloads_dir.join(format!("{}-{}.part", req.component.as_str(), req.version));
+        let range_dl = NativeRangeDownloader::default();
+        let zsync_req = ZsyncDownloadRequest {
+            zsync_url,
+            fallback_asset_url: &req.asset.url,
+            seed_path: &seed_path,
+            part_path: &part_path,
+            expected_bytes: req.asset.bytes,
+            expected_sha256: &req.asset.sha256,
+            allow_loopback_http: req.downloader.allow_loopback_http(),
+        };
+        if let Ok(ZsyncAttemptOutcome::Completed { part_path, .. }) =
+            try_zsync_delta_download(req.downloader, &range_dl, &zsync_req)
+        {
+            return Ok(part_path);
+        }
+        remove_file_best_effort(&part_path);
+    }
+
+    req.downloader
+        .download_asset_resumable(req.paths, req.component, req.version, req.asset)
 }
 
 fn stage_asset(
@@ -1503,5 +1537,271 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(rb_bin.ends_with("tools/xsim/0.1.0-dev/bin/xsim"));
+    }
+
+    #[cfg(unix)]
+    fn make_mock_appimage(ver: &str) -> Vec<u8> {
+        let mut out = format!("#!/bin/sh\necho 'xtool {ver}'\nexit 0\n").into_bytes();
+        out.resize(16_384, b'#');
+        for (i, b) in out[1024..15_360].iter_mut().enumerate() {
+            *b = u8::try_from((i * 31 + 7) % 251).unwrap();
+        }
+        out
+    }
+
+    #[cfg(unix)]
+    fn serve_zsync_upgrade_request(
+        stream: &mut std::net::TcpStream,
+        routes: &[(&'static str, Vec<u8>)],
+        range_hits: &std::sync::atomic::AtomicUsize,
+        bytes_on_v2: &std::sync::atomic::AtomicU64,
+    ) {
+        use std::sync::atomic::Ordering;
+
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut req_line = String::new();
+        if reader.read_line(&mut req_line).is_err() {
+            return;
+        }
+        let path = req_line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+        let range = parse_test_range_header(&mut reader);
+        let Some((_, body)) = routes.iter().find(|(p, _)| *p == path) else {
+            if let Err(_err) = stream.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ) {}
+            return;
+        };
+        let (hdr, payload_slice): (String, &[u8]) = if let Some((a, b)) = range {
+            let end = b.min(body.len().saturating_sub(1));
+            range_hits.fetch_add(1, Ordering::SeqCst);
+            (
+                format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {a}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len(),
+                    end - a + 1
+                ),
+                &body[a..=end],
+            )
+        } else {
+            (
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                ),
+                body.as_slice(),
+            )
+        };
+        if path == "/xtool-1.25.0.AppImage" || path == "/xtool-1.25.1.AppImage" {
+            bytes_on_v2.fetch_add(
+                u64::try_from(payload_slice.len()).unwrap_or(0),
+                Ordering::SeqCst,
+            );
+        }
+        if let Err(_err) = stream
+            .write_all(hdr.as_bytes())
+            .and_then(|()| stream.write_all(payload_slice))
+        {}
+    }
+
+    #[cfg(unix)]
+    fn parse_test_range_header(
+        reader: &mut BufReader<std::net::TcpStream>,
+    ) -> Option<(usize, usize)> {
+        let mut range = None;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+                break;
+            }
+            if let Some(rest) = line.to_ascii_lowercase().strip_prefix("range: bytes=")
+                && let Some((s, e)) = rest.trim().split_once('-')
+                && let (Ok(a), Ok(b)) = (s.parse::<usize>(), e.parse::<usize>())
+            {
+                range = Some((a, b));
+            }
+        }
+        range
+    }
+
+    #[cfg(unix)]
+    struct ZsyncTestServer {
+        base_url: String,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        range_hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        bytes_on_v2: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    #[cfg(unix)]
+    fn run_zsync_accept_loop(
+        listener: &TcpListener,
+        routes: &[(&'static str, Vec<u8>)],
+        stop: &std::sync::atomic::AtomicBool,
+        range_hits: &std::sync::atomic::AtomicUsize,
+        bytes_on_v2: &std::sync::atomic::AtomicU64,
+    ) {
+        use std::sync::atomic::Ordering;
+
+        while !stop.load(Ordering::SeqCst) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            };
+            drop(stream.set_nonblocking(false));
+            serve_zsync_upgrade_request(&mut stream, routes, range_hits, bytes_on_v2);
+        }
+    }
+
+    #[cfg(unix)]
+    impl ZsyncTestServer {
+        fn start(routes: Vec<(&'static str, Vec<u8>)>) -> Self {
+            use std::sync::Arc;
+            use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop);
+            let range_hits = Arc::new(AtomicUsize::new(0));
+            let range_hits_bg = Arc::clone(&range_hits);
+            let bytes_on_v2 = Arc::new(AtomicU64::new(0));
+            let bytes_on_v2_bg = Arc::clone(&bytes_on_v2);
+            let handle = thread::spawn(move || {
+                run_zsync_accept_loop(
+                    &listener,
+                    &routes,
+                    &stop_bg,
+                    &range_hits_bg,
+                    &bytes_on_v2_bg,
+                );
+            });
+            Self {
+                base_url,
+                stop,
+                range_hits,
+                bytes_on_v2,
+                handle: Some(handle),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for ZsyncTestServer {
+        fn drop(&mut self) {
+            use std::sync::atomic::Ordering;
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                drop(handle.join());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn build_xtool_manifest_with_zsync(
+        kp: &minisign::KeyPair,
+        base_url: &str,
+        version: &str,
+        payload: &[u8],
+        bin_path: &str,
+        zsync_path: &str,
+    ) -> SignedManifest {
+        let mut manifest =
+            build_component_manifest(kp, "xtool", base_url, version, payload, bin_path);
+        let asset_key = host_asset_key();
+        if let Some(asset) = manifest
+            .components
+            .xtool
+            .as_mut()
+            .and_then(|c| c.assets.get_mut(&asset_key))
+        {
+            asset.zsync = Some(format!("{base_url}{zsync_path}"));
+        }
+        manifest
+    }
+
+    #[cfg(unix)]
+    fn build_mock_xtool_zsync(path: &Path, payload: &[u8]) -> Vec<u8> {
+        use crate::zsync::{ZsyncBuildOptions, ZsyncHashLengths, build_zsync_for_file};
+
+        fs::write(path, payload).unwrap();
+        build_zsync_for_file(
+            path,
+            &ZsyncBuildOptions {
+                filename: Some(String::from("xtool-1.25.0.AppImage")),
+                url: String::from("xtool-1.25.0.AppImage"),
+                blocksize: 1024,
+                hash_lengths: ZsyncHashLengths::default(),
+            },
+        )
+        .unwrap()
+        .encode()
+        .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn xtool_upgrade_uses_zsync_delta_range_and_falls_back_on_missing_zsync() {
+        use std::sync::atomic::Ordering;
+
+        let dir = TempDir::new().unwrap();
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(dir.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        let v1_bin = make_mock_appimage("1.24.0");
+        let v2_bin = make_mock_appimage("1.25.0");
+        let v3_bin = make_mock_appimage("1.25.1");
+        let zsync_ctrl = build_mock_xtool_zsync(&dir.path().join("xtool-1.25.0.AppImage"), &v2_bin);
+
+        let srv = ZsyncTestServer::start(vec![
+            ("/xtool-1.24.0.AppImage", v1_bin.clone()),
+            ("/xtool-1.25.0.AppImage", v2_bin.clone()),
+            ("/xtool-1.25.0.AppImage.zsync", zsync_ctrl),
+            ("/xtool-1.25.1.AppImage", v3_bin.clone()),
+        ]);
+        let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let m1 = build_component_manifest(
+            &kp,
+            "xtool",
+            &srv.base_url,
+            "1.24.0",
+            &v1_bin,
+            "/xtool-1.24.0.AppImage",
+        );
+        let m2 = build_xtool_manifest_with_zsync(
+            &kp,
+            &srv.base_url,
+            "1.25.0",
+            &v2_bin,
+            "/xtool-1.25.0.AppImage",
+            "/xtool-1.25.0.AppImage.zsync",
+        );
+        let m3 = build_xtool_manifest_with_zsync(
+            &kp,
+            &srv.base_url,
+            "1.25.1",
+            &v3_bin,
+            "/xtool-1.25.1.AppImage",
+            "/missing.zsync",
+        );
+
+        let cfg = ToolboxConfig::default();
+        let client = test_client();
+        let opts = InstallOptions::default();
+        install_from_manifest(&paths, &cfg, &client, &m1, ComponentId::Xtool, None, &opts).unwrap();
+        let out2 =
+            install_from_manifest(&paths, &cfg, &client, &m2, ComponentId::Xtool, None, &opts)
+                .unwrap();
+        assert_eq!(out2.version, "1.25.0");
+        assert!(srv.range_hits.load(Ordering::SeqCst) >= 1);
+        assert_eq!(srv.bytes_on_v2.load(Ordering::SeqCst), 1_024);
+
+        let out3 =
+            install_from_manifest(&paths, &cfg, &client, &m3, ComponentId::Xtool, None, &opts)
+                .unwrap();
+        assert_eq!(out3.version, "1.25.1");
+        assert_eq!(srv.bytes_on_v2.load(Ordering::SeqCst), 1_024 + 16_384);
     }
 }

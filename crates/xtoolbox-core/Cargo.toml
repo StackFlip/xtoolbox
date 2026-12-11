@@ -10,18 +10,25 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+base64.workspace = true
+der.workspace = true
 flate2.workspace = true
 minisign-verify.workspace = true
+p256.workspace = true
+pem-rfc7468.workspace = true
 plist.workspace = true
 rustix.workspace = true
 semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha1.workspace = true
 sha2.workspace = true
+spki.workspace = true
 tar.workspace = true
 toml.workspace = true
 ureq.workspace = true
 zeroize.workspace = true
+zip.workspace = true
 
 [dev-dependencies]
 minisign.workspace = true

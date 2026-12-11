@@ -26,8 +26,9 @@ use crate::apple_store::ensure_disk_space;
 use crate::atomic::{ensure_dir, read_bounded, remove_file_best_effort, write_atomic};
 use crate::doctor::find_executable_in_path;
 use crate::downloader::{DOWNLOAD_BUFFER_BYTES, sha256_file_streaming};
-use crate::manifest::{is_valid_sha256_hex, parse_download_url};
+use crate::manifest::{is_allowed_download_url, is_valid_sha256_hex, parse_download_url};
 use crate::swift::run_command_bounded;
+use crate::zsync::ByteRange;
 use crate::{CoreError, PRODUCT_NAME, TOOLBOX_VERSION};
 
 /// Default parallel Range connection count for large Apple artifacts.
@@ -463,6 +464,19 @@ impl Default for NativeRangeDownloader {
     }
 }
 
+/// Configuration for [`NativeRangeDownloader::fetch_ranges_into_file`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RangeFetchOptions {
+    /// Expected full target byte length used to validate `Content-Range: .../<total>`.
+    pub expected_total_bytes: u64,
+    /// Permit `http://127.0.0.1` / `localhost` URLs for loopback tests.
+    pub allow_loopback_http: bool,
+    /// Permit any valid HTTPS download URL (`false` restricts to official Apple CDNs).
+    pub allow_non_apple_https: bool,
+    /// Maximum retry attempts per span.
+    pub retries_max: u32,
+}
+
 impl NativeRangeDownloader {
     /// Creates a [`NativeRangeDownloader`] with an explicit per-request timeout.
     #[must_use]
@@ -471,6 +485,224 @@ impl NativeRangeDownloader {
             timeout_secs: if timeout_secs == 0 { 1 } else { timeout_secs },
         }
     }
+
+    /// Downloads explicit [`ByteRange`] spans from `url` into `dest_path` at each span's offset.
+    ///
+    /// Used by `.zsync` delta transfers layered onto `NativeRangeDownloader`. Returns the exact
+    /// HTTP Range payload bytes transferred across all spans, or fails if the server ignores
+    /// `Range` (`200`), returns a mismatched `Content-Range`, or rotates a pinned strong `ETag`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::DownloadFailed`], [`CoreError::ByteCountMismatch`], or [`CoreError::Io`].
+    pub fn fetch_ranges_into_file(
+        &self,
+        url: &str,
+        dest_path: &Path,
+        ranges: &[ByteRange],
+        options: RangeFetchOptions,
+    ) -> Result<u64, CoreError> {
+        let allowlist = if options.allow_non_apple_https {
+            RedirectAllowlist::GeneralHttps
+        } else {
+            RedirectAllowlist::AppleCdn
+        };
+        if !allowlist.allows(url, options.allow_loopback_http) {
+            return Err(CoreError::DownloadFailed {
+                url: redact_url_for_diagnostics(url),
+                message: String::from("URL is not allowed for Range transfer"),
+            });
+        }
+        if ranges.is_empty() {
+            return Ok(0);
+        }
+
+        let agent = build_stream_agent(self.timeout_secs);
+        let attempts = options.retries_max.max(1);
+        let mut pinned_etag: Option<String> = None;
+        let mut total_transferred: u64 = 0;
+
+        for range in ranges {
+            if range.start > range.end_inclusive {
+                return Err(CoreError::DownloadFailed {
+                    url: redact_url_for_diagnostics(url),
+                    message: String::from("requested byte range start exceeds end"),
+                });
+            }
+            if range.end_inclusive >= options.expected_total_bytes {
+                return Err(CoreError::DownloadFailed {
+                    url: redact_url_for_diagnostics(url),
+                    message: String::from("requested byte range exceeds expected target size"),
+                });
+            }
+            let written = fetch_single_byte_range_with_retry(
+                &agent,
+                url,
+                dest_path,
+                *range,
+                options,
+                allowlist,
+                attempts,
+                &mut pinned_etag,
+            )?;
+            total_transferred = total_transferred.saturating_add(written);
+        }
+
+        OpenOptions::new()
+            .write(true)
+            .open(dest_path)
+            .map_err(|err| CoreError::io("open range target for sync", dest_path, &err))?
+            .sync_all()
+            .map_err(|err| CoreError::io("sync range target", dest_path, &err))?;
+        Ok(total_transferred)
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper coordinating explicit range bounds, allowlist, retries, and ETag pinning"
+)]
+fn fetch_single_byte_range_with_retry(
+    agent: &ureq::Agent,
+    url: &str,
+    dest_path: &Path,
+    range: ByteRange,
+    options: RangeFetchOptions,
+    allowlist: RedirectAllowlist,
+    attempts: u32,
+    pinned_etag: &mut Option<String>,
+) -> Result<u64, CoreError> {
+    let mut last_err: Option<CoreError> = None;
+    for _ in 0..attempts {
+        match fetch_single_byte_range(
+            agent,
+            url,
+            dest_path,
+            range,
+            options,
+            allowlist,
+            pinned_etag,
+        ) {
+            Ok(bytes) => return Ok(bytes),
+            Err(RangeSpanError::Fatal(err)) => return Err(err),
+            Err(RangeSpanError::Retryable(err)) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| CoreError::DownloadFailed {
+        url: redact_url_for_diagnostics(url),
+        message: String::from("range fetch retries exhausted"),
+    }))
+}
+
+enum RangeSpanError {
+    Fatal(CoreError),
+    Retryable(CoreError),
+}
+
+fn validate_range_response_headers(
+    response: &ureq::http::Response<ureq::Body>,
+    final_url: &str,
+    range: ByteRange,
+    expected_total_bytes: u64,
+    pinned_etag: &mut Option<String>,
+) -> Result<(), RangeSpanError> {
+    let status = response.status().as_u16();
+    let redacted = redact_url_for_diagnostics(final_url);
+    if status == 200 || status == 404 || (status == 412 && pinned_etag.is_some()) {
+        return Err(RangeSpanError::Fatal(CoreError::DownloadFailed {
+            url: redacted,
+            message: format!("range fetch returned HTTP {status}"),
+        }));
+    }
+    if status != 206 {
+        return Err(RangeSpanError::Retryable(CoreError::DownloadFailed {
+            url: redacted,
+            message: format!("range fetch expected HTTP 206, got HTTP {status}"),
+        }));
+    }
+    if let Some(expected_tag) = pinned_etag.as_deref() {
+        if strong_etag(response.headers()) != Some(expected_tag) {
+            return Err(RangeSpanError::Fatal(CoreError::DownloadFailed {
+                url: redacted,
+                message: String::from("server ETag rotated during delta range fetch"),
+            }));
+        }
+    } else if let Some(tag) = strong_etag(response.headers()) {
+        *pinned_etag = Some(tag.to_owned());
+    }
+    let valid_range = response
+        .headers()
+        .get("content-range")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|hdr| {
+            parse_and_verify_content_range(
+                hdr,
+                range.start,
+                range.end_inclusive,
+                expected_total_bytes,
+            )
+        });
+    if !valid_range {
+        return Err(RangeSpanError::Fatal(CoreError::DownloadFailed {
+            url: redacted,
+            message: String::from("range fetch returned missing or mismatched Content-Range"),
+        }));
+    }
+    Ok(())
+}
+
+fn fetch_single_byte_range(
+    agent: &ureq::Agent,
+    url: &str,
+    dest_path: &Path,
+    range: ByteRange,
+    options: RangeFetchOptions,
+    allowlist: RedirectAllowlist,
+    pinned_etag: &mut Option<String>,
+) -> Result<u64, RangeSpanError> {
+    let range_hdr = format!("bytes={}-{}", range.start, range.end_inclusive);
+    let (final_url, response) = execute_with_allowlist(
+        agent,
+        RedirectMethod::Get,
+        url,
+        Some((&range_hdr, pinned_etag.as_deref())),
+        None,
+        options.allow_loopback_http,
+        allowlist,
+    )
+    .map_err(|detail| {
+        RangeSpanError::Retryable(CoreError::DownloadFailed {
+            url: redact_url_for_diagnostics(url),
+            message: format!("range request failed: {detail}"),
+        })
+    })?;
+
+    validate_range_response_headers(
+        &response,
+        &final_url,
+        range,
+        options.expected_total_bytes,
+        pinned_etag,
+    )?;
+
+    let expected_len = range.len_bytes();
+    let chunk = ChunkRecord {
+        index: 0,
+        start: range.start,
+        end_inclusive: range.end_inclusive,
+        completed: false,
+    };
+    let abort = AtomicBool::new(false);
+    write_chunk_body(
+        response,
+        dest_path,
+        &final_url,
+        &chunk,
+        expected_len,
+        &abort,
+    )
+    .map_err(RangeSpanError::Fatal)?;
+    Ok(expected_len)
 }
 
 impl ArtifactDownloader for NativeRangeDownloader {
@@ -1462,6 +1694,21 @@ enum RedirectMethod {
     Get,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RedirectAllowlist {
+    AppleCdn,
+    GeneralHttps,
+}
+
+impl RedirectAllowlist {
+    fn allows(self, url: &str, allow_loopback_http: bool) -> bool {
+        match self {
+            Self::AppleCdn => is_allowed_apple_cdn_url(url, allow_loopback_http),
+            Self::GeneralHttps => is_allowed_download_url(url, allow_loopback_http),
+        }
+    }
+}
+
 fn build_probe_agent(timeout_secs: u64) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(timeout_secs)))
@@ -1495,10 +1742,30 @@ fn execute_with_allowed_redirects(
     cookie_header: Option<&crate::apple_auth::SecretString>,
     allow_loopback_http: bool,
 ) -> Result<(String, ureq::http::Response<ureq::Body>), String> {
+    execute_with_allowlist(
+        agent,
+        method,
+        start_url,
+        range_headers,
+        cookie_header,
+        allow_loopback_http,
+        RedirectAllowlist::AppleCdn,
+    )
+}
+
+fn execute_with_allowlist(
+    agent: &ureq::Agent,
+    method: RedirectMethod,
+    start_url: &str,
+    range_headers: Option<(&str, Option<&str>)>,
+    cookie_header: Option<&crate::apple_auth::SecretString>,
+    allow_loopback_http: bool,
+    allowlist: RedirectAllowlist,
+) -> Result<(String, ureq::http::Response<ureq::Body>), String> {
     let mut current_url = start_url.to_owned();
     let auth_origin = url_origin(start_url);
     for hop in 0..=DOWNLOAD_REDIRECTS_MAX {
-        if !is_allowed_apple_cdn_url(&current_url, allow_loopback_http) {
+        if !allowlist.allows(&current_url, allow_loopback_http) {
             return Err(format!(
                 "disallowed redirect or target host '{}'",
                 redact_url_for_diagnostics(&current_url)
@@ -1524,7 +1791,7 @@ fn execute_with_allowed_redirects(
             .ok_or_else(|| format!("redirect HTTP {status} missing Location header"))?;
         let next_url = resolve_redirect_location(&current_url, loc)
             .ok_or_else(|| String::from("invalid redirect Location header"))?;
-        if !is_allowed_apple_cdn_url(&next_url, allow_loopback_http) {
+        if !allowlist.allows(&next_url, allow_loopback_http) {
             return Err(format!(
                 "redirect to untrusted host '{}' refused",
                 redact_url_for_diagnostics(&next_url)

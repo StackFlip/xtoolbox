@@ -11,6 +11,7 @@ mod cmd_stage1;
 mod cmd_stage2;
 mod cmd_stage4;
 mod cmd_stage4_2;
+mod cmd_stage4_4;
 mod commands;
 mod dispatch;
 
@@ -171,6 +172,7 @@ fn run_toolbox(
         "schema" => cmd_stage4::cmd_schema(tail, stdout, stderr),
         "mcp" => cmd_stage4::cmd_mcp(tail, paths, stdout, stderr),
         "hub" => cmd_stage4::cmd_hub(tail, paths, stdout, stderr),
+        "sign" => cmd_stage4_4::cmd_sign(tail, stdout, stderr),
         other => {
             write_line(
                 stderr,
@@ -314,6 +316,7 @@ fn help_text() -> String {
          \x20   schema [--format cli|rpc|mcp|all] [--json]                  Print unified command schemas\n\
          \x20   mcp [--max-requests <N>]                                    Run stdio JSON-RPC 2.0 MCP server\n\
          \x20   hub [--bind 127.0.0.1:<port>] [--token-env <VAR>] [--json]  Run loopback Browser Hub & HTTP MCP\n\
+         \x20   sign --app <path.app> --profile <file> --cert <pem> --key <pem> [--output-ipa <ipa>] [--verify-only] [--dry-run] [--json]  Sign/verify App Store .app/.ipa\n\
          \n\
          GLOBAL FLAGS:\n\
          \x20   -h, --help              Show this help message\n\

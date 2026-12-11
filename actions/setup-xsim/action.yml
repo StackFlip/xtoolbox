@@ -1,0 +1,127 @@
+name: Setup xsim (xtoolbox)
+description: >-
+  Install xtoolbox, configure Linux OCI simulator execution (Podman/Docker) or
+  macOS xcrun simctl passthrough, and stage an iOS simulator runtime with
+  read-only DMG reference protection and zero Xcode.xip input.
+author: StackFlip
+branding:
+  icon: smartphone
+  color: blue
+
+inputs:
+  version:
+    description: xtoolbox version to install (e.g. "0.1.0" or "latest").
+    required: false
+    default: "latest"
+  channel:
+    description: Release manifest channel ("stable" or "nightly").
+    required: false
+    default: "stable"
+  engine:
+    description: OCI engine on Linux ("auto", "podman", or "docker"). On macOS, "auto" uses macos-passthrough.
+    required: false
+    default: "auto"
+  ios-runtime:
+    description: Optional iOS simulator runtime version to resolve/stage (e.g. "26.5").
+    required: false
+    default: ""
+  runtime-arch:
+    description: Architecture filter for unauthenticated MobileAsset/Pallas downloads ("auto", "universal", "arm64", "x86_64").
+    required: false
+    default: "auto"
+  runtime-dmg-path:
+    description: Optional pre-staged simulator runtime .dmg path (stored read-only in DATA/apple/blobs/sha256; never unpacked).
+    required: false
+    default: ""
+  read-only-dmg:
+    description: Enforce read-only DMG store references instead of unpacking 45 GB DMGs (must be "true").
+    required: false
+    default: "true"
+  no-xcode-touch:
+    description: Enforce zero Xcode.xip downloads and zero interactive Apple ID prompts (must be "true").
+    required: false
+    default: "true"
+  xtoolbox-home:
+    description: Override XTOOLBOX_HOME directory (defaults to <runner.temp>/xtoolbox-home).
+    required: false
+    default: ""
+  cache-runtimes:
+    description: Cache DATA/apple/blobs and DATA/runtimes across GitHub Actions runs ("true" or "false").
+    required: false
+    default: "true"
+  dry-run:
+    description: Emit deterministic JSON setup plan without network requests or container launches ("true" or "false").
+    required: false
+    default: "false"
+
+outputs:
+  xtoolbox-path:
+    description: Path to the active xtoolbox executable.
+    value: ${{ steps.setup.outputs.xtoolbox-path }}
+  simctl-path:
+    description: Path to simctl (DATA/bin/simctl on Linux, /usr/bin/xcrun on macOS passthrough).
+    value: ${{ steps.setup.outputs.simctl-path }}
+  engine:
+    description: Resolved execution engine ("podman", "docker", or "macos-passthrough").
+    value: ${{ steps.setup.outputs.engine }}
+  runtime-path:
+    description: Resolved iOS simulator runtime staging directory (or empty if ios-runtime omitted).
+    value: ${{ steps.setup.outputs.runtime-path }}
+  platform:
+    description: Resolved target platform key (linux-x86_64, linux-aarch64, macos-aarch64, macos-x86_64).
+    value: ${{ steps.setup.outputs.platform }}
+  read-only-dmg-mount:
+    description: Confirms read-only DMG reference enforcement ("true").
+    value: ${{ steps.setup.outputs.read-only-dmg-mount }}
+  zero-xcode-input:
+    description: Confirms zero Xcode.xip / interactive Apple ID enforcement ("true").
+    value: ${{ steps.setup.outputs.zero-xcode-input }}
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve xtoolbox paths and validate setup inputs
+      id: prep
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_CHANNEL: ${{ inputs.channel }}
+        INPUT_ENGINE: ${{ inputs.engine }}
+        INPUT_IOS_RUNTIME: ${{ inputs.ios-runtime }}
+        INPUT_RUNTIME_ARCH: ${{ inputs.runtime-arch }}
+        INPUT_RUNTIME_DMG_PATH: ${{ inputs.runtime-dmg-path }}
+        INPUT_READ_ONLY_DMG: ${{ inputs.read-only-dmg }}
+        INPUT_NO_XCODE_TOUCH: ${{ inputs.no-xcode-touch }}
+        INPUT_XTOOLBOX_HOME: ${{ inputs.xtoolbox-home }}
+        INPUT_CACHE_RUNTIMES: ${{ inputs.cache-runtimes }}
+        INPUT_DRY_RUN: ${{ inputs.dry-run }}
+      run: node "${{ github.action_path }}/scripts/setup-xsim.mjs" --prep
+
+    - name: Restore cached Apple runtime store and staged runtimes
+      if: inputs.cache-runtimes == 'true' && inputs.dry-run != 'true'
+      uses: actions/cache@v4
+      with:
+        path: |
+          ${{ steps.prep.outputs.blobs-dir }}
+          ${{ steps.prep.outputs.runtimes-dir }}
+        key: xsim-${{ steps.prep.outputs.platform }}-${{ inputs.ios-runtime || 'none' }}-${{ inputs.runtime-arch }}-${{ hashFiles(inputs.runtime-dmg-path) }}
+        restore-keys: |
+          xsim-${{ steps.prep.outputs.platform }}-${{ inputs.ios-runtime || 'none' }}-
+          xsim-${{ steps.prep.outputs.platform }}-
+
+    - name: Configure xtoolbox, xsim, and simulator runtime
+      id: setup
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_CHANNEL: ${{ inputs.channel }}
+        INPUT_ENGINE: ${{ inputs.engine }}
+        INPUT_IOS_RUNTIME: ${{ inputs.ios-runtime }}
+        INPUT_RUNTIME_ARCH: ${{ inputs.runtime-arch }}
+        INPUT_RUNTIME_DMG_PATH: ${{ inputs.runtime-dmg-path }}
+        INPUT_READ_ONLY_DMG: ${{ inputs.read-only-dmg }}
+        INPUT_NO_XCODE_TOUCH: ${{ inputs.no-xcode-touch }}
+        INPUT_XTOOLBOX_HOME: ${{ inputs.xtoolbox-home }}
+        INPUT_CACHE_RUNTIMES: ${{ inputs.cache-runtimes }}
+        INPUT_DRY_RUN: ${{ inputs.dry-run }}
+      run: node "${{ github.action_path }}/scripts/setup-xsim.mjs"
