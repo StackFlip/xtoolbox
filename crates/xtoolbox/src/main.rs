@@ -10,6 +10,7 @@
 mod cmd_stage1;
 mod cmd_stage2;
 mod cmd_stage4;
+mod cmd_stage4_2;
 mod commands;
 mod dispatch;
 
@@ -163,6 +164,10 @@ fn run_toolbox(
         "run" => cmd_stage4::cmd_run(tail, paths, ctx.cwd.as_deref(), stdout, stderr),
         "serve" => cmd_stage4::cmd_serve(tail, paths, stdout, stderr),
         "rpc" => cmd_stage4::cmd_rpc(tail, paths, stdout, stderr),
+        "lldb-setup" => cmd_stage4_2::cmd_lldb_setup(tail, paths, stdout, stderr),
+        "symbolicate" => cmd_stage4_2::cmd_symbolicate(tail, paths, stdout, stderr),
+        "device" => cmd_stage4_2::cmd_device(tail, paths, stdout, stderr),
+        "distro" => cmd_stage4_2::cmd_distro(tail, paths, stdout, stderr),
         other => {
             write_line(
                 stderr,
@@ -297,6 +302,10 @@ fn help_text() -> String {
          \x20   run --app <path.app> [--device <sel>] [--terminate-existing] [--screenshot <path>] [--open-url <url>] [--json]  Boot, install & launch .app\n\
          \x20   serve [--socket <path>] [--max-requests <N>] [--json]       Run local JSON RPC socket\n\
          \x20   rpc <method> [--params <json>] [--socket <path>] [--json]   Call local xtoolbox serve RPC\n\
+         \x20   lldb-setup [--toolchain <dir>] [--sdk <dir>] [--python-home <dir>] [--copy] [--json]  Prepare isolated Swift/LLDB shadow tree\n\
+         \x20   symbolicate <report.ips> [--binary <path>]... [--json]      Symbolicate iOS JSON .ips crash report\n\
+         \x20   device <usb|tailnet> ... [--json]                           Inspect USB readiness or plan iOS 27 Tailnet workflow\n\
+         \x20   distro [--os-release <path>] [--json]                       Show Linux distro onboarding and package guidance\n\
          \n\
          GLOBAL FLAGS:\n\
          \x20   -h, --help              Show this help message\n\

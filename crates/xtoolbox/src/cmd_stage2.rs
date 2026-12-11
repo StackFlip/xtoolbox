@@ -16,16 +16,23 @@ use xtoolbox_core::apple_auth::{
     KeyringAvailability, KeyringBackend, OsKeyring, SecretString, read_secret_line,
 };
 use xtoolbox_core::apple_catalog::{
-    CatalogDownloadMethod, CatalogDownloadOutcome, CatalogEntry, DEFAULT_APPLE_DOWNLOADS_URL,
-    DEFAULT_SIMULATOR_INDEX_URL, download_and_import_catalog_entry, fetch_simulator_catalog,
-    fetch_xcode_catalog_with_session, install_xtool_sdk_from_store, select_catalog_entry,
+    ArchFilter, CatalogDownloadMethod, CatalogDownloadOutcome, CatalogEntry,
+    DEFAULT_APPLE_DOWNLOADS_URL, DEFAULT_SIMULATOR_INDEX_URL, download_and_import_catalog_entry,
+    fetch_simulator_catalog, fetch_xcode_catalog_with_session, install_xtool_sdk_from_store,
+    normalize_catalog_platform, select_catalog_entry_for_arch,
 };
 use xtoolbox_core::apple_store::{
-    AppleArtifactRecord, ImportOptions, ImportOutcome, import_artifact_with_confirm,
-    list_artifacts, remove_artifact,
+    AppleArtifactRecord, ImportOptions, ImportOutcome, available_disk_space_bytes,
+    import_artifact_with_confirm, list_artifacts, remove_artifact,
 };
 use xtoolbox_core::artifact_downloader::{DownloadEvent, PARALLEL_CONNECTIONS_MAX};
 use xtoolbox_core::doctor::{CheckStatus, DoctorContext, DoctorReport, run_doctor};
+use xtoolbox_core::mobile_asset::{
+    DEFAULT_PALLAS_ASSETS_URL, MOBILE_ASSET_DISK_FLOOR_BYTES, MobileAssetDownloadOptions,
+    PallasQuery, download_and_import_mobile_asset_with_probe,
+    download_and_import_resolved_asset_with_probe, resolve_mobile_assets_from_pallas,
+    select_resolved_mobile_asset,
+};
 use xtoolbox_core::paths::ToolboxPaths;
 use xtoolbox_core::setup::{SetupEvent, SetupOptions, SetupReport, SetupStep, run_setup};
 
@@ -75,6 +82,7 @@ pub fn cmd_apple(
         "list" => cmd_apple_list(tail, paths, stdout, stderr),
         "remove" => cmd_apple_remove(tail, paths, stdout, stderr),
         "stage-runtime" => cmd_apple_stage_runtime(tail, paths, stdout, stderr),
+        "sdk-mode" => crate::cmd_stage4_2::cmd_apple_sdk_mode(tail, paths, stdout, stderr),
         "login" | "logout" | "status" | "catalog" | "download" | "install-sdk" => {
             cmd_apple_online(subcommand, tail, paths, stdout, stderr)
         }
@@ -94,10 +102,11 @@ usage: xtoolbox apple <command> [options]
   login [--account <email>] [--password-stdin] [--code-stdin] [--ephemeral]
   logout --account <email>
   status [--account <email>]
-  catalog [--kind simulator|xip|all] [--account <email>]
-  download <version-or-id|latest> [--kind simulator|xip] [--account <email>] [--connections <N>]
+  catalog [--kind simulator|xip|all] [--arch universal|arm64|x86_64|all] [--platform ios|ipados|tvos|watchos|visionos|all] [--account <email>]
+  download <version-or-id|latest> [--kind simulator|xip] [--arch universal|arm64|x86_64|all] [--platform ios|ipados|tvos|watchos|visionos] [--account <email>] [--connections <N>]
   install-sdk [<hash-prefix>]
   stage-runtime <hash> <version>
+  sdk-mode [<full|no-xcode>] [--sysroot <dir>]
 
 All commands accept --json.
 ";
@@ -106,6 +115,9 @@ struct AppleEndpoints<'a> {
     simulator_index: &'a str,
     developer_downloads: &'a str,
     idmsa: &'a str,
+    pallas_assets: &'a str,
+    mobile_asset_disk_floor_bytes: u64,
+    mobile_asset_available_bytes_override: Option<u64>,
     allow_loopback_http: bool,
 }
 
@@ -115,6 +127,9 @@ impl Default for AppleEndpoints<'_> {
             simulator_index: DEFAULT_SIMULATOR_INDEX_URL,
             developer_downloads: DEFAULT_APPLE_DOWNLOADS_URL,
             idmsa: DEFAULT_IDMSA_BASE_URL,
+            pallas_assets: DEFAULT_PALLAS_ASSETS_URL,
+            mobile_asset_disk_floor_bytes: MOBILE_ASSET_DISK_FLOOR_BYTES,
+            mobile_asset_available_bytes_override: None,
             allow_loopback_http: false,
         }
     }
@@ -125,6 +140,8 @@ struct AppleOnlineFlags {
     account: Option<String>,
     query: Option<String>,
     kind: Option<CatalogKind>,
+    arch: ArchFilter,
+    platform: Option<String>,
     connections: Option<u32>,
     login: AppleLoginFlags,
     json: bool,
@@ -181,6 +198,16 @@ fn parse_apple_online_flags(command: &str, args: &[String]) -> Result<AppleOnlin
                     _ => return Err("invalid catalog kind; see 'xtoolbox apple --help'".into()),
                 });
             }
+            "--arch" if catalog => {
+                let raw = flag_value(arg, args.next())?;
+                flags.arch = ArchFilter::parse(raw).ok_or_else(|| {
+                    format!("invalid --arch '{raw}' (expected universal, arm64, x86_64, or all)")
+                })?;
+            }
+            "--platform" if catalog => {
+                let raw = flag_value(arg, args.next())?;
+                flags.platform = Some(parse_platform_filter(raw)?);
+            }
             "--connections" if command == "download" => {
                 flags.connections = Some(flag_value(arg, args.next())?.parse::<u32>().ok()
                     .filter(|n| (1..=PARALLEL_CONNECTIONS_MAX).contains(n))
@@ -194,13 +221,49 @@ fn parse_apple_online_flags(command: &str, args: &[String]) -> Result<AppleOnlin
                 flags.query = Some(value.into());
             }
             _ => {
-                return Err(format!(
-                    "invalid argument for 'xtoolbox apple {command}'; see 'xtoolbox apple --help'"
-                ));
+                if !parse_catalog_eq_flag(arg, command, &mut flags)? {
+                    return Err(format!(
+                        "invalid argument for 'xtoolbox apple {command}'; see 'xtoolbox apple --help'"
+                    ));
+                }
             }
         }
     }
     Ok(flags)
+}
+
+fn parse_catalog_eq_flag(
+    arg: &str,
+    command: &str,
+    flags: &mut AppleOnlineFlags,
+) -> Result<bool, String> {
+    if !matches!(command, "catalog" | "download") {
+        return Ok(false);
+    }
+    if let Some(raw) = arg.strip_prefix("--arch=") {
+        flags.arch = ArchFilter::parse(raw).ok_or_else(|| {
+            format!("invalid --arch '{raw}' (expected universal, arm64, x86_64, or all)")
+        })?;
+        return Ok(true);
+    }
+    if let Some(raw) = arg.strip_prefix("--platform=") {
+        flags.platform = Some(parse_platform_filter(raw)?);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn parse_platform_filter(raw: &str) -> Result<String, String> {
+    if raw.trim().eq_ignore_ascii_case("all") {
+        return Ok(String::from("all"));
+    }
+    normalize_catalog_platform(raw)
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            format!(
+                "invalid --platform '{raw}' (expected ios, ipados, tvos, watchos, visionos, or all)"
+            )
+        })
 }
 
 fn flag_value<'a>(name: &str, value: Option<&'a str>) -> Result<&'a str, String> {
@@ -273,8 +336,12 @@ fn run_apple_online(
             let message = format!("{} ({session})", status.keyring.reason);
             emit_apple_result(&status, flags.json, stdout, stderr, &message)
         }),
-        "catalog" => load_apple_catalog(flags, keyring, endpoints, CatalogKind::All, stderr)
-            .map(|(entries, _)| emit_catalog(entries, flags.json, stdout, stderr)),
+        "catalog" => load_apple_catalog(flags, keyring, endpoints, CatalogKind::All, stderr).map(
+            |(entries, _)| {
+                let filtered = filter_catalog_entries_for_listing(entries, flags);
+                emit_catalog(filtered, flags.json, stdout, stderr)
+            },
+        ),
         "download" => apple_download(flags, keyring, endpoints, paths, stderr).map(|outcome| {
             if flags.json {
                 emit_json(&outcome, stdout, stderr)
@@ -587,7 +654,20 @@ fn load_apple_catalog(
             .map_err(|err| err.to_string())?,
         );
     }
+    if let Some(platform) = flags.platform.as_deref() {
+        entries.retain(|entry| entry.matches_platform(platform));
+    }
     Ok((entries, cookies))
+}
+
+fn filter_catalog_entries_for_listing(
+    mut entries: Vec<CatalogEntry>,
+    flags: &AppleOnlineFlags,
+) -> Vec<CatalogEntry> {
+    if flags.arch != ArchFilter::All {
+        entries.retain(|entry| entry.matches_arch(flags.arch));
+    }
+    entries
 }
 
 fn apple_download(
@@ -603,7 +683,21 @@ fn apple_download(
         .ok_or("apple download requires a version, ID, or latest")?;
     let (entries, mut session) =
         load_apple_catalog(flags, keyring, endpoints, CatalogKind::Simulator, stderr)?;
-    let entry = select_catalog_entry(&entries, query).map_err(|err| err.to_string())?;
+    let selected = select_catalog_entry_for_arch(&entries, query, flags.arch);
+    let entry = match selected {
+        Ok(entry) => entry,
+        Err(err) => {
+            let pallas_custom = endpoints.pallas_assets != DEFAULT_PALLAS_ASSETS_URL
+                || endpoints.simulator_index == DEFAULT_SIMULATOR_INDEX_URL;
+            if flags.kind != Some(CatalogKind::Xip) && query.trim() != "latest" && pallas_custom {
+                return download_mobile_asset_direct_pallas(paths, query, flags, endpoints, stderr);
+            }
+            return Err(err.to_string());
+        }
+    };
+    if entry.download_method == CatalogDownloadMethod::MobileAsset {
+        return download_mobile_asset_entry(paths, entry, flags, endpoints, stderr);
+    }
     if !flags.json
         && query.trim() == "latest"
         && entries
@@ -620,7 +714,6 @@ fn apple_download(
         );
     }
     if session.is_none()
-        && entry.download_method == CatalogDownloadMethod::DirectUrl
         && entry.requires_auth
         && let Some(account) = &flags.account
     {
@@ -634,25 +727,107 @@ fn apple_download(
         session.as_ref(),
         flags.connections,
         endpoints.allow_loopback_http,
-        &mut |event| {
-            if !flags.json
-                && let DownloadEvent::DownloadStarted {
-                    expected_bytes,
-                    connections,
-                    ..
-                } = event
-            {
-                write_line(
-                    stderr,
-                    format_args!(
-                        "Downloading {} ({expected_bytes} bytes, {connections} connections)",
-                        entry.filename
-                    ),
-                );
-            }
-        },
+        &mut |event| log_download_event(event, &entry.filename, flags.json, stderr),
     )
     .map_err(|err| err.to_string())
+}
+
+fn download_mobile_asset_entry(
+    paths: &ToolboxPaths,
+    entry: &CatalogEntry,
+    flags: &AppleOnlineFlags,
+    endpoints: &AppleEndpoints<'_>,
+    stderr: &mut dyn Write,
+) -> Result<CatalogDownloadOutcome, String> {
+    let opts = MobileAssetDownloadOptions {
+        pallas_url: endpoints.pallas_assets.to_owned(),
+        connections: flags.connections,
+        disk_space_floor_bytes: endpoints.mobile_asset_disk_floor_bytes,
+        allow_loopback_http: endpoints.allow_loopback_http,
+    };
+    let enforce_inner = endpoints.mobile_asset_available_bytes_override.is_none();
+    let probe = |path: &Path| {
+        endpoints
+            .mobile_asset_available_bytes_override
+            .map_or_else(|| available_disk_space_bytes(path), Ok)
+    };
+    let label = if entry.filename.is_empty() {
+        format!("{}_{}.dmg", entry.platform, entry.version)
+    } else {
+        entry.filename.clone()
+    };
+    download_and_import_mobile_asset_with_probe(
+        paths,
+        entry,
+        flags.arch,
+        &opts,
+        probe,
+        enforce_inner,
+        &mut |event| log_download_event(event, &label, flags.json, stderr),
+    )
+    .map_err(|err| err.to_string())
+}
+
+fn download_mobile_asset_direct_pallas(
+    paths: &ToolboxPaths,
+    version_query: &str,
+    flags: &AppleOnlineFlags,
+    endpoints: &AppleEndpoints<'_>,
+    stderr: &mut dyn Write,
+) -> Result<CatalogDownloadOutcome, String> {
+    let platform = flags
+        .platform
+        .as_deref()
+        .filter(|p| !p.eq_ignore_ascii_case("all"))
+        .unwrap_or("iOS");
+    let query = PallasQuery::for_simulator_runtime(platform, Some(version_query), None, flags.arch)
+        .map_err(|err| err.to_string())?;
+    let assets = resolve_mobile_assets_from_pallas(
+        endpoints.pallas_assets,
+        &query,
+        endpoints.allow_loopback_http,
+    )
+    .map_err(|err| err.to_string())?;
+    let resolved = select_resolved_mobile_asset(&assets, Some(version_query), None, flags.arch)
+        .map_err(|err| err.to_string())?;
+    let opts = MobileAssetDownloadOptions {
+        pallas_url: endpoints.pallas_assets.to_owned(),
+        connections: flags.connections,
+        disk_space_floor_bytes: endpoints.mobile_asset_disk_floor_bytes,
+        allow_loopback_http: endpoints.allow_loopback_http,
+    };
+    let enforce_inner = endpoints.mobile_asset_available_bytes_override.is_none();
+    let probe = |path: &Path| {
+        endpoints
+            .mobile_asset_available_bytes_override
+            .map_or_else(|| available_disk_space_bytes(path), Ok)
+    };
+    download_and_import_resolved_asset_with_probe(
+        paths,
+        resolved,
+        &opts,
+        probe,
+        enforce_inner,
+        &mut |event| log_download_event(event, &resolved.filename, flags.json, stderr),
+    )
+    .map_err(|err| err.to_string())
+}
+
+fn log_download_event(event: &DownloadEvent, filename: &str, json: bool, stderr: &mut dyn Write) {
+    if !json
+        && let DownloadEvent::DownloadStarted {
+            expected_bytes,
+            connections,
+            ..
+        } = event
+    {
+        write_line(
+            stderr,
+            format_args!(
+                "Downloading {filename} ({expected_bytes} bytes, {connections} connections)"
+            ),
+        );
+    }
 }
 
 fn emit_catalog(
@@ -682,11 +857,16 @@ fn emit_catalog(
             CatalogDownloadMethod::DirectUrl => format!("{} bytes", entry.bytes),
             CatalogDownloadMethod::MobileAsset => String::from("MobileAsset"),
         };
+        let archs = if entry.architectures.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", entry.architectures.join(","))
+        };
         write_line(
             stdout,
             format_args!(
-                "{}  {}  {} ({delivery})",
-                entry.id, entry.version, entry.name
+                "{}  {}  {}  {}{archs} ({delivery})",
+                entry.id, entry.platform, entry.version, entry.name
             ),
         );
     }
@@ -1238,6 +1418,7 @@ mod tests {
             developer_downloads: url,
             idmsa: url,
             allow_loopback_http: true,
+            ..AppleEndpoints::default()
         }
     }
 
@@ -1531,6 +1712,234 @@ esac
                 .unwrap()
                 .contains("newer MobileAsset")
         );
+        server.join().unwrap();
+    }
+
+    fn b64url_encode(data: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::new();
+        for chunk in data.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = chunk.get(1).copied().unwrap_or(0);
+            let b2 = chunk.get(2).copied().unwrap_or(0);
+            out.push(TABLE[(b0 >> 2) as usize] as char);
+            out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(b2 & 0x3f) as usize] as char);
+            }
+        }
+        out
+    }
+
+    fn jws_pallas_body(base_url: &str, dmg_len: usize, universal_sha: &str) -> Vec<u8> {
+        let arm64_sha = "1".repeat(64);
+        let payload = serde_json::json!({
+            "Assets": [
+                {
+                    "__BaseURL": format!("{base_url}/cdn/"),
+                    "__RelativePath": "iOS_26.2_arm64.dmg",
+                    "OSVersion": "26.2",
+                    "Build": "23C50",
+                    "SupportedArchitectures": ["arm64"],
+                    "_DownloadSize": dmg_len,
+                    "_Measurement": arm64_sha,
+                    "_MeasurementAlgorithm": "SHA-256"
+                },
+                {
+                    "__BaseURL": format!("{base_url}/cdn/"),
+                    "__RelativePath": "iOS_26.2_universal.dmg",
+                    "OSVersion": "26.2",
+                    "Build": "23C51",
+                    "SupportedArchitectures": ["arm64", "x86_64"],
+                    "_DownloadSize": dmg_len,
+                    "_Measurement": universal_sha,
+                    "_MeasurementAlgorithm": "SHA-256"
+                }
+            ]
+        });
+        let hdr = b64url_encode(br#"{"alg":"ES256"}"#);
+        let body = b64url_encode(&serde_json::to_vec(&payload).unwrap());
+        format!("{hdr}.{body}.mock-sig").into_bytes()
+    }
+
+    fn pallas_simulator_plist() -> &'static [u8] {
+        br#"<?xml version="1.0"?><plist version="1.0"><dict><key>downloadables</key><array><dict>
+            <key>name</key><string>iOS 26.2 Simulator Runtime</string>
+            <key>platform</key><string>iOS</string>
+            <key>identifier</key><string>ios-26.2</string>
+            <key>downloadMethod</key><string>mobileAsset</string>
+            <key>architectures</key><array><string>arm64</string><string>x86_64</string></array>
+            <key>version</key><string>26.2</string>
+        </dict></array></dict></plist>"#
+    }
+
+    #[test]
+    fn cli_apple_catalog_filters_by_arch_and_platform() {
+        let dir = TempDir::new().unwrap();
+        let paths = fixture_paths(&dir);
+        let keyring = keyring_for_fixture(&dir, None);
+        let plist = br#"<?xml version="1.0"?><plist version="1.0"><dict><key>downloadables</key><array>
+            <dict><key>name</key><string>iOS 26.2 Universal</string><key>platform</key><string>iOS</string><key>identifier</key><string>ios-univ</string><key>downloadMethod</key><string>mobileAsset</string><key>architectures</key><array><string>arm64</string><string>x86_64</string></array><key>version</key><string>26.2</string></dict>
+            <dict><key>name</key><string>iOS 26.2 Arm64 Only</string><key>platform</key><string>iOS</string><key>identifier</key><string>ios-arm64</string><key>downloadMethod</key><string>mobileAsset</string><key>architectures</key><array><string>arm64</string></array><key>version</key><string>26.2</string></dict>
+            <dict><key>name</key><string>tvOS 26.2</string><key>platform</key><string>tvOS</string><key>identifier</key><string>tvos-univ</string><key>downloadMethod</key><string>mobileAsset</string><key>architectures</key><array><string>arm64</string><string>x86_64</string></array><key>version</key><string>26.2</string></dict>
+        </array></dict></plist>"#.to_vec();
+        let (url, server) = fixture_server(2, move |_, _| {
+            (
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {}", plist.len()),
+                plist.clone(),
+            )
+        });
+        let index_url = format!("{url}/index");
+        let endpoints = loopback_endpoints(&index_url);
+        let (univ_ios, _) = run_fixture_online(
+            "catalog",
+            &["--arch", "universal", "--platform", "ios"],
+            &paths,
+            &keyring,
+            &endpoints,
+        );
+        assert_eq!(univ_ios["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(univ_ios["entries"][0]["id"], "ios-univ");
+
+        let (all_arm64, _) = run_fixture_online(
+            "catalog",
+            &["--arch", "arm64"],
+            &paths,
+            &keyring,
+            &endpoints,
+        );
+        assert_eq!(all_arm64["entries"].as_array().unwrap().len(), 3);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn cli_apple_download_mobile_asset_jws_succeeds_without_apple_id() {
+        use sha2::{Digest as _, Sha256};
+        let dir = TempDir::new().unwrap();
+        let paths = fixture_paths(&dir);
+        let keyring = keyring_for_fixture(&dir, None);
+        let dmg = synthetic_dmg("26.2", b"universal-mobileasset-dmg");
+        let sha = format!("{:x}", Sha256::digest(&dmg));
+        let dmg_len = dmg.len();
+        let (url, server) = fixture_server(4, move |headers, _| {
+            if headers.starts_with("GET /index ") {
+                let body = pallas_simulator_plist().to_vec();
+                return (
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}", body.len()),
+                    body,
+                );
+            }
+            if headers.starts_with("POST /v2/assets ") {
+                let host = headers
+                    .lines()
+                    .find_map(|l| {
+                        l.strip_prefix("Host: ")
+                            .or_else(|| l.strip_prefix("host: "))
+                    })
+                    .unwrap();
+                let jws = jws_pallas_body(&format!("http://{host}"), dmg_len, &sha);
+                return (
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}", jws.len()),
+                    jws,
+                );
+            }
+            assert!(headers.contains("/cdn/iOS_26.2_universal.dmg "));
+            let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {}", dmg.len());
+            let body = if headers.starts_with("HEAD ") {
+                Vec::new()
+            } else {
+                dmg.clone()
+            };
+            (hdr, body)
+        });
+        let index_url = format!("{url}/index");
+        let pallas_url = format!("{url}/v2/assets");
+        let mut endpoints = loopback_endpoints(&index_url);
+        endpoints.pallas_assets = &pallas_url;
+        endpoints.mobile_asset_available_bytes_override = Some(25 * 1024 * 1024 * 1024);
+
+        let (dl, _) = run_fixture_online(
+            "download",
+            &["26.2", "--arch", "universal"],
+            &paths,
+            &keyring,
+            &endpoints,
+        );
+        assert_eq!(
+            dl["import"]["record"]["sha256"],
+            format!(
+                "{:x}",
+                Sha256::digest(synthetic_dmg("26.2", b"universal-mobileasset-dmg"))
+            )
+        );
+        assert!(Path::new(dl["import"]["blob_path"].as_str().unwrap()).is_file());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn cli_apple_download_mobile_asset_refuses_low_disk_and_tampered_digest() {
+        let dir = TempDir::new().unwrap();
+        let paths = fixture_paths(&dir);
+        let keyring = keyring_for_fixture(&dir, None);
+        let dmg = synthetic_dmg("26.2", b"tamper-check");
+        let bad_sha = "f".repeat(64);
+        let dmg_len = dmg.len();
+        let (url, server) = fixture_server(6, move |headers, _| {
+            if headers.starts_with("GET /index ") {
+                let body = pallas_simulator_plist().to_vec();
+                return (
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}", body.len()),
+                    body,
+                );
+            }
+            if headers.starts_with("POST /v2/assets ") {
+                let host = headers
+                    .lines()
+                    .find_map(|l| {
+                        l.strip_prefix("Host: ")
+                            .or_else(|| l.strip_prefix("host: "))
+                    })
+                    .unwrap();
+                let jws = jws_pallas_body(&format!("http://{host}"), dmg_len, &bad_sha);
+                return (
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}", jws.len()),
+                    jws,
+                );
+            }
+            let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {}", dmg.len());
+            let body = if headers.starts_with("HEAD ") {
+                Vec::new()
+            } else {
+                dmg.clone()
+            };
+            (hdr, body)
+        });
+        let index_url = format!("{url}/index");
+        let pallas_url = format!("{url}/v2/assets");
+        let mut endpoints = loopback_endpoints(&index_url);
+        endpoints.pallas_assets = &pallas_url;
+        endpoints.mobile_asset_available_bytes_override = Some(19 * 1024 * 1024 * 1024);
+
+        let flags =
+            parse_apple_online_flags("download", &strings(&["26.2", "--arch", "universal"]))
+                .unwrap();
+        let low_err =
+            apple_download(&flags, &keyring, &endpoints, &paths, &mut Vec::new()).unwrap_err();
+        assert!(low_err.contains("insufficient disk space"));
+        assert_eq!(list_artifacts(&paths).unwrap().len(), 0);
+
+        endpoints.mobile_asset_available_bytes_override = Some(25 * 1024 * 1024 * 1024);
+        let bad_err =
+            apple_download(&flags, &keyring, &endpoints, &paths, &mut Vec::new()).unwrap_err();
+        assert!(
+            bad_err.contains("SHA-256 mismatch"),
+            "unexpected err: {bad_err}"
+        );
+        assert_eq!(list_artifacts(&paths).unwrap().len(), 0);
         server.join().unwrap();
     }
 }

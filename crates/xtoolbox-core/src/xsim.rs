@@ -164,8 +164,11 @@ pub enum DistroFamily {
     DebianUbuntu,
     /// Fedora, RHEL, `CentOS`, Rocky, `AlmaLinux`, or derivative using `dnf`.
     FedoraRhel,
-    /// Arch Linux or derivative using `pacman`.
+    /// Arch Linux or derivative (including `Omarchy`) using `pacman`.
     Arch,
+    /// `NixOS` declarative distribution using flakes and `services.usbmuxd.enable`.
+    #[serde(rename = "nixos")]
+    NixOs,
     /// openSUSE or SUSE Linux Enterprise using `zypper`.
     OpenSuse,
     /// Unrecognized distribution requiring manual container engine installation.
@@ -180,6 +183,7 @@ impl DistroFamily {
             Self::DebianUbuntu => "debian-ubuntu",
             Self::FedoraRhel => "fedora-rhel",
             Self::Arch => "arch",
+            Self::NixOs => "nixos",
             Self::OpenSuse => "opensuse",
             Self::Unknown => "unknown",
         }
@@ -256,6 +260,7 @@ pub fn install_plan_for_distro(distro: DistroFamily) -> EngineInstallPlan {
             "pacman",
             vec!["pacman", "-S", "--noconfirm", "podman", "usbmuxd"],
         ),
+        DistroFamily::NixOs => ("nix", Vec::new()),
         DistroFamily::OpenSuse => (
             "zypper",
             vec![
@@ -292,8 +297,8 @@ pub fn usbmuxd_install_argv_for_distro(distro: DistroFamily) -> Vec<String> {
         DistroFamily::DebianUbuntu => vec!["apt-get", "install", "-y", "usbmuxd"],
         DistroFamily::FedoraRhel => vec!["dnf", "install", "-y", "usbmuxd"],
         DistroFamily::Arch => vec!["pacman", "-S", "--noconfirm", "usbmuxd"],
+        DistroFamily::NixOs | DistroFamily::Unknown => Vec::new(),
         DistroFamily::OpenSuse => vec!["zypper", "--non-interactive", "install", "usbmuxd"],
-        DistroFamily::Unknown => Vec::new(),
     };
     prefix_argv("sudo", &args)
 }
@@ -329,9 +334,10 @@ fn classify_distro_token(tok: &str) -> Option<DistroFamily> {
         "fedora" | "rhel" | "centos" | "rocky" | "almalinux" | "nobara" => {
             Some(DistroFamily::FedoraRhel)
         }
-        "arch" | "manjaro" | "endeavouros" | "cachyos" | "garuda" | "steamos" => {
+        "arch" | "omarchy" | "manjaro" | "endeavouros" | "cachyos" | "garuda" | "steamos" => {
             Some(DistroFamily::Arch)
         }
+        "nixos" | "nix" => Some(DistroFamily::NixOs),
         "opensuse" | "opensuse-tumbleweed" | "opensuse-leap" | "suse" | "sles" => {
             Some(DistroFamily::OpenSuse)
         }
@@ -670,6 +676,26 @@ mod tests {
         let unk = install_plan_for_distro(DistroFamily::Unknown);
         assert_eq!(unk.cli_sudo_argv, [] as [String; 0]);
         assert_eq!(unk.gpui_pkexec_argv, [] as [String; 0]);
+    }
+
+    #[test]
+    fn parses_omarchy_and_nixos_distros_cleanly() {
+        assert_eq!(
+            parse_os_release("ID=omarchy\nNAME=\"Omarchy\"\nID_LIKE=arch\n"),
+            DistroFamily::Arch
+        );
+        assert_eq!(parse_os_release("ID=omarchy\n"), DistroFamily::Arch);
+        assert_eq!(parse_os_release("ID=nixos\n"), DistroFamily::NixOs);
+        assert_eq!(DistroFamily::NixOs.as_str(), "nixos");
+
+        let nix = install_plan_for_distro(DistroFamily::NixOs);
+        assert_eq!(nix.package_manager, "nix");
+        assert_eq!(nix.cli_sudo_argv.len(), 0);
+        assert_eq!(nix.gpui_pkexec_argv.len(), 0);
+        assert_eq!(
+            usbmuxd_install_argv_for_distro(DistroFamily::NixOs).len(),
+            0
+        );
     }
 
     #[cfg(unix)]

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use plist::Value;
 use semver::Version;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use sha2::{Digest as _, Sha256};
 use ureq::{
@@ -71,6 +71,121 @@ pub enum CatalogDownloadMethod {
     MobileAsset,
 }
 
+/// Architecture filter for Apple simulator catalogs and `MobileAsset` resolution.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchFilter {
+    /// Include all architectures.
+    #[default]
+    All,
+    /// Require both `arm64` and `x86_64` (`universal`).
+    Universal,
+    /// Require `arm64` support (`arm64`-only or universal).
+    Arm64,
+    /// Require `x86_64` support (`x86_64`-only or universal).
+    X86_64,
+}
+
+impl ArchFilter {
+    /// Parses a CLI `--arch` filter (`universal`, `arm64`, `x86_64`, or `all`).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "all" => Some(Self::All),
+            "universal" => Some(Self::Universal),
+            "arm64" => Some(Self::Arm64),
+            "x86_64" => Some(Self::X86_64),
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical lowercase CLI identifier for this filter.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Universal => "universal",
+            Self::Arm64 => "arm64",
+            Self::X86_64 => "x86_64",
+        }
+    }
+}
+
+/// Normalizes architecture names (`aarch64` -> `arm64`, lowercase, deduplicated).
+#[must_use]
+pub fn normalize_architectures(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw {
+        let norm = match item.trim().to_ascii_lowercase().as_str() {
+            "" => continue,
+            "aarch64" => String::from("arm64"),
+            other => other.to_owned(),
+        };
+        if !out.contains(&norm) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+/// Returns `true` when `architectures` satisfies `filter`.
+#[must_use]
+pub fn matches_architectures(architectures: &[String], filter: ArchFilter) -> bool {
+    let has = |target: &str| {
+        architectures
+            .iter()
+            .any(|arch| arch.eq_ignore_ascii_case(target))
+    };
+    match filter {
+        ArchFilter::All => true,
+        ArchFilter::Universal => has("arm64") && has("x86_64"),
+        ArchFilter::Arm64 => has("arm64"),
+        ArchFilter::X86_64 => has("x86_64"),
+    }
+}
+
+/// Normalizes an Apple catalog platform identifier (`iOS`, `iPadOS`, `tvOS`, `watchOS`, `visionOS`).
+#[must_use]
+pub fn normalize_catalog_platform(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "com.apple.platform.iphoneos"
+        | "com.apple.platform.iphonesimulator"
+        | "ios"
+        | "ios simulator" => Some("iOS"),
+        "com.apple.platform.ipados"
+        | "com.apple.platform.ipadsimulator"
+        | "ipados"
+        | "ipados simulator" => Some("iPadOS"),
+        "com.apple.platform.appletvos"
+        | "com.apple.platform.appletvsimulator"
+        | "tvos"
+        | "tvos simulator" => Some("tvOS"),
+        "com.apple.platform.watchos"
+        | "com.apple.platform.watchsimulator"
+        | "watchos"
+        | "watchos simulator" => Some("watchOS"),
+        "com.apple.platform.xros"
+        | "com.apple.platform.xrsimulator"
+        | "visionos"
+        | "visionos simulator"
+        | "xros"
+        | "xros simulator" => Some("visionOS"),
+        _ => None,
+    }
+}
+
+/// Returns the default Apple `MobileAsset` runtime `AssetType` for a normalized platform.
+#[must_use]
+pub fn default_mobile_asset_type_for_platform(platform: &str) -> Option<&'static str> {
+    match platform.trim().to_ascii_lowercase().as_str() {
+        "ios" | "ipados" => Some("com.apple.MobileAsset.iOSSimulatorRuntime"),
+        "tvos" => Some("com.apple.MobileAsset.appleTVOSSimulatorRuntime"),
+        "watchos" => Some("com.apple.MobileAsset.watchOSSimulatorRuntime"),
+        "visionos" | "xros" => Some("com.apple.MobileAsset.xrOSSimulatorRuntime"),
+        _ => None,
+    }
+}
+
 /// A catalog record. The transport URL is redacted in diagnostics and JSON.
 #[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct CatalogEntry {
@@ -78,10 +193,24 @@ pub struct CatalogEntry {
     pub id: String,
     /// Advertised archive kind.
     pub kind: CatalogArtifactKind,
+    /// Target Apple platform (`iOS`, `iPadOS`, `tvOS`, `watchOS`, `visionOS`, or `macOS`).
+    pub platform: String,
+    /// Target CPU architectures (`["arm64", "x86_64"]` universal, `["arm64"]`, etc.).
+    #[serde(default)]
+    pub architectures: Vec<String>,
     /// Name advertised by Apple.
     pub name: String,
     /// Advertised version or build identifier.
     pub version: String,
+    /// Optional build identifier (for example `23F77` or `24A434`) for Pallas resolution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_version: Option<String>,
+    /// Optional `MobileAsset` type identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_type: Option<String>,
+    /// Optional `MobileAsset` audience GUID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_audience: Option<String>,
     /// Whether Apple labels this version as a prerelease.
     pub is_prerelease: bool,
     /// Basename used for staging and import, empty for `MobileAsset` entries.
@@ -97,6 +226,26 @@ pub struct CatalogEntry {
     pub sha256: Option<String>,
     /// Whether this entry requires an Apple Account session.
     pub requires_auth: bool,
+}
+
+impl CatalogEntry {
+    /// Returns `true` when this catalog entry satisfies `filter`.
+    #[must_use]
+    pub fn matches_arch(&self, filter: ArchFilter) -> bool {
+        matches_architectures(&self.architectures, filter)
+    }
+
+    /// Returns `true` when this catalog entry matches `platform_filter` (`"all"` matches all).
+    #[must_use]
+    pub fn matches_platform(&self, platform_filter: &str) -> bool {
+        let trimmed = platform_filter.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") {
+            return true;
+        }
+        self.platform.eq_ignore_ascii_case(trimmed)
+            || normalize_catalog_platform(trimmed)
+                .is_some_and(|norm| self.platform.eq_ignore_ascii_case(norm))
+    }
 }
 
 impl std::fmt::Debug for CatalogEntry {
@@ -271,7 +420,7 @@ fn read_catalog(response: Response<Body>) -> Result<Vec<u8>, CoreError> {
     Ok(bytes)
 }
 
-fn catalog_error(message: impl Into<String>) -> CoreError {
+pub(crate) fn catalog_error(message: impl Into<String>) -> CoreError {
     CoreError::DownloadFailed {
         url: "Apple download catalog".into(),
         message: message.into(),
@@ -329,56 +478,36 @@ fn validate_simulator_plist_bounds(bytes: &[u8]) -> Result<(), CoreError> {
 fn parse_simulator_entry(item: &Value, allow_loopback_http: bool) -> Option<CatalogEntry> {
     let dict = item.as_dictionary()?;
     let text = |key| dict.get(key).and_then(Value::as_string);
-    let platform = text("platform")?;
-    if !matches!(
-        platform,
-        "com.apple.platform.iphoneos"
-            | "com.apple.platform.iphonesimulator"
-            | "iOS"
-            | "iOS Simulator"
-    ) {
-        return None;
-    }
+    let platform = normalize_catalog_platform(text("platform")?)?;
     let bytes = dict
         .get("fileSize")
         .and_then(Value::as_unsigned_integer)
         .unwrap_or(0);
-    let (method, url, filename) = if text("downloadMethod") == Some("mobileAsset") {
-        (CatalogDownloadMethod::MobileAsset, None, String::new())
-    } else {
-        let url = text("source")?;
-        let uri = catalog_uri(url, allow_loopback_http).ok()?;
-        let filename = safe_filename(uri.path().rsplit('/').next()?, ".dmg")?;
-        if bytes == 0 {
-            return None;
-        }
-        (
-            CatalogDownloadMethod::DirectUrl,
-            Some(url.to_owned()),
-            filename.to_owned(),
-        )
-    };
-    let version = dict
-        .get("simulatorVersion")
-        .and_then(Value::as_dictionary)
-        .and_then(|d| d.get("version"))
-        .and_then(Value::as_string)
-        .or_else(|| {
-            dict.get("userInfo")
-                .and_then(Value::as_dictionary)
-                .and_then(|d| d.get("BuildUpdate"))
-                .and_then(Value::as_string)
-        })
-        .or_else(|| text("version"))?;
+    let (method, url, filename) = resolve_simulator_source(dict, bytes, allow_loopback_http)?;
+    let version = extract_simulator_version(dict)?;
     let name = text("name")?;
+    let architectures = extract_simulator_architectures(dict);
+    let build_version = extract_simulator_build(dict);
+    let asset_type = extract_userinfo_str(dict, "AssetType")
+        .or_else(|| text("assetType"))
+        .map(str::to_owned)
+        .or_else(|| default_mobile_asset_type_for_platform(platform).map(str::to_owned));
+    let asset_audience = extract_userinfo_str(dict, "AssetAudience")
+        .or_else(|| text("assetAudience"))
+        .map(str::to_owned);
     let is_prerelease = [name, version, filename.as_str()]
         .into_iter()
         .any(is_prerelease_label);
     Some(CatalogEntry {
         id: text("identifier")?.into(),
         kind: CatalogArtifactKind::SimulatorRuntimeDmg,
+        platform: platform.into(),
+        architectures,
         name: name.into(),
         version: version.into(),
+        build_version,
+        asset_type,
+        asset_audience,
         is_prerelease,
         filename,
         download_method: method,
@@ -388,6 +517,82 @@ fn parse_simulator_entry(item: &Value, allow_loopback_http: bool) -> Option<Cata
         requires_auth: text("authentication")
             .is_some_and(|value| !value.eq_ignore_ascii_case("none")),
     })
+}
+
+fn resolve_simulator_source(
+    dict: &plist::Dictionary,
+    bytes: u64,
+    allow_loopback_http: bool,
+) -> Option<(CatalogDownloadMethod, Option<String>, String)> {
+    let text = |key| dict.get(key).and_then(Value::as_string);
+    if text("downloadMethod") == Some("mobileAsset") {
+        return Some((CatalogDownloadMethod::MobileAsset, None, String::new()));
+    }
+    let url = text("source")?;
+    let uri = catalog_uri(url, allow_loopback_http).ok()?;
+    let filename = safe_filename(uri.path().rsplit('/').next()?, ".dmg")?;
+    if bytes == 0 {
+        return None;
+    }
+    Some((
+        CatalogDownloadMethod::DirectUrl,
+        Some(url.to_owned()),
+        filename.to_owned(),
+    ))
+}
+
+fn extract_simulator_version(dict: &plist::Dictionary) -> Option<&str> {
+    dict.get("simulatorVersion")
+        .and_then(Value::as_dictionary)
+        .and_then(|d| d.get("version"))
+        .and_then(Value::as_string)
+        .or_else(|| extract_userinfo_str(dict, "SimulatorVersion"))
+        .or_else(|| extract_userinfo_str(dict, "BuildUpdate"))
+        .or_else(|| dict.get("version").and_then(Value::as_string))
+}
+
+fn extract_simulator_build(dict: &plist::Dictionary) -> Option<String> {
+    dict.get("simulatorVersion")
+        .and_then(Value::as_dictionary)
+        .and_then(|d| d.get("buildUpdate"))
+        .and_then(Value::as_string)
+        .or_else(|| extract_userinfo_str(dict, "BuildUpdate"))
+        .or_else(|| dict.get("build").and_then(Value::as_string))
+        .or_else(|| dict.get("Build").and_then(Value::as_string))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn extract_userinfo_str<'a>(dict: &'a plist::Dictionary, key: &str) -> Option<&'a str> {
+    dict.get("userInfo")
+        .and_then(Value::as_dictionary)
+        .and_then(|d| d.get(key))
+        .and_then(Value::as_string)
+}
+
+fn extract_simulator_architectures(dict: &plist::Dictionary) -> Vec<String> {
+    let raw_array = ["architectures", "Architectures", "supportedArchitectures"]
+        .into_iter()
+        .find_map(|key| dict.get(key).and_then(Value::as_array))
+        .or_else(|| {
+            dict.get("userInfo")
+                .and_then(Value::as_dictionary)
+                .and_then(|ui| {
+                    ui.get("Architectures")
+                        .or_else(|| ui.get("architectures"))
+                        .and_then(Value::as_array)
+                })
+        });
+    let Some(items) = raw_array else {
+        return Vec::new();
+    };
+    let collected: Vec<String> = items
+        .iter()
+        .filter_map(Value::as_string)
+        .map(str::to_owned)
+        .collect();
+    normalize_architectures(&collected)
 }
 
 fn parse_xcode_catalog(
@@ -454,11 +659,29 @@ fn parse_xcode_entry(
         .strip_prefix("Xcode ")
         .filter(|version| base_version_key(version).is_some())
         .or(filename_version)?;
+    let architectures = file
+        .get("architectures")
+        .and_then(Json::as_array)
+        .map(|arr| {
+            let collected: Vec<String> = arr
+                .iter()
+                .filter_map(Json::as_str)
+                .map(str::to_owned)
+                .collect();
+            normalize_architectures(&collected)
+        })
+        .filter(|list| !list.is_empty())
+        .unwrap_or_else(|| vec![String::from("arm64"), String::from("x86_64")]);
     Some(CatalogEntry {
         id: filename.strip_suffix(".xip").unwrap_or(filename).into(),
         kind: CatalogArtifactKind::XcodeXip,
+        platform: String::from("macOS"),
+        architectures,
         name: name.into(),
         version: version.into(),
+        build_version: None,
+        asset_type: None,
+        asset_audience: None,
         is_prerelease: [name, version, filename]
             .into_iter()
             .any(is_prerelease_label),
@@ -471,7 +694,7 @@ fn parse_xcode_entry(
     })
 }
 
-fn safe_filename<'a>(name: &'a str, extension: &str) -> Option<&'a str> {
+pub(crate) fn safe_filename<'a>(name: &'a str, extension: &str) -> Option<&'a str> {
     (name.len() <= 240
         && name.len() > extension.len()
         && !name.starts_with('.')
@@ -509,7 +732,7 @@ fn base_version_key(raw: &str) -> Option<Version> {
     Version::parse(&format!("{numbers}{padding}")).ok()
 }
 
-fn version_key(raw: &str) -> Option<Version> {
+pub(crate) fn version_key(raw: &str) -> Option<Version> {
     let mut version = base_version_key(raw)?;
     let (_, suffix) = version_parts(raw);
     let suffix = suffix
@@ -578,38 +801,100 @@ pub fn select_catalog_entry<'a>(
     entries: &'a [CatalogEntry],
     query: &str,
 ) -> Result<&'a CatalogEntry, CoreError> {
+    select_catalog_entry_internal(entries, query, ArchFilter::All, false)
+}
+
+/// Selects a catalog entry matching `query` and `arch_filter`, allowing `MobileAsset`
+/// fallback for `latest` when no direct URL matches.
+///
+/// # Errors
+///
+/// Returns an error if no matching entry exists.
+pub fn select_catalog_entry_for_arch<'a>(
+    entries: &'a [CatalogEntry],
+    query: &str,
+    arch_filter: ArchFilter,
+) -> Result<&'a CatalogEntry, CoreError> {
+    select_catalog_entry_internal(entries, query, arch_filter, true)
+}
+
+fn entry_candidate_for_arch(entry: &CatalogEntry, arch_filter: ArchFilter) -> bool {
+    if arch_filter == ArchFilter::All {
+        return true;
+    }
+    entry.matches_arch(arch_filter)
+        || (entry.download_method == CatalogDownloadMethod::MobileAsset
+            && entry.architectures.is_empty())
+}
+
+fn select_catalog_entry_internal<'a>(
+    entries: &'a [CatalogEntry],
+    query: &str,
+    arch_filter: ArchFilter,
+    allow_mobile_asset_latest: bool,
+) -> Result<&'a CatalogEntry, CoreError> {
     let query = query.trim();
+    let candidates: Vec<&CatalogEntry> = entries
+        .iter()
+        .filter(|entry| entry_candidate_for_arch(entry, arch_filter))
+        .collect();
     if query == "latest" {
-        return entries.iter()
+        if let Some(direct) = candidates
+            .iter()
+            .copied()
             .filter(|entry| entry.download_method == CatalogDownloadMethod::DirectUrl)
             .max_by(|left, right| compare_entries(left, right))
-            .ok_or_else(|| catalog_error("no direct Apple Artifact downloads available; use 'xtoolbox apple import <path>'"));
+        {
+            return Ok(direct);
+        }
+        if allow_mobile_asset_latest
+            && let Some(mobile) = candidates
+                .iter()
+                .copied()
+                .filter(|entry| entry.download_method == CatalogDownloadMethod::MobileAsset)
+                .max_by(|left, right| compare_entries(left, right))
+        {
+            return Ok(mobile);
+        }
+        return Err(catalog_error(
+            "no direct Apple Artifact downloads available; use 'xtoolbox apple import <path>'",
+        ));
     }
     if !query.is_empty() {
-        if let Some(entry) = entries.iter().find(|entry| entry.id == query) {
+        if let Some(entry) = candidates.iter().copied().find(|entry| entry.id == query) {
             return Ok(entry);
         }
-        if let Some(entry) = entries
-            .iter()
-            .filter(|entry| {
-                entry.version == query
-                    || entry
-                        .version
-                        .strip_prefix(query)
-                        .is_some_and(|rest| rest.starts_with(['.', '-', ' ', '_']))
-            })
-            .max_by(|left, right| {
-                (left.version == query)
-                    .cmp(&(right.version == query))
-                    .then_with(|| compare_entries(left, right))
-            })
-        {
+        if let Some(entry) = select_matching_version_entry(&candidates, query) {
             return Ok(entry);
         }
     }
     Err(catalog_error(
         "no Apple Artifact matches the requested ID or version",
     ))
+}
+
+fn select_matching_version_entry<'a>(
+    candidates: &[&'a CatalogEntry],
+    query: &str,
+) -> Option<&'a CatalogEntry> {
+    candidates
+        .iter()
+        .copied()
+        .filter(|entry| {
+            entry.version == query
+                || entry
+                    .version
+                    .strip_prefix(query)
+                    .is_some_and(|rest| rest.starts_with(['.', '-', ' ', '_']))
+        })
+        .max_by(|left, right| {
+            (left.version == query)
+                .cmp(&(right.version == query))
+                .then_with(|| {
+                    (!left.architectures.is_empty()).cmp(&(!right.architectures.is_empty()))
+                })
+                .then_with(|| compare_entries(left, right))
+        })
 }
 
 /// Downloads a catalog entry and commits the verified bytes to the Apple Artifact Store.
@@ -672,7 +957,7 @@ pub fn download_and_import_catalog_entry(
     })
 }
 
-fn lock_catalog_download(path: &Path) -> Result<File, CoreError> {
+pub(crate) fn lock_catalog_download(path: &Path) -> Result<File, CoreError> {
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -1196,5 +1481,57 @@ mod tests {
             apple_store::remove_artifact(&paths, &hash),
             Err(CoreError::ArtifactReferenced { .. })
         ));
+    }
+
+    #[test]
+    fn simulator_catalog_supports_multi_os_and_architecture_filtering() {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>downloadables</key><array>
+<dict><key>identifier</key><string>ios-26.5</string><key>name</key><string>iOS 26.5 Simulator Runtime</string>
+<key>platform</key><string>com.apple.platform.iphonesimulator</string><key>version</key><string>26.5</string>
+<key>downloadMethod</key><string>mobileAsset</string>
+<key>architectures</key><array><string>arm64</string><string>x86_64</string></array></dict>
+<dict><key>identifier</key><string>ios-27.0</string><key>name</key><string>iOS 27.0 Simulator Runtime</string>
+<key>platform</key><string>iOS</string><key>version</key><string>27.0</string>
+<key>downloadMethod</key><string>mobileAsset</string>
+<key>architectures</key><array><string>arm64</string></array></dict>
+<dict><key>identifier</key><string>ipados-27.0</string><key>name</key><string>iPadOS 27.0 Simulator Runtime</string>
+<key>platform</key><string>iPadOS</string><key>version</key><string>27.0</string>
+<key>downloadMethod</key><string>mobileAsset</string></dict>
+<dict><key>identifier</key><string>tvos-27.0</string><key>name</key><string>tvOS 27.0 Simulator Runtime</string>
+<key>platform</key><string>com.apple.platform.appletvsimulator</string><key>version</key><string>27.0</string>
+<key>downloadMethod</key><string>mobileAsset</string></dict>
+<dict><key>identifier</key><string>watchos-27.0</string><key>name</key><string>watchOS 27.0 Simulator Runtime</string>
+<key>platform</key><string>com.apple.platform.watchsimulator</string><key>version</key><string>27.0</string>
+<key>downloadMethod</key><string>mobileAsset</string></dict>
+<dict><key>identifier</key><string>visionos-27.0</string><key>name</key><string>visionOS 27.0 Simulator Runtime</string>
+<key>platform</key><string>com.apple.platform.xrsimulator</string><key>version</key><string>27.0</string>
+<key>downloadMethod</key><string>mobileAsset</string></dict>
+<dict><key>identifier</key><string>unknown-os</string><key>name</key><string>MysteryOS</string>
+<key>platform</key><string>MysteryOS</string><key>version</key><string>1.0</string>
+<key>downloadMethod</key><string>mobileAsset</string></dict>
+</array></dict></plist>"#;
+        let entries = parse_simulator_catalog(xml, false).unwrap();
+        assert_eq!(entries.len(), 6);
+        let platforms: Vec<_> = entries.iter().map(|e| e.platform.as_str()).collect();
+        for expected in ["iOS", "iPadOS", "tvOS", "watchOS", "visionOS"] {
+            assert!(platforms.contains(&expected), "missing {expected}");
+        }
+        assert_eq!(
+            select_catalog_entry_for_arch(&entries, "26.5", ArchFilter::Universal)
+                .unwrap()
+                .id,
+            "ios-26.5"
+        );
+        assert!(
+            select_catalog_entry_for_arch(&entries, "ios-27.0", ArchFilter::Universal).is_err()
+        );
+        assert_eq!(
+            select_catalog_entry_for_arch(&entries, "ios-27.0", ArchFilter::Arm64)
+                .unwrap()
+                .id,
+            "ios-27.0"
+        );
+        assert!(select_catalog_entry_for_arch(&entries, "ios-27.0", ArchFilter::X86_64).is_err());
     }
 }

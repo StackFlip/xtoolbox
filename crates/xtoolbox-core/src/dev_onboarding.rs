@@ -1,0 +1,2809 @@
+//! Linux Swift/LLDB shadow setup, pure-Rust `.ips` crash symbolication,
+//! USB and iOS 27 `Tailnet` device planning, multi-distro onboarding, and
+//! experimental `no-xcode` (`sdk-free`) mode management (Stage 4.2).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read as _, Write as _};
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+
+use crate::atomic::{ensure_dir, read_bounded, remove_dir_best_effort, write_atomic};
+use crate::doctor::{DEFAULT_USBMUXD_SOCKETS, find_executable_in_os_path};
+use crate::paths::ToolboxPaths;
+use crate::swift::{IsolatedSwiftlyProvider, SwiftProvider as _, run_command_bounded};
+use crate::xsim::{
+    DistroFamily, EngineInstallPlan, install_plan_for_distro, parse_os_release,
+    usbmuxd_install_argv_for_distro,
+};
+use crate::{CoreError, unix_timestamp_secs};
+
+/// Default `RemotePairing` port advertised by iOS 27+ over routed `Tailnet` addresses.
+pub const REMOTE_PAIRING_PORT_DEFAULT: u16 = 49_152;
+
+/// Upper bound of the `RemotePairing` port scan window (`49152..=49167`).
+pub const REMOTE_PAIRING_PORT_MAX: u16 = 49_167;
+
+/// Maximum `.ips` crash report size read into memory (16 MiB).
+pub const IPS_REPORT_BYTES_MAX: u64 = 16 * 1024 * 1024;
+
+/// Maximum Mach-O binary size read into memory for symbolication (256 MiB).
+pub const MACHO_BINARY_BYTES_MAX: u64 = 256 * 1024 * 1024;
+
+/// Maximum `/etc/os-release` bytes read into memory (64 KiB).
+pub const OS_RELEASE_BYTES_MAX: u64 = 65_536;
+
+/// Maximum `.tbd` stub or toolset stamp file bytes read during `no-xcode` validation (1 MiB).
+pub const SYSROOT_TEXT_BYTES_MAX: u64 = 1_048_576;
+
+/// Documented limitation explaining why iOS 26 cannot use direct Linux wireless tunnels.
+pub const IOS_26_WIRELESS_LIMITATION: &str = "iOS 26 and earlier bind per-host encrypted `_rp-tunnel._tcp` tunnels with no device-side pairing screen for Linux hosts; use USB or a Mac `tunneld` bridge on iOS 26, or iOS 27+ for direct Tailnet RemotePairing on port 49152.";
+
+const LLDB_SHADOW_STAMP_VERSION: u32 = 1;
+const DIR_SCAN_MAX: usize = 2_048;
+const STREAM_COPY_BUF_BYTES: usize = 65_536;
+const MACHO_LOAD_COMMANDS_MAX: u32 = 4_096;
+const MACHO_FAT_ARCH_MAX: u32 = 32;
+const MACHO_SECTIONS_MAX: usize = 4_096;
+const MACHO_SYMBOLS_MAX: usize = 2_000_000;
+const DEMANGLE_CALLS_MAX: usize = 256;
+const DEMANGLE_TIMEOUT_SECS: u64 = 5;
+const SDK_MODE_SCHEMA_VERSION: u32 = 1;
+
+const MH_MAGIC_64: u32 = 0xFEED_FACF;
+const FAT_MAGIC: u32 = 0xCAFE_BABE;
+const LC_SYMTAB: u32 = 0x0000_0002;
+const LC_SEGMENT_64: u32 = 0x0000_0019;
+const LC_UUID: u32 = 0x0000_001B;
+const N_STAB: u8 = 0xE0;
+const N_TYPE_MASK: u8 = 0x0E;
+const N_SECT: u8 = 0x0E;
+const S_ATTR_PURE_INSTRUCTIONS: u32 = 0x8000_0000;
+const S_ATTR_SOME_INSTRUCTIONS: u32 = 0x0000_0400;
+const EXE_SECTION_FLAGS: u32 = S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS;
+
+static SHADOW_NONCE: AtomicU64 = AtomicU64::new(0);
+
+/// Explicit process-environment inputs captured once at CLI boundaries.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct OnboardingEnvSnapshot {
+    /// Host `HOME` path.
+    pub home: Option<PathBuf>,
+    /// Host `PATH` variable.
+    pub path: Option<OsString>,
+    /// Optional `XTOOLBOX_DARWIN_SDK` path override.
+    pub darwin_sdk: Option<PathBuf>,
+}
+
+impl OnboardingEnvSnapshot {
+    /// Captures process environment variables at an explicit CLI seam.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "process-environment capture seam for onboarding commands"
+    )]
+    #[must_use]
+    pub fn from_process() -> Self {
+        Self {
+            home: std::env::var_os("HOME").map(PathBuf::from),
+            path: std::env::var_os("PATH"),
+            darwin_sdk: std::env::var_os("XTOOLBOX_DARWIN_SDK").map(PathBuf::from),
+        }
+    }
+}
+
+/// Options controlling [`prepare_lldb_shadow`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LldbShadowOptions {
+    /// Explicit path to toolchain `usr` (or parent containing `usr/bin/lldb`).
+    pub toolchain_usr: Option<PathBuf>,
+    /// Explicit path to Darwin SDK (`darwin.artifactbundle` or SDK root with `usr/lib/swift`).
+    pub darwin_sdk_bundle: Option<PathBuf>,
+    /// Explicit private Python home containing `lib/libpython*` (defaults under `DATA/tools/python/`).
+    pub python_home: Option<PathBuf>,
+    /// Explicit user home directory for `~/.swiftpm/swift-sdks/darwin.artifactbundle` discovery.
+    pub user_home: Option<PathBuf>,
+    /// Explicit `XTOOLBOX_DARWIN_SDK` override path.
+    pub swift_sdk_env: Option<PathBuf>,
+    /// Force file copy instead of hard-linking `lldb` and `liblldb.so`.
+    pub force_copy: bool,
+}
+
+/// Result returned by [`prepare_lldb_shadow`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LldbShadowSetup {
+    /// Shadow root under `CACHE/lldb-ios/<hash>`.
+    pub shadow_root: PathBuf,
+    /// Shadow `usr` directory (`CACHE/lldb-ios/<hash>/usr`).
+    pub usr_dir: PathBuf,
+    /// Isolated `lldb` binary inside `usr/bin/lldb`.
+    pub lldb_bin: PathBuf,
+    /// Isolated `liblldb.so.*` binary inside `usr/lib/`.
+    pub liblldb_path: PathBuf,
+    /// Resolved `iPhoneOS.sdk` path for `settings set target.sdk-path`.
+    pub ios_sdk_path: PathBuf,
+    /// iOS SDK Swift resource directory mirrored into `usr/lib/swift`.
+    pub darwin_swift_resource_dir: PathBuf,
+    /// Private `PYTHONHOME` directory when detected or explicitly passed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub python_home: Option<PathBuf>,
+    /// Private `LD_LIBRARY_PATH` (`<python_home>/lib`) when `python_home` is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ld_library_path: Option<PathBuf>,
+    /// Environment variables required when launching the shadow `lldb`.
+    pub env_vars: BTreeMap<String, String>,
+    /// Deterministic `.stamp` file path inside `shadow_root`.
+    pub stamp_path: PathBuf,
+    /// Whether `lldb` and `liblldb.so` were placed via `"hardlink"` or `"copy"`.
+    pub placement_mode: String,
+    /// `true` if the shadow tree was built/rebuilt; `false` when reused idempotently via `.stamp`.
+    pub rebuilt: bool,
+    /// Recommended LLDB startup commands (`target.sdk-path`).
+    pub lldb_commands: Vec<String>,
+}
+
+/// Builds or reuses an isolated Linux Swift/LLDB shadow toolchain under `CACHE/lldb-ios/<hash>/usr`.
+///
+/// # Errors
+///
+/// Returns [`CoreError::ConfigInvalid`] or [`CoreError::Io`] if the toolchain `lldb`,
+/// `liblldb.so.*`, iOS SDK `usr/lib/swift`, or explicit `--python-home` is missing or invalid.
+pub fn prepare_lldb_shadow(
+    paths: &ToolboxPaths,
+    options: &LldbShadowOptions,
+) -> Result<LldbShadowSetup, CoreError> {
+    let toolchain_usr = resolve_toolchain_usr(paths, options.toolchain_usr.as_deref())?;
+    let liblldb_name = find_liblldb_filename(&toolchain_usr)?;
+    let (darwin_swift_dir, ios_sdk_path) = resolve_darwin_sdk_dirs(paths, options)?;
+    let python_home = resolve_python_home(paths, options.python_home.as_deref())?;
+    let ld_library_path = python_home.as_ref().map(|home| home.join("lib"));
+
+    let canon_toolchain = fs::canonicalize(&toolchain_usr).unwrap_or(toolchain_usr);
+    let canon_darwin = fs::canonicalize(&darwin_swift_dir).unwrap_or(darwin_swift_dir);
+    let canon_ios_sdk = fs::canonicalize(&ios_sdk_path).unwrap_or(ios_sdk_path);
+
+    let key = short_path_hash(&canon_toolchain);
+    let cache_root = paths.cache_dir().join("lldb-ios");
+    let shadow_root = cache_root.join(&key);
+    let stamp_path = shadow_root.join(".stamp");
+    let stamp_text = compute_lldb_stamp(
+        &canon_toolchain,
+        &canon_darwin,
+        &canon_ios_sdk,
+        python_home.as_deref(),
+        options.force_copy,
+        &liblldb_name,
+    )?;
+
+    let usr_dir = shadow_root.join("usr");
+    let lldb_bin = usr_dir.join("bin").join("lldb");
+    let liblldb_path = usr_dir.join("lib").join(&liblldb_name);
+    let mut rebuilt = true;
+    let mut placement_mode = String::from(if options.force_copy {
+        "copy"
+    } else {
+        "hardlink"
+    });
+
+    if is_shadow_stamp_current(&stamp_path, &lldb_bin, &liblldb_path, &stamp_text) {
+        rebuilt = false;
+    } else {
+        placement_mode = rebuild_lldb_shadow_tree(
+            &cache_root,
+            &shadow_root,
+            &canon_toolchain,
+            &canon_darwin,
+            &liblldb_name,
+            &stamp_text,
+            options.force_copy,
+        )?;
+    }
+
+    let env_vars = build_lldb_env_vars(python_home.as_deref(), ld_library_path.as_deref());
+    let lldb_commands = vec![format!(
+        "settings set target.sdk-path \"{}\"",
+        canon_ios_sdk.display()
+    )];
+    Ok(LldbShadowSetup {
+        shadow_root,
+        usr_dir,
+        lldb_bin,
+        liblldb_path,
+        ios_sdk_path: canon_ios_sdk,
+        darwin_swift_resource_dir: canon_darwin,
+        python_home,
+        ld_library_path,
+        env_vars,
+        stamp_path,
+        placement_mode,
+        rebuilt,
+        lldb_commands,
+    })
+}
+
+fn resolve_toolchain_usr(
+    paths: &ToolboxPaths,
+    explicit: Option<&Path>,
+) -> Result<PathBuf, CoreError> {
+    if let Some(dir) = explicit {
+        return normalize_toolchain_usr_dir(dir);
+    }
+    let swift_bin = IsolatedSwiftlyProvider.swift_binary_path(paths);
+    if swift_bin.exists()
+        && let Ok(real_swift) = fs::canonicalize(&swift_bin)
+        && let Some(usr_dir) = real_swift.parent().and_then(Path::parent)
+        && let Ok(found) = normalize_toolchain_usr_dir(usr_dir)
+    {
+        return Ok(found);
+    }
+    Err(CoreError::ConfigInvalid {
+        message: String::from(
+            "could not locate Swift toolchain usr/bin/lldb; pass --toolchain <dir> or install Swift",
+        ),
+    })
+}
+
+fn normalize_toolchain_usr_dir(dir: &Path) -> Result<PathBuf, CoreError> {
+    if dir.join("bin").join("lldb").is_file() {
+        return Ok(dir.to_path_buf());
+    }
+    let nested = dir.join("usr");
+    if nested.join("bin").join("lldb").is_file() {
+        return Ok(nested);
+    }
+    Err(CoreError::ConfigInvalid {
+        message: format!(
+            "toolchain directory '{}' does not contain bin/lldb or usr/bin/lldb",
+            dir.display()
+        ),
+    })
+}
+
+fn find_liblldb_filename(toolchain_usr: &Path) -> Result<String, CoreError> {
+    let lib_dir = toolchain_usr.join("lib");
+    let entries = fs::read_dir(&lib_dir)
+        .map_err(|err| CoreError::io("read toolchain lib dir", &lib_dir, &err))?;
+    let mut best: Option<String> = None;
+    for (idx, item) in entries.enumerate() {
+        if idx >= DIR_SCAN_MAX {
+            break;
+        }
+        let Ok(entry) = item else { continue };
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if (name == "liblldb.so" || name.starts_with("liblldb.so."))
+            && best.as_ref().is_none_or(|cur| {
+                name.len() > cur.len() || (name.len() == cur.len() && name > *cur)
+            })
+        {
+            best = Some(name);
+        }
+    }
+    best.ok_or_else(|| CoreError::ConfigInvalid {
+        message: format!(
+            "no liblldb.so* found inside '{}'",
+            toolchain_usr.join("lib").display()
+        ),
+    })
+}
+
+fn resolve_darwin_sdk_dirs(
+    paths: &ToolboxPaths,
+    options: &LldbShadowOptions,
+) -> Result<(PathBuf, PathBuf), CoreError> {
+    let mut candidates = Vec::new();
+    if let Some(sdk) = &options.darwin_sdk_bundle {
+        candidates.push(sdk.clone());
+    } else {
+        if let Some(env_sdk) = &options.swift_sdk_env {
+            candidates.push(env_sdk.clone());
+        }
+        if let Some(home) = &options.user_home {
+            candidates.push(home.join(".swiftpm/swift-sdks/darwin.artifactbundle"));
+        }
+        candidates.push(paths.data_dir().join("sdk-free/iPhoneOS.sdk"));
+    }
+    for root in candidates {
+        let bundle_rd = root.join("Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift");
+        if bundle_rd.is_dir() {
+            let ios_sdk =
+                root.join("Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk");
+            let resolved_sdk = if ios_sdk.is_dir() { ios_sdk } else { root };
+            return Ok((bundle_rd, resolved_sdk));
+        }
+        let direct_rd = root.join("usr/lib/swift");
+        if direct_rd.is_dir() {
+            return Ok((direct_rd, root));
+        }
+    }
+    Err(CoreError::ConfigInvalid {
+        message: String::from(
+            "could not locate iOS SDK Swift resource dir (usr/lib/swift); pass --sdk <dir>",
+        ),
+    })
+}
+
+fn resolve_python_home(
+    paths: &ToolboxPaths,
+    explicit: Option<&Path>,
+) -> Result<Option<PathBuf>, CoreError> {
+    if let Some(dir) = explicit {
+        if !dir.join("lib").is_dir() {
+            return Err(CoreError::ConfigInvalid {
+                message: format!(
+                    "explicit --python-home '{}' lacks a lib/ directory",
+                    dir.display()
+                ),
+            });
+        }
+        return Ok(Some(dir.to_path_buf()));
+    }
+    let root = paths.data_dir().join("tools").join("python");
+    if !root.is_dir() {
+        return Ok(None);
+    }
+    let active = root.join("active");
+    if active.join("lib").is_dir() {
+        return Ok(Some(active));
+    }
+    if root.join("lib").is_dir() {
+        return Ok(Some(root));
+    }
+    let mut subdirs = Vec::new();
+    if let Ok(entries) = fs::read_dir(&root) {
+        for (idx, item) in entries.enumerate() {
+            if idx >= DIR_SCAN_MAX {
+                break;
+            }
+            if let Ok(entry) = item {
+                let p = entry.path();
+                if p.join("lib").is_dir() {
+                    subdirs.push(p);
+                }
+            }
+        }
+    }
+    subdirs.sort();
+    Ok(subdirs.pop())
+}
+
+fn compute_lldb_stamp(
+    toolchain_usr: &Path,
+    darwin_rd: &Path,
+    ios_sdk: &Path,
+    python_home: Option<&Path>,
+    force_copy: bool,
+    liblldb_name: &str,
+) -> Result<String, CoreError> {
+    let lldb_stat = file_size_and_mtime(&toolchain_usr.join("bin/lldb"))?;
+    let lib_stat = file_size_and_mtime(&toolchain_usr.join("lib").join(liblldb_name))?;
+    let py = python_home.map_or_else(|| String::from("none"), |p| p.display().to_string());
+    Ok(format!(
+        "version {LLDB_SHADOW_STAMP_VERSION}\ntoolchain {}\nresources {}\nios_sdk {}\npython {py}\ncopy {}\nlldb {lldb_stat}\n{liblldb_name} {lib_stat}\n",
+        toolchain_usr.display(),
+        darwin_rd.display(),
+        ios_sdk.display(),
+        u8::from(force_copy),
+    ))
+}
+
+fn file_size_and_mtime(path: &Path) -> Result<String, CoreError> {
+    let meta = fs::metadata(path).map_err(|err| CoreError::io("stat file", path, &err))?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    Ok(format!("{} {mtime}", meta.len()))
+}
+
+fn is_shadow_stamp_current(
+    stamp_path: &Path,
+    lldb_bin: &Path,
+    liblldb_path: &Path,
+    expected_stamp: &str,
+) -> bool {
+    if !stamp_path.is_file() || !lldb_bin.is_file() || !liblldb_path.is_file() {
+        return false;
+    }
+    read_bounded(stamp_path, SYSROOT_TEXT_BYTES_MAX)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .is_some_and(|existing| existing == expected_stamp)
+}
+
+fn rebuild_lldb_shadow_tree(
+    cache_root: &Path,
+    shadow_root: &Path,
+    toolchain_usr: &Path,
+    darwin_rd: &Path,
+    liblldb_name: &str,
+    stamp_text: &str,
+    force_copy: bool,
+) -> Result<String, CoreError> {
+    ensure_dir(cache_root)?;
+    let nonce = SHADOW_NONCE.fetch_add(1, Ordering::Relaxed);
+    let stage = cache_root.join(format!(".build-{}-{nonce}", std::process::id()));
+    let res = populate_lldb_shadow_stage(
+        &stage,
+        toolchain_usr,
+        darwin_rd,
+        liblldb_name,
+        stamp_text,
+        force_copy,
+    );
+    let mode = match res {
+        Ok(mode) => mode,
+        Err(err) => {
+            remove_dir_best_effort(&stage);
+            return Err(err);
+        }
+    };
+    swap_shadow_dir(cache_root, &stage, shadow_root)?;
+    Ok(mode)
+}
+
+fn populate_lldb_shadow_stage(
+    stage: &Path,
+    toolchain_usr: &Path,
+    darwin_rd: &Path,
+    liblldb_name: &str,
+    stamp_text: &str,
+    force_copy: bool,
+) -> Result<String, CoreError> {
+    let usr = stage.join("usr");
+    ensure_dir(&usr.join("bin"))?;
+    ensure_dir(&usr.join("lib/swift"))?;
+
+    let m1 = place_file_link_or_copy(
+        &toolchain_usr.join("bin/lldb"),
+        &usr.join("bin/lldb"),
+        force_copy,
+        true,
+    )?;
+    let m2 = place_file_link_or_copy(
+        &toolchain_usr.join("lib").join(liblldb_name),
+        &usr.join("lib").join(liblldb_name),
+        force_copy,
+        false,
+    )?;
+    create_liblldb_symlinks(&usr.join("lib"), liblldb_name)?;
+    mirror_dir_excluding(&toolchain_usr.join("bin"), &usr.join("bin"), &["lldb"])?;
+    mirror_dir_excluding(&toolchain_usr.join("lib"), &usr.join("lib"), &["swift"])?;
+    mirror_swift_resource_dir(toolchain_usr, darwin_rd, &usr.join("lib/swift"))?;
+    mirror_dir_excluding(toolchain_usr, &usr, &["bin", "lib"])?;
+    write_atomic(&stage.join(".stamp"), stamp_text.as_bytes())?;
+    Ok(if m1 == "copy" || m2 == "copy" {
+        String::from("copy")
+    } else {
+        String::from("hardlink")
+    })
+}
+
+fn place_file_link_or_copy(
+    src: &Path,
+    dst: &Path,
+    force_copy: bool,
+    executable: bool,
+) -> Result<&'static str, CoreError> {
+    let real_src = fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+    if !force_copy && fs::hard_link(&real_src, dst).is_ok() {
+        return Ok("hardlink");
+    }
+    let mut reader =
+        File::open(&real_src).map_err(|err| CoreError::io("open source", &real_src, &err))?;
+    let mut writer = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst)
+        .map_err(|err| CoreError::io("create shadow file", dst, &err))?;
+    let mut buf = vec![0u8; STREAM_COPY_BUF_BYTES];
+    loop {
+        let count = reader
+            .read(&mut buf)
+            .map_err(|err| CoreError::io("read source", &real_src, &err))?;
+        if count == 0 {
+            break;
+        }
+        let slice = buf.get(..count).unwrap_or(&[]);
+        writer
+            .write_all(slice)
+            .map_err(|err| CoreError::io("write shadow file", dst, &err))?;
+    }
+    writer
+        .sync_all()
+        .map_err(|err| CoreError::io("sync shadow file", dst, &err))?;
+    #[cfg(unix)]
+    if executable {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(dst, fs::Permissions::from_mode(0o755))
+            .map_err(|err| CoreError::io("chmod shadow lldb", dst, &err))?;
+    }
+    #[cfg(not(unix))]
+    let _ = executable;
+    Ok("copy")
+}
+
+fn create_liblldb_symlinks(lib_dir: &Path, liblldb_name: &str) -> Result<(), CoreError> {
+    if liblldb_name == "liblldb.so" {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        if let Some((prefix, _)) = liblldb_name.rsplit_once('.')
+            && prefix.starts_with("liblldb.so")
+            && !lib_dir.join(prefix).exists()
+        {
+            std::os::unix::fs::symlink(liblldb_name, lib_dir.join(prefix))
+                .map_err(|err| CoreError::io("symlink liblldb mid", lib_dir, &err))?;
+        }
+        let top = lib_dir.join("liblldb.so");
+        if !top.exists() {
+            std::os::unix::fs::symlink(liblldb_name, &top)
+                .map_err(|err| CoreError::io("symlink liblldb.so", &top, &err))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = lib_dir;
+    Ok(())
+}
+
+fn mirror_swift_resource_dir(
+    toolchain_usr: &Path,
+    darwin_rd: &Path,
+    dst_swift: &Path,
+) -> Result<(), CoreError> {
+    mirror_dir_excluding(darwin_rd, dst_swift, &["host", "linux"])?;
+    for sub in ["linux", "host"] {
+        let tc_sub = toolchain_usr.join("lib/swift").join(sub);
+        let dst_sub = dst_swift.join(sub);
+        if tc_sub.exists() && !dst_sub.exists() {
+            create_symlink(&tc_sub, &dst_sub)?;
+        }
+    }
+    Ok(())
+}
+
+fn mirror_dir_excluding(
+    src_dir: &Path,
+    dst_dir: &Path,
+    excluded: &[&str],
+) -> Result<(), CoreError> {
+    if !src_dir.is_dir() {
+        return Ok(());
+    }
+    let entries =
+        fs::read_dir(src_dir).map_err(|err| CoreError::io("read mirror dir", src_dir, &err))?;
+    for (idx, item) in entries.enumerate() {
+        if idx >= DIR_SCAN_MAX {
+            break;
+        }
+        let Ok(entry) = item else { continue };
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        if excluded.contains(&name) || name.starts_with("liblldb.so") {
+            continue;
+        }
+        let dst = dst_dir.join(name);
+        if !dst.exists() && fs::symlink_metadata(&dst).is_err() {
+            create_symlink(&entry.path(), &dst)?;
+        }
+    }
+    Ok(())
+}
+
+fn create_symlink(src: &Path, dst: &Path) -> Result<(), CoreError> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(src, dst)
+            .map_err(|err| CoreError::io("create shadow symlink", dst, &err))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = src;
+        Err(CoreError::Io {
+            operation: "create shadow symlink",
+            path: dst.to_path_buf(),
+            message: String::from("symlinks require Unix host"),
+        })
+    }
+}
+
+fn swap_shadow_dir(cache_root: &Path, stage: &Path, target: &Path) -> Result<(), CoreError> {
+    let mut old_dir: Option<PathBuf> = None;
+    if target.exists() {
+        let nonce = SHADOW_NONCE.fetch_add(1, Ordering::Relaxed);
+        let backup = cache_root.join(format!(".old-{}-{nonce}", std::process::id()));
+        fs::rename(target, &backup)
+            .map_err(|err| CoreError::io("move previous lldb shadow", target, &err))?;
+        old_dir = Some(backup);
+    }
+    if let Err(err) = fs::rename(stage, target) {
+        if let Some(backup) = old_dir
+            && fs::rename(&backup, target).is_err()
+        {}
+        return Err(CoreError::io("commit lldb shadow", target, &err));
+    }
+    if let Some(backup) = old_dir {
+        remove_dir_best_effort(&backup);
+    }
+    Ok(())
+}
+
+fn build_lldb_env_vars(
+    python_home: Option<&Path>,
+    ld_library_path: Option<&Path>,
+) -> BTreeMap<String, String> {
+    let mut env_vars = BTreeMap::new();
+    if let Some(home) = python_home {
+        env_vars.insert(String::from("PYTHONHOME"), home.display().to_string());
+    }
+    if let Some(ld) = ld_library_path {
+        env_vars.insert(String::from("LD_LIBRARY_PATH"), ld.display().to_string());
+    }
+    env_vars
+}
+
+fn short_path_hash(path: &Path) -> String {
+    let digest = format!("{:x}", Sha256::digest(path.to_string_lossy().as_bytes()));
+    digest.get(..12).unwrap_or(&digest).to_owned()
+}
+
+// ============================================================================
+// Pure-Rust .ips crash symbolication & Mach-O parser
+// ============================================================================
+
+/// Mach-O symbol resolved to an executable section offset relative to `__TEXT`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MachOSymbol {
+    offset: u64,
+    name: String,
+}
+
+/// Extracted `LC_UUID` and executable `LC_SYMTAB` symbols for one 64-bit Mach-O slice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MachOSliceSymbols {
+    /// Normalized 32-char lowercase hex `LC_UUID`.
+    pub uuid: String,
+    symbols: Vec<MachOSymbol>,
+}
+
+/// Source explaining how a crash frame was symbolicated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameSymbolSource {
+    /// Frame already carried a symbol name from the device `.ips` payload.
+    AlreadySymbolicated,
+    /// Frame `imageOffset` was resolved against a matching local Mach-O `--binary`.
+    ResolvedLocally,
+    /// No local `--binary` matched the image `LC_UUID`.
+    MissingBinary,
+    /// Matching local binary existed, but no preceding executable symbol covered `imageOffset`.
+    NoLocalSymbol,
+    /// Frame dictionary was malformed or missing `imageOffset`.
+    Unreadable,
+}
+
+/// One rendered and structured frame in a symbolicated `.ips` crash report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SymbolicatedFrame {
+    /// Zero-based frame index in the backtrace.
+    pub frame_index: usize,
+    /// Image name from `usedImages` (`"?"` if absent).
+    pub image_name: String,
+    /// Image UUID string if present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_uuid: Option<String>,
+    /// Offset within image (`imageOffset`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_offset: Option<u64>,
+    /// Resolved or preserved symbol name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    /// Offset past the resolved symbol start.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbol_offset: Option<u64>,
+    /// Resolution source classification.
+    pub source: FrameSymbolSource,
+    /// Formatted single-line backtrace rendering.
+    pub rendered: String,
+}
+
+/// Exception summary parsed from `.ips` body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpsExceptionInfo {
+    /// Exception type (for example `EXC_BAD_ACCESS`).
+    pub exception_type: String,
+    /// Optional POSIX signal (for example `SIGSEGV`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signal: Option<String>,
+    /// Optional exception subtype.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subtype: Option<String>,
+}
+
+/// Termination summary parsed from `.ips` body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpsTerminationInfo {
+    /// Termination namespace.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    /// Termination code.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// Optional indicator string.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub indicator: Option<String>,
+}
+
+/// Structured output emitted by [`symbolicate_ips_report`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpsSymbolicationReport {
+    /// App executable name from `.ips` header.
+    pub app_name: String,
+    /// App version string from `.ips` header.
+    pub app_version: String,
+    /// Bundle identifier from `.ips` header.
+    pub bundle_id: String,
+    /// OS version string from `.ips` header.
+    pub os_version: String,
+    /// Optional incident identifier UUID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub incident_id: Option<String>,
+    /// Exception info if present in `.ips` body.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exception: Option<IpsExceptionInfo>,
+    /// Termination info if present in `.ips` body.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub termination: Option<IpsTerminationInfo>,
+    /// Total threads listed in the report.
+    pub thread_count: usize,
+    /// Zero-based index of the faulting thread, if identified.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub faulting_thread_index: Option<usize>,
+    /// Symbolicated frames of the faulting thread.
+    pub faulting_thread_frames: Vec<SymbolicatedFrame>,
+    /// Symbolicated frames of `lastExceptionBacktrace`, if present.
+    pub last_exception_backtrace: Vec<SymbolicatedFrame>,
+    /// Normalized lowercase hex `LC_UUID` values loaded from `--binary` inputs.
+    pub loaded_binary_uuids: Vec<String>,
+    /// Non-fatal warnings (for example duplicate `LC_UUID` binaries).
+    pub warnings: Vec<String>,
+}
+
+/// Parses one thin (`MH_MAGIC_64`) or fat (`FAT_MAGIC`) Mach-O binary in pure safe Rust.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Io`], [`CoreError::FileTooLarge`], or [`CoreError::ArtifactInvalid`]
+/// if the file is truncated, exceeds bounds, has an unknown magic header, or lacks `LC_UUID`.
+pub fn parse_macho_file(path: &Path) -> Result<Vec<MachOSliceSymbols>, CoreError> {
+    let data = read_bounded(path, MACHO_BINARY_BYTES_MAX)?;
+    parse_macho_bytes(&data, path)
+}
+
+/// Parses Mach-O bytes (`MH_MAGIC_64` thin or `FAT_MAGIC` universal) in pure safe Rust.
+///
+/// # Errors
+///
+/// Returns [`CoreError::ArtifactInvalid`] for truncated headers, malformed load commands,
+/// out-of-bounds symbol/string tables, or missing `LC_UUID`.
+pub fn parse_macho_bytes(data: &[u8], path: &Path) -> Result<Vec<MachOSliceSymbols>, CoreError> {
+    let magic_be = read_be_u32(data, 0)
+        .ok_or_else(|| macho_invalid(path, "truncated Mach-O binary (fewer than 4 bytes)"))?;
+    if magic_be == FAT_MAGIC {
+        return parse_fat_macho(data, path);
+    }
+    let slice = parse_thin_macho_64(data, path)?;
+    Ok(vec![slice])
+}
+
+fn parse_fat_macho(data: &[u8], path: &Path) -> Result<Vec<MachOSliceSymbols>, CoreError> {
+    let narch =
+        read_be_u32(data, 4).ok_or_else(|| macho_invalid(path, "truncated FAT Mach-O header"))?;
+    if narch == 0 || narch > MACHO_FAT_ARCH_MAX {
+        return Err(macho_invalid(
+            path,
+            format!("FAT Mach-O arch count {narch} out of bounds"),
+        ));
+    }
+    let table_bytes = usize::try_from(narch)
+        .ok()
+        .and_then(|n| n.checked_mul(20))
+        .and_then(|n| n.checked_add(8))
+        .ok_or_else(|| macho_invalid(path, "FAT Mach-O arch table overflow"))?;
+    if table_bytes > data.len() {
+        return Err(macho_invalid(path, "truncated FAT Mach-O arch table"));
+    }
+    let mut slices = Vec::new();
+    for idx in 0..usize::try_from(narch).unwrap_or(0) {
+        let entry_off = 8usize.saturating_add(idx.saturating_mul(20));
+        let aoff = usize::try_from(read_be_u32(data, entry_off.saturating_add(8)).unwrap_or(0))
+            .unwrap_or(usize::MAX);
+        let asize = usize::try_from(read_be_u32(data, entry_off.saturating_add(12)).unwrap_or(0))
+            .unwrap_or(usize::MAX);
+        let Some(end) = aoff.checked_add(asize) else {
+            return Err(macho_invalid(path, "FAT Mach-O slice offset overflow"));
+        };
+        let Some(slice_bytes) = data.get(aoff..end) else {
+            return Err(macho_invalid(path, "truncated FAT Mach-O slice"));
+        };
+        if read_le_u32(slice_bytes, 0) == Some(MH_MAGIC_64) {
+            slices.push(parse_thin_macho_64(slice_bytes, path)?);
+        }
+    }
+    if slices.is_empty() {
+        return Err(macho_invalid(
+            path,
+            "FAT Mach-O contains no 64-bit Mach-O slices",
+        ));
+    }
+    Ok(slices)
+}
+
+#[derive(Default)]
+struct ThinMachoCommands {
+    uuid: Option<String>,
+    text_vm: Option<u64>,
+    symtab: Option<(u32, u32, u32, u32)>,
+    section_flags: Vec<u32>,
+}
+
+fn parse_thin_macho_64(data: &[u8], path: &Path) -> Result<MachOSliceSymbols, CoreError> {
+    if data.len() < 32 {
+        return Err(macho_invalid(path, "truncated 64-bit Mach-O header"));
+    }
+    let magic = read_le_u32(data, 0).unwrap_or(0);
+    if magic != MH_MAGIC_64 {
+        return Err(macho_invalid(path, "expected MH_MAGIC_64 Mach-O header"));
+    }
+    let ncmds = read_le_u32(data, 16).unwrap_or(0);
+    let sizeofcmds = read_le_u32(data, 20).unwrap_or(0);
+    if ncmds > MACHO_LOAD_COMMANDS_MAX {
+        return Err(macho_invalid(path, "Mach-O load command count exceeds cap"));
+    }
+    let cmds_end = usize::try_from(sizeofcmds)
+        .ok()
+        .and_then(|s| s.checked_add(32))
+        .ok_or_else(|| macho_invalid(path, "Mach-O sizeofcmds overflow"))?;
+    if cmds_end > data.len() {
+        return Err(macho_invalid(path, "truncated Mach-O load commands"));
+    }
+
+    let parsed = parse_macho_load_commands(data, path, ncmds, cmds_end)?;
+    let uuid = parsed
+        .uuid
+        .ok_or_else(|| macho_invalid(path, "Mach-O binary missing LC_UUID"))?;
+    let symbols = match parsed.symtab {
+        Some((symoff, nsyms, stroff, strsize)) => extract_macho_symbols(
+            data,
+            path,
+            symoff,
+            nsyms,
+            stroff,
+            strsize,
+            parsed.text_vm.unwrap_or(0),
+            &parsed.section_flags,
+        )?,
+        None => Vec::new(),
+    };
+    Ok(MachOSliceSymbols { uuid, symbols })
+}
+
+fn parse_macho_load_commands(
+    data: &[u8],
+    path: &Path,
+    ncmds: u32,
+    cmds_end: usize,
+) -> Result<ThinMachoCommands, CoreError> {
+    let mut state = ThinMachoCommands::default();
+    let mut off = 32usize;
+    for _ in 0..ncmds {
+        if off.saturating_add(8) > cmds_end {
+            return Err(macho_invalid(path, "truncated Mach-O load command header"));
+        }
+        let cmd = read_le_u32(data, off).unwrap_or(0);
+        let cmdsize =
+            usize::try_from(read_le_u32(data, off.saturating_add(4)).unwrap_or(0)).unwrap_or(0);
+        let Some(next_off) = off.checked_add(cmdsize) else {
+            return Err(macho_invalid(path, "Mach-O load command size overflow"));
+        };
+        if cmdsize < 8 || next_off > cmds_end {
+            return Err(macho_invalid(path, "truncated Mach-O load command body"));
+        }
+        handle_load_command(data, path, cmd, off, cmdsize, &mut state)?;
+        off = next_off;
+    }
+    Ok(state)
+}
+
+fn handle_load_command(
+    data: &[u8],
+    path: &Path,
+    cmd: u32,
+    off: usize,
+    cmdsize: usize,
+    state: &mut ThinMachoCommands,
+) -> Result<(), CoreError> {
+    match cmd {
+        LC_UUID => {
+            if cmdsize < 24 {
+                return Err(macho_invalid(path, "truncated LC_UUID command"));
+            }
+            let raw = data
+                .get(off.saturating_add(8)..off.saturating_add(24))
+                .ok_or_else(|| macho_invalid(path, "truncated LC_UUID payload"))?;
+            state.uuid = Some(encode_hex_lower(raw));
+        }
+        LC_SYMTAB => {
+            if cmdsize < 24 {
+                return Err(macho_invalid(path, "truncated LC_SYMTAB command"));
+            }
+            state.symtab = Some((
+                read_le_u32(data, off.saturating_add(8)).unwrap_or(0),
+                read_le_u32(data, off.saturating_add(12)).unwrap_or(0),
+                read_le_u32(data, off.saturating_add(16)).unwrap_or(0),
+                read_le_u32(data, off.saturating_add(20)).unwrap_or(0),
+            ));
+        }
+        LC_SEGMENT_64 => parse_segment_64(data, path, off, cmdsize, state)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+fn parse_segment_64(
+    data: &[u8],
+    path: &Path,
+    off: usize,
+    cmdsize: usize,
+    state: &mut ThinMachoCommands,
+) -> Result<(), CoreError> {
+    if cmdsize < 72 {
+        return Err(macho_invalid(path, "truncated LC_SEGMENT_64 command"));
+    }
+    let segname = data
+        .get(off.saturating_add(8)..off.saturating_add(24))
+        .unwrap_or(&[]);
+    if segname.split(|b| *b == 0).next() == Some(b"__TEXT") {
+        state.text_vm = read_le_u64(data, off.saturating_add(24));
+    }
+    let nsects = usize::try_from(read_le_u32(data, off.saturating_add(64)).unwrap_or(0))
+        .unwrap_or(usize::MAX);
+    let needed = nsects
+        .checked_mul(80)
+        .and_then(|n| n.checked_add(72))
+        .ok_or_else(|| macho_invalid(path, "LC_SEGMENT_64 section table overflow"))?;
+    if needed > cmdsize || state.section_flags.len().saturating_add(nsects) > MACHO_SECTIONS_MAX {
+        return Err(macho_invalid(
+            path,
+            "truncated or oversized LC_SEGMENT_64 sections",
+        ));
+    }
+    for s in 0..nsects {
+        let sec_off = off.saturating_add(72).saturating_add(s.saturating_mul(80));
+        let flags = read_le_u32(data, sec_off.saturating_add(64))
+            .ok_or_else(|| macho_invalid(path, "truncated section_64 header"))?;
+        state.section_flags.push(flags);
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure Mach-O symbol table parser keeps all bounds explicit"
+)]
+fn extract_macho_symbols(
+    data: &[u8],
+    path: &Path,
+    symoff: u32,
+    nsyms: u32,
+    stroff: u32,
+    strsize: u32,
+    text_vm: u64,
+    section_flags: &[u32],
+) -> Result<Vec<MachOSymbol>, CoreError> {
+    let sym_count = usize::try_from(nsyms).unwrap_or(usize::MAX);
+    if sym_count > MACHO_SYMBOLS_MAX {
+        return Err(macho_invalid(path, "Mach-O LC_SYMTAB exceeds symbol cap"));
+    }
+    let sym_start = usize::try_from(symoff).unwrap_or(usize::MAX);
+    let sym_end = sym_count
+        .checked_mul(16)
+        .and_then(|n| n.checked_add(sym_start))
+        .ok_or_else(|| macho_invalid(path, "Mach-O symbol table overflow"))?;
+    let str_start = usize::try_from(stroff).unwrap_or(usize::MAX);
+    let str_end = usize::try_from(strsize)
+        .ok()
+        .and_then(|n| n.checked_add(str_start))
+        .ok_or_else(|| macho_invalid(path, "Mach-O string table overflow"))?;
+    if sym_end > data.len() || str_end > data.len() {
+        return Err(macho_invalid(
+            path,
+            "truncated Mach-O LC_SYMTAB or string table",
+        ));
+    }
+
+    let mut out = Vec::new();
+    for idx in 0..sym_count {
+        let off = sym_start.saturating_add(idx.saturating_mul(16));
+        let n_strx = usize::try_from(read_le_u32(data, off).unwrap_or(0)).unwrap_or(usize::MAX);
+        let n_type = data.get(off.saturating_add(4)).copied().unwrap_or(0);
+        let n_sect = usize::from(data.get(off.saturating_add(5)).copied().unwrap_or(0));
+        let n_value = read_le_u64(data, off.saturating_add(8)).unwrap_or(0);
+        if (n_type & N_STAB) != 0 || (n_type & N_TYPE_MASK) != N_SECT {
+            continue;
+        }
+        let Some(flags) = n_sect.checked_sub(1).and_then(|i| section_flags.get(i)) else {
+            continue;
+        };
+        if (*flags & EXE_SECTION_FLAGS) == 0 {
+            continue;
+        }
+        let Some(sym_rel_off) = n_value.checked_sub(text_vm) else {
+            continue;
+        };
+        let Some(name_start) = str_start.checked_add(n_strx) else {
+            continue;
+        };
+        let Some(str_slice) = data.get(name_start..str_end) else {
+            continue;
+        };
+        let name_len = str_slice
+            .iter()
+            .position(|b| *b == 0)
+            .unwrap_or(str_slice.len());
+        let raw_name = String::from_utf8_lossy(str_slice.get(..name_len).unwrap_or(&[]));
+        let clean = raw_name.strip_prefix('_').unwrap_or(&raw_name).to_owned();
+        if !clean.is_empty() {
+            out.push(MachOSymbol {
+                offset: sym_rel_off,
+                name: clean,
+            });
+        }
+    }
+    out.sort_by(|left, right| {
+        left.offset
+            .cmp(&right.offset)
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    Ok(out)
+}
+
+/// Symbolicates a modern JSON `.ips` crash report against optional local Mach-O `--binary` files.
+///
+/// Rejects legacy plain-text `.crash` reports whose first line is not a JSON object.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Io`], [`CoreError::FileTooLarge`], [`CoreError::Json`],
+/// [`CoreError::ConfigInvalid`], or [`CoreError::ArtifactInvalid`].
+pub fn symbolicate_ips_report(
+    report_path: &Path,
+    binary_paths: &[PathBuf],
+    demangler_bin: Option<&Path>,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Result<IpsSymbolicationReport, CoreError> {
+    let raw = read_bounded(report_path, IPS_REPORT_BYTES_MAX)?;
+    let text = String::from_utf8(raw).map_err(|_| CoreError::ConfigInvalid {
+        message: format!("'{}' is not valid UTF-8 .ips text", report_path.display()),
+    })?;
+    let (hdr, body) = parse_ips_header_and_body(report_path, &text)?;
+
+    let (bins, loaded_binary_uuids, warnings) = load_macho_lookup_map(binary_paths)?;
+    let demangler = demangler_bin
+        .map(Path::to_path_buf)
+        .or_else(|| find_executable_in_os_path("swift-demangle", path_env));
+    let mut demangle_cache = BTreeMap::new();
+
+    let images: Vec<&serde_json::Map<String, serde_json::Value>> = body
+        .get("usedImages")
+        .and_then(serde_json::Value::as_array)
+        .map_or_default(|arr| {
+            arr.iter()
+                .filter_map(serde_json::Value::as_object)
+                .collect()
+        });
+    let threads = body
+        .get("threads")
+        .and_then(serde_json::Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let faulting_thread_index = find_faulting_thread_index(&body, threads);
+    let faulting_thread_frames = resolve_faulting_thread_frames(
+        faulting_thread_index,
+        threads,
+        &images,
+        &bins,
+        demangler.as_deref(),
+        &mut demangle_cache,
+    );
+    let last_exception_backtrace = resolve_backtrace_array(
+        body.get("lastExceptionBacktrace")
+            .and_then(serde_json::Value::as_array)
+            .map_or(&[][..], Vec::as_slice),
+        &images,
+        &bins,
+        demangler.as_deref(),
+        &mut demangle_cache,
+    );
+
+    Ok(IpsSymbolicationReport {
+        app_name: json_str_or(&hdr, "app_name", "?"),
+        app_version: json_str_or(&hdr, "app_version", "?"),
+        bundle_id: json_str_or(&hdr, "bundleID", "?"),
+        os_version: json_str_or(&hdr, "os_version", "?"),
+        incident_id: json_opt_str(&hdr, "incident_id"),
+        exception: parse_ips_exception(&body),
+        termination: parse_ips_termination(&body),
+        thread_count: threads.len(),
+        faulting_thread_index,
+        faulting_thread_frames,
+        last_exception_backtrace,
+        loaded_binary_uuids,
+        warnings,
+    })
+}
+
+fn parse_ips_header_and_body(
+    report_path: &Path,
+    text: &str,
+) -> Result<(serde_json::Value, serde_json::Value), CoreError> {
+    let Some((first_line, rest)) = text.split_once('\n') else {
+        return Err(CoreError::ConfigInvalid {
+            message: format!(
+                "'{}': expected line 1 JSON header followed by JSON body (legacy plain-text crash reports are rejected)",
+                report_path.display()
+            ),
+        });
+    };
+    let hdr: serde_json::Value =
+        serde_json::from_str(first_line.trim()).map_err(|_| CoreError::ConfigInvalid {
+            message: format!(
+                "'{}': line 1 is not JSON; legacy plain-text crash reports are rejected",
+                report_path.display()
+            ),
+        })?;
+    if !hdr.is_object() {
+        return Err(CoreError::ConfigInvalid {
+            message: format!(
+                "'{}': line 1 JSON header must be an object",
+                report_path.display()
+            ),
+        });
+    }
+    let body: serde_json::Value =
+        serde_json::from_str(rest.trim()).map_err(|err| CoreError::Json {
+            context: "parse .ips JSON body",
+            message: err.to_string(),
+        })?;
+    if !body.is_object() {
+        return Err(CoreError::ConfigInvalid {
+            message: format!(
+                "'{}': .ips body must be a JSON object",
+                report_path.display()
+            ),
+        });
+    }
+    Ok((hdr, body))
+}
+
+type MachoLookupResult = (BTreeMap<String, Vec<MachOSymbol>>, Vec<String>, Vec<String>);
+
+fn load_macho_lookup_map(binary_paths: &[PathBuf]) -> Result<MachoLookupResult, CoreError> {
+    let mut bins = BTreeMap::new();
+    let mut uuids = Vec::new();
+    let mut warnings = Vec::new();
+    for path in binary_paths {
+        let slices = parse_macho_file(path)?;
+        for slice in slices {
+            if bins.contains_key(&slice.uuid) {
+                warnings.push(format!(
+                    "{}: LC_UUID {} already covered by an earlier --binary; keeping first",
+                    path.display(),
+                    slice.uuid
+                ));
+                continue;
+            }
+            uuids.push(slice.uuid.clone());
+            bins.insert(slice.uuid, slice.symbols);
+        }
+    }
+    Ok((bins, uuids, warnings))
+}
+
+fn find_faulting_thread_index(
+    body: &serde_json::Value,
+    threads: &[serde_json::Value],
+) -> Option<usize> {
+    if let Some(idx) = body
+        .get("faultingThread")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        && idx < threads.len()
+    {
+        return Some(idx);
+    }
+    threads.iter().position(|t| {
+        t.get("triggered")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    })
+}
+
+fn resolve_faulting_thread_frames(
+    faulting_idx: Option<usize>,
+    threads: &[serde_json::Value],
+    images: &[&serde_json::Map<String, serde_json::Value>],
+    bins: &BTreeMap<String, Vec<MachOSymbol>>,
+    demangler: Option<&Path>,
+    demangle_cache: &mut BTreeMap<String, String>,
+) -> Vec<SymbolicatedFrame> {
+    let Some(idx) = faulting_idx else {
+        return Vec::new();
+    };
+    let frames = threads
+        .get(idx)
+        .and_then(|t| t.get("frames"))
+        .and_then(serde_json::Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    resolve_backtrace_array(frames, images, bins, demangler, demangle_cache)
+}
+
+fn resolve_backtrace_array(
+    frames: &[serde_json::Value],
+    images: &[&serde_json::Map<String, serde_json::Value>],
+    bins: &BTreeMap<String, Vec<MachOSymbol>>,
+    demangler: Option<&Path>,
+    demangle_cache: &mut BTreeMap<String, String>,
+) -> Vec<SymbolicatedFrame> {
+    frames
+        .iter()
+        .enumerate()
+        .map(|(frame_index, frame)| {
+            resolve_single_frame(frame_index, frame, images, bins, demangler, demangle_cache)
+        })
+        .collect()
+}
+
+fn resolve_single_frame(
+    frame_index: usize,
+    frame: &serde_json::Value,
+    images: &[&serde_json::Map<String, serde_json::Value>],
+    bins: &BTreeMap<String, Vec<MachOSymbol>>,
+    demangler: Option<&Path>,
+    demangle_cache: &mut BTreeMap<String, String>,
+) -> SymbolicatedFrame {
+    let Some(obj) = frame.as_object() else {
+        return unreadable_frame(frame_index, "?", None);
+    };
+    let img = obj
+        .get("imageIndex")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|i| usize::try_from(i).ok())
+        .and_then(|i| images.get(i).copied());
+    let image_name = img
+        .and_then(|m| m.get("name").and_then(serde_json::Value::as_str))
+        .unwrap_or("?")
+        .to_owned();
+    let image_uuid = img
+        .and_then(|m| m.get("uuid").and_then(serde_json::Value::as_str))
+        .map(str::to_owned);
+    let image_offset = obj.get("imageOffset").and_then(serde_json::Value::as_u64);
+
+    if let Some(existing_sym) = obj.get("symbol").and_then(serde_json::Value::as_str) {
+        let sym_loc = obj
+            .get("symbolLocation")
+            .and_then(serde_json::Value::as_u64);
+        let loc_str = sym_loc.map_or_else(|| String::from("?"), |n| n.to_string());
+        return SymbolicatedFrame {
+            frame_index,
+            image_name: image_name.clone(),
+            image_uuid,
+            image_offset,
+            symbol: Some(existing_sym.to_owned()),
+            symbol_offset: sym_loc,
+            source: FrameSymbolSource::AlreadySymbolicated,
+            rendered: format!("{image_name}  {existing_sym}+{loc_str}"),
+        };
+    }
+    resolve_local_frame(
+        frame_index,
+        &image_name,
+        image_uuid,
+        image_offset,
+        bins,
+        demangler,
+        demangle_cache,
+    )
+}
+
+fn resolve_local_frame(
+    frame_index: usize,
+    image_name: &str,
+    image_uuid: Option<String>,
+    image_offset: Option<u64>,
+    bins: &BTreeMap<String, Vec<MachOSymbol>>,
+    demangler: Option<&Path>,
+    demangle_cache: &mut BTreeMap<String, String>,
+) -> SymbolicatedFrame {
+    let Some(off) = image_offset else {
+        return unreadable_frame(frame_index, image_name, image_uuid);
+    };
+    let norm_uuid = image_uuid.as_deref().map_or_default(normalize_uuid_hex);
+    let Some(symbols) = bins.get(&norm_uuid) else {
+        let uuid_label = image_uuid.as_deref().unwrap_or("?");
+        return SymbolicatedFrame {
+            frame_index,
+            image_name: image_name.to_owned(),
+            image_uuid: image_uuid.clone(),
+            image_offset: Some(off),
+            symbol: None,
+            symbol_offset: None,
+            source: FrameSymbolSource::MissingBinary,
+            rendered: format!("{image_name}  [no local binary for {image_name} {uuid_label}]"),
+        };
+    };
+    let pos = symbols.partition_point(|sym| sym.offset <= off);
+    let Some(best) = pos.checked_sub(1).and_then(|idx| symbols.get(idx)) else {
+        return SymbolicatedFrame {
+            frame_index,
+            image_name: image_name.to_owned(),
+            image_uuid,
+            image_offset: Some(off),
+            symbol: None,
+            symbol_offset: None,
+            source: FrameSymbolSource::NoLocalSymbol,
+            rendered: format!("{image_name}  {off:#x} [no local symbol]"),
+        };
+    };
+    let delta = off.saturating_sub(best.offset);
+    let display_sym = demangle_symbol(&best.name, demangler, demangle_cache);
+    SymbolicatedFrame {
+        frame_index,
+        image_name: image_name.to_owned(),
+        image_uuid,
+        image_offset: Some(off),
+        symbol: Some(display_sym.clone()),
+        symbol_offset: Some(delta),
+        source: FrameSymbolSource::ResolvedLocally,
+        rendered: format!("{image_name}  {display_sym}+{delta:#x} [resolved locally]"),
+    }
+}
+
+fn unreadable_frame(
+    frame_index: usize,
+    image_name: &str,
+    image_uuid: Option<String>,
+) -> SymbolicatedFrame {
+    SymbolicatedFrame {
+        frame_index,
+        image_name: image_name.to_owned(),
+        image_uuid,
+        image_offset: None,
+        symbol: None,
+        symbol_offset: None,
+        source: FrameSymbolSource::Unreadable,
+        rendered: format!("{image_name}  [unreadable frame]"),
+    }
+}
+
+fn demangle_symbol(
+    mangled: &str,
+    demangler: Option<&Path>,
+    cache: &mut BTreeMap<String, String>,
+) -> String {
+    if !mangled.contains("$s") && !mangled.contains("$S") && !mangled.starts_with("_T") {
+        return mangled.to_owned();
+    }
+    if let Some(hit) = cache.get(mangled) {
+        return hit.clone();
+    }
+    let Some(bin) = demangler else {
+        return mangled.to_owned();
+    };
+    if cache.len() >= DEMANGLE_CALLS_MAX {
+        return mangled.to_owned();
+    }
+    let mut cmd = Command::new(bin);
+    cmd.arg(mangled);
+    let resolved = match run_command_bounded(&mut cmd, DEMANGLE_TIMEOUT_SECS) {
+        Ok(out) if out.success => {
+            let trimmed = out.stdout.trim();
+            if trimmed.is_empty() {
+                mangled.to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        }
+        _ => mangled.to_owned(),
+    };
+    cache.insert(mangled.to_owned(), resolved.clone());
+    resolved
+}
+
+fn parse_ips_exception(body: &serde_json::Value) -> Option<IpsExceptionInfo> {
+    let exc = body.get("exception")?.as_object()?;
+    Some(IpsExceptionInfo {
+        exception_type: exc
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("?")
+            .to_owned(),
+        signal: exc
+            .get("signal")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        subtype: exc
+            .get("subtype")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+    })
+}
+
+fn parse_ips_termination(body: &serde_json::Value) -> Option<IpsTerminationInfo> {
+    let term = body.get("termination")?.as_object()?;
+    Some(IpsTerminationInfo {
+        namespace: term
+            .get("namespace")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        code: term.get("code").and_then(|v| match v {
+            serde_json::Value::String(s) => Some(s.clone()),
+            serde_json::Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        }),
+        indicator: term
+            .get("indicator")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+    })
+}
+
+fn normalize_uuid_hex(raw: &str) -> String {
+    raw.chars()
+        .filter(char::is_ascii_hexdigit)
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+fn json_str_or(obj: &serde_json::Value, key: &str, fallback: &str) -> String {
+    obj.get(key)
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(fallback)
+        .to_owned()
+}
+
+fn json_opt_str(obj: &serde_json::Value, key: &str) -> Option<String> {
+    obj.get(key)
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn macho_invalid(path: &Path, msg: impl Into<String>) -> CoreError {
+    CoreError::ArtifactInvalid {
+        path: path.to_path_buf(),
+        message: msg.into(),
+    }
+}
+
+fn read_le_u32(buf: &[u8], off: usize) -> Option<u32> {
+    let slice = buf.get(off..off.checked_add(4)?)?;
+    <[u8; 4]>::try_from(slice).ok().map(u32::from_le_bytes)
+}
+
+fn read_be_u32(buf: &[u8], off: usize) -> Option<u32> {
+    let slice = buf.get(off..off.checked_add(4)?)?;
+    <[u8; 4]>::try_from(slice).ok().map(u32::from_be_bytes)
+}
+
+fn read_le_u64(buf: &[u8], off: usize) -> Option<u64> {
+    let slice = buf.get(off..off.checked_add(8)?)?;
+    <[u8; 8]>::try_from(slice).ok().map(u64::from_le_bytes)
+}
+
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: [char; 16] = [
+        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+    ];
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+    for &b in bytes {
+        if let Some(&hi) = HEX.get(usize::from(b >> 4)) {
+            out.push(hi);
+        }
+        if let Some(&lo) = HEX.get(usize::from(b & 0x0f)) {
+            out.push(lo);
+        }
+    }
+    out
+}
+
+// ============================================================================
+// USB & iOS 27 Tailnet device onboarding / planning
+// ============================================================================
+
+/// Options for USB or iOS 27+ `Tailnet` device readiness & deployment planning.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DeviceWorkflowOptions {
+    /// Target device UDID when filtering USB or `RemotePairing` records.
+    pub udid: Option<String>,
+    /// Target iOS version string (used to check iOS 26 vs 27+ wireless limits).
+    pub ios_version: Option<String>,
+    /// Optional `.app` or `.ipa` package path for install/launch planning.
+    pub package_path: Option<PathBuf>,
+    /// Optional `CFBundleIdentifier` for launch/console planning.
+    pub bundle_id: Option<String>,
+    /// Optional console stream duration in seconds (`--console`).
+    pub console_secs: Option<u32>,
+    /// Optional crash pull directory for post-launch symbolication (`--symbolicate`).
+    pub symbolicate_dir: Option<PathBuf>,
+    /// Explicit `RemotePairing` port (`49152..=49167`, default `49152`).
+    pub remote_pairing_port: Option<u16>,
+    /// Explicit RSD host override (`--rsd-host`) when already established.
+    pub rsd_host: Option<String>,
+    /// Explicit RSD port override (`--rsd-port`) when already established.
+    pub rsd_port: Option<u16>,
+    /// Injectable `usbmuxd` socket paths for deterministic offline tests.
+    pub usbmuxd_socket_paths: Option<Vec<PathBuf>>,
+    /// Injectable `PATH` for discovering `usbmuxd` / `xtool` / `pymobiledevice3`.
+    pub path_env: Option<OsString>,
+    /// Optional distro family override for `usbmuxd` remediation hints.
+    pub distro_family: Option<DistroFamily>,
+}
+
+/// One planned step in a USB or `Tailnet` device deployment/debug workflow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevicePlanStep {
+    /// Step identifier (`pair`, `tunnel`, `install`, `launch`, `console`, `symbolicate`).
+    pub step: String,
+    /// Human-readable description of what this step does.
+    pub description: String,
+    /// Command invocation arguments (`argv`).
+    pub argv: Vec<String>,
+}
+
+/// Structured readiness & workflow plan returned by `xtoolbox device <usb|tailnet>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceWorkflowReport {
+    /// Transport mode (`"usb"` or `"tailnet"`).
+    pub transport: String,
+    /// `true` when preconditions are satisfied for the requested transport & iOS version.
+    pub ready: bool,
+    /// Whether `usbmuxd` socket or executable was detected on Linux.
+    pub usbmuxd_ready: bool,
+    /// Active `usbmuxd` UNIX socket path if present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usbmuxd_socket: Option<PathBuf>,
+    /// Validated `Tailnet` IP address (`100.64.0.0/10` or `fd7a:115c:a1e0::/48`) for `tailnet`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tailnet_ip: Option<String>,
+    /// `RemotePairing` port (`49152` default, scan `49152..=49167`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_pairing_port: Option<u16>,
+    /// Reported `ios_version` when provided.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ios_version: Option<String>,
+    /// Clear summary of the iOS 26 wireless limitation vs iOS 27+ `Tailnet` flow.
+    pub ios26_wireless_limitation: String,
+    /// Ordered workflow steps (`pair`, `tunnel`, `install`, `launch`, `console`, `symbolicate`).
+    pub steps: Vec<DevicePlanStep>,
+    /// Actionable notes or warnings (for example missing `usbmuxd` or iOS 26 limitation).
+    pub notes: Vec<String>,
+}
+
+/// Validates that `raw` is a `Tailscale` / `Tailnet` address in `100.64.0.0/10`
+/// (CGNAT IPv4) or `fd7a:115c:a1e0::/48` (`Tailscale` IPv6 ULA).
+///
+/// Rejects loopback (`127.0.0.1`, `::1`), RFC1918 LAN addresses, public IPs, and invalid strings.
+///
+/// # Errors
+///
+/// Returns [`CoreError::ConfigInvalid`] if `raw` is not a valid `Tailnet` IP address.
+pub fn validate_tailnet_ip(raw: &str) -> Result<IpAddr, CoreError> {
+    let trimmed = raw.trim();
+    let addr: IpAddr = trimmed.parse().map_err(|_| CoreError::ConfigInvalid {
+        message: format!("invalid Tailnet IP address '{raw}'"),
+    })?;
+    let valid = match addr {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 100 && (o[1] & 0b1100_0000) == 64
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            s[0] == 0xFD7A && s[1] == 0x115C && s[2] == 0xA1E0
+        }
+    };
+    if !valid {
+        return Err(CoreError::ConfigInvalid {
+            message: format!(
+                "refusing non-Tailnet address '{addr}' (expected CGNAT 100.64.0.0/10 or Tailscale ULA fd7a:115c:a1e0::/48)"
+            ),
+        });
+    }
+    Ok(addr)
+}
+
+/// Evaluates USB `usbmuxd` readiness and builds a USB device workflow plan.
+#[must_use]
+pub fn inspect_usb_readiness(options: &DeviceWorkflowOptions) -> DeviceWorkflowReport {
+    let (usbmuxd_ready, usbmuxd_socket, has_bin) = probe_usbmuxd_state(options);
+    let mut notes = Vec::new();
+    if !usbmuxd_ready {
+        let distro = options
+            .distro_family
+            .unwrap_or_else(crate::xsim::detect_host_distro);
+        let argv = usbmuxd_install_argv_for_distro(distro);
+        if argv.is_empty() {
+            notes.push(String::from(
+                "usbmuxd socket/binary missing; enable usbmuxd via your distribution or NixOS `services.usbmuxd.enable = true`",
+            ));
+        } else {
+            notes.push(format!(
+                "usbmuxd socket/binary missing; install with '{}'",
+                argv.join(" ")
+            ));
+        }
+    } else if usbmuxd_socket.is_none() && has_bin {
+        notes.push(String::from(
+            "usbmuxd binary found on PATH but socket is inactive; connect unlocked iPhone over USB or start usbmuxd",
+        ));
+    }
+    let steps = build_usb_steps(options);
+    DeviceWorkflowReport {
+        transport: String::from("usb"),
+        ready: usbmuxd_ready && usbmuxd_socket.is_some(),
+        usbmuxd_ready,
+        usbmuxd_socket,
+        tailnet_ip: None,
+        remote_pairing_port: None,
+        ios_version: options.ios_version.clone(),
+        ios26_wireless_limitation: String::from(IOS_26_WIRELESS_LIMITATION),
+        steps,
+        notes,
+    }
+}
+
+/// Validates an iOS 27+ `Tailnet` IP and builds a `RemotePairing` + RSD deployment plan.
+///
+/// # Errors
+///
+/// Returns [`CoreError::ConfigInvalid`] if `tailnet_ip` is invalid/non-`Tailnet` or
+/// `remote_pairing_port` is zero.
+pub fn plan_tailnet_workflow(
+    tailnet_ip_raw: &str,
+    options: &DeviceWorkflowOptions,
+) -> Result<DeviceWorkflowReport, CoreError> {
+    let tailnet_ip = validate_tailnet_ip(tailnet_ip_raw)?;
+    let port = options
+        .remote_pairing_port
+        .unwrap_or(REMOTE_PAIRING_PORT_DEFAULT);
+    if port == 0 {
+        return Err(CoreError::ConfigInvalid {
+            message: String::from("RemotePairing port must be non-zero (default 49152)"),
+        });
+    }
+    let (usbmuxd_ready, usbmuxd_socket, _) = probe_usbmuxd_state(options);
+    let mut notes = vec![format!(
+        "RemotePairing port {port} (scan {REMOTE_PAIRING_PORT_DEFAULT}..={REMOTE_PAIRING_PORT_MAX}) requires Wi-Fi on the iOS 27+ device and a one-time USB pairing record"
+    )];
+    if !(REMOTE_PAIRING_PORT_DEFAULT..=REMOTE_PAIRING_PORT_MAX).contains(&port) {
+        notes.push(format!(
+            "note: standard iOS 27 RemotePairing ports fall in {REMOTE_PAIRING_PORT_DEFAULT}..={REMOTE_PAIRING_PORT_MAX}"
+        ));
+    }
+    let ios27_compatible = is_ios_27_or_newer(options.ios_version.as_deref());
+    if !ios27_compatible {
+        notes.push(format!(
+            "iOS {} wireless Tailnet RemotePairing is unsupported: {IOS_26_WIRELESS_LIMITATION}",
+            options.ios_version.as_deref().unwrap_or("<27")
+        ));
+    }
+    let steps = build_tailnet_steps(tailnet_ip, port, options);
+    Ok(DeviceWorkflowReport {
+        transport: String::from("tailnet"),
+        ready: ios27_compatible,
+        usbmuxd_ready,
+        usbmuxd_socket,
+        tailnet_ip: Some(tailnet_ip.to_string()),
+        remote_pairing_port: Some(port),
+        ios_version: options.ios_version.clone(),
+        ios26_wireless_limitation: String::from(IOS_26_WIRELESS_LIMITATION),
+        steps,
+        notes,
+    })
+}
+
+fn probe_usbmuxd_state(options: &DeviceWorkflowOptions) -> (bool, Option<PathBuf>, bool) {
+    let socket_candidates: Vec<PathBuf> = options
+        .usbmuxd_socket_paths
+        .clone()
+        .unwrap_or_else(|| DEFAULT_USBMUXD_SOCKETS.iter().map(PathBuf::from).collect());
+    let active_sock = socket_candidates.into_iter().find(|p| is_socket_path(p));
+    let has_bin = find_executable_in_os_path("usbmuxd", options.path_env.as_deref()).is_some();
+    (active_sock.is_some() || has_bin, active_sock, has_bin)
+}
+
+#[cfg(unix)]
+fn is_socket_path(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt as _;
+    fs::metadata(path).is_ok_and(|meta| meta.file_type().is_socket())
+}
+
+#[cfg(not(unix))]
+fn is_socket_path(path: &Path) -> bool {
+    path.exists()
+}
+
+fn is_ios_27_or_newer(version: Option<&str>) -> bool {
+    let Some(raw) = version.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let major = raw
+        .split('.')
+        .next()
+        .and_then(|part| part.parse::<u32>().ok());
+    major.is_none_or(|m| m >= 27)
+}
+
+fn build_usb_steps(options: &DeviceWorkflowOptions) -> Vec<DevicePlanStep> {
+    let mut steps = vec![DevicePlanStep {
+        step: String::from("pair"),
+        description: String::from("Verify USB trust and pairing over usbmuxd"),
+        argv: vec![
+            String::from("pymobiledevice3"),
+            String::from("lockdown"),
+            String::from("info"),
+        ],
+    }];
+    let pkg = options
+        .package_path
+        .as_ref()
+        .map_or_else(|| String::from("<App.app>"), |p| p.display().to_string());
+    let mut install_argv = vec![String::from("xtool"), String::from("install")];
+    if let Some(udid) = &options.udid {
+        install_argv.push(String::from("--udid"));
+        install_argv.push(udid.clone());
+    }
+    install_argv.push(pkg);
+    steps.push(DevicePlanStep {
+        step: String::from("install"),
+        description: String::from("Install signed app bundle over USB"),
+        argv: install_argv,
+    });
+    steps
+}
+
+fn build_tailnet_steps(
+    tailnet_ip: IpAddr,
+    port: u16,
+    options: &DeviceWorkflowOptions,
+) -> Vec<DevicePlanStep> {
+    let rsd_host = options.rsd_host.as_deref().unwrap_or("<RSD_HOST>");
+    let rsd_port = options
+        .rsd_port
+        .map_or_else(|| String::from("<RSD_PORT>"), |p| p.to_string());
+    let pkg = options
+        .package_path
+        .as_ref()
+        .map_or_else(|| String::from("<App.ipa>"), |p| p.display().to_string());
+    let bid = options
+        .bundle_id
+        .as_deref()
+        .unwrap_or("<bundle_id>")
+        .to_owned();
+
+    let mut steps = vec![
+        DevicePlanStep {
+            step: String::from("pair"),
+            description: String::from(
+                "One-time USB RemotePairing setup writing mode-0600 remote_<udid>.plist",
+            ),
+            argv: vec![
+                String::from("pymobiledevice3"),
+                String::from("lockdown"),
+                String::from("remotepairing"),
+                String::from("--pair"),
+            ],
+        },
+        DevicePlanStep {
+            step: String::from("tunnel"),
+            description: format!(
+                "Open RemotePairing CoreDevice tunnel to {tailnet_ip}:{port} (ports {REMOTE_PAIRING_PORT_DEFAULT}..={REMOTE_PAIRING_PORT_MAX})"
+            ),
+            argv: vec![
+                String::from("xtoolbox"),
+                String::from("device"),
+                String::from("tailnet"),
+                tailnet_ip.to_string(),
+                String::from("--port"),
+                port.to_string(),
+            ],
+        },
+        DevicePlanStep {
+            step: String::from("install"),
+            description: String::from("Install signed .app/.ipa over RSD tunnel"),
+            argv: vec![
+                String::from("pymobiledevice3"),
+                String::from("apps"),
+                String::from("install"),
+                pkg,
+                String::from("--rsd"),
+                rsd_host.to_owned(),
+                rsd_port.clone(),
+            ],
+        },
+    ];
+    append_rsd_launch_console_symbolicate(&mut steps, &bid, rsd_host, &rsd_port, options);
+    steps
+}
+
+fn append_rsd_launch_console_symbolicate(
+    steps: &mut Vec<DevicePlanStep>,
+    bid: &str,
+    rsd_host: &str,
+    rsd_port: &str,
+    options: &DeviceWorkflowOptions,
+) {
+    if let Some(secs) = options.console_secs {
+        steps.push(DevicePlanStep {
+            step: String::from("console"),
+            description: format!("Launch {bid} and stream stdout/stderr for {secs}s"),
+            argv: vec![
+                String::from("pymobiledevice3"),
+                String::from("developer"),
+                String::from("dvt"),
+                String::from("launch"),
+                bid.to_owned(),
+                String::from("--stream"),
+                String::from("--rsd"),
+                rsd_host.to_owned(),
+                rsd_port.to_owned(),
+            ],
+        });
+    } else {
+        steps.push(DevicePlanStep {
+            step: String::from("launch"),
+            description: format!("Launch {bid} via CoreDevice over RSD"),
+            argv: vec![
+                String::from("pymobiledevice3"),
+                String::from("developer"),
+                String::from("core-device"),
+                String::from("launch-application"),
+                bid.to_owned(),
+                String::new(),
+                String::from("--rsd"),
+                rsd_host.to_owned(),
+                rsd_port.to_owned(),
+            ],
+        });
+    }
+    if let Some(sym_dir) = &options.symbolicate_dir {
+        steps.push(DevicePlanStep {
+            step: String::from("symbolicate"),
+            description: String::from("Pull .ips crash reports over RSD and symbolicate locally"),
+            argv: vec![
+                String::from("pymobiledevice3"),
+                String::from("crash"),
+                String::from("pull"),
+                sym_dir.display().to_string(),
+                String::from("--rsd"),
+                rsd_host.to_owned(),
+                rsd_port.to_owned(),
+            ],
+        });
+    }
+}
+
+// ============================================================================
+// Multi-distro onboarding classification & guidance
+// ============================================================================
+
+/// Detailed Linux distribution onboarding guidance returned by `xtoolbox distro`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DistroOnboardingReport {
+    /// Classified distribution family from `xsim`.
+    pub family: DistroFamily,
+    /// Raw `ID` field from `os-release` (lowercased, or `"unknown"`).
+    pub distro_id: String,
+    /// Human-readable `PRETTY_NAME` or `NAME` from `os-release`.
+    pub distro_name: String,
+    /// `true` when `Omarchy` (Arch-based) is detected.
+    pub is_omarchy: bool,
+    /// `true` when `NixOS` is detected.
+    pub is_nixos: bool,
+    /// Package manager identifier (`pacman`, `apt-get`, `dnf`, `zypper`, `nix`, `manual`).
+    pub package_manager: String,
+    /// Recommended host packages for iOS/simulator/USB workflows.
+    pub packages: Vec<String>,
+    /// Distro-specific `usbmuxd` setup guidance.
+    pub usbmuxd_guidance: String,
+    /// Distro-specific Swift, linker (`lld`), FUSE, and library compatibility notes.
+    pub swift_and_linker_notes: Vec<String>,
+    /// Declarative `NixOS` flake / `usbmuxd` module snippet when `is_nixos` is `true`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nix_module_snippet: Option<String>,
+    /// Unified OCI container engine install plan (`sudo` / `pkexec`).
+    pub engine_install_plan: EngineInstallPlan,
+    /// `sudo` command to install `usbmuxd` alone (empty on `NixOS` / unknown).
+    pub usbmuxd_install_argv: Vec<String>,
+}
+
+/// Inspects an `os-release` file (default `/etc/os-release`) and builds [`DistroOnboardingReport`].
+///
+/// # Errors
+///
+/// Returns [`CoreError::Io`] or [`CoreError::FileTooLarge`] when an explicit
+/// `os_release_path` cannot be read.
+pub fn inspect_distro_file(
+    os_release_path: Option<&Path>,
+) -> Result<DistroOnboardingReport, CoreError> {
+    let content = if let Some(path) = os_release_path {
+        let bytes = read_bounded(path, OS_RELEASE_BYTES_MAX)?;
+        String::from_utf8_lossy(&bytes).into_owned()
+    } else if let Ok(bytes) = read_bounded(Path::new("/etc/os-release"), OS_RELEASE_BYTES_MAX) {
+        String::from_utf8_lossy(&bytes).into_owned()
+    } else {
+        String::new()
+    };
+    Ok(inspect_distro_from_os_release(&content))
+}
+
+/// Parses `os-release` text and produces distro-specific onboarding guidance.
+#[must_use]
+pub fn inspect_distro_from_os_release(content: &str) -> DistroOnboardingReport {
+    let family = parse_os_release(content);
+    let id = extract_os_release_field(content, "ID=").to_ascii_lowercase();
+    let name = extract_os_release_field(content, "PRETTY_NAME=");
+    let fallback_name = extract_os_release_field(content, "NAME=");
+    let distro_name = if !name.is_empty() {
+        name
+    } else if !fallback_name.is_empty() {
+        fallback_name
+    } else {
+        String::from(family.as_str())
+    };
+    let is_omarchy = id == "omarchy" || distro_name.to_ascii_lowercase().contains("omarchy");
+    let is_nixos = family == DistroFamily::NixOs || id == "nixos";
+    let engine_install_plan = install_plan_for_distro(family);
+    let usbmuxd_install_argv = usbmuxd_install_argv_for_distro(family);
+    let (packages, usbmuxd_guidance, swift_and_linker_notes, nix_module_snippet) =
+        build_distro_guidance(family, is_omarchy);
+
+    DistroOnboardingReport {
+        family,
+        distro_id: if id.is_empty() {
+            String::from("unknown")
+        } else {
+            id
+        },
+        distro_name,
+        is_omarchy,
+        is_nixos,
+        package_manager: engine_install_plan.package_manager.clone(),
+        packages,
+        usbmuxd_guidance,
+        swift_and_linker_notes,
+        nix_module_snippet,
+        engine_install_plan,
+        usbmuxd_install_argv,
+    }
+}
+
+fn extract_os_release_field(content: &str, prefix: &str) -> String {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(raw) = trimmed.strip_prefix(prefix) {
+            let unquoted = raw
+                .trim()
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| {
+                    raw.trim()
+                        .strip_prefix('\'')
+                        .and_then(|s| s.strip_suffix('\''))
+                })
+                .unwrap_or_else(|| raw.trim());
+            return unquoted.to_owned();
+        }
+    }
+    String::new()
+}
+
+struct DistroGuidanceSpec {
+    packages: &'static [&'static str],
+    usbmuxd: &'static str,
+    notes: &'static [&'static str],
+    nix_snippet: Option<&'static str>,
+}
+
+const FEDORA_NOTES: &[&str] = &[
+    "Fedora 44/45: SwiftBuild requires `/usr/sbin/ld` to report LLD or hyphenated GNU ld (`sudo alternatives --install /usr/bin/ld ld /usr/bin/ld.lld 100`).",
+    "Fedora 45: install `libxml2_2.13` compat if UBI 9 Swift/LLDB expects `libxml2.so.2`.",
+];
+const DEBIAN_NOTES: &[&str] = &[
+    "Ubuntu 24.04+: `xtoolbox install swift` avoids manual `--strip-components` usr/ tarball mistakes.",
+    "Ubuntu 24.04 libimobiledevice 1.3.0 lacks `idevice_events_subscribe` for building xtool from source; managed `xtoolbox install xtool` avoids this.",
+];
+const NIXOS_NOTES: &[&str] = &[
+    "NixOS: run SwiftBuild inside an FHS environment (`pkgs.buildFHSEnv`) if tools invoke `/usr/bin/touch`.",
+    "NixOS: self-update refuses cleanly when `xtoolbox` is store-managed; upgrade via flake input update.",
+];
+const ARCH_NOTES: &[&str] = &[
+    "Arch: use `xtoolbox install swift` (isolated swiftly) or `swift-bin`; `xtool` AppImage uses /dev/fuse or APPIMAGE_EXTRACT_AND_RUN=1.",
+];
+
+const SPEC_ARCH: DistroGuidanceSpec = DistroGuidanceSpec {
+    packages: &[
+        "podman",
+        "usbmuxd",
+        "libimobiledevice",
+        "zip",
+        "unzip",
+        "openssl",
+        "poppler",
+        "libheif",
+        "llvm",
+    ],
+    usbmuxd: "Arch: install `usbmuxd` via pacman; udev activates usbmuxd automatically on USB attach.",
+    notes: ARCH_NOTES,
+    nix_snippet: None,
+};
+const SPEC_DEBIAN: DistroGuidanceSpec = DistroGuidanceSpec {
+    packages: &[
+        "podman",
+        "usbmuxd",
+        "libfuse3-dev",
+        "libimobiledevice-dev",
+        "libxml2-dev",
+        "llvm",
+        "python3",
+        "zip",
+    ],
+    usbmuxd: "Ubuntu/Debian: install `usbmuxd` via apt-get and ensure `systemctl status usbmuxd` activates on USB connect.",
+    notes: DEBIAN_NOTES,
+    nix_snippet: None,
+};
+const SPEC_FEDORA: DistroGuidanceSpec = DistroGuidanceSpec {
+    packages: &[
+        "podman",
+        "usbmuxd",
+        "fuse3-devel",
+        "xz-devel",
+        "libxml2-devel",
+        "libheif-tools",
+        "lld",
+        "llvm",
+        "python3-devel",
+    ],
+    usbmuxd: "Fedora/RHEL: install `usbmuxd` via dnf; in distrobox symlink `/run/host/run/usbmuxd` to `/run/usbmuxd`.",
+    notes: FEDORA_NOTES,
+    nix_snippet: None,
+};
+const SPEC_NIXOS: DistroGuidanceSpec = DistroGuidanceSpec {
+    packages: &["podman", "usbmuxd", "libimobiledevice", "llvm", "lld"],
+    usbmuxd: "NixOS: enable `services.usbmuxd.enable = true;` declaratively (or run `sudo nix run github:m9tdev/nix-apple-dev#usbmuxd`).",
+    notes: NIXOS_NOTES,
+    nix_snippet: Some(
+        "{\n  virtualisation.podman.enable = true;\n  services.usbmuxd.enable = true;\n}\n",
+    ),
+};
+const SPEC_SUSE: DistroGuidanceSpec = DistroGuidanceSpec {
+    packages: &[
+        "podman",
+        "usbmuxd",
+        "libimobiledevice-devel",
+        "libxml2-devel",
+        "llvm",
+        "lld",
+        "zip",
+    ],
+    usbmuxd: "openSUSE: install `usbmuxd` via `zypper --non-interactive install usbmuxd`.",
+    notes: &["openSUSE: use `xtoolbox install swift` for isolated toolchain management."],
+    nix_snippet: None,
+};
+const SPEC_UNKNOWN: DistroGuidanceSpec = DistroGuidanceSpec {
+    packages: &["podman", "usbmuxd"],
+    usbmuxd: "Install `usbmuxd` and `podman` using your system package manager.",
+    notes: &["Use `xtoolbox install swift` and `xtoolbox doctor --json` to verify prerequisites."],
+    nix_snippet: None,
+};
+
+const fn distro_guidance_spec(family: DistroFamily) -> DistroGuidanceSpec {
+    match family {
+        DistroFamily::Arch => SPEC_ARCH,
+        DistroFamily::DebianUbuntu => SPEC_DEBIAN,
+        DistroFamily::FedoraRhel => SPEC_FEDORA,
+        DistroFamily::NixOs => SPEC_NIXOS,
+        DistroFamily::OpenSuse => SPEC_SUSE,
+        DistroFamily::Unknown => SPEC_UNKNOWN,
+    }
+}
+
+fn build_distro_guidance(
+    family: DistroFamily,
+    is_omarchy: bool,
+) -> (Vec<String>, String, Vec<String>, Option<String>) {
+    let spec = distro_guidance_spec(family);
+    let label = if is_omarchy { "Arch / Omarchy" } else { "Arch" };
+    let usbmuxd = if family == DistroFamily::Arch {
+        spec.usbmuxd.replacen("Arch", label, 1)
+    } else {
+        String::from(spec.usbmuxd)
+    };
+    let notes = spec
+        .notes
+        .iter()
+        .map(|note| {
+            if family == DistroFamily::Arch {
+                note.replacen("Arch", label, 1)
+            } else {
+                String::from(*note)
+            }
+        })
+        .collect();
+    (
+        vec_str(spec.packages),
+        usbmuxd,
+        notes,
+        spec.nix_snippet.map(String::from),
+    )
+}
+
+fn vec_str(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| (*s).to_owned()).collect()
+}
+
+// ============================================================================
+// Experimental no-xcode (sdk-free) mode
+// ============================================================================
+
+/// Darwin SDK provisioning mode persisted in `CONFIG/sdk-mode.json`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SdkMode {
+    /// Standard full SDK mode extracted from user-supplied `Xcode.xip` (default).
+    #[default]
+    #[serde(rename = "full")]
+    FullXcode,
+    /// Experimental `no-xcode` (`sdk-free`) clean-room link-stub sysroot mode.
+    #[serde(rename = "no-xcode")]
+    ExperimentalNoXcode,
+}
+
+impl SdkMode {
+    /// Parses `full` or `no-xcode` (`sdk-free`).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "full" | "full-xcode" | "xcode" => Some(Self::FullXcode),
+            "no-xcode" | "sdk-free" | "experimental-no-xcode" => Some(Self::ExperimentalNoXcode),
+            _ => None,
+        }
+    }
+
+    /// Canonical CLI name (`"full"` or `"no-xcode"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FullXcode => "full",
+            Self::ExperimentalNoXcode => "no-xcode",
+        }
+    }
+}
+
+/// Persistent `CONFIG/sdk-mode.json` record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SdkModeState {
+    /// Schema version (`1`).
+    pub schema: u32,
+    /// Active SDK mode (`full` or `no-xcode`).
+    pub mode: SdkMode,
+    /// Optional explicit custom `sdk-free` `iPhoneOS.sdk` sysroot path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sysroot: Option<PathBuf>,
+    /// UNIX timestamp in seconds when updated.
+    pub updated_at_unix: u64,
+}
+
+/// Validation status of a `no-xcode` (`sdk-free`) clean-room link-stub sysroot layout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoXcodeSysrootValidation {
+    /// `true` when required `.tbd` stubs, headers, and toolset stamp are all valid.
+    pub valid: bool,
+    /// Inspected `iPhoneOS.sdk` sysroot path.
+    pub sysroot_path: PathBuf,
+    /// Count of valid `.tbd` stub files discovered.
+    pub tbd_stub_count: usize,
+    /// Count of `.h` / `.modulemap` header files discovered under `usr/include`.
+    pub header_count: usize,
+    /// Path to the validated toolset stamp file, if found.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub toolset_stamp_path: Option<PathBuf>,
+    /// Parsed toolset version/stamp string, if valid.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub toolset_version: Option<String>,
+    /// Concrete list of missing or corrupt sysroot components when `valid == false`.
+    pub issues: Vec<String>,
+}
+
+/// Documented capabilities and limitations of experimental `no-xcode` mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExperimentalScopeInfo {
+    /// Whether this mode is experimental.
+    pub experimental: bool,
+    /// Summary of supported workloads.
+    pub supported_workloads: Vec<String>,
+    /// Known gaps compared to full `Xcode.xip` mode.
+    pub limitations: Vec<String>,
+    /// Clean-room stub acquisition routes (never redistributing Apple files).
+    pub stub_sources: Vec<String>,
+}
+
+/// Combined report returned by `xtoolbox apple sdk-mode`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SdkModeReport {
+    /// Currently persisted SDK mode.
+    pub mode: SdkMode,
+    /// Canonical path to `CONFIG/sdk-mode.json`.
+    pub state_path: PathBuf,
+    /// Sysroot validation result (populated for `no-xcode` or when `--sysroot` is supplied).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sysroot_validation: Option<NoXcodeSysrootValidation>,
+    /// Experimental scope documentation for `no-xcode` mode.
+    pub experimental_scope: ExperimentalScopeInfo,
+}
+
+/// Returns the default `DATA/sdk-free/iPhoneOS.sdk` sysroot directory.
+#[must_use]
+pub fn default_no_xcode_sysroot(paths: &ToolboxPaths) -> PathBuf {
+    paths.data_dir().join("sdk-free").join("iPhoneOS.sdk")
+}
+
+/// Returns the `CONFIG/sdk-mode.json` path.
+#[must_use]
+pub fn sdk_mode_state_path(paths: &ToolboxPaths) -> PathBuf {
+    paths.config_dir().join("sdk-mode.json")
+}
+
+/// Loads persisted `CONFIG/sdk-mode.json`, defaulting to [`SdkMode::FullXcode`] when absent.
+///
+/// # Errors
+///
+/// Returns [`CoreError::FileTooLarge`], [`CoreError::Json`], [`CoreError::ConfigInvalid`],
+/// or [`CoreError::Io`] if the existing state file is corrupt.
+pub fn load_sdk_mode_state(paths: &ToolboxPaths) -> Result<SdkModeState, CoreError> {
+    let path = sdk_mode_state_path(paths);
+    if !path.is_file() {
+        return Ok(SdkModeState {
+            schema: SDK_MODE_SCHEMA_VERSION,
+            mode: SdkMode::FullXcode,
+            sysroot: None,
+            updated_at_unix: 0,
+        });
+    }
+    let bytes = read_bounded(&path, SYSROOT_TEXT_BYTES_MAX)?;
+    let state: SdkModeState = serde_json::from_slice(&bytes).map_err(|err| CoreError::Json {
+        context: "parse CONFIG/sdk-mode.json",
+        message: err.to_string(),
+    })?;
+    if state.schema != SDK_MODE_SCHEMA_VERSION {
+        return Err(CoreError::ConfigInvalid {
+            message: format!("unsupported sdk-mode schema {}", state.schema),
+        });
+    }
+    Ok(state)
+}
+
+/// Validates a clean-room `no-xcode` (`sdk-free`) link-stub sysroot layout.
+///
+/// Requires `iPhoneOS.sdk`, core `.tbd` stubs (`libSystem.tbd`, `libobjc.tbd`,
+/// `Foundation.tbd`, `UIKit.tbd`), headers under `usr/include`, and a valid
+/// toolset stamp without modifying or writing any Apple files.
+#[must_use]
+pub fn validate_no_xcode_sysroot(sysroot: &Path) -> NoXcodeSysrootValidation {
+    let mut issues = Vec::new();
+    if !sysroot.is_dir() {
+        issues.push(format!(
+            "no-xcode sysroot directory '{}' does not exist",
+            sysroot.display()
+        ));
+        return NoXcodeSysrootValidation {
+            valid: false,
+            sysroot_path: sysroot.to_path_buf(),
+            tbd_stub_count: 0,
+            header_count: 0,
+            toolset_stamp_path: None,
+            toolset_version: None,
+            issues,
+        };
+    }
+
+    let required_tbds = [
+        "usr/lib/libSystem.tbd",
+        "usr/lib/libobjc.tbd",
+        "System/Library/Frameworks/Foundation.framework/Foundation.tbd",
+        "System/Library/Frameworks/UIKit.framework/UIKit.tbd",
+    ];
+    let mut tbd_stub_count = 0usize;
+    for rel in required_tbds {
+        let p = sysroot.join(rel);
+        match validate_tbd_stub(&p) {
+            Ok(()) => tbd_stub_count = tbd_stub_count.saturating_add(1),
+            Err(msg) => issues.push(format!("{rel}: {msg}")),
+        }
+    }
+    tbd_stub_count =
+        tbd_stub_count.saturating_add(count_extra_tbd_stubs(&sysroot.join("usr/lib/swift")));
+
+    let header_count = count_headers_under(&sysroot.join("usr/include"));
+    if header_count == 0 {
+        issues.push(String::from(
+            "usr/include lacks .h/.modulemap clean-room Objective-C/runtime headers",
+        ));
+    }
+
+    let (toolset_stamp_path, toolset_version) = validate_toolset_stamp(sysroot, &mut issues);
+    NoXcodeSysrootValidation {
+        valid: issues.is_empty(),
+        sysroot_path: sysroot.to_path_buf(),
+        tbd_stub_count,
+        header_count,
+        toolset_stamp_path,
+        toolset_version,
+        issues,
+    }
+}
+
+fn validate_tbd_stub(path: &Path) -> Result<(), String> {
+    if !path.is_file() {
+        return Err(String::from("missing required .tbd stub"));
+    }
+    let bytes = read_bounded(path, SYSROOT_TEXT_BYTES_MAX).map_err(|e| e.to_string())?;
+    if bytes.is_empty() {
+        return Err(String::from("empty .tbd stub"));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| String::from("non-UTF-8 .tbd stub"))?;
+    if !text.contains("tapi-tbd") && !text.contains("install-name:") && !text.contains("archs:") {
+        return Err(String::from(
+            "corrupt .tbd stub (expected tapi-tbd / install-name / archs metadata)",
+        ));
+    }
+    Ok(())
+}
+
+fn count_extra_tbd_stubs(swift_dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(swift_dir) else {
+        return 0;
+    };
+    entries
+        .take(DIR_SCAN_MAX)
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("tbd"))
+        .count()
+}
+
+fn count_headers_under(include_dir: &Path) -> usize {
+    if !include_dir.is_dir() {
+        return 0;
+    }
+    let mut count = 0usize;
+    let mut stack = vec![include_dir.to_path_buf()];
+    let mut visited = BTreeSet::new();
+    for _ in 0..64 {
+        let Some(dir) = stack.pop() else { break };
+        if !visited.insert(dir.clone()) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for (idx, item) in entries.enumerate() {
+            if idx >= DIR_SCAN_MAX {
+                break;
+            }
+            let Ok(entry) = item else { continue };
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|ext| matches!(ext, "h" | "modulemap"))
+            {
+                count = count.saturating_add(1);
+            }
+        }
+    }
+    count
+}
+
+fn validate_toolset_stamp(
+    sysroot: &Path,
+    issues: &mut Vec<String>,
+) -> (Option<PathBuf>, Option<String>) {
+    let mut candidates = vec![
+        sysroot.join(".toolset-stamp"),
+        sysroot.join("toolset.stamp"),
+        sysroot.join("darwin-sdk-version.txt"),
+    ];
+    if let Some(parent) = sysroot.parent() {
+        candidates.push(parent.join("toolset/.stamp"));
+        candidates.push(parent.join("toolset/version.txt"));
+    }
+    let Some(found) = candidates.into_iter().find(|p| p.is_file()) else {
+        issues.push(String::from(
+            "missing toolset stamp (expected toolset/.stamp or .toolset-stamp)",
+        ));
+        return (None, None);
+    };
+    let Ok(bytes) = read_bounded(&found, SYSROOT_TEXT_BYTES_MAX) else {
+        issues.push(format!("cannot read toolset stamp '{}'", found.display()));
+        return (Some(found), None);
+    };
+    let Ok(raw) = String::from_utf8(bytes) else {
+        issues.push(format!("toolset stamp '{}' is not UTF-8", found.display()));
+        return (Some(found), None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() && c != '\n') {
+        issues.push(format!(
+            "corrupt empty/binary toolset stamp '{}'",
+            found.display()
+        ));
+        return (Some(found), None);
+    }
+    if trimmed.starts_with('{') {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            issues.push(format!("invalid JSON toolset stamp '{}'", found.display()));
+            return (Some(found), None);
+        };
+        let ver = val
+            .get("toolset_version")
+            .or_else(|| val.get("version"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if ver.is_none() {
+            issues.push(format!(
+                "JSON toolset stamp '{}' missing toolset_version",
+                found.display()
+            ));
+        }
+        return (Some(found), ver);
+    }
+    (
+        Some(found),
+        Some(trimmed.lines().next().unwrap_or(trimmed).to_owned()),
+    )
+}
+
+/// Switches or inspects [`SdkMode`] in `CONFIG/sdk-mode.json`.
+///
+/// Switching to [`SdkMode::ExperimentalNoXcode`] validates the sysroot first and
+/// refuses with an error (without mutating `CONFIG/sdk-mode.json`) if invalid.
+///
+/// # Errors
+///
+/// Returns [`CoreError::ConfigInvalid`] or persistence errors if state loading,
+/// sysroot validation, or atomic config persistence fails.
+pub fn configure_sdk_mode(
+    paths: &ToolboxPaths,
+    requested_mode: Option<SdkMode>,
+    custom_sysroot: Option<&Path>,
+) -> Result<SdkModeReport, CoreError> {
+    let mut state = load_sdk_mode_state(paths)?;
+    let target_mode = requested_mode.unwrap_or(state.mode);
+    let effective_sysroot = custom_sysroot
+        .map(Path::to_path_buf)
+        .or_else(|| state.sysroot.clone())
+        .unwrap_or_else(|| default_no_xcode_sysroot(paths));
+
+    let sysroot_validation =
+        if target_mode == SdkMode::ExperimentalNoXcode || custom_sysroot.is_some() {
+            Some(validate_no_xcode_sysroot(&effective_sysroot))
+        } else {
+            None
+        };
+
+    if let Some(new_mode) = requested_mode {
+        if new_mode == SdkMode::ExperimentalNoXcode
+            && let Some(val) = &sysroot_validation
+            && !val.valid
+        {
+            return Err(CoreError::ConfigInvalid {
+                message: format!(
+                    "refusing experimental no-xcode mode; invalid sysroot '{}': {}",
+                    val.sysroot_path.display(),
+                    val.issues.join("; ")
+                ),
+            });
+        }
+        state.mode = new_mode;
+        if let Some(sr) = custom_sysroot {
+            state.sysroot = Some(sr.to_path_buf());
+        } else if new_mode == SdkMode::FullXcode {
+            state.sysroot = None;
+        }
+        state.updated_at_unix = unix_timestamp_secs();
+        let bytes = serde_json::to_vec_pretty(&state).map_err(|err| CoreError::Json {
+            context: "encode CONFIG/sdk-mode.json",
+            message: err.to_string(),
+        })?;
+        write_atomic(&sdk_mode_state_path(paths), &bytes)?;
+    }
+
+    Ok(SdkModeReport {
+        mode: state.mode,
+        state_path: sdk_mode_state_path(paths),
+        sysroot_validation,
+        experimental_scope: experimental_scope_info(),
+    })
+}
+
+fn experimental_scope_info() -> ExperimentalScopeInfo {
+    ExperimentalScopeInfo {
+        experimental: true,
+        supported_workloads: vec![
+            String::from(
+                "C/Objective-C UIKit apps linked via ld64.lld against link-stub .tbd files",
+            ),
+            String::from("Swift Foundation CLI/app binaries and small SwiftUI subset"),
+            String::from("Flutter iOS apps with supported Objective-C/Swift plugins"),
+        ],
+        limitations: vec![
+            String::from(
+                "Experimental: excludes full Xcode SwiftUI surface and un-stubbed frameworks (for example Combine/WebKit)",
+            ),
+            String::from("Excludes app extensions, widgets, and macOS desktop targets"),
+            String::from(
+                "Sysroot stubs cover core frameworks only (Foundation, UIKit, CoreGraphics, QuartzCore, CoreFoundation, libSystem, libobjc)",
+            ),
+        ],
+        stub_sources: vec![
+            String::from(
+                "Cut locally from your own connected iPhone dyld shared cache without modifying Apple files",
+            ),
+            String::from(
+                "Or extracted locally from Apple public iOS IPSW updates into DATA/sdk-free/iPhoneOS.sdk",
+            ),
+        ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paths::EnvSnapshot;
+    use tempfile::TempDir;
+
+    fn test_paths(dir: &TempDir) -> ToolboxPaths {
+        ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(dir.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap()
+    }
+
+    fn build_synthetic_macho_64(uuid: [u8; 16], syms: &[(&str, u64, bool)]) -> Vec<u8> {
+        let mut strtab = vec![0u8];
+        let mut nlists = Vec::new();
+        for (name, addr, is_exec) in syms {
+            let strx = u32::try_from(strtab.len()).unwrap();
+            strtab.extend_from_slice(name.as_bytes());
+            strtab.push(0);
+            nlists.extend_from_slice(&strx.to_le_bytes());
+            nlists.push(N_SECT);
+            nlists.push(if *is_exec { 1 } else { 2 });
+            nlists.extend_from_slice(&0u16.to_le_bytes());
+            nlists.extend_from_slice(&addr.to_le_bytes());
+        }
+        let seg_size = 72u32 + 2 * 80;
+        let sizeofcmds = 24u32 + seg_size + 24u32;
+        let symoff = 32u32 + sizeofcmds;
+        let stroff = symoff + u32::try_from(nlists.len()).unwrap();
+        let mut out = Vec::new();
+        out.extend_from_slice(&MH_MAGIC_64.to_le_bytes());
+        out.extend_from_slice(&0x0100_000Cu32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&sizeofcmds.to_le_bytes());
+        out.extend_from_slice(&[0u8; 8]);
+        out.extend_from_slice(&LC_UUID.to_le_bytes());
+        out.extend_from_slice(&24u32.to_le_bytes());
+        out.extend_from_slice(&uuid);
+        append_segment_64_fixture(&mut out, seg_size);
+        out.extend_from_slice(&LC_SYMTAB.to_le_bytes());
+        out.extend_from_slice(&24u32.to_le_bytes());
+        out.extend_from_slice(&symoff.to_le_bytes());
+        out.extend_from_slice(&u32::try_from(syms.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(&stroff.to_le_bytes());
+        out.extend_from_slice(&u32::try_from(strtab.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(&nlists);
+        out.extend_from_slice(&strtab);
+        out
+    }
+
+    fn append_segment_64_fixture(out: &mut Vec<u8>, seg_size: u32) {
+        out.extend_from_slice(&LC_SEGMENT_64.to_le_bytes());
+        out.extend_from_slice(&seg_size.to_le_bytes());
+        out.extend_from_slice(b"__TEXT\0\0\0\0\0\0\0\0\0\0");
+        out.extend_from_slice(&0x1_0000_0000u64.to_le_bytes());
+        out.extend_from_slice(&[0u8; 32]);
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        let mut sec1 = [0u8; 80];
+        sec1[64..68].copy_from_slice(&S_ATTR_PURE_INSTRUCTIONS.to_le_bytes());
+        let sec2 = [0u8; 80];
+        out.extend_from_slice(&sec1);
+        out.extend_from_slice(&sec2);
+    }
+
+    #[test]
+    fn prepares_lldb_shadow_idempotently_with_private_python_and_stamp() {
+        let dir = TempDir::new().unwrap();
+        let paths = test_paths(&dir);
+        let tc = dir.path().join("swift-tc/usr");
+        let sdk = dir.path().join("darwin.artifactbundle");
+        let py = paths.data_dir().join("tools/python/3.12");
+        let rd = sdk.join("Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift");
+        let ios_sdk = sdk.join("Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk");
+        fs::create_dir_all(tc.join("bin")).unwrap();
+        fs::create_dir_all(tc.join("lib/swift/linux")).unwrap();
+        fs::create_dir_all(tc.join("lib/swift/host")).unwrap();
+        fs::create_dir_all(rd.join("iphonesimulator")).unwrap();
+        fs::create_dir_all(rd.join("linux")).unwrap();
+        fs::create_dir_all(&ios_sdk).unwrap();
+        fs::create_dir_all(py.join("lib")).unwrap();
+        fs::write(tc.join("bin/lldb"), b"lldb-bin").unwrap();
+        fs::write(tc.join("lib/liblldb.so.21.0.0"), b"liblldb-bytes").unwrap();
+        fs::write(rd.join("iphonesimulator/Swift.swiftmodule"), b"sdk").unwrap();
+
+        let opts = LldbShadowOptions {
+            toolchain_usr: Some(tc),
+            darwin_sdk_bundle: Some(sdk),
+            ..LldbShadowOptions::default()
+        };
+        let first = prepare_lldb_shadow(&paths, &opts).unwrap();
+        assert!(first.rebuilt);
+        assert!(first.lldb_bin.is_file());
+        assert!(first.usr_dir.join("lib/swift/iphonesimulator").exists());
+        assert!(first.usr_dir.join("lib/swift/linux").exists());
+        assert_eq!(
+            first.env_vars.get("PYTHONHOME"),
+            Some(&py.display().to_string())
+        );
+
+        let second = prepare_lldb_shadow(&paths, &opts).unwrap();
+        assert!(!second.rebuilt);
+        assert_eq!(first.stamp_path, second.stamp_path);
+    }
+
+    #[test]
+    fn symbolicates_ips_thin_and_fat_macho_and_rejects_legacy_or_truncated() {
+        let dir = TempDir::new().unwrap();
+        let uuid = [0x11u8; 16];
+        let thin = build_synthetic_macho_64(
+            uuid,
+            &[
+                ("_myFunc", 0x1_0000_1000, true),
+                ("_dataSym", 0x1_0000_1020, false),
+            ],
+        );
+        let bin_path = dir.path().join("App");
+        fs::write(&bin_path, &thin).unwrap();
+        let fat_path = dir.path().join("AppFat");
+        let mut fat = Vec::new();
+        fat.extend_from_slice(&FAT_MAGIC.to_be_bytes());
+        fat.extend_from_slice(&1u32.to_be_bytes());
+        fat.extend_from_slice(&0x0100_000Cu32.to_be_bytes());
+        fat.extend_from_slice(&0u32.to_be_bytes());
+        fat.extend_from_slice(&40u32.to_be_bytes());
+        fat.extend_from_slice(&u32::try_from(thin.len()).unwrap().to_be_bytes());
+        fat.extend_from_slice(&14u32.to_be_bytes());
+        fat.extend_from_slice(&[0u8; 12]);
+        fat.extend_from_slice(&thin);
+        fs::write(&fat_path, &fat).unwrap();
+        assert_eq!(parse_macho_file(&fat_path).unwrap().len(), 1);
+
+        let ips_path = dir.path().join("crash.ips");
+        let ips_body = serde_json::json!({
+            "faultingThread": 0,
+            "usedImages": [{ "name": "App", "uuid": "11111111-1111-1111-1111-111111111111" }],
+            "threads": [{ "triggered": true, "frames": [
+                { "imageIndex": 0, "imageOffset": 0x1040 },
+                { "imageIndex": 0, "imageOffset": 0x2000, "symbol": "keptSym", "symbolLocation": 8 }
+            ]}],
+            "lastExceptionBacktrace": [{ "imageIndex": 0, "imageOffset": 0x1010 }]
+        });
+        fs::write(
+            &ips_path,
+            format!(
+                "{{\"app_name\":\"App\",\"bundleID\":\"dev.test.App\",\"os_version\":\"iOS 27.0\"}}\n{ips_body}"
+            ),
+        )
+        .unwrap();
+        let report = symbolicate_ips_report(&ips_path, &[bin_path], None, None).unwrap();
+        assert_eq!(
+            report.faulting_thread_frames[0].symbol.as_deref(),
+            Some("myFunc")
+        );
+        assert_eq!(report.faulting_thread_frames[0].symbol_offset, Some(0x40));
+        assert_eq!(
+            report.faulting_thread_frames[1].source,
+            FrameSymbolSource::AlreadySymbolicated
+        );
+        assert_eq!(
+            report.last_exception_backtrace[0].symbol.as_deref(),
+            Some("myFunc")
+        );
+
+        let legacy_path = dir.path().join("legacy.crash");
+        fs::write(&legacy_path, "Incident Identifier: ABC\nProcess: App\n").unwrap();
+        assert!(symbolicate_ips_report(&legacy_path, &[], None, None).is_err());
+
+        let trunc_path = dir.path().join("trunc.macho");
+        fs::write(&trunc_path, &thin[..20]).unwrap();
+        assert!(parse_macho_file(&trunc_path).is_err());
+    }
+
+    #[test]
+    fn validates_tailnet_ips_distros_and_no_xcode_sysroot() {
+        let dir = TempDir::new().unwrap();
+        let paths = test_paths(&dir);
+        assert!(validate_tailnet_ip("100.64.12.34").is_ok());
+        assert!(validate_tailnet_ip("fd7a:115c:a1e0::42").is_ok());
+        assert!(validate_tailnet_ip("127.0.0.1").is_err());
+        assert!(validate_tailnet_ip("192.168.1.10").is_err());
+        assert!(validate_tailnet_ip("::1").is_err());
+
+        let plan26 = plan_tailnet_workflow(
+            "100.100.1.2",
+            &DeviceWorkflowOptions {
+                ios_version: Some(String::from("26.6")),
+                ..DeviceWorkflowOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(!plan26.ready);
+        assert!(plan26.ios26_wireless_limitation.contains("iOS 26"));
+
+        let nix = inspect_distro_from_os_release("ID=nixos\nPRETTY_NAME=\"NixOS 26.05\"\n");
+        assert!(nix.is_nixos);
+        assert!(
+            nix.nix_module_snippet
+                .unwrap()
+                .contains("services.usbmuxd.enable")
+        );
+
+        let sr = default_no_xcode_sysroot(&paths);
+        assert!(configure_sdk_mode(&paths, Some(SdkMode::ExperimentalNoXcode), Some(&sr)).is_err());
+        assert_eq!(
+            load_sdk_mode_state(&paths).unwrap().mode,
+            SdkMode::FullXcode
+        );
+
+        for rel in [
+            "usr/lib/libSystem.tbd",
+            "usr/lib/libobjc.tbd",
+            "System/Library/Frameworks/Foundation.framework/Foundation.tbd",
+            "System/Library/Frameworks/UIKit.framework/UIKit.tbd",
+        ] {
+            write_atomic(&sr.join(rel), b"--- !tapi-tbd\narchs: [ arm64-ios ]\n").unwrap();
+        }
+        write_atomic(&sr.join("usr/include/objc/objc.h"), b"typedef void* id;\n").unwrap();
+        write_atomic(&sr.parent().unwrap().join("toolset/.stamp"), b"v1.1.0\n").unwrap();
+        let ok = configure_sdk_mode(&paths, Some(SdkMode::ExperimentalNoXcode), None).unwrap();
+        assert_eq!(ok.mode, SdkMode::ExperimentalNoXcode);
+        assert!(ok.sysroot_validation.unwrap().valid);
+    }
+}
