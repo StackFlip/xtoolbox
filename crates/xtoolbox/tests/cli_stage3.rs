@@ -144,6 +144,10 @@ mod stage3_cli_tests {
     fn run_cli(home: &Path, args: &[&str]) -> Output {
         Command::new(bin_path())
             .env("XTOOLBOX_HOME", home)
+            .env_remove("XSIM_APPLE_STORE")
+            .env_remove("XSIM_RUNTIMES_DIR")
+            .env_remove("XSIM_STATE_DIR")
+            .env_remove("XSIM_CONFIG_DIR")
             .env_remove("XSIM_ENGINE")
             .env_remove("CI")
             .env_remove("XTOOLBOX_NO_UPDATE_CHECK")
@@ -400,6 +404,62 @@ mod stage3_cli_tests {
             String::from_utf8(blocked_rm.stderr)
                 .unwrap()
                 .contains("xsim-runtime-26.5")
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn simctl_preserves_caller_xsim_env_overrides_and_defaults_unset() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("tb");
+        let bin_dir = home.join("data/tools/xsim/0.1.0-dev/bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        write_mock_executable(
+            &bin_dir,
+            "xsim",
+            "#!/bin/sh\n\
+             printf 'ARGS=%s|STORE=%s|RUNTIMES=%s|STATE=%s|CONFIG=%s\\n' \\\n\
+               \"$*\" \"${XSIM_APPLE_STORE:-}\" \"${XSIM_RUNTIMES_DIR:-}\" \\\n\
+               \"${XSIM_STATE_DIR:-}\" \"${XSIM_CONFIG_DIR:-}\"\n",
+        );
+        fs::write(
+            home.join("data/tools/xsim/active.json"),
+            r#"{"version":"0.1.0-dev"}"#,
+        )
+        .unwrap();
+
+        let default_out = run_cli(&home, &["simctl", "list"]);
+        assert!(default_out.status.success());
+        let default_stdout = String::from_utf8(default_out.stdout).unwrap();
+        assert!(default_stdout.contains(&format!("STORE={}", home.join("data/apple").display())));
+        assert!(default_stdout.contains(&format!(
+            "RUNTIMES={}",
+            home.join("data/runtimes").display()
+        )));
+        assert!(default_stdout.contains(&format!("STATE={}", home.join("state/xsim").display())));
+        assert!(default_stdout.contains(&format!("CONFIG={}", home.join("config/xsim").display())));
+
+        let custom_store = dir.path().join("custom-apple");
+        let custom_runtimes = dir.path().join("custom-runtimes");
+        let custom_state = dir.path().join("custom-state");
+        let override_out = Command::new(bin_path())
+            .env("XTOOLBOX_HOME", &home)
+            .env("XSIM_APPLE_STORE", &custom_store)
+            .env("XSIM_RUNTIMES_DIR", &custom_runtimes)
+            .env("XSIM_STATE_DIR", &custom_state)
+            .env("XSIM_CONFIG_DIR", "")
+            .env_remove("XSIM_ENGINE")
+            .args(["simctl", "list"])
+            .output()
+            .unwrap();
+        assert!(override_out.status.success());
+        let override_stdout = String::from_utf8(override_out.stdout).unwrap();
+        assert!(override_stdout.contains("ARGS=simctl list"));
+        assert!(override_stdout.contains(&format!("STORE={}", custom_store.display())));
+        assert!(override_stdout.contains(&format!("RUNTIMES={}", custom_runtimes.display())));
+        assert!(override_stdout.contains(&format!("STATE={}", custom_state.display())));
+        assert!(
+            override_stdout.contains(&format!("CONFIG={}", home.join("config/xsim").display()))
         );
     }
 }

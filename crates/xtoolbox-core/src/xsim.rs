@@ -2,7 +2,7 @@
 //! first-class option), distro install planning (`sudo` / `pkexec`), and iOS runtime staging.
 
 use std::collections::BTreeSet;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -500,23 +500,42 @@ pub fn stage_runtime_from_apple_store(
     })
 }
 
-/// Applies the `xsim` directory contract and container engine environment onto `command`.
+/// Applies the `xsim` directory contract and container engine environment onto `command`,
+/// preserving any non-empty `XSIM_*` overrides already present in the caller environment.
 #[expect(
     clippy::disallowed_methods,
-    reason = "exec seam: respects caller XSIM_ENGINE override before applying persisted config"
+    reason = "exec seam: respects caller XSIM_* overrides before applying managed xtoolbox defaults"
 )]
 pub fn apply_xsim_command_env(
     command: &mut Command,
     paths: &ToolboxPaths,
     configured_engine: Option<ContainerEngine>,
 ) {
+    apply_xsim_command_env_with(command, paths, configured_engine, |key| {
+        std::env::var_os(key)
+    });
+}
+
+/// Pure implementation of [`apply_xsim_command_env`] parameterized over environment lookup.
+fn apply_xsim_command_env_with<F>(
+    command: &mut Command,
+    paths: &ToolboxPaths,
+    configured_engine: Option<ContainerEngine>,
+    mut env_lookup: F,
+) where
+    F: FnMut(&str) -> Option<OsString>,
+{
+    let should_default = |val: Option<OsString>| val.is_none_or(|v| v.is_empty());
     let contract = paths.xsim_env_contract();
     for (key, value) in contract.as_env_pairs() {
-        command.env(key, value);
+        if should_default(env_lookup(key)) {
+            command.env(key, value);
+        }
     }
-    command.env(ENV_XSIM_CONFIG_DIR, paths.xsim_config_dir());
-
-    if std::env::var_os(ENV_XSIM_ENGINE).is_none()
+    if should_default(env_lookup(ENV_XSIM_CONFIG_DIR)) {
+        command.env(ENV_XSIM_CONFIG_DIR, paths.xsim_config_dir());
+    }
+    if should_default(env_lookup(ENV_XSIM_ENGINE))
         && let Some(engine) = configured_engine
     {
         command.env(ENV_XSIM_ENGINE, engine.as_str());
@@ -569,7 +588,7 @@ pub fn build_xsim_command(paths: &ToolboxPaths, cwd: Option<&Path>) -> Result<Co
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::OsString;
+    use std::collections::BTreeMap;
     use std::io::Write as _;
 
     use flate2::Compression;
@@ -849,5 +868,75 @@ mod tests {
             remove_artifact(&paths, &dmg_res.record.sha256),
             Err(CoreError::ArtifactReferenced { .. })
         ));
+    }
+
+    #[test]
+    fn apply_xsim_command_env_sets_defaults_when_unset() {
+        let dir = TempDir::new().unwrap();
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(dir.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+
+        let mut command = Command::new("xsim");
+        apply_xsim_command_env_with(&mut command, &paths, Some(ContainerEngine::Podman), |_| {
+            None
+        });
+
+        let envs: BTreeMap<&OsStr, Option<&OsStr>> = command.get_envs().collect();
+        let contract = paths.xsim_env_contract();
+        assert_eq!(
+            envs.get(OsStr::new("XSIM_APPLE_STORE")).copied().flatten(),
+            Some(contract.apple_store_dir().as_os_str())
+        );
+        assert_eq!(
+            envs.get(OsStr::new("XSIM_RUNTIMES_DIR")).copied().flatten(),
+            Some(contract.runtimes_dir().as_os_str())
+        );
+        assert_eq!(
+            envs.get(OsStr::new("XSIM_STATE_DIR")).copied().flatten(),
+            Some(contract.state_dir().as_os_str())
+        );
+        assert_eq!(
+            envs.get(OsStr::new(ENV_XSIM_CONFIG_DIR)).copied().flatten(),
+            Some(paths.xsim_config_dir().as_os_str())
+        );
+        assert_eq!(
+            envs.get(OsStr::new(ENV_XSIM_ENGINE)).copied().flatten(),
+            Some(OsStr::new("podman"))
+        );
+    }
+
+    #[test]
+    fn apply_xsim_command_env_preserves_caller_overrides_and_replaces_empty() {
+        let dir = TempDir::new().unwrap();
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(dir.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+
+        let mut command = Command::new("xsim");
+        apply_xsim_command_env_with(&mut command, &paths, Some(ContainerEngine::Podman), |key| {
+            match key {
+                "XSIM_APPLE_STORE" => Some(OsString::from("/override/apple")),
+                "XSIM_RUNTIMES_DIR" => Some(OsString::from("/override/runtimes")),
+                "XSIM_STATE_DIR" => Some(OsString::from("/override/state")),
+                "XSIM_ENGINE" => Some(OsString::from("docker")),
+                "XSIM_CONFIG_DIR" => Some(OsString::new()),
+                _ => None,
+            }
+        });
+
+        let envs: BTreeMap<&OsStr, Option<&OsStr>> = command.get_envs().collect();
+        assert!(!envs.contains_key(OsStr::new("XSIM_APPLE_STORE")));
+        assert!(!envs.contains_key(OsStr::new("XSIM_RUNTIMES_DIR")));
+        assert!(!envs.contains_key(OsStr::new("XSIM_STATE_DIR")));
+        assert!(!envs.contains_key(OsStr::new(ENV_XSIM_ENGINE)));
+        assert_eq!(
+            envs.get(OsStr::new(ENV_XSIM_CONFIG_DIR)).copied().flatten(),
+            Some(paths.xsim_config_dir().as_os_str())
+        );
     }
 }
