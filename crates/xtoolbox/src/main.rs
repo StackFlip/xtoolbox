@@ -168,6 +168,9 @@ fn run_toolbox(
         "symbolicate" => cmd_stage4_2::cmd_symbolicate(tail, paths, stdout, stderr),
         "device" => cmd_stage4_2::cmd_device(tail, paths, stdout, stderr),
         "distro" => cmd_stage4_2::cmd_distro(tail, paths, stdout, stderr),
+        "schema" => cmd_stage4::cmd_schema(tail, stdout, stderr),
+        "mcp" => cmd_stage4::cmd_mcp(tail, paths, stdout, stderr),
+        "hub" => cmd_stage4::cmd_hub(tail, paths, stdout, stderr),
         other => {
             write_line(
                 stderr,
@@ -188,7 +191,7 @@ fn run_toolbox(
 }
 
 fn should_emit_update_notice(subcommand: &str, tail: &[String]) -> bool {
-    if matches!(subcommand, "implode" | "serve" | "rpc") {
+    if matches!(subcommand, "implode" | "serve" | "rpc" | "mcp" | "hub") {
         return false;
     }
     if tail.iter().any(|arg| arg == "--json") {
@@ -209,8 +212,10 @@ fn should_spawn_background_check(
     if !is_stderr_tty || is_update_check_suppressed(env_vars) {
         return false;
     }
-    if matches!(subcommand, "update" | "implode" | "serve" | "rpc")
-        || tail.iter().any(|arg| arg == "--json")
+    if matches!(
+        subcommand,
+        "update" | "implode" | "serve" | "rpc" | "mcp" | "hub"
+    ) || tail.iter().any(|arg| arg == "--json")
     {
         return false;
     }
@@ -306,6 +311,9 @@ fn help_text() -> String {
          \x20   symbolicate <report.ips> [--binary <path>]... [--json]      Symbolicate iOS JSON .ips crash report\n\
          \x20   device <usb|tailnet> ... [--json]                           Inspect USB readiness or plan iOS 27 Tailnet workflow\n\
          \x20   distro [--os-release <path>] [--json]                       Show Linux distro onboarding and package guidance\n\
+         \x20   schema [--format cli|rpc|mcp|all] [--json]                  Print unified command schemas\n\
+         \x20   mcp [--max-requests <N>]                                    Run stdio JSON-RPC 2.0 MCP server\n\
+         \x20   hub [--bind 127.0.0.1:<port>] [--token-env <VAR>] [--json]  Run loopback Browser Hub & HTTP MCP\n\
          \n\
          GLOBAL FLAGS:\n\
          \x20   -h, --help              Show this help message\n\

@@ -14,14 +14,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::apple_store::list_artifacts;
 use crate::atomic::ensure_dir;
+use crate::command_schema::{CommandCategory, SchemaFormat, export_schema_json};
 use crate::config::ToolboxConfig;
 use crate::doctor::{DoctorContext, run_doctor};
 use crate::manifest::{Channel, ComponentId};
 use crate::paths::ToolboxPaths;
 use crate::store::{ComponentStore, ComponentStoreReport};
 use crate::xsim::{
-    ContainerEngine, build_xsim_command, detect_host_distro, discover_ios_runtimes,
-    install_plan_for_distro,
+    ContainerEngine, POLKIT_INSTALL_ENGINE_ACTION, build_xsim_command, detect_host_distro,
+    discover_ios_runtimes, install_plan_for_distro,
 };
 use crate::{CoreError, PRODUCT_NAME, TOOLBOX_VERSION};
 
@@ -46,7 +47,7 @@ pub struct RpcRequest {
     /// Caller request identifier echoed in [`RpcResponse`].
     #[serde(default)]
     pub id: serde_json::Value,
-    /// Method name (`ping`, `status`, `doctor`, `runtimes.list`, `engine.plan`, `engine.set`, `apple.list`, `sim.devices`, `sim.runtimes`, `sim.boot`, `sim.shutdown`, `sim.terminate`, `sim.openurl`, `shutdown`).
+    /// Method name declared in [`crate::command_schema::COMMAND_TABLE`].
     pub method: String,
     /// Reserved method parameters object.
     #[serde(default)]
@@ -143,109 +144,517 @@ pub fn dispatch_rpc_request(paths: &ToolboxPaths, raw_line: &str) -> (RpcRespons
     dispatch_method(paths, req.id, req.method.as_str(), &req.params)
 }
 
+const POOL_TTL_SECS_MAX: u64 = 86_400;
+
+#[derive(Debug, Serialize)]
+struct RpcComponentEntry {
+    component: ComponentId,
+    active: Option<String>,
+    previous: Option<String>,
+    installed: Vec<String>,
+    pinned: Option<String>,
+    rollback_available: bool,
+}
+
 fn dispatch_method(
     paths: &ToolboxPaths,
     id: serde_json::Value,
     method: &str,
     params: &serde_json::Value,
 ) -> (RpcResponse, bool) {
-    match method {
-        "ping" => (
-            ok_response(
-                id,
-                serde_json::json!({
-                    "pong": true,
-                    "protocol": RPC_PROTOCOL_VERSION,
-                    "product": PRODUCT_NAME,
-                    "version": TOOLBOX_VERSION,
-                }),
-            ),
-            false,
-        ),
-        "shutdown" => (
+    if method == "shutdown" {
+        return (
             ok_response(id, serde_json::json!({ "shutting_down": true })),
             true,
-        ),
-        "status" => match build_rpc_status(paths).and_then(to_json_value) {
-            Ok(val) => (ok_response(id, val), false),
-            Err(err) => (err_response(id, "internal_error", err.to_string()), false),
-        },
-        "doctor" => {
-            let report = run_doctor(&DoctorContext::from_process(paths.clone()));
-            match to_json_value(report) {
-                Ok(val) => (ok_response(id, val), false),
-                Err(err) => (err_response(id, "internal_error", err.to_string()), false),
-            }
+        );
+    }
+    let result = match method {
+        "ping" => Ok(serde_json::json!({
+            "pong": true,
+            "protocol": RPC_PROTOCOL_VERSION,
+            "product": PRODUCT_NAME,
+            "version": TOOLBOX_VERSION,
+        })),
+        "schema.list" => handle_schema_list(params),
+        "status"
+        | "doctor"
+        | "runtimes.list"
+        | "engine.plan"
+        | "policykit.plan"
+        | "components.list"
+        | "components.rollback_plan"
+        | "apple.list" => dispatch_toolbox_method(paths, method, params),
+        "engine.set" => handle_engine_set(paths, params),
+        "sim.devices" | "sim.runtimes" | "sim.boot" | "sim.shutdown" | "sim.terminate"
+        | "sim.openurl" | "sim.clone" | "sim.pair" | "sim.unpair" | "sim.listapps"
+        | "sim.getenv" | "sim.keychain" => dispatch_sim_method(paths, method, params),
+        "sim.pool.status" | "sim.pool.lease" | "sim.pool.release" => {
+            dispatch_sim_pool_method(paths, method, params)
         }
-        "runtimes.list" => match discover_ios_runtimes(paths).and_then(to_json_value) {
-            Ok(val) => (ok_response(id, val), false),
-            Err(err) => (err_response(id, "internal_error", err.to_string()), false),
-        },
-        "engine.plan" => {
-            let plan = install_plan_for_distro(detect_host_distro());
-            match to_json_value(plan) {
-                Ok(val) => (ok_response(id, val), false),
-                Err(err) => (err_response(id, "internal_error", err.to_string()), false),
-            }
-        }
-        "apple.list" => match list_artifacts(paths).and_then(to_json_value) {
-            Ok(val) => (ok_response(id, val), false),
-            Err(err) => (err_response(id, "internal_error", err.to_string()), false),
-        },
-        "engine.set" | "sim.devices" | "sim.runtimes" | "sim.boot" | "sim.shutdown"
-        | "sim.terminate" | "sim.openurl" => match dispatch_control_method(paths, method, params) {
-            Ok(val) => (ok_response(id, val), false),
-            Err((code, msg)) => (err_response(id, code, msg), false),
-        },
-        other => (
-            err_response(
-                id,
-                "method_not_found",
-                format!("unknown RPC method '{other}'"),
-            ),
-            false,
-        ),
+        other => Err(("method_not_found", format!("unknown RPC method '{other}'"))),
+    };
+    match result {
+        Ok(val) => (ok_response(id, val), false),
+        Err((code, msg)) => (err_response(id, code, msg), false),
     }
 }
 
-fn dispatch_control_method(
+fn dispatch_toolbox_method(
     paths: &ToolboxPaths,
     method: &str,
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, (&'static str, String)> {
     match method {
-        "engine.set" => handle_engine_set(paths, params),
-        "sim.devices" => run_simctl_json(paths, &["list", "devices", "--json"]),
-        "sim.runtimes" => run_simctl_json(paths, &["list", "runtimes", "--json"]),
-        "sim.boot" => {
-            let device = require_str_param(params, "device")?;
-            let fresh = optional_bool_param(params, "fresh")?.unwrap_or(false);
-            let mut argv = vec!["boot", device];
-            if fresh {
-                argv.push("--fresh");
-            }
-            let _ = run_simctl_checked(paths, &argv)?;
-            Ok(serde_json::json!({ "device": device, "fresh": fresh, "booted": true }))
+        "status" => build_rpc_status(paths)
+            .and_then(to_json_value)
+            .map_err(|err| internal_err(&err)),
+        "doctor" => {
+            let report = run_doctor(&DoctorContext::from_process(paths.clone()));
+            to_json_value(report).map_err(|err| internal_err(&err))
         }
-        "sim.shutdown" => {
-            let device = require_str_param(params, "device")?;
-            let _ = run_simctl_checked(paths, &["shutdown", device])?;
-            Ok(serde_json::json!({ "device": device, "shutdown": true }))
+        "runtimes.list" => discover_ios_runtimes(paths)
+            .and_then(to_json_value)
+            .map_err(|err| internal_err(&err)),
+        "engine.plan" => {
+            let plan = install_plan_for_distro(detect_host_distro());
+            to_json_value(plan).map_err(|err| internal_err(&err))
         }
-        "sim.terminate" => {
-            let device = require_str_param(params, "device")?;
-            let bundle_id = require_str_param(params, "bundle_id")?;
-            let _ = run_simctl_checked(paths, &["terminate", device, bundle_id])?;
-            Ok(serde_json::json!({ "device": device, "bundle_id": bundle_id, "terminated": true }))
-        }
-        "sim.openurl" => {
-            let device = require_str_param(params, "device")?;
-            let url = require_str_param(params, "url")?;
-            let _ = run_simctl_checked(paths, &["openurl", device, url])?;
-            Ok(serde_json::json!({ "device": device, "url": url, "opened": true }))
-        }
+        "policykit.plan" => handle_policykit_plan(params),
+        "components.list" => handle_components_list(paths).map_err(|err| internal_err(&err)),
+        "components.rollback_plan" => handle_rollback_plan(paths, params),
+        "apple.list" => list_artifacts(paths)
+            .and_then(to_json_value)
+            .map_err(|err| internal_err(&err)),
         _ => Err(("method_not_found", format!("unknown RPC method '{method}'"))),
     }
+}
+
+fn dispatch_sim_method(
+    paths: &ToolboxPaths,
+    method: &str,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, (&'static str, String)> {
+    match method {
+        "sim.devices" => handle_sim_devices(paths, params),
+        "sim.runtimes" => run_simctl_json(paths, &["list", "runtimes", "--json"]),
+        "sim.boot" => handle_sim_boot(paths, params),
+        "sim.shutdown" => handle_sim_shutdown(paths, params),
+        "sim.terminate" => handle_sim_terminate(paths, params),
+        "sim.openurl" => handle_sim_openurl(paths, params),
+        "sim.clone" => handle_sim_clone(paths, params),
+        "sim.pair" => handle_sim_pair(paths, params),
+        "sim.unpair" => handle_sim_unpair(paths, params),
+        "sim.listapps" => handle_sim_listapps(paths, params),
+        "sim.getenv" => handle_sim_getenv(paths, params),
+        "sim.keychain" => handle_sim_keychain(paths, params),
+        _ => Err(("method_not_found", format!("unknown RPC method '{method}'"))),
+    }
+}
+
+fn dispatch_sim_pool_method(
+    paths: &ToolboxPaths,
+    method: &str,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, (&'static str, String)> {
+    match method {
+        "sim.pool.status" => handle_sim_pool_status(paths, params),
+        "sim.pool.lease" => handle_sim_pool_lease(paths, params),
+        "sim.pool.release" => handle_sim_pool_release(paths, params),
+        _ => Err(("method_not_found", format!("unknown RPC method '{method}'"))),
+    }
+}
+
+fn handle_schema_list(
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, (&'static str, String)> {
+    let category = match optional_str_param(params, "category")? {
+        Some(raw) => Some(CommandCategory::parse(raw).ok_or_else(|| {
+            (
+                "invalid_request",
+                format!("unsupported schema category '{raw}'"),
+            )
+        })?),
+        None => None,
+    };
+    let format = match optional_str_param(params, "format")? {
+        Some(raw) => SchemaFormat::parse(raw).ok_or_else(|| {
+            (
+                "invalid_request",
+                format!("unsupported schema format '{raw}' (expected cli, rpc, mcp, or all)"),
+            )
+        })?,
+        None => SchemaFormat::All,
+    };
+    Ok(export_schema_json(format, category))
+}
+
+fn handle_policykit_plan(
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, (&'static str, String)> {
+    if let Some(action) = optional_str_param(params, "polkit_action")?
+        && action != POLKIT_INSTALL_ENGINE_ACTION
+    {
+        return Err((
+            "invalid_request",
+            format!(
+                "unsupported polkit_action '{action}' (expected '{POLKIT_INSTALL_ENGINE_ACTION}')"
+            ),
+        ));
+    }
+    let plan = install_plan_for_distro(detect_host_distro());
+    let supported = !plan.gpui_pkexec_argv.is_empty();
+    Ok(serde_json::json!({
+        "polkit_action": plan.polkit_action,
+        "distro_family": plan.distro_family,
+        "package_manager": plan.package_manager,
+        "pkexec_argv": plan.gpui_pkexec_argv,
+        "cli_sudo_argv": plan.cli_sudo_argv,
+        "verify_argv": plan.verify_argv,
+        "supported": supported,
+        "requires_elevation": supported,
+    }))
+}
+
+fn handle_components_list(paths: &ToolboxPaths) -> Result<serde_json::Value, CoreError> {
+    let config = ToolboxConfig::load(paths)?;
+    let store = ComponentStore::new(paths);
+    let mut components = Vec::with_capacity(5);
+    for id in [
+        ComponentId::Xtoolbox,
+        ComponentId::Xtool,
+        ComponentId::Swift,
+        ComponentId::Xsim,
+        ComponentId::Xdev,
+    ] {
+        let report = store.report(id)?;
+        let rollback_available = match report.previous.as_deref() {
+            Some(prev) => store.is_version_installed(id, prev)?,
+            None => false,
+        };
+        components.push(RpcComponentEntry {
+            component: report.component,
+            active: report.active,
+            previous: report.previous,
+            installed: report.installed,
+            pinned: config.pinned_version(id).map(str::to_owned),
+            rollback_available,
+        });
+    }
+    to_json_value(serde_json::json!({
+        "channel": config.effective_channel(TOOLBOX_VERSION),
+        "components": components,
+    }))
+}
+
+fn handle_rollback_plan(
+    paths: &ToolboxPaths,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, (&'static str, String)> {
+    let raw = require_str_param(params, "component")?;
+    let component = ComponentId::parse(raw)
+        .ok_or_else(|| ("invalid_request", format!("unsupported component '{raw}'")))?;
+    let store = ComponentStore::new(paths);
+    let active = store
+        .active_version(component)
+        .map_err(|err| internal_err(&err))?;
+    let previous = store
+        .previous_version(component)
+        .map_err(|err| internal_err(&err))?;
+    let target_installed = match previous.as_deref() {
+        Some(prev) => store
+            .is_version_installed(component, prev)
+            .map_err(|err| internal_err(&err))?,
+        None => false,
+    };
+    let can_rollback = previous.is_some() && target_installed;
+    let reason = if previous.is_none() {
+        Some("no previous version recorded in previous.json")
+    } else if !target_installed {
+        Some("recorded previous version is no longer installed on disk")
+    } else {
+        None
+    };
+    Ok(serde_json::json!({
+        "component": component,
+        "active": active,
+        "previous": previous,
+        "target_installed": target_installed,
+        "can_rollback": can_rollback,
+        "cli_command": format!("xtoolbox rollback {} --json", component.as_str()),
+        "reason": reason,
+    }))
+}
+
+fn handle_sim_devices(
+    paths: &ToolboxPaths,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, (&'static str, String)> {
+    let available_only = optional_bool_param(params, "available_only")?.unwrap_or(false);
+    if available_only {
+        run_simctl_json(paths, &["list", "devices", "available", "--json"])
+    } else {
+        run_simctl_json(paths, &["list", "devices", "--json"])
+    }
+}
+
+fn handle_sim_boot(
+    paths: &ToolboxPaths,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, (&'static str, String)> {
+    let device = require_safe_arg(params, "device")?;
+    let fresh = optional_bool_param(params, "fresh")?.unwrap_or(false);
+    let mut argv = vec!["boot", device];
+    if fresh {
+        argv.push("--fresh");
+    }
+    let _ = run_simctl_checked(paths, &argv)?;
+    Ok(serde_json::json!({ "device": device, "fresh": fresh, "booted": true }))
+}
+
+fn handle_sim_shutdown(
+    paths: &ToolboxPaths,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, (&'static str, String)> {
+    let device = require_safe_arg(params, "device")?;
+    let standby = optional_bool_param(params, "standby")?.unwrap_or(false);
+    let mut argv = vec!["shutdown"];
+    if standby {
+        argv.push("--standby");
+    }
+    argv.push(device);
+    let _ = run_simctl_checked(paths, &argv)?;
+    Ok(serde_json::json!({ "device": device, "standby": standby, "shutdown": true }))
+}
+
+fn handle_sim_terminate(
+    paths: &ToolboxPaths,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, (&'static str, String)> {
+    let device = require_safe_arg(params, "device")?;
+    let bundle_id = require_safe_arg(params, "bundle_id")?;
+    let _ = run_simctl_checked(paths, &["terminate", device, bundle_id])?;
+    Ok(serde_json::json!({ "device": device, "bundle_id": bundle_id, "terminated": true }))
+}
+
+fn handle_sim_openurl(
+    paths: &ToolboxPaths,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, (&'static str, String)> {
+    let device = require_safe_arg(params, "device")?;
+    let url = require_safe_arg(params, "url")?;
+    let _ = run_simctl_checked(paths, &["openurl", device, url])?;
+    Ok(serde_json::json!({ "device": device, "url": url, "opened": true }))
+}
+
+fn handle_sim_clone(
+    paths: &ToolboxPaths,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, (&'static str, String)> {
+    let device = require_safe_arg(params, "device")?;
+    let new_name = require_safe_arg(params, "new_name")?;
+    let stdout = run_simctl_checked(paths, &["clone", device, new_name])?;
+    if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&stdout) {
+        return Ok(parsed);
+    }
+    let udid = non_empty_trimmed_utf8(&stdout);
+    Ok(serde_json::json!({
+        "device": device,
+        "new_name": new_name,
+        "udid": udid,
+        "cloned": true,
+    }))
+}
+
+fn handle_sim_pair(
+    paths: &ToolboxPaths,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, (&'static str, String)> {
+    let watch = require_safe_arg(params, "watch_device")?;
+    let phone = require_safe_arg(params, "phone_device")?;
+    let stdout = run_simctl_checked(paths, &["pair", watch, phone])?;
+    if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&stdout) {
+        return Ok(parsed);
+    }
+    let pair_udid = non_empty_trimmed_utf8(&stdout);
+    Ok(serde_json::json!({
+        "watch_device": watch,
+        "phone_device": phone,
+        "pair_udid": pair_udid,
+        "paired": true,
+    }))
+}
+
+fn handle_sim_unpair(
+    paths: &ToolboxPaths,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, (&'static str, String)> {
+    let pair_udid = require_safe_arg(params, "pair_udid")?;
+    let stdout = run_simctl_checked(paths, &["unpair", pair_udid])?;
+    if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&stdout) {
+        return Ok(parsed);
+    }
+    Ok(serde_json::json!({
+        "pair_udid": pair_udid,
+        "unpaired": true,
+    }))
+}
+
+fn handle_sim_listapps(
+    paths: &ToolboxPaths,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, (&'static str, String)> {
+    let device = require_safe_arg(params, "device")?;
+    let stdout = run_simctl_checked(paths, &["listapps", device])?;
+    if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&stdout) {
+        return Ok(parsed);
+    }
+    if let Ok(plist_val) = plist::from_bytes::<plist::Value>(&stdout)
+        && let Ok(json_val) = serde_json::to_value(plist_val)
+    {
+        return Ok(serde_json::json!({
+            "device": device,
+            "apps": json_val,
+        }));
+    }
+    Ok(serde_json::json!({
+        "device": device,
+        "output": String::from_utf8_lossy(&stdout).trim(),
+    }))
+}
+
+fn handle_sim_getenv(
+    paths: &ToolboxPaths,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, (&'static str, String)> {
+    let device = require_safe_arg(params, "device")?;
+    let variable = require_safe_arg(params, "variable")?;
+    if variable.contains('=') || variable.chars().any(char::is_whitespace) {
+        return Err((
+            "invalid_request",
+            String::from("param 'variable' must be a valid environment variable name"),
+        ));
+    }
+    let stdout = run_simctl_checked(paths, &["getenv", device, variable])?;
+    if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&stdout) {
+        return Ok(parsed);
+    }
+    let value = String::from_utf8_lossy(&stdout)
+        .trim_end_matches(['\r', '\n'])
+        .to_owned();
+    Ok(serde_json::json!({
+        "device": device,
+        "variable": variable,
+        "value": value,
+    }))
+}
+
+fn handle_sim_keychain(
+    paths: &ToolboxPaths,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, (&'static str, String)> {
+    let device = require_safe_arg(params, "device")?;
+    let action = require_safe_arg(params, "action")?;
+    let cert_path = optional_safe_arg(params, "cert_path")?;
+    let mut argv = vec!["keychain", device, action];
+    match action {
+        "add-root-cert" | "add-cert" => {
+            let Some(path) = cert_path else {
+                return Err((
+                    "invalid_request",
+                    format!("param 'cert_path' is required for sim.keychain '{action}'"),
+                ));
+            };
+            argv.push(path);
+        }
+        "reset" => {
+            if cert_path.is_some() {
+                return Err((
+                    "invalid_request",
+                    String::from("param 'cert_path' is not accepted for sim.keychain 'reset'"),
+                ));
+            }
+        }
+        _ => {
+            return Err((
+                "invalid_request",
+                format!(
+                    "unsupported keychain action '{action}' (expected add-root-cert, add-cert, or reset)"
+                ),
+            ));
+        }
+    }
+    let stdout = run_simctl_checked(paths, &argv)?;
+    if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&stdout) {
+        return Ok(parsed);
+    }
+    Ok(serde_json::json!({
+        "device": device,
+        "action": action,
+        "updated": true,
+    }))
+}
+
+fn handle_sim_pool_status(
+    paths: &ToolboxPaths,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, (&'static str, String)> {
+    let pool = optional_safe_arg(params, "pool")?;
+    let mut argv = vec!["pool", "status"];
+    if let Some(pool_name) = pool {
+        argv.push("--pool");
+        argv.push(pool_name);
+    }
+    argv.push("--json");
+    run_xsim_json_checked(paths, &argv)
+}
+
+fn handle_sim_pool_lease(
+    paths: &ToolboxPaths,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, (&'static str, String)> {
+    let owner = require_safe_arg(params, "owner")?;
+    let pool = optional_safe_arg(params, "pool")?;
+    let device_type = optional_safe_arg(params, "device_type")?;
+    let runtime = optional_safe_arg(params, "runtime")?;
+    let ttl_secs = optional_u64_range_param(params, "ttl_secs", 1, POOL_TTL_SECS_MAX)?;
+    let ttl_str = ttl_secs.map(|n| n.to_string());
+
+    let mut argv = vec!["pool", "lease", "--owner", owner];
+    if let Some(val) = pool {
+        argv.push("--pool");
+        argv.push(val);
+    }
+    if let Some(val) = device_type {
+        argv.push("--device-type");
+        argv.push(val);
+    }
+    if let Some(val) = runtime {
+        argv.push("--runtime");
+        argv.push(val);
+    }
+    if let Some(ref val) = ttl_str {
+        argv.push("--ttl-secs");
+        argv.push(val);
+    }
+    argv.push("--json");
+    run_xsim_json_checked(paths, &argv)
+}
+
+fn handle_sim_pool_release(
+    paths: &ToolboxPaths,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, (&'static str, String)> {
+    let lease_id = require_safe_arg(params, "lease_id")?;
+    run_xsim_json_checked(paths, &["pool", "release", lease_id, "--json"])
+}
+
+fn internal_err(err: &CoreError) -> (&'static str, String) {
+    ("internal_error", err.to_string())
+}
+
+fn non_empty_trimmed_utf8(bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes).trim().to_owned();
+    (!text.is_empty()).then_some(text)
 }
 
 fn handle_engine_set(
@@ -285,6 +694,61 @@ fn require_str_param<'a>(
     Ok(text)
 }
 
+fn optional_str_param<'a>(
+    params: &'a serde_json::Value,
+    key: &str,
+) -> Result<Option<&'a str>, (&'static str, String)> {
+    let Some(val) = params.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(text) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err((
+            "invalid_request",
+            format!("param '{key}' must be a non-empty string"),
+        ));
+    };
+    Ok(Some(text))
+}
+
+fn require_safe_arg<'a>(
+    params: &'a serde_json::Value,
+    key: &str,
+) -> Result<&'a str, (&'static str, String)> {
+    let text = require_str_param(params, key)?;
+    validate_safe_arg(text, key)?;
+    Ok(text)
+}
+
+fn optional_safe_arg<'a>(
+    params: &'a serde_json::Value,
+    key: &str,
+) -> Result<Option<&'a str>, (&'static str, String)> {
+    let Some(text) = optional_str_param(params, key)? else {
+        return Ok(None);
+    };
+    validate_safe_arg(text, key)?;
+    Ok(Some(text))
+}
+
+fn validate_safe_arg(text: &str, key: &str) -> Result<(), (&'static str, String)> {
+    if text.starts_with('-') {
+        return Err((
+            "invalid_request",
+            format!("param '{key}' must not start with '-'"),
+        ));
+    }
+    if text.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
+        return Err((
+            "invalid_request",
+            format!("param '{key}' contains forbidden control character"),
+        ));
+    }
+    Ok(())
+}
+
 fn optional_bool_param(
     params: &serde_json::Value,
     key: &str,
@@ -292,6 +756,9 @@ fn optional_bool_param(
     let Some(val) = params.get(key) else {
         return Ok(None);
     };
+    if val.is_null() {
+        return Ok(None);
+    }
     let Some(flag) = val.as_bool() else {
         return Err((
             "invalid_request",
@@ -299,6 +766,33 @@ fn optional_bool_param(
         ));
     };
     Ok(Some(flag))
+}
+
+fn optional_u64_range_param(
+    params: &serde_json::Value,
+    key: &str,
+    min: u64,
+    max: u64,
+) -> Result<Option<u64>, (&'static str, String)> {
+    let Some(val) = params.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(num) = val.as_u64() else {
+        return Err((
+            "invalid_request",
+            format!("param '{key}' must be an integer"),
+        ));
+    };
+    if num < min || num > max {
+        return Err((
+            "invalid_request",
+            format!("param '{key}' must be between {min} and {max}"),
+        ));
+    }
+    Ok(Some(num))
 }
 
 fn run_simctl_json(
@@ -318,6 +812,29 @@ fn run_simctl_checked(
     paths: &ToolboxPaths,
     args: &[&str],
 ) -> Result<Vec<u8>, (&'static str, String)> {
+    let mut full = Vec::with_capacity(args.len().saturating_add(1));
+    full.push("simctl");
+    full.extend_from_slice(args);
+    run_xsim_checked(paths, &full)
+}
+
+fn run_xsim_json_checked(
+    paths: &ToolboxPaths,
+    args: &[&str],
+) -> Result<serde_json::Value, (&'static str, String)> {
+    let stdout = run_xsim_checked(paths, args)?;
+    serde_json::from_slice(&stdout).map_err(|err| {
+        (
+            "internal_error",
+            format!("decode xsim JSON output failed: {err}"),
+        )
+    })
+}
+
+fn run_xsim_checked(
+    paths: &ToolboxPaths,
+    args: &[&str],
+) -> Result<Vec<u8>, (&'static str, String)> {
     let mut cmd = build_xsim_command(paths, None).map_err(|err| {
         let msg = match err {
             CoreError::NoActiveVersion {
@@ -327,10 +844,10 @@ fn run_simctl_checked(
         };
         ("internal_error", msg)
     })?;
-    cmd.arg("simctl").args(args);
+    cmd.args(args);
     let output = cmd
         .output()
-        .map_err(|err| ("internal_error", format!("execute simctl failed: {err}")))?;
+        .map_err(|err| ("internal_error", format!("execute xsim failed: {err}")))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -342,7 +859,7 @@ fn run_simctl_checked(
         return Err((
             "internal_error",
             format!(
-                "simctl {} exited with {}: {detail}",
+                "xsim {} exited with {}: {detail}",
                 args.join(" "),
                 output.status.code().unwrap_or(1)
             ),
@@ -787,6 +1304,20 @@ mod tests {
                printf '{{\"devices\":{{\"iOS-26-5\":[{{\"udid\":\"U1\",\"name\":\"Phone\",\"state\":\"Shutdown\",\"isAvailable\":true}}]}}}}\\n'\n\
              elif [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"list\" ] && [ \"$3\" = \"runtimes\" ]; then\n\
                printf '{{\"runtimes\":[{{\"version\":\"26.5\",\"name\":\"iOS 26.5\"}}]}}\\n'\n\
+             elif [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"clone\" ]; then\n\
+               printf 'U-CLONE-1\\n'\n\
+             elif [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"pair\" ]; then\n\
+               printf 'PAIR-1\\n'\n\
+             elif [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"listapps\" ]; then\n\
+               printf '{{\"dev.stackflip.App\":{{\"CFBundleName\":\"App\"}}}}\\n'\n\
+             elif [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"getenv\" ]; then\n\
+               printf 'mock-env-value\\n'\n\
+             elif [ \"$1\" = \"pool\" ] && [ \"$2\" = \"status\" ]; then\n\
+               printf '{{\"pool\":\"default\",\"available\":2,\"leased\":1,\"slots\":[{{\"udid\":\"U1\",\"state\":\"ready\"}}]}}\\n'\n\
+             elif [ \"$1\" = \"pool\" ] && [ \"$2\" = \"lease\" ]; then\n\
+               printf '{{\"lease_id\":\"L-101\",\"udid\":\"U1\",\"owner\":\"ci-1\"}}\\n'\n\
+             elif [ \"$1\" = \"pool\" ] && [ \"$2\" = \"release\" ]; then\n\
+               printf '{{\"lease_id\":\"L-101\",\"released\":true}}\\n'\n\
              fi\n",
             log_path.display()
         );
@@ -883,5 +1414,216 @@ mod tests {
         assert!(logged.contains("simctl openurl U1 https://stackflip.dev"));
         assert!(logged.contains("simctl terminate U1 dev.stackflip.App"));
         assert!(logged.contains("simctl shutdown U1"));
+    }
+
+    #[test]
+    fn command_table_has_one_to_one_rpc_dispatch_parity() {
+        use crate::command_schema::COMMAND_TABLE;
+
+        let dir = TempDir::new().unwrap();
+        let paths = test_paths(&dir);
+
+        for desc in COMMAND_TABLE {
+            let req = serde_json::json!({
+                "id": desc.id,
+                "method": desc.rpc_method,
+                "params": {},
+            });
+            let line = serde_json::to_string(&req).unwrap();
+            let (resp, _stop) = dispatch_rpc_request(&paths, &line);
+            if let Some(err) = resp.error {
+                assert_ne!(
+                    err.code, "method_not_found",
+                    "COMMAND_TABLE entry '{}' is not dispatched in rpc.rs",
+                    desc.rpc_method
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dispatches_schema_policykit_and_components_methods_with_negative_checks() {
+        let dir = TempDir::new().unwrap();
+        let paths = test_paths(&dir);
+
+        let (schema_resp, _) = dispatch_rpc_request(
+            &paths,
+            r#"{"id":1,"method":"schema.list","params":{"category":"pool","format":"mcp"}}"#,
+        );
+        assert!(schema_resp.ok);
+        let schema_val = schema_resp.result.unwrap();
+        assert_eq!(schema_val["count"], 3);
+
+        let (bad_cat, _) = dispatch_rpc_request(
+            &paths,
+            r#"{"id":2,"method":"schema.list","params":{"category":"bogus"}}"#,
+        );
+        assert!(!bad_cat.ok);
+        assert_eq!(bad_cat.error.unwrap().code, "invalid_request");
+
+        let (pk_resp, _) =
+            dispatch_rpc_request(&paths, r#"{"id":3,"method":"policykit.plan","params":{}}"#);
+        assert!(pk_resp.ok);
+        assert_eq!(
+            pk_resp.result.unwrap()["polkit_action"],
+            POLKIT_INSTALL_ENGINE_ACTION
+        );
+
+        let (bad_pk, _) = dispatch_rpc_request(
+            &paths,
+            r#"{"id":4,"method":"policykit.plan","params":{"polkit_action":"org.evil.action"}}"#,
+        );
+        assert!(!bad_pk.ok);
+        assert_eq!(bad_pk.error.unwrap().code, "invalid_request");
+
+        let (comp_list, _) =
+            dispatch_rpc_request(&paths, r#"{"id":5,"method":"components.list","params":{}}"#);
+        assert!(comp_list.ok);
+        assert_eq!(
+            comp_list.result.unwrap()["components"]
+                .as_array()
+                .unwrap()
+                .len(),
+            5
+        );
+
+        let (rb_plan, _) = dispatch_rpc_request(
+            &paths,
+            r#"{"id":6,"method":"components.rollback_plan","params":{"component":"xtool"}}"#,
+        );
+        assert!(rb_plan.ok);
+        assert_eq!(rb_plan.result.unwrap()["can_rollback"], false);
+
+        let (bad_rb, _) = dispatch_rpc_request(
+            &paths,
+            r#"{"id":7,"method":"components.rollback_plan","params":{"component":"unknown"}}"#,
+        );
+        assert!(!bad_rb.ok);
+        assert_eq!(bad_rb.error.unwrap().code, "invalid_request");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dispatches_stage_i_sim_verbs_and_rejects_bad_params() {
+        let dir = TempDir::new().unwrap();
+        let paths = test_paths(&dir);
+        let log_path = dir.path().join("sim-stage-i.log");
+        seed_mock_xsim_script(&paths, &log_path);
+
+        let call = |method: &str, params: serde_json::Value| -> RpcResponse {
+            let line = serde_json::json!({ "id": 1, "method": method, "params": params });
+            dispatch_rpc_request(&paths, &line.to_string()).0
+        };
+
+        let cloned = call(
+            "sim.clone",
+            serde_json::json!({"device": "U1", "new_name": "Phone Copy"}),
+        );
+        assert_eq!(cloned.result.unwrap()["udid"], "U-CLONE-1");
+
+        let paired = call(
+            "sim.pair",
+            serde_json::json!({"watch_device": "W1", "phone_device": "U1"}),
+        );
+        assert_eq!(paired.result.unwrap()["pair_udid"], "PAIR-1");
+
+        assert!(call("sim.unpair", serde_json::json!({"pair_udid": "PAIR-1"})).ok);
+        assert!(call("sim.listapps", serde_json::json!({"device": "U1"})).ok);
+        let env_res = call(
+            "sim.getenv",
+            serde_json::json!({"device": "U1", "variable": "HOME"}),
+        );
+        assert_eq!(env_res.result.unwrap()["value"], "mock-env-value");
+        assert!(
+            call(
+                "sim.keychain",
+                serde_json::json!({"device": "U1", "action": "add-root-cert", "cert_path": "/tmp/ca.pem"}),
+            )
+            .ok
+        );
+        assert!(
+            call(
+                "sim.keychain",
+                serde_json::json!({"device": "U1", "action": "reset"}),
+            )
+            .ok
+        );
+
+        assert!(!call("sim.boot", serde_json::json!({"device": "--inject"})).ok);
+        assert!(
+            !call(
+                "sim.getenv",
+                serde_json::json!({"device": "U1", "variable": "A=B"})
+            )
+            .ok
+        );
+        assert!(
+            !call(
+                "sim.keychain",
+                serde_json::json!({"device": "U1", "action": "add-cert"})
+            )
+            .ok
+        );
+        assert!(
+            !call(
+                "sim.keychain",
+                serde_json::json!({"device": "U1", "action": "reset", "cert_path": "/tmp/a.pem"}),
+            )
+            .ok
+        );
+
+        let logged = fs::read_to_string(&log_path).unwrap();
+        assert!(logged.contains("simctl clone U1 Phone Copy"));
+        assert!(logged.contains("simctl pair W1 U1"));
+        assert!(logged.contains("simctl unpair PAIR-1"));
+        assert!(logged.contains("simctl listapps U1"));
+        assert!(logged.contains("simctl getenv U1 HOME"));
+        assert!(logged.contains("simctl keychain U1 add-root-cert /tmp/ca.pem"));
+        assert!(logged.contains("simctl keychain U1 reset"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dispatches_stage_g_pool_verbs_and_rejects_bad_ttl() {
+        let dir = TempDir::new().unwrap();
+        let paths = test_paths(&dir);
+        let log_path = dir.path().join("sim-stage-g.log");
+        seed_mock_xsim_script(&paths, &log_path);
+
+        let call = |method: &str, params: serde_json::Value| -> RpcResponse {
+            let line = serde_json::json!({ "id": 1, "method": method, "params": params });
+            dispatch_rpc_request(&paths, &line.to_string()).0
+        };
+
+        let pool = call("sim.pool.status", serde_json::json!({"pool": "default"}));
+        assert_eq!(pool.result.unwrap()["available"], 2);
+        let lease = call(
+            "sim.pool.lease",
+            serde_json::json!({"owner": "ci-1", "ttl_secs": 300}),
+        );
+        assert_eq!(lease.result.unwrap()["lease_id"], "L-101");
+        let release = call("sim.pool.release", serde_json::json!({"lease_id": "L-101"}));
+        assert_eq!(release.result.unwrap()["released"], true);
+
+        assert!(!call("sim.pool.lease", serde_json::json!({"owner": "--bad"})).ok);
+        assert!(
+            !call(
+                "sim.pool.lease",
+                serde_json::json!({"owner": "ci-1", "ttl_secs": 0})
+            )
+            .ok
+        );
+        assert!(
+            !call(
+                "sim.pool.lease",
+                serde_json::json!({"owner": "ci-1", "ttl_secs": 999_999}),
+            )
+            .ok
+        );
+
+        let logged = fs::read_to_string(&log_path).unwrap();
+        assert!(logged.contains("pool status --pool default --json"));
+        assert!(logged.contains("pool lease --owner ci-1 --ttl-secs 300 --json"));
+        assert!(logged.contains("pool release L-101 --json"));
     }
 }

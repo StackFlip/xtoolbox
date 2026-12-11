@@ -1,12 +1,18 @@
-//! Stage 5.1 & 5.2 CLI commands (`run`, `serve`, and `rpc`), each supporting `--json`.
+//! Stage 4.3 & 5.1–5.2 CLI commands (`run`, `serve`, `rpc`, `schema`, `mcp`, `hub`),
+//! each supporting `--json` where applicable.
 
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::thread;
 use std::time::Duration;
 
+use xtoolbox_core::command_schema::{
+    COMMAND_TABLE, CommandCategory, SchemaFormat, export_schema_json,
+};
+use xtoolbox_core::hub::{HubOptions, HubServer, read_bearer_token_from_env};
 use xtoolbox_core::manifest::ComponentId;
+use xtoolbox_core::mcp::serve_mcp_stdio;
 use xtoolbox_core::paths::ToolboxPaths;
 use xtoolbox_core::rpc::{RPC_PROTOCOL_VERSION, RpcRequest, ServeOptions, serve_unix_socket};
 use xtoolbox_core::runner::{
@@ -536,6 +542,290 @@ fn emit_json(
         }
         Err(err) => fail_msg(stderr, &format!("JSON serialization failed: {err}")),
     }
+}
+
+#[derive(Debug, Default)]
+struct SchemaFlags {
+    format: SchemaFormat,
+    category: Option<CommandCategory>,
+    json: bool,
+    help: bool,
+}
+
+#[derive(Debug, Default)]
+struct McpFlags {
+    max_requests: Option<u64>,
+    help: bool,
+}
+
+#[derive(Debug, Default)]
+struct HubFlags {
+    bind: Option<String>,
+    token_env: Option<String>,
+    allow_non_loopback: bool,
+    max_requests: Option<u64>,
+    json: bool,
+    help: bool,
+}
+
+/// Executes `xtoolbox schema [--format cli|rpc|mcp|all] [--category <cat>] [--json]`.
+pub fn cmd_schema(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> ExitCode {
+    let flags = match parse_schema_args(args) {
+        Ok(parsed) => parsed,
+        Err(msg) => return fail_msg(stderr, &msg),
+    };
+    if flags.help {
+        write_line(
+            stdout,
+            format_args!(
+                "Usage: {PRODUCT_NAME} schema [--format cli|rpc|mcp|all] [--category <cat>] [--json]"
+            ),
+        );
+        return ExitCode::SUCCESS;
+    }
+    if flags.json {
+        let payload = export_schema_json(flags.format, flags.category);
+        return emit_json(&payload, stdout, stderr);
+    }
+    for desc in COMMAND_TABLE {
+        if flags.category.is_some_and(|cat| desc.category != cat) {
+            continue;
+        }
+        let target = match flags.format {
+            SchemaFormat::Rpc => desc.rpc_method,
+            SchemaFormat::Mcp => desc.mcp_tool,
+            SchemaFormat::Cli | SchemaFormat::All => desc.cli_command,
+        };
+        let id = desc.id;
+        let category = desc.category.as_str();
+        let summary = desc.summary;
+        write_line(
+            stdout,
+            format_args!("{id:<24} [{category:<10}] {target:<38} {summary}"),
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+/// Executes `xtoolbox mcp [--max-requests <N>]` over bounded NDJSON stdin/stdout.
+pub fn cmd_mcp(
+    args: &[String],
+    paths: &ToolboxPaths,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let flags = match parse_mcp_args(args) {
+        Ok(parsed) => parsed,
+        Err(msg) => return fail_msg(stderr, &msg),
+    };
+    if flags.help {
+        write_line(
+            stderr,
+            format_args!("Usage: {PRODUCT_NAME} mcp [--max-requests <N>]"),
+        );
+        return ExitCode::SUCCESS;
+    }
+    let stdin = io::stdin();
+    let mut reader = stdin.lock();
+    match serve_mcp_stdio(paths, &mut reader, stdout, flags.max_requests) {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(err) => fail_msg(stderr, &err.to_string()),
+    }
+}
+
+/// Executes `xtoolbox hub [--bind 127.0.0.1:<port>] [--token-env <VAR>] [--max-requests <N>] [--json]`.
+pub fn cmd_hub(
+    args: &[String],
+    paths: &ToolboxPaths,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let flags = match parse_hub_args(args) {
+        Ok(parsed) => parsed,
+        Err(msg) => return fail_msg(stderr, &msg),
+    };
+    if flags.help {
+        write_line(
+            stdout,
+            format_args!(
+                "Usage: {PRODUCT_NAME} hub [--bind 127.0.0.1:<port>] [--token-env <VAR>] [--max-requests <N>] [--json]"
+            ),
+        );
+        return ExitCode::SUCCESS;
+    }
+    let bearer_token = match flags.token_env.as_deref() {
+        Some(var_name) => match read_bearer_token_from_env(var_name) {
+            Ok(secret) => Some(secret),
+            Err(err) => return fail_msg(stderr, &err.to_string()),
+        },
+        None => None,
+    };
+    let options = HubOptions {
+        bind_addr: flags.bind,
+        allow_non_loopback: flags.allow_non_loopback,
+        bearer_token,
+        max_requests: flags.max_requests,
+    };
+    let server = match HubServer::bind(paths, &options) {
+        Ok(srv) => srv,
+        Err(err) => return fail_msg(stderr, &err.to_string()),
+    };
+    write_line(
+        stderr,
+        format_args!(
+            "{PRODUCT_NAME}: hub listening on http://{}",
+            server.local_addr()
+        ),
+    );
+    if let Err(_err) = stderr.flush() {}
+    match server.run() {
+        Ok(report) => {
+            if flags.json {
+                return emit_json(&report, stdout, stderr);
+            }
+            write_line(
+                stdout,
+                format_args!(
+                    "Served {} hub request(s) on http://{}",
+                    report.requests_served, report.bind_addr
+                ),
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => fail_msg(stderr, &err.to_string()),
+    }
+}
+
+fn parse_schema_args(args: &[String]) -> Result<SchemaFlags, String> {
+    let mut flags = SchemaFlags::default();
+    let mut idx = 0_usize;
+    while let Some(arg) = args.get(idx).map(String::as_str) {
+        match arg {
+            "-h" | "--help" => {
+                flags.help = true;
+                return Ok(flags);
+            }
+            "--json" => flags.json = true,
+            "--format" => {
+                idx = idx.saturating_add(1);
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| String::from("--format requires cli|rpc|mcp|all"))?;
+                flags.format = parse_schema_format_val(val)?;
+            }
+            "--category" => {
+                idx = idx.saturating_add(1);
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| String::from("--category requires a category name"))?;
+                flags.category = Some(parse_schema_category_val(val)?);
+            }
+            _ => {
+                if let Some(raw) = arg.strip_prefix("--format=") {
+                    flags.format = parse_schema_format_val(raw)?;
+                } else if let Some(raw) = arg.strip_prefix("--category=") {
+                    flags.category = Some(parse_schema_category_val(raw)?);
+                } else {
+                    return Err(format!("unknown option '{arg}' for schema"));
+                }
+            }
+        }
+        idx = idx.saturating_add(1);
+    }
+    Ok(flags)
+}
+
+fn parse_schema_format_val(raw: &str) -> Result<SchemaFormat, String> {
+    SchemaFormat::parse(raw)
+        .ok_or_else(|| format!("invalid --format '{raw}' (expected cli, rpc, mcp, or all)"))
+}
+
+fn parse_schema_category_val(raw: &str) -> Result<CommandCategory, String> {
+    CommandCategory::parse(raw).ok_or_else(|| format!("invalid --category '{raw}'"))
+}
+
+fn parse_mcp_args(args: &[String]) -> Result<McpFlags, String> {
+    let mut flags = McpFlags::default();
+    let mut idx = 0_usize;
+    while let Some(arg) = args.get(idx).map(String::as_str) {
+        match arg {
+            "-h" | "--help" => {
+                flags.help = true;
+                return Ok(flags);
+            }
+            "--max-requests" => {
+                idx = idx.saturating_add(1);
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| String::from("--max-requests requires a positive integer"))?;
+                flags.max_requests = Some(parse_positive_u64(val, "--max-requests")?);
+            }
+            _ => {
+                if let Some(raw) = arg.strip_prefix("--max-requests=") {
+                    flags.max_requests = Some(parse_positive_u64(raw, "--max-requests")?);
+                } else {
+                    return Err(format!("unknown option '{arg}' for mcp"));
+                }
+            }
+        }
+        idx = idx.saturating_add(1);
+    }
+    Ok(flags)
+}
+
+fn parse_hub_args(args: &[String]) -> Result<HubFlags, String> {
+    let mut flags = HubFlags::default();
+    let mut idx = 0_usize;
+    while let Some(arg) = args.get(idx).map(String::as_str) {
+        match arg {
+            "-h" | "--help" => {
+                flags.help = true;
+                return Ok(flags);
+            }
+            "--json" => flags.json = true,
+            "--allow-non-loopback" => flags.allow_non_loopback = true,
+            "--bind" => {
+                idx = idx.saturating_add(1);
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| String::from("--bind requires host:port"))?;
+                flags.bind = Some(val.clone());
+            }
+            "--token-env" => {
+                idx = idx.saturating_add(1);
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| String::from("--token-env requires an env var name"))?;
+                flags.token_env = Some(val.clone());
+            }
+            "--max-requests" => {
+                idx = idx.saturating_add(1);
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| String::from("--max-requests requires a positive integer"))?;
+                flags.max_requests = Some(parse_positive_u64(val, "--max-requests")?);
+            }
+            _ => parse_hub_eq_flag(arg, &mut flags)?,
+        }
+        idx = idx.saturating_add(1);
+    }
+    Ok(flags)
+}
+
+fn parse_hub_eq_flag(arg: &str, flags: &mut HubFlags) -> Result<(), String> {
+    if let Some(raw) = arg.strip_prefix("--bind=") {
+        flags.bind = Some(raw.to_owned());
+        return Ok(());
+    }
+    if let Some(raw) = arg.strip_prefix("--token-env=") {
+        flags.token_env = Some(raw.to_owned());
+        return Ok(());
+    }
+    if let Some(raw) = arg.strip_prefix("--max-requests=") {
+        flags.max_requests = Some(parse_positive_u64(raw, "--max-requests")?);
+        return Ok(());
+    }
+    Err(format!("unknown option '{arg}' for hub"))
 }
 
 fn fail_msg(stderr: &mut dyn Write, msg: &str) -> ExitCode {
