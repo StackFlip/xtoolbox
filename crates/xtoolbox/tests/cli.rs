@@ -125,6 +125,8 @@ mod cli_tests {
     fn run_cli(home: &Path, args: &[&str]) -> Output {
         Command::new(bin_path())
             .env("XTOOLBOX_HOME", home)
+            .env_remove("XTOOLBOX_XSIM_BIN")
+            .env_remove("XSIM_BIN")
             .args(args)
             .output()
             .unwrap()
@@ -456,6 +458,8 @@ mod cli_tests {
             symlink(bin_path(), &shim_path).unwrap();
             let shim_out = Command::new(&shim_path)
                 .env("XTOOLBOX_HOME", dir.path())
+                .env_remove("XTOOLBOX_XSIM_BIN")
+                .env_remove("XSIM_BIN")
                 .args(["list", "devices", "--json"])
                 .output()
                 .unwrap();
@@ -467,5 +471,93 @@ mod cli_tests {
                     .contains("xsim is not installed")
             );
         }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn write_mock_xsim(dir: &Path, name: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let path = dir.join(name);
+        let script = format!("#!/bin/sh\nprintf '{name}:%s\\n' \"$*\"\n");
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn simctl_xsim_and_which_honor_xsim_bin_override() {
+        let dir = TempDir::new().unwrap();
+        let mock_a = write_mock_xsim(dir.path(), "mock-xsim-a");
+        let mock_b = write_mock_xsim(dir.path(), "mock-xsim-b");
+
+        let simctl_out = Command::new(bin_path())
+            .env("XTOOLBOX_HOME", dir.path())
+            .env_remove("XTOOLBOX_XSIM_BIN")
+            .env("XSIM_BIN", &mock_a)
+            .args(["simctl", "list", "--json"])
+            .output()
+            .unwrap();
+        assert!(simctl_out.status.success());
+        assert_eq!(simctl_out.stderr, [] as [u8; 0]);
+        assert_eq!(
+            String::from_utf8(simctl_out.stdout).unwrap().trim(),
+            "mock-xsim-a:simctl list --json"
+        );
+
+        let xsim_out = Command::new(bin_path())
+            .env("XTOOLBOX_HOME", dir.path())
+            .env_remove("XTOOLBOX_XSIM_BIN")
+            .env("XSIM_BIN", &mock_a)
+            .args(["xsim", "doctor"])
+            .output()
+            .unwrap();
+        assert!(xsim_out.status.success());
+        assert_eq!(
+            String::from_utf8(xsim_out.stdout).unwrap().trim(),
+            "mock-xsim-a:doctor"
+        );
+
+        let which_out = Command::new(bin_path())
+            .env("XTOOLBOX_HOME", dir.path())
+            .env_remove("XTOOLBOX_XSIM_BIN")
+            .env("XSIM_BIN", &mock_a)
+            .args(["which", "simctl"])
+            .output()
+            .unwrap();
+        assert!(which_out.status.success());
+        assert_eq!(
+            String::from_utf8(which_out.stdout).unwrap().trim(),
+            mock_a.to_string_lossy()
+        );
+
+        let precedence_out = Command::new(bin_path())
+            .env("XTOOLBOX_HOME", dir.path())
+            .env("XTOOLBOX_XSIM_BIN", &mock_b)
+            .env("XSIM_BIN", &mock_a)
+            .args(["simctl", "booted"])
+            .output()
+            .unwrap();
+        assert!(precedence_out.status.success());
+        assert_eq!(
+            String::from_utf8(precedence_out.stdout).unwrap().trim(),
+            "mock-xsim-b:simctl booted"
+        );
+
+        let missing = dir.path().join("nonexistent-xsim");
+        let bad_out = Command::new(bin_path())
+            .env("XTOOLBOX_HOME", dir.path())
+            .env_remove("XTOOLBOX_XSIM_BIN")
+            .env("XSIM_BIN", &missing)
+            .args(["simctl", "list", "--json"])
+            .output()
+            .unwrap();
+        assert!(!bad_out.status.success());
+        assert_eq!(bad_out.stdout, [] as [u8; 0]);
+        assert!(
+            String::from_utf8(bad_out.stderr)
+                .unwrap()
+                .contains("XSIM_BIN")
+        );
     }
 }

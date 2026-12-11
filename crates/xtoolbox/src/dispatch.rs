@@ -17,7 +17,7 @@ use xtoolbox_core::project::discover_project_pins;
 use xtoolbox_core::shim::{BypassPolicy, PrefixedTool, ShimTool};
 use xtoolbox_core::store::ComponentStore;
 use xtoolbox_core::swift::{IsolatedSwiftlyProvider, SwiftProvider};
-use xtoolbox_core::xsim::apply_xsim_command_env;
+use xtoolbox_core::xsim::{apply_xsim_command_env, resolve_xsim_bin_override};
 use xtoolbox_core::{CoreError, PRODUCT_NAME};
 
 use crate::write_line;
@@ -32,6 +32,11 @@ pub(crate) fn resolve_tool_executable(
     cwd: Option<&Path>,
     component: ComponentId,
 ) -> Result<Option<PathBuf>, CoreError> {
+    if component == ComponentId::Xsim
+        && let Some(override_bin) = resolve_xsim_bin_override()?
+    {
+        return Ok(Some(override_bin));
+    }
     let project_pins = match cwd {
         Some(dir) => discover_project_pins(dir)?,
         None => None,

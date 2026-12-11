@@ -27,6 +27,12 @@ pub const ENV_XSIM_ENGINE: &str = "XSIM_ENGINE";
 /// Environment variable pointing `xsim` at persisted config under `CONFIG/xsim`.
 pub const ENV_XSIM_CONFIG_DIR: &str = "XSIM_CONFIG_DIR";
 
+/// Environment variable overriding the `xsim` executable path with highest precedence.
+pub const ENV_XTOOLBOX_XSIM_BIN: &str = "XTOOLBOX_XSIM_BIN";
+
+/// Environment variable overriding the `xsim` executable path when `XTOOLBOX_XSIM_BIN` is unset.
+pub const ENV_XSIM_BIN: &str = "XSIM_BIN";
+
 /// `PolicyKit` action ID authorizing 1-click GUI container engine installation.
 pub const POLKIT_INSTALL_ENGINE_ACTION: &str = "dev.stackflip.xsim.install-engine";
 
@@ -542,6 +548,79 @@ fn apply_xsim_command_env_with<F>(
     }
 }
 
+/// Resolves an explicit `xsim` executable override from environment variables using `env_lookup`.
+///
+/// Checks `XTOOLBOX_XSIM_BIN` before `XSIM_BIN`, ignoring unset, empty, or whitespace-only
+/// values and failing closed if the first configured override does not name an executable file.
+///
+/// # Errors
+///
+/// Returns [`CoreError::ConfigInvalid`] when a configured override path does not exist,
+/// is not a regular file, or lacks executable permissions.
+pub fn resolve_xsim_bin_override_with<F>(mut env_lookup: F) -> Result<Option<PathBuf>, CoreError>
+where
+    F: FnMut(&str) -> Option<OsString>,
+{
+    for key in [ENV_XTOOLBOX_XSIM_BIN, ENV_XSIM_BIN] {
+        let Some(raw) = env_lookup(key) else {
+            continue;
+        };
+        if raw.is_empty() {
+            continue;
+        }
+        let candidate = match raw.to_str() {
+            Some(text) => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                PathBuf::from(trimmed)
+            }
+            None => PathBuf::from(raw),
+        };
+        if is_executable_file(&candidate) {
+            return Ok(Some(candidate));
+        }
+        return Err(CoreError::ConfigInvalid {
+            message: format!(
+                "{key} points to '{}', which is not an executable file",
+                candidate.display()
+            ),
+        });
+    }
+    Ok(None)
+}
+
+/// Resolves an explicit `xsim` executable override (`XTOOLBOX_XSIM_BIN` -> `XSIM_BIN`)
+/// from the process environment.
+///
+/// # Errors
+///
+/// Returns [`CoreError::ConfigInvalid`] when a configured override path does not exist,
+/// is not a regular file, or lacks executable permissions.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "exec seam: resolves explicit XTOOLBOX_XSIM_BIN / XSIM_BIN developer override"
+)]
+pub fn resolve_xsim_bin_override() -> Result<Option<PathBuf>, CoreError> {
+    resolve_xsim_bin_override_with(|key| std::env::var_os(key))
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    meta.is_file() && (meta.permissions().mode() & 0o111) != 0
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|meta| meta.is_file())
+}
+
 /// Builds a configured [`Command`] targeting `xsim` (respecting `.xtool-version` pins on
 /// Linux) or `xcrun` on macOS.
 ///
@@ -566,20 +645,24 @@ pub fn build_xsim_command(
 /// project-pin/store/config errors.
 #[cfg(not(target_os = "macos"))]
 pub fn build_xsim_command(paths: &ToolboxPaths, cwd: Option<&Path>) -> Result<Command, CoreError> {
-    let project_pins = match cwd {
-        Some(dir) => discover_project_pins(dir)?,
-        None => None,
+    let xsim_bin = if let Some(override_bin) = resolve_xsim_bin_override()? {
+        override_bin
+    } else {
+        let project_pins = match cwd {
+            Some(dir) => discover_project_pins(dir)?,
+            None => None,
+        };
+        let pin = project_pins
+            .as_ref()
+            .and_then(|pins| pins.version_for(ComponentId::Xsim));
+        let store = ComponentStore::new(paths);
+        let provider = IsolatedSwiftlyProvider;
+        store
+            .resolve_effective_executable(ComponentId::Xsim, pin, &provider)?
+            .ok_or(CoreError::NoActiveVersion {
+                component: ComponentId::Xsim,
+            })?
     };
-    let pin = project_pins
-        .as_ref()
-        .and_then(|pins| pins.version_for(ComponentId::Xsim));
-    let store = ComponentStore::new(paths);
-    let provider = IsolatedSwiftlyProvider;
-    let xsim_bin = store
-        .resolve_effective_executable(ComponentId::Xsim, pin, &provider)?
-        .ok_or(CoreError::NoActiveVersion {
-            component: ComponentId::Xsim,
-        })?;
     let cfg = ToolboxConfig::load(paths)?;
     let mut command = Command::new(xsim_bin);
     apply_xsim_command_env(&mut command, paths, cfg.container_engine);
@@ -938,5 +1021,88 @@ mod tests {
             envs.get(OsStr::new(ENV_XSIM_CONFIG_DIR)).copied().flatten(),
             Some(paths.xsim_config_dir().as_os_str())
         );
+    }
+
+    #[test]
+    fn resolve_xsim_bin_override_precedence_and_empty_fallthrough() {
+        let dir = TempDir::new().unwrap();
+        let bin_a = dir.path().join("xsim-a");
+        let bin_b = dir.path().join("xsim-b");
+        fs::write(&bin_a, "#!/bin/sh\n").unwrap();
+        fs::write(&bin_b, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&bin_a, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&bin_b, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        assert_eq!(resolve_xsim_bin_override_with(|_| None).unwrap(), None);
+        assert_eq!(
+            resolve_xsim_bin_override_with(|_| Some(OsString::from("   "))).unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_xsim_bin_override_with(|key| match key {
+                ENV_XSIM_BIN => Some(bin_a.as_os_str().to_os_string()),
+                _ => None,
+            })
+            .unwrap(),
+            Some(bin_a.clone())
+        );
+        assert_eq!(
+            resolve_xsim_bin_override_with(|key| match key {
+                ENV_XTOOLBOX_XSIM_BIN => Some(bin_b.as_os_str().to_os_string()),
+                ENV_XSIM_BIN => Some(bin_a.as_os_str().to_os_string()),
+                _ => None,
+            })
+            .unwrap(),
+            Some(bin_b)
+        );
+        assert_eq!(
+            resolve_xsim_bin_override_with(|key| match key {
+                ENV_XTOOLBOX_XSIM_BIN => Some(OsString::from("  \t ")),
+                ENV_XSIM_BIN => Some(bin_a.as_os_str().to_os_string()),
+                _ => None,
+            })
+            .unwrap(),
+            Some(bin_a)
+        );
+    }
+
+    #[test]
+    fn resolve_xsim_bin_override_rejects_missing_dir_and_non_executable() {
+        let dir = TempDir::new().unwrap();
+        let missing = dir.path().join("missing-xsim");
+        let missing_err = resolve_xsim_bin_override_with(|key| match key {
+            ENV_XSIM_BIN => Some(missing.as_os_str().to_os_string()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(matches!(missing_err, CoreError::ConfigInvalid { .. }));
+        assert!(missing_err.to_string().contains(ENV_XSIM_BIN));
+
+        let dir_err = resolve_xsim_bin_override_with(|key| match key {
+            ENV_XTOOLBOX_XSIM_BIN => Some(dir.path().as_os_str().to_os_string()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(matches!(dir_err, CoreError::ConfigInvalid { .. }));
+        assert!(dir_err.to_string().contains(ENV_XTOOLBOX_XSIM_BIN));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let non_exec = dir.path().join("non-exec-xsim");
+            fs::write(&non_exec, "#!/bin/sh\n").unwrap();
+            fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+            let non_exec_err = resolve_xsim_bin_override_with(|key| match key {
+                ENV_XSIM_BIN => Some(non_exec.as_os_str().to_os_string()),
+                _ => None,
+            })
+            .unwrap_err();
+            assert!(matches!(non_exec_err, CoreError::ConfigInvalid { .. }));
+            assert!(non_exec_err.to_string().contains(ENV_XSIM_BIN));
+        }
     }
 }
