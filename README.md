@@ -38,7 +38,9 @@ built in Rust by [StackFlip](https://stackflip.dev) (`xtoolbox.dev`).
   using the user's own Apple Account session (`xcodes` model, with parallel
   multi-connection Range acceleration) or via manual `apple import`, and shares
   them safely across tools without ever hosting, redistributing, or modifying
-  Apple files.
+  Apple files. During `xtoolbox setup` (`--ios-runtime`), it recommends the
+  native iOS Simulator runtime for the host architecture (`iOS 26.5` on `x86_64`,
+  `iOS 27.x` on `arm64`) while letting the user pick explicitly.
 - **Native App Store Connect upload (`xtoolbox upload`):** Transporter.app-grade
   UX in pure Rust (zero JVM, zero Ruby/fastlane, zero `iTMSTransporter`): Sign in
   with Apple Account, select team/app, pre-flight the `.ipa`, upload, and watch
@@ -46,7 +48,7 @@ built in Rust by [StackFlip](https://stackflip.dev) (`xtoolbox.dev`).
 - **Prefixed CLI first with Apple `simctl` parity:** default `PATH` installs only
   `xtoolbox` (`xtoolbox xtool ...`, `xtoolbox swift ...`, `xtoolbox simctl ...`,
   `xtoolbox xsim ...`), while `xtoolbox-core` retains `argv[0]` symlink dispatch
-  for optional bare shims. `simctl` matches Apple's `xcrun simctl` inputs and
+  for optional bare shims. `simctl` matches Apple's `xcrun simctl` inputs
   and Apple's real `xcrun simctl` on macOS while dispatching to managed `xsim`
   on Linux with `XSIM_APPLE_STORE`, `XSIM_RUNTIMES_DIR`, `XSIM_STATE_DIR`,
   `XSIM_CONFIG_DIR`, and `XSIM_ENGINE` exported.
@@ -114,7 +116,7 @@ See [docs/roadmap.md](docs/roadmap.md) for per-substage details, operator checkl
 | **Stage 2.1** | **Done (fixture-tested)** | Apple Artifact Store, OS keyring, shared IDMSA auth, parallel downloader, catalogs/SDK install, non-`xsim` `doctor`/`setup` | Live Apple IDMSA/SRP, real OS keyrings & `mobileAsset` runtimes await live Apple Account verification |
 | **Stage 2.2** | **Spike ready** | Standalone ASC `ASSET`-only upload spike (`spikes/asc-upload-spike/`) | Apple Developer account + throwaway `.ipa` |
 | **Stage 2.3** | **Pending** | Native `xtoolbox upload` (`Transporter.app` UX, IPA preflight, 3-tier auth, chunked upload, TestFlight polling) | Gated on Stage 2.2 empirical findings |
-| **Stage 3 (3.1–3.2)** | **Done** | Signed `xsim` OCI release contract ([ADR-004](docs/adr/0004-xsim-oci-release-contract-and-linux-simctl.md)), `Podman`/`Docker` onboarding (`setup --engine`), `doctor` checks, Linux `simctl`/`xsim` dispatch, `apple stage-runtime` | Passed offline checks + live Joint v1.0 iOS 26.5 rehearsal |
+| **Stage 3 (3.1–3.2)** | **Done** | Signed `xsim` OCI release contract ([ADR-004](docs/adr/0004-xsim-oci-release-contract-and-linux-simctl.md)), `Podman`/`Docker` + arch-aware runtime onboarding (`setup --engine` / `--ios-runtime`), `doctor` checks, Linux `simctl`/`xsim` dispatch, `apple stage-runtime` | Passed offline checks + live Joint v1.0 iOS 26.5 rehearsal |
 | **Stage 4.1** | **Done** | `xdev` sibling integration (`install xdev`, `xtoolbox xdev`, optional `doctor`, `usbmuxd`-only setup), `.xtool-version` pins, `xtoolbox run`, `serve`/`rpc`, `promote`, [ADR-005](docs/adr/0005-project-pins-run-and-rpc-daemon.md) | Locally rehearsed |
 | **Stage 4.2** | **Done (offline/loopback)** | Unauthenticated MobileAsset/Pallas resolver with fail-closed SHA-256 + `--arch`, Linux Swift/LLDB shadow (`lldb-setup`), pure-Rust `.ips` symbolication (`symbolicate`), USB/iOS 27 Tailnet (`device`), multi-distro onboarding (`distro`), experimental `no-xcode` mode | Live Apple CDN / LLDB / iOS 27 device runs |
 | **Stage 4.3** | **Done (offline/loopback)** | Unified 27-command `COMMAND_TABLE` (`schema`), `rpc.rs` Stage G/I parity, stdio `mcp`, loopback HTTP `hub`, standalone excluded GPUI `0.2.2` desktop client (`apps/xtoolbox-desktop/`) | Live GPUI window & `xsim` Stage 4.5 sync |

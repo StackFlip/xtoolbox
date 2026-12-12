@@ -10,6 +10,7 @@ use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
+use crate::apple_catalog::ArchFilter;
 use crate::apple_store::{AppleArtifactKind, add_reference, list_artifacts, resolve_artifact_hash};
 use crate::atomic::{ensure_dir, read_bounded};
 #[cfg(not(target_os = "macos"))]
@@ -48,6 +49,134 @@ pub const ENGINE_PROBE_TIMEOUT_SECS: u64 = 5;
 
 /// Maximum directories scanned per runtimes root during `xsim` runtime discovery.
 pub const RUNTIME_SCAN_MAX: usize = 64;
+
+/// Default recommended iOS Simulator runtime version on `x86_64` hosts (native speed).
+pub const RECOMMENDED_IOS_RUNTIME_X86_64: &str = "26.5";
+
+/// Default recommended iOS Simulator runtime version on `arm64` hosts.
+pub const RECOMMENDED_IOS_RUNTIME_ARM64: &str = "27.0";
+
+/// Arch-aware iOS Simulator runtime recommendation entry shown during onboarding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IosRuntimeChoice {
+    /// Canonical iOS runtime version string (`"26.5"` or `"27.0"`).
+    pub version: String,
+    /// Human-facing label (for example `"iOS 26.5"` or `"iOS 27.x"`).
+    pub label: String,
+    /// Recommended download architecture filter for this host and runtime pair.
+    pub arch_filter: ArchFilter,
+    /// Whether this runtime is the recommended default for the host architecture.
+    pub recommended: bool,
+    /// Whether this runtime executes natively without cross-architecture translation on the host.
+    pub native_on_host: bool,
+    /// Short onboarding rationale shown alongside the option.
+    pub summary: String,
+}
+
+/// Returns ordered iOS Simulator runtime choices tailored for `host_arch`.
+///
+/// On `x86_64` hosts, `iOS 26.5` is marked recommended for native execution speed while
+/// `iOS 27.x` remains available as an experimental `arm64` option. On `arm64` (`aarch64`)
+/// hosts, `iOS 27.x` is recommended natively ahead of `iOS 26.5`.
+#[must_use]
+pub fn ios_runtime_choices_for_arch(host_arch: &str) -> Vec<IosRuntimeChoice> {
+    let trimmed = host_arch.trim();
+    let is_arm64 = trimmed.eq_ignore_ascii_case("aarch64") || trimmed.eq_ignore_ascii_case("arm64");
+    if is_arm64 {
+        return vec![
+            IosRuntimeChoice {
+                version: String::from(RECOMMENDED_IOS_RUNTIME_ARM64),
+                label: String::from("iOS 27.x"),
+                arch_filter: ArchFilter::Arm64,
+                recommended: true,
+                native_on_host: true,
+                summary: String::from("Recommended on arm64: native arm64 runtime"),
+            },
+            IosRuntimeChoice {
+                version: String::from(RECOMMENDED_IOS_RUNTIME_X86_64),
+                label: String::from("iOS 26.5"),
+                arch_filter: ArchFilter::Arm64,
+                recommended: false,
+                native_on_host: true,
+                summary: String::from("Previous iOS 26.5 runtime (universal/arm64)"),
+            },
+        ];
+    }
+    vec![
+        IosRuntimeChoice {
+            version: String::from(RECOMMENDED_IOS_RUNTIME_X86_64),
+            label: String::from("iOS 26.5"),
+            arch_filter: ArchFilter::X86_64,
+            recommended: true,
+            native_on_host: true,
+            summary: String::from("Recommended on x86_64: native x86_64 speed, live-verified"),
+        },
+        IosRuntimeChoice {
+            version: String::from(RECOMMENDED_IOS_RUNTIME_ARM64),
+            label: String::from("iOS 27.x"),
+            arch_filter: ArchFilter::Arm64,
+            recommended: false,
+            native_on_host: false,
+            summary: String::from(
+                "arm64-only runtime (experimental on x86_64; requires ARM64 translation)",
+            ),
+        },
+    ]
+}
+
+/// Returns the primary recommended iOS Simulator runtime choice for `host_arch`.
+#[must_use]
+pub fn recommended_ios_runtime_for_arch(host_arch: &str) -> IosRuntimeChoice {
+    ios_runtime_choices_for_arch(host_arch)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| IosRuntimeChoice {
+            version: String::from(RECOMMENDED_IOS_RUNTIME_X86_64),
+            label: String::from("iOS 26.5"),
+            arch_filter: ArchFilter::X86_64,
+            recommended: true,
+            native_on_host: true,
+            summary: String::from("Recommended on x86_64: native x86_64 speed, live-verified"),
+        })
+}
+
+/// Normalizes and validates an explicit iOS Simulator runtime preference.
+///
+/// Accepts inputs like `"26.5"`, `"27.x"`, `"iOS 27.x"`, or `"ios-26.5"`, strips any
+/// leading `ios-` / `ios ` prefix, maps `"26"` / `"26.x"` -> `"26.5"` and
+/// `"27"` / `"27.x"` -> `"27.0"`, and validates the resulting directory-safe version.
+///
+/// # Errors
+///
+/// Returns [`CoreError::InvalidVersion`] if the input is empty, unsafe as a path
+/// component, or does not begin with an ASCII digit after prefix stripping.
+pub fn normalize_ios_runtime_preference(raw: &str) -> Result<String, CoreError> {
+    let mut cleaned = raw.trim();
+    if cleaned.get(..4).is_some_and(|prefix| {
+        prefix.eq_ignore_ascii_case("ios-") || prefix.eq_ignore_ascii_case("ios ")
+    }) {
+        cleaned = cleaned.get(4..).unwrap_or("").trim();
+    }
+    let normalized = if cleaned.eq_ignore_ascii_case("27") || cleaned.eq_ignore_ascii_case("27.x") {
+        String::from(RECOMMENDED_IOS_RUNTIME_ARM64)
+    } else if cleaned.eq_ignore_ascii_case("26") || cleaned.eq_ignore_ascii_case("26.x") {
+        String::from(RECOMMENDED_IOS_RUNTIME_X86_64)
+    } else {
+        cleaned.to_owned()
+    };
+    validate_version_str(&normalized)?;
+    if !normalized
+        .bytes()
+        .next()
+        .is_some_and(|byte| byte.is_ascii_digit())
+    {
+        return Err(CoreError::InvalidVersion {
+            version: normalized,
+            reason: "iOS runtime version must start with a digit",
+        });
+    }
+    Ok(normalized)
+}
 
 /// Supported upstream OCI container engines for running `xsim` containers.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1114,6 +1243,50 @@ mod tests {
             .unwrap_err();
             assert!(matches!(non_exec_err, CoreError::ConfigInvalid { .. }));
             assert!(non_exec_err.to_string().contains(ENV_XSIM_BIN));
+        }
+    }
+
+    #[test]
+    fn recommends_arch_aware_ios_runtime_defaults_and_normalizes_inputs() {
+        let x86_choices = ios_runtime_choices_for_arch("x86_64");
+        assert_eq!(x86_choices.len(), 2);
+        assert_eq!(x86_choices[0].version, RECOMMENDED_IOS_RUNTIME_X86_64);
+        assert!(x86_choices[0].recommended);
+        assert!(x86_choices[0].native_on_host);
+        assert_eq!(x86_choices[0].arch_filter, ArchFilter::X86_64);
+        assert_eq!(x86_choices[1].version, RECOMMENDED_IOS_RUNTIME_ARM64);
+        assert!(!x86_choices[1].recommended);
+        assert!(!x86_choices[1].native_on_host);
+        assert_eq!(x86_choices[1].arch_filter, ArchFilter::Arm64);
+
+        for arch in ["aarch64", "arm64", "ARM64"] {
+            let arm_rec = recommended_ios_runtime_for_arch(arch);
+            assert_eq!(arm_rec.version, RECOMMENDED_IOS_RUNTIME_ARM64);
+            assert!(arm_rec.recommended);
+            assert!(arm_rec.native_on_host);
+            assert_eq!(arm_rec.arch_filter, ArchFilter::Arm64);
+            let arm_choices = ios_runtime_choices_for_arch(arch);
+            assert_eq!(arm_choices[1].version, RECOMMENDED_IOS_RUNTIME_X86_64);
+            assert!(arm_choices[1].native_on_host);
+        }
+
+        assert_eq!(normalize_ios_runtime_preference("26.5").unwrap(), "26.5");
+        assert_eq!(
+            normalize_ios_runtime_preference("ios-26.5").unwrap(),
+            "26.5"
+        );
+        assert_eq!(normalize_ios_runtime_preference("27.x").unwrap(), "27.0");
+        assert_eq!(
+            normalize_ios_runtime_preference("iOS 27.x").unwrap(),
+            "27.0"
+        );
+        assert_eq!(normalize_ios_runtime_preference("27.2").unwrap(), "27.2");
+
+        for invalid in ["", "latest", "../26.5", "26/5", "ios--26.5"] {
+            assert!(
+                normalize_ios_runtime_preference(invalid).is_err(),
+                "expected error for '{invalid}'"
+            );
         }
     }
 }

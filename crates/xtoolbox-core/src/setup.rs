@@ -21,7 +21,8 @@ use crate::store::ComponentStore;
 use crate::swift::IsolatedSwiftlyProvider;
 use crate::xsim::{
     ContainerEngine, EngineSelection, detect_host_distro, install_plan_for_distro,
-    probe_host_engines, resolve_engine, usbmuxd_install_argv_for_distro,
+    normalize_ios_runtime_preference, probe_host_engines, recommended_ios_runtime_for_arch,
+    resolve_engine, usbmuxd_install_argv_for_distro,
 };
 use crate::{CoreError, unix_timestamp_secs};
 
@@ -189,6 +190,8 @@ pub struct SetupOptions {
     pub from_installer: bool,
     /// Optional explicit container engine preference (`podman` or `docker`) to persist in `CONFIG/config.toml`.
     pub engine: Option<ContainerEngine>,
+    /// Optional explicit default iOS Simulator runtime preference (`"26.5"` or `"27.x"`) to persist in `CONFIG/config.toml`.
+    pub ios_runtime: Option<String>,
     /// Optional injectable [`DoctorContext`] for offline deterministic tests.
     pub doctor_context: Option<DoctorContext>,
     /// Optional injectable [`KeyringProbeEnv`] for offline keyring availability checks.
@@ -343,6 +346,9 @@ fn should_skip_completed_step(
     if step == SetupStep::ContainerEngine && options.engine.is_some() {
         return false;
     }
+    if step == SetupStep::Apple && options.ios_runtime.is_some() {
+        return false;
+    }
     let Some(existing) = state.steps.get(&step) else {
         return false;
     };
@@ -384,7 +390,7 @@ fn execute_step(
         SetupStep::Components => Ok(run_components_step(paths, options)),
         SetupStep::ContainerEngine => run_container_engine_step(paths, options),
         SetupStep::Shell => run_shell_step(paths),
-        SetupStep::Apple => Ok(run_apple_step(paths)),
+        SetupStep::Apple => run_apple_step(paths, options),
         SetupStep::AppleLogin => Ok(run_apple_login_step(paths, options)),
         SetupStep::Verify => Ok(run_verify_step(paths, state)),
     }
@@ -598,14 +604,36 @@ fn run_shell_step(paths: &ToolboxPaths) -> Result<(StepStatus, String), CoreErro
     ))
 }
 
-fn run_apple_step(paths: &ToolboxPaths) -> (StepStatus, String) {
+fn run_apple_step(
+    paths: &ToolboxPaths,
+    options: &SetupOptions,
+) -> Result<(StepStatus, String), CoreError> {
+    let host_arch = options
+        .doctor_context
+        .as_ref()
+        .map_or(std::env::consts::ARCH, |ctx| ctx.arch.as_str());
+    let mut config = ToolboxConfig::load(paths)?;
+    if let Some(raw_runtime) = &options.ios_runtime {
+        let normalized = normalize_ios_runtime_preference(raw_runtime)?;
+        config.preferred_ios_runtime = Some(normalized);
+        config.save(paths)?;
+    }
+    let runtime_note = if let Some(ver) = &config.preferred_ios_runtime {
+        format!("preferred iOS runtime: {ver}")
+    } else {
+        let rec = recommended_ios_runtime_for_arch(host_arch);
+        format!(
+            "recommended iOS runtime on {host_arch}: {} (pass --ios-runtime to choose)",
+            rec.label
+        )
+    };
     let records = match list_artifacts(paths) {
         Ok(list) => list,
         Err(err) => {
-            return (
+            return Ok((
                 StepStatus::Failed,
                 format!("failed reading Apple Artifact Store: {err}"),
-            );
+            ));
         }
     };
     let blobs_dir = paths.apple_blobs_dir();
@@ -613,15 +641,17 @@ fn run_apple_step(paths: &ToolboxPaths) -> (StepStatus, String) {
         rec.kind == AppleArtifactKind::XcodeXip && blobs_dir.join(&rec.sha256).is_file()
     }) {
         let prefix = xip.sha256.get(..12).unwrap_or(&xip.sha256);
-        return (
+        return Ok((
             StepStatus::Completed,
-            format!("Xcode.xip present in store ({prefix})"),
-        );
+            format!("Xcode.xip present in store ({prefix}; {runtime_note})"),
+        ));
     }
-    (
+    Ok((
         StepStatus::ActionRequired,
-        String::from("import Xcode.xip via 'xtoolbox apple import <path>' or run Apple onboarding"),
-    )
+        format!(
+            "import Xcode.xip via 'xtoolbox apple import <path>' or run Apple onboarding ({runtime_note})"
+        ),
+    ))
 }
 
 #[expect(
@@ -791,6 +821,7 @@ mod tests {
             redo: None,
             from_installer: true,
             engine: None,
+            ios_runtime: None,
             doctor_context: Some(doctor_ctx),
             keyring_probe_env: Some(keyring_env),
         };
@@ -1109,5 +1140,75 @@ mod tests {
             corrupt.state.steps[&SetupStep::Components].status,
             StepStatus::Failed
         );
+    }
+
+    #[test]
+    fn setup_recommends_ios_26_5_on_x86_64_and_27_on_arm64() {
+        let dir_x86 = TempDir::new().unwrap();
+        let (paths_x86, mut opts_x86) = make_isolated_setup_options(&dir_x86);
+        if let Some(ctx) = &mut opts_x86.doctor_context {
+            ctx.arch = String::from("x86_64");
+        }
+        let report_x86 = run_setup(&paths_x86, &opts_x86, |_| {}).unwrap();
+        assert!(
+            report_x86.state.steps[&SetupStep::Apple]
+                .detail
+                .contains("recommended iOS runtime on x86_64: iOS 26.5")
+        );
+
+        let dir_arm = TempDir::new().unwrap();
+        let (paths_arm, mut opts_arm) = make_isolated_setup_options(&dir_arm);
+        if let Some(ctx) = &mut opts_arm.doctor_context {
+            ctx.arch = String::from("aarch64");
+        }
+        let report_arm = run_setup(&paths_arm, &opts_arm, |_| {}).unwrap();
+        assert!(
+            report_arm.state.steps[&SetupStep::Apple]
+                .detail
+                .contains("recommended iOS runtime on aarch64: iOS 27.x")
+        );
+    }
+
+    #[test]
+    fn setup_persists_ios_runtime_preference_and_rejects_invalid() {
+        let dir = TempDir::new().unwrap();
+        let (paths, options) = make_isolated_setup_options(&dir);
+
+        let initial = run_setup(&paths, &options, |_| {}).unwrap();
+        assert!(initial.ok);
+
+        let persisted = run_setup(
+            &paths,
+            &SetupOptions {
+                ios_runtime: Some(String::from("27.x")),
+                ..options.clone()
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert!(persisted.ok);
+        assert!(
+            persisted.state.steps[&SetupStep::Apple]
+                .detail
+                .contains("preferred iOS runtime: 27.0")
+        );
+        assert_eq!(
+            ToolboxConfig::load(&paths)
+                .unwrap()
+                .preferred_ios_runtime
+                .as_deref(),
+            Some("27.0")
+        );
+
+        let err = run_setup(
+            &paths,
+            &SetupOptions {
+                ios_runtime: Some(String::from("../bad")),
+                ..options
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(matches!(err, CoreError::InvalidVersion { .. }));
     }
 }

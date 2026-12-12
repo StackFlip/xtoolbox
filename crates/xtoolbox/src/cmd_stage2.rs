@@ -26,6 +26,7 @@ use xtoolbox_core::apple_store::{
     import_artifact_with_confirm, list_artifacts, remove_artifact,
 };
 use xtoolbox_core::artifact_downloader::{DownloadEvent, PARALLEL_CONNECTIONS_MAX};
+use xtoolbox_core::config::ToolboxConfig;
 use xtoolbox_core::doctor::{CheckStatus, DoctorContext, DoctorReport, run_doctor};
 use xtoolbox_core::mobile_asset::{
     DEFAULT_PALLAS_ASSETS_URL, MOBILE_ASSET_DISK_FLOOR_BYTES, MobileAssetDownloadOptions,
@@ -37,7 +38,10 @@ use xtoolbox_core::paths::ToolboxPaths;
 use xtoolbox_core::setup::{SetupEvent, SetupOptions, SetupReport, SetupStep, run_setup};
 
 use xtoolbox_core::swift::{BoundedProcessOutput, run_command_bounded};
-use xtoolbox_core::xsim::{ContainerEngine, stage_runtime_from_apple_store};
+use xtoolbox_core::xsim::{
+    ContainerEngine, ios_runtime_choices_for_arch, normalize_ios_runtime_preference,
+    recommended_ios_runtime_for_arch, stage_runtime_from_apple_store,
+};
 
 use crate::dispatch::EXIT_UNAVAILABLE;
 use crate::{write_line, write_raw};
@@ -55,6 +59,7 @@ struct SetupFlags {
     redo: Option<SetupStep>,
     from_installer: bool,
     engine: Option<ContainerEngine>,
+    ios_runtime: Option<String>,
     json: bool,
 }
 
@@ -1043,10 +1048,23 @@ pub fn cmd_setup(
         Ok(parsed) => parsed,
         Err(msg) => return fail_msg(stderr, &msg),
     };
+    let mut ios_runtime = flags.ios_runtime;
+    if !flags.json
+        && ios_runtime.is_none()
+        && io::stdin().is_terminal()
+        && ToolboxConfig::load(paths)
+            .ok()
+            .and_then(|cfg| cfg.preferred_ios_runtime)
+            .is_none()
+    {
+        ios_runtime =
+            prompt_ios_runtime_choice(std::env::consts::ARCH, &mut io::stdin().lock(), stderr);
+    }
     let options = SetupOptions {
         redo: flags.redo,
         from_installer: flags.from_installer,
         engine: flags.engine,
+        ios_runtime,
         ..SetupOptions::default()
     };
 
@@ -1100,6 +1118,57 @@ fn parse_engine_value(raw: &str) -> Result<ContainerEngine, String> {
     })
 }
 
+fn parse_ios_runtime_value(raw: &str) -> Result<String, String> {
+    normalize_ios_runtime_preference(raw)
+        .map_err(|err| format!("invalid iOS runtime '{raw}' for --ios-runtime: {err}"))
+}
+
+/// Renders arch-aware iOS Simulator runtime choices on `stderr` and reads one selection.
+fn prompt_ios_runtime_choice(
+    host_arch: &str,
+    input: &mut dyn BufRead,
+    stderr: &mut dyn Write,
+) -> Option<String> {
+    let choices = ios_runtime_choices_for_arch(host_arch);
+    write_line(
+        stderr,
+        format_args!("[setup] select default iOS Simulator runtime for {host_arch}:"),
+    );
+    for (idx, choice) in choices.iter().enumerate() {
+        let num = idx.saturating_add(1);
+        let tag = if choice.recommended {
+            " (Recommended)"
+        } else {
+            ""
+        };
+        write_line(
+            stderr,
+            format_args!("  [{num}] {}{tag} - {}", choice.label, choice.summary),
+        );
+    }
+    write_raw(stderr, format_args!("Choice [1]: "));
+    if let Err(_err) = stderr.flush() {}
+    let mut line = String::new();
+    if input.read_line(&mut line).is_err() {
+        return None;
+    }
+    let picked = line.trim();
+    if picked.is_empty() {
+        return Some(recommended_ios_runtime_for_arch(host_arch).version);
+    }
+    if let Ok(num) = picked.parse::<usize>()
+        && let Some(choice) = num.checked_sub(1).and_then(|idx| choices.get(idx))
+    {
+        return Some(choice.version.clone());
+    }
+    if let Ok(normalized) = normalize_ios_runtime_preference(picked)
+        && choices.iter().any(|choice| choice.version == normalized)
+    {
+        return Some(normalized);
+    }
+    Some(recommended_ios_runtime_for_arch(host_arch).version)
+}
+
 fn parse_setup_args(args: &[String]) -> Result<SetupFlags, String> {
     let mut flags = SetupFlags::default();
     let mut idx = 0usize;
@@ -1113,6 +1182,13 @@ fn parse_setup_args(args: &[String]) -> Result<SetupFlags, String> {
                     .get(idx)
                     .ok_or_else(|| String::from("--engine requires 'podman' or 'docker'"))?;
                 flags.engine = Some(parse_engine_value(val)?);
+            }
+            "--ios-runtime" => {
+                idx = idx.saturating_add(1);
+                let val = args.get(idx).ok_or_else(|| {
+                    String::from("--ios-runtime requires a version such as 26.5 or 27.x")
+                })?;
+                flags.ios_runtime = Some(parse_ios_runtime_value(val)?);
             }
             "--redo" => {
                 idx = idx.saturating_add(1);
@@ -1129,6 +1205,8 @@ fn parse_setup_args(args: &[String]) -> Result<SetupFlags, String> {
             _ => {
                 if let Some(raw) = arg.strip_prefix("--engine=") {
                     flags.engine = Some(parse_engine_value(raw)?);
+                } else if let Some(raw) = arg.strip_prefix("--ios-runtime=") {
+                    flags.ios_runtime = Some(parse_ios_runtime_value(raw)?);
                 } else {
                     return Err(format!("unknown option '{arg}' for setup"));
                 }
@@ -1941,5 +2019,46 @@ esac
         );
         assert_eq!(list_artifacts(&paths).unwrap().len(), 0);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn parse_setup_args_and_interactive_ios_runtime_prompt() {
+        let parsed = parse_setup_args(&strings(&["--ios-runtime", "26.5", "--json"])).unwrap();
+        assert_eq!(parsed.ios_runtime.as_deref(), Some("26.5"));
+        assert!(parsed.json);
+
+        let eq_parsed = parse_setup_args(&strings(&["--ios-runtime=27.x"])).unwrap();
+        assert_eq!(eq_parsed.ios_runtime.as_deref(), Some("27.0"));
+
+        assert!(parse_setup_args(&strings(&["--ios-runtime"])).is_err());
+        assert!(parse_setup_args(&strings(&["--ios-runtime", "../bad"])).is_err());
+
+        let mut stderr = Vec::new();
+        let mut enter_x86 = io::Cursor::new(b"\n".as_slice());
+        assert_eq!(
+            prompt_ios_runtime_choice("x86_64", &mut enter_x86, &mut stderr).as_deref(),
+            Some("26.5")
+        );
+        let rendered = String::from_utf8(stderr).unwrap();
+        assert!(rendered.contains("iOS 26.5 (Recommended)"));
+        assert!(rendered.contains("iOS 27.x"));
+
+        let mut enter_arm = io::Cursor::new(b"\n".as_slice());
+        assert_eq!(
+            prompt_ios_runtime_choice("aarch64", &mut enter_arm, &mut Vec::new()).as_deref(),
+            Some("27.0")
+        );
+
+        let mut pick_two = io::Cursor::new(b"2\n".as_slice());
+        assert_eq!(
+            prompt_ios_runtime_choice("x86_64", &mut pick_two, &mut Vec::new()).as_deref(),
+            Some("27.0")
+        );
+
+        let mut explicit = io::Cursor::new(b"27.x\n".as_slice());
+        assert_eq!(
+            prompt_ios_runtime_choice("x86_64", &mut explicit, &mut Vec::new()).as_deref(),
+            Some("27.0")
+        );
     }
 }

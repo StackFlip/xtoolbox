@@ -304,7 +304,7 @@ fn help_text() -> String {
          \x20   env <setup|on|off> [--json]         Configure shell PATH snippets and bare shims\n\
          \x20   implode [-y|--yes] [--json]         Remove xtoolbox directories cleanly\n\
          \x20   doctor [--json]                     Run host, component, OCI engine, and runtime checks\n\
-         \x20   setup [--engine podman|docker] [--redo <step>] [--json]  Run idempotent onboarding\n\
+         \x20   setup [--engine podman|docker] [--ios-runtime <ver>] [--redo <step>] [--json]  Run idempotent onboarding\n\
          \x20   apple <command> [--help]            Sign in, browse, download, or manage Apple Artifacts\n\
          \x20   run --app <path.app> [--device <sel>] [--terminate-existing] [--screenshot <path>] [--open-url <url>] [--json]  Boot, install & launch .app\n\
          \x20   serve [--socket <path>] [--max-requests <N>] [--json]       Run local JSON RPC socket\n\

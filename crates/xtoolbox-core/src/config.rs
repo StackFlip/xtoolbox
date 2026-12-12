@@ -52,6 +52,9 @@ pub struct ToolboxConfig {
     /// Persisted OCI container engine preference for Linux `xsim` (`podman` or `docker`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_engine: Option<ContainerEngine>,
+    /// Persisted default iOS Simulator runtime preference (for example `"26.5"` or `"27.0"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_ios_runtime: Option<String>,
 }
 
 const fn default_keep_versions() -> u32 {
@@ -67,6 +70,7 @@ impl Default for ToolboxConfig {
             bare_shims: false,
             pins: BTreeMap::new(),
             container_engine: None,
+            preferred_ios_runtime: None,
         }
     }
 }
@@ -135,6 +139,15 @@ impl ToolboxConfig {
         }
         for version in self.pins.values() {
             validate_version_str(version)?;
+        }
+        if let Some(runtime) = &self.preferred_ios_runtime {
+            validate_version_str(runtime)?;
+            if !runtime.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+                return Err(CoreError::InvalidVersion {
+                    version: runtime.clone(),
+                    reason: "preferred_ios_runtime must start with a digit",
+                });
+            }
         }
         Ok(())
     }
@@ -218,12 +231,14 @@ mod tests {
 
         config.channel = Some(Channel::Nightly);
         config.container_engine = Some(ContainerEngine::Docker);
+        config.preferred_ios_runtime = Some(String::from("26.5"));
         config.pin(ComponentId::Xtool, "1.22.2").unwrap();
         config.save(&paths).unwrap();
 
         let reloaded = ToolboxConfig::load(&paths).unwrap();
         assert_eq!(reloaded.effective_channel("1.0.0"), Channel::Nightly);
         assert_eq!(reloaded.container_engine, Some(ContainerEngine::Docker));
+        assert_eq!(reloaded.preferred_ios_runtime.as_deref(), Some("26.5"));
         assert_eq!(reloaded.pinned_version(ComponentId::Xtool), Some("1.22.2"));
         assert!(reloaded.pins.contains_key(&ComponentId::Xtool));
 
@@ -249,5 +264,15 @@ mod tests {
             ToolboxConfig::load(&paths),
             Err(CoreError::ConfigParse { .. })
         ));
+
+        for invalid_rt in ["../bad", "latest"] {
+            let mut invalid_cfg = ToolboxConfig {
+                preferred_ios_runtime: Some(String::from(invalid_rt)),
+                ..ToolboxConfig::default()
+            };
+            assert!(invalid_cfg.save(&paths).is_err());
+            invalid_cfg.preferred_ios_runtime = None;
+            assert!(invalid_cfg.validate().is_ok());
+        }
     }
 }
