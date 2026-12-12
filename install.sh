@@ -75,8 +75,18 @@ detect_os() {
     esac
 }
 
+darwin_has_arm64() {
+    sysctl_bin="${XTOOLBOX_SYSCTL_BIN:-/usr/sbin/sysctl}"
+    [ -x "${sysctl_bin}" ] || return 1
+    [ "$("${sysctl_bin}" -in hw.optional.arm64 2>/dev/null || true)" = "1" ]
+}
+
 detect_arch() {
     raw_arch=$(uname -m)
+    if [ "$(uname -s)" = "Darwin" ] && [ "${raw_arch}" = "x86_64" ] && darwin_has_arm64; then
+        printf 'aarch64'
+        return 0
+    fi
     case "${raw_arch}" in
         x86_64|amd64) printf 'x86_64' ;;
         aarch64|arm64) printf 'aarch64' ;;

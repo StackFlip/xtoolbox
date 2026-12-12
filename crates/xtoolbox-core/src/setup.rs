@@ -10,11 +10,16 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::apple_auth::{KeyringBackend, KeyringProbeEnv, OsKeyring};
+use crate::apple_compat::{
+    CompatErrorCode, CompatMatrix, CompatResolutionError, MacProvisionPlan, MacSetupRequest,
+    ProvisionArtifactAction, bundled_compat_matrix, effective_matrix, resolve_macos_plan,
+};
 use crate::apple_store::{AppleArtifactKind, list_artifacts};
 use crate::atomic::{read_bounded, write_atomic};
 use crate::config::ToolboxConfig;
 use crate::doctor::{DoctorContext, run_doctor, usbmuxd_available};
 use crate::installer::check_xtool_sdk_status;
+use crate::macos_host::MacHostSnapshot;
 use crate::manifest::{ComponentId, PRODUCTION_MINISIGN_PUBKEY, load_cached_manifest};
 use crate::paths::ToolboxPaths;
 use crate::store::ComponentStore;
@@ -196,6 +201,51 @@ pub struct SetupOptions {
     pub doctor_context: Option<DoctorContext>,
     /// Optional injectable [`KeyringProbeEnv`] for offline keyring availability checks.
     pub keyring_probe_env: Option<KeyringProbeEnv>,
+    /// Optional effective UID override (`Some(0)` exercises the fail-closed root guard).
+    pub effective_uid: Option<u32>,
+}
+
+/// Options controlling read-only [`plan_setup_dry_run`].
+#[derive(Debug, Clone, Default)]
+pub struct SetupDryRunOptions {
+    /// Optional explicit Xcode version constraint (`--xcode`).
+    pub xcode_version: Option<String>,
+    /// Optional explicit Simulator runtime constraint (`--ios-runtime`, exact or `"27.x"`).
+    pub ios_runtime: Option<String>,
+    /// Optional explicit container engine preference (`--engine`).
+    pub engine: Option<ContainerEngine>,
+    /// Permit unverified versions while enforcing hard `macos_min` / architecture bounds.
+    pub allow_unverified: bool,
+    /// Optional injectable [`DoctorContext`] for offline deterministic tests.
+    pub doctor_context: Option<DoctorContext>,
+    /// Optional effective UID override (`Some(0)` exercises the fail-closed root guard).
+    pub effective_uid: Option<u32>,
+}
+
+/// Non-mutating setup plan returned by `xtoolbox setup --dry-run`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupDryRunReport {
+    /// `true` when offline planning succeeded with zero errors.
+    pub ok: bool,
+    /// Always `true` for `--dry-run` reports.
+    pub dry_run: bool,
+    /// Host operating system (`"linux"` or `"macos"`).
+    pub os: String,
+    /// Host CPU architecture (`"x86_64"` or `"aarch64"`).
+    pub arch: String,
+    /// Active `compatibility.json` sequence number consulted during planning.
+    pub matrix_sequence: u64,
+    /// Ordered human-readable actions setup would execute without `--dry-run`.
+    pub planned_steps: Vec<String>,
+    /// Read-only `macOS` host snapshot when `os == "macos"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macos_host: Option<MacHostSnapshot>,
+    /// Resolved `macOS` provisioning plan when `os == "macos"` and planning succeeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macos_plan: Option<MacProvisionPlan>,
+    /// Fail-closed compatibility error when `os == "macos"` planning could not proceed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macos_error: Option<CompatResolutionError>,
 }
 
 /// Summary returned by [`run_setup`] for `--json` and text rendering.
@@ -259,12 +309,247 @@ pub fn save_setup_state(paths: &ToolboxPaths, state: &SetupState) -> Result<(), 
     write_atomic(&paths.setup_state_path(), &bytes)
 }
 
+#[cfg(unix)]
+fn process_is_root() -> bool {
+    rustix::process::geteuid().as_raw() == 0
+}
+
+#[cfg(not(unix))]
+const fn process_is_root() -> bool {
+    false
+}
+
+/// Refuses privileged execution when running as `root` (`euid == 0`) before touching disk or state.
+///
+/// # Errors
+///
+/// Returns [`CoreError::SetupStepFailed`] when `effective_uid == Some(0)` or the current
+/// Unix process effective user ID is `0`.
+pub fn reject_if_root(effective_uid: Option<u32>) -> Result<(), CoreError> {
+    let is_root = effective_uid.map_or_else(process_is_root, |uid| uid == 0);
+    if is_root {
+        return Err(CoreError::SetupStepFailed {
+            step: "root_guard",
+            message: String::from(
+                "refusing to run 'xtoolbox setup' as root (euid 0); run as your normal user account",
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Plans `xtoolbox setup --dry-run` strictly offline without writing files or invoking installers.
+///
+/// # Errors
+///
+/// Returns [`CoreError`] when running as root (`euid == 0`), an invalid `--ios-runtime`
+/// or `--xcode` value is supplied, or embedded `compatibility.json` fails validation.
+pub fn plan_setup_dry_run(
+    paths: &ToolboxPaths,
+    options: &SetupDryRunOptions,
+) -> Result<SetupDryRunReport, CoreError> {
+    reject_if_root(options.effective_uid)?;
+    if let Some(xcode_ver) = options.xcode_version.as_deref() {
+        crate::validate_version_str(xcode_ver)?;
+    }
+    let bundled = bundled_compat_matrix()?;
+    let matrix = effective_matrix(bundled, None);
+    let ctx = options
+        .doctor_context
+        .clone()
+        .unwrap_or_else(|| DoctorContext::from_process(paths.clone()));
+    if ctx.os == "macos" {
+        return Ok(plan_macos_dry_run(&ctx, &matrix, options));
+    }
+    plan_linux_dry_run(paths, &ctx, &matrix, options)
+}
+
+fn plan_macos_dry_run(
+    ctx: &DoctorContext,
+    matrix: &CompatMatrix,
+    options: &SetupDryRunOptions,
+) -> SetupDryRunReport {
+    let Some(snapshot) = ctx.macos_host.clone() else {
+        return macos_dry_run_error(
+            ctx,
+            matrix.sequence,
+            None,
+            CompatErrorCode::InvalidInput,
+            "macOS host probe snapshot is unavailable",
+            vec![String::from(
+                "Retry on a macOS host with SystemVersion.plist readable.",
+            )],
+        );
+    };
+    let facts = match snapshot.to_host_facts() {
+        Ok(f) => f,
+        Err(err) => {
+            return macos_dry_run_error(
+                ctx,
+                matrix.sequence,
+                Some(snapshot),
+                CompatErrorCode::InvalidInput,
+                &err.to_string(),
+                vec![String::from(
+                    "Ensure /System/Library/CoreServices/SystemVersion.plist is readable.",
+                )],
+            );
+        }
+    };
+    let req = MacSetupRequest {
+        xcode_version: options.xcode_version.clone(),
+        ios_runtime: options.ios_runtime.clone(),
+        allow_unverified: options.allow_unverified,
+    };
+    match resolve_macos_plan(
+        matrix,
+        &facts,
+        &snapshot.installed_xcodes,
+        &snapshot.installed_runtimes,
+        &req,
+    ) {
+        Ok(plan) => SetupDryRunReport {
+            ok: true,
+            dry_run: true,
+            os: ctx.os.clone(),
+            arch: ctx.arch.clone(),
+            matrix_sequence: matrix.sequence,
+            planned_steps: build_macos_planned_steps(&plan, &snapshot),
+            macos_host: Some(snapshot),
+            macos_plan: Some(plan),
+            macos_error: None,
+        },
+        Err(compat_err) => SetupDryRunReport {
+            ok: false,
+            dry_run: true,
+            os: ctx.os.clone(),
+            arch: ctx.arch.clone(),
+            matrix_sequence: matrix.sequence,
+            planned_steps: Vec::new(),
+            macos_host: Some(snapshot),
+            macos_plan: None,
+            macos_error: Some(compat_err),
+        },
+    }
+}
+
+fn macos_dry_run_error(
+    ctx: &DoctorContext,
+    matrix_sequence: u64,
+    macos_host: Option<MacHostSnapshot>,
+    code: CompatErrorCode,
+    message: &str,
+    remediation: Vec<String>,
+) -> SetupDryRunReport {
+    SetupDryRunReport {
+        ok: false,
+        dry_run: true,
+        os: ctx.os.clone(),
+        arch: ctx.arch.clone(),
+        matrix_sequence,
+        planned_steps: Vec::new(),
+        macos_host,
+        macos_plan: None,
+        macos_error: Some(CompatResolutionError {
+            code,
+            matrix_sequence,
+            message: message.to_owned(),
+            remediation,
+        }),
+    }
+}
+
+fn build_macos_planned_steps(plan: &MacProvisionPlan, snapshot: &MacHostSnapshot) -> Vec<String> {
+    let mut steps = Vec::new();
+    if snapshot.running_under_rosetta {
+        steps.push(String::from(
+            "Warn: running under Rosetta 2; reinstall native macos-aarch64 binary",
+        ));
+    }
+    match (plan.xcode_action, &plan.reused_xcode_path) {
+        (ProvisionArtifactAction::ReuseInstalled, Some(path)) => steps.push(format!(
+            "Reuse installed Xcode {} ({}) at {}",
+            plan.selected_xcode_version,
+            plan.selected_xcode_build,
+            path.display()
+        )),
+        _ => steps.push(format!(
+            "Authenticate with Apple IDMSA, download Xcode {} ({}, {}), verify signature, expand into /Applications, and configure first launch",
+            plan.selected_xcode_version, plan.selected_xcode_build, plan.selected_xcode_variant
+        )),
+    }
+    match plan.runtime_action {
+        ProvisionArtifactAction::ReuseInstalled => steps.push(format!(
+            "Reuse Ready iOS {} Simulator runtime ({})",
+            plan.selected_runtime_version, plan.selected_runtime_build
+        )),
+        ProvisionArtifactAction::DownloadAndInstall => steps.push(format!(
+            "Install iOS {} Simulator runtime ({}, {})",
+            plan.selected_runtime_version,
+            plan.selected_runtime_build,
+            plan.selected_runtime_variant
+        )),
+    }
+    steps.push(String::from(
+        "Write CONFIG/env snippets and verify Xcode/CoreSimulator readiness",
+    ));
+    steps
+}
+
+fn plan_linux_dry_run(
+    paths: &ToolboxPaths,
+    ctx: &DoctorContext,
+    matrix: &CompatMatrix,
+    options: &SetupDryRunOptions,
+) -> Result<SetupDryRunReport, CoreError> {
+    let config = ToolboxConfig::load(paths)?;
+    let requested_runtime = match options.ios_runtime.as_deref() {
+        Some(raw) => normalize_ios_runtime_preference(raw)?,
+        None => config
+            .preferred_ios_runtime
+            .unwrap_or_else(|| recommended_ios_runtime_for_arch(&ctx.arch).version),
+    };
+    let engine_desc = options.engine.or(config.container_engine).map_or_else(
+        || String::from("auto-detect (podman preferred)"),
+        |eng| eng.as_str().to_owned(),
+    );
+    let has_xip = has_ready_xcode_xip(paths);
+    let apple_action = if has_xip {
+        format!("Reuse stored Xcode.xip with preferred iOS {requested_runtime} runtime")
+    } else {
+        format!(
+            "Prompt/import Xcode.xip via 'xtoolbox apple import' or 'xtoolbox apple login' (iOS {requested_runtime})"
+        )
+    };
+    Ok(SetupDryRunReport {
+        ok: true,
+        dry_run: true,
+        os: ctx.os.clone(),
+        arch: ctx.arch.clone(),
+        matrix_sequence: matrix.sequence,
+        planned_steps: vec![
+            format!("Run offline host doctor checks for {}-{}", ctx.os, ctx.arch),
+            String::from("Verify managed xtool and isolated swift components"),
+            format!("Configure OCI container engine: {engine_desc}"),
+            format!(
+                "Write shell environment snippets ({} and {})",
+                paths.env_sh_path().display(),
+                paths.env_fish_path().display()
+            ),
+            apple_action,
+        ],
+        macos_host: None,
+        macos_plan: None,
+        macos_error: None,
+    })
+}
+
 /// Executes the idempotent, resumable setup sequence and persists `STATE/setup.json`.
 ///
 /// # Errors
 ///
-/// Returns [`CoreError`] when loading/saving `STATE/setup.json` or writing
-/// atomic shell snippets fails fatally.
+/// Returns [`CoreError`] when running as root (`euid == 0`), loading/saving
+/// `STATE/setup.json`, or writing atomic shell snippets fails fatally.
 pub fn run_setup<F>(
     paths: &ToolboxPaths,
     options: &SetupOptions,
@@ -273,6 +558,7 @@ pub fn run_setup<F>(
 where
     F: FnMut(&SetupEvent),
 {
+    reject_if_root(options.effective_uid)?;
     let mut state = load_setup_state(paths)?;
     if options.from_installer {
         state.from_installer = true;
@@ -811,6 +1097,7 @@ mod tests {
             allow_loopback_http: false,
             os: String::from("linux"),
             arch: String::from("x86_64"),
+            macos_host: None,
         };
         let keyring_env = KeyringProbeEnv {
             os: String::from("linux"),
@@ -824,6 +1111,7 @@ mod tests {
             ios_runtime: None,
             doctor_context: Some(doctor_ctx),
             keyring_probe_env: Some(keyring_env),
+            effective_uid: Some(1_000),
         };
         (paths, options)
     }
@@ -1210,5 +1498,164 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, CoreError::InvalidVersion { .. }));
+    }
+
+    #[test]
+    fn setup_and_dry_run_refuse_root_euid_without_touching_disk() {
+        let dir = TempDir::new().unwrap();
+        let (paths, mut options) = make_isolated_setup_options(&dir);
+        options.effective_uid = Some(0);
+
+        let err = run_setup(&paths, &options, |_| {}).unwrap_err();
+        assert!(matches!(
+            err,
+            CoreError::SetupStepFailed {
+                step: "root_guard",
+                ..
+            }
+        ));
+        assert!(!paths.setup_state_path().exists());
+        assert!(!paths.env_sh_path().exists());
+
+        let dry_err = plan_setup_dry_run(
+            &paths,
+            &SetupDryRunOptions {
+                effective_uid: Some(0),
+                ..SetupDryRunOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            dry_err,
+            CoreError::SetupStepFailed {
+                step: "root_guard",
+                ..
+            }
+        ));
+    }
+
+    #[cfg(test)]
+    fn make_macos_ctx_fixture(
+        dir: &TempDir,
+        macos_version: &str,
+        with_installed_xcode: bool,
+    ) -> (ToolboxPaths, DoctorContext) {
+        use crate::apple_compat::{InstalledRuntimeSummary, InstalledXcodeSummary};
+
+        let (paths, options) = make_isolated_setup_options(dir);
+        let mut ctx = options.doctor_context.unwrap();
+        ctx.os = String::from("macos");
+        ctx.arch = String::from("aarch64");
+        let (xcodes, runtimes, clt_only) = if with_installed_xcode {
+            (
+                vec![InstalledXcodeSummary {
+                    path: std::path::PathBuf::from("/Applications/Xcode-26.6.app"),
+                    version: String::from("26.6"),
+                    build: String::from("17F113"),
+                    min_macos: String::from("26.2"),
+                    bundled_ios_sdk: String::from("26.5"),
+                    active: true,
+                }],
+                vec![InstalledRuntimeSummary {
+                    platform: String::from("iOS"),
+                    version: String::from("26.5"),
+                    build: String::from("23F77"),
+                    ready: true,
+                }],
+                false,
+            )
+        } else {
+            (Vec::new(), Vec::new(), true)
+        };
+        ctx.macos_host = Some(MacHostSnapshot {
+            macos_version: Some(macos_version.to_owned()),
+            macos_build: Some(String::from("25E210")),
+            product_name: Some(String::from("macOS")),
+            physical_arch: String::from("arm64"),
+            process_arch: String::from("aarch64"),
+            running_under_rosetta: false,
+            active_developer_dir: None,
+            command_line_tools_only: clt_only,
+            installed_xcodes: xcodes,
+            installed_runtimes: runtimes,
+            available_disk_bytes: Some(80 * 1024 * 1024 * 1024),
+            probe_notes: Vec::new(),
+        });
+        (paths, ctx)
+    }
+
+    #[test]
+    fn plan_setup_dry_run_macos_fresh_reused_and_incompatible_stays_read_only() {
+        let dir = TempDir::new().unwrap();
+        let (paths, fresh_ctx) = make_macos_ctx_fixture(&dir, "26.4", false);
+        let fresh = plan_setup_dry_run(
+            &paths,
+            &SetupDryRunOptions {
+                ios_runtime: Some(String::from("26.5")),
+                doctor_context: Some(fresh_ctx),
+                effective_uid: Some(1_000),
+                ..SetupDryRunOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(fresh.ok);
+        assert!(fresh.dry_run);
+        assert_eq!(
+            fresh.macos_plan.as_ref().unwrap().selected_xcode_version,
+            "26.6"
+        );
+        assert!(!paths.data_dir().exists());
+
+        let (_, reused_ctx) = make_macos_ctx_fixture(&dir, "26.4", true);
+        let reused = plan_setup_dry_run(
+            &paths,
+            &SetupDryRunOptions {
+                doctor_context: Some(reused_ctx),
+                effective_uid: Some(1_000),
+                ..SetupDryRunOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(reused.ok);
+        assert!(!reused.macos_plan.as_ref().unwrap().need_apple_auth);
+
+        let (_, old_ctx) = make_macos_ctx_fixture(&dir, "14.5", false);
+        let old = plan_setup_dry_run(
+            &paths,
+            &SetupDryRunOptions {
+                doctor_context: Some(old_ctx),
+                effective_uid: Some(1_000),
+                ..SetupDryRunOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(!old.ok);
+        assert_eq!(
+            old.macos_error.unwrap().code,
+            CompatErrorCode::HostMacosTooOld
+        );
+    }
+
+    #[test]
+    fn plan_setup_dry_run_linux_stays_read_only() {
+        let dir = TempDir::new().unwrap();
+        let (paths, options) = make_isolated_setup_options(&dir);
+        let report = plan_setup_dry_run(
+            &paths,
+            &SetupDryRunOptions {
+                ios_runtime: Some(String::from("26.5")),
+                engine: Some(ContainerEngine::Podman),
+                doctor_context: options.doctor_context,
+                effective_uid: Some(1_000),
+                ..SetupDryRunOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(report.ok);
+        assert!(report.dry_run);
+        assert_eq!(report.os, "linux");
+        assert!(report.planned_steps.iter().any(|s| s.contains("podman")));
+        assert!(!paths.config_dir().exists());
+        assert!(!paths.state_dir().exists());
     }
 }

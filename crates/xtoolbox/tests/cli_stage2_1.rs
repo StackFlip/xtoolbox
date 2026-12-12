@@ -190,11 +190,42 @@ mod stage2_cli_tests {
         let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(parsed["ok"], true);
         let checks = parsed["checks"].as_array().unwrap();
-        assert_eq!(checks.len(), 11);
+        let expected_checks = if cfg!(target_os = "macos") { 16 } else { 11 };
+        assert_eq!(checks.len(), expected_checks);
         assert!(checks.iter().any(|c| c["id"] == "container_engine"));
         assert!(checks.iter().any(|c| c["id"] == "xsim_runtime"));
+        if cfg!(target_os = "macos") {
+            assert!(checks.iter().any(|c| c["id"] == "macos_host"));
+            assert!(checks.iter().any(|c| c["id"] == "rosetta"));
+            assert!(checks.iter().any(|c| c["id"] == "xcode_installation"));
+            assert!(checks.iter().any(|c| c["id"] == "macos_sim_runtimes"));
+            assert!(checks.iter().any(|c| c["id"] == "macos_compat_plan"));
+        }
         assert!(!fake_home.join(".config/xtool").exists());
         assert!(!fake_home.join(".swiftpm").exists());
+    }
+
+    #[test]
+    fn cli_setup_dry_run_json_is_read_only_and_emits_valid_json() {
+        let dir = TempDir::new().unwrap();
+        let tb_home = dir.path().join("tb");
+        let fake_home = dir.path().join("home");
+        fs::create_dir_all(&fake_home).unwrap();
+
+        let out = run_cli_isolated(&tb_home, &fake_home, &["setup", "--dry-run", "--json"]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.stderr, [] as [u8; 0]);
+
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["dry_run"], true);
+        assert!(parsed["matrix_sequence"].as_u64().unwrap() > 0);
+        assert_ne!(parsed["planned_steps"].as_array().unwrap().len(), 0);
+        assert!(!tb_home.exists());
     }
 
     #[test]

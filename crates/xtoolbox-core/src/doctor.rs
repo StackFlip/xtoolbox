@@ -12,9 +12,14 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::apple_compat::{
+    CompatErrorCode, MacSetupRequest, ProvisionArtifactAction, bundled_compat_matrix,
+    effective_matrix, resolve_macos_plan,
+};
 use crate::apple_store::{DEFAULT_DISK_SPACE_FLOOR_BYTES, available_disk_space_bytes};
 use crate::config::ToolboxConfig;
 use crate::installer::collect_compat_warnings;
+use crate::macos_host::{MacHostSnapshot, probe_macos_host};
 use crate::manifest::{ComponentId, PRODUCTION_MINISIGN_PUBKEY, load_cached_manifest};
 use crate::paths::ToolboxPaths;
 use crate::store::ComponentStore;
@@ -96,6 +101,8 @@ pub struct DoctorContext {
     pub os: String,
     /// Host CPU architecture.
     pub arch: String,
+    /// Optional read-only `macOS` host snapshot (`None` on Linux).
+    pub macos_host: Option<MacHostSnapshot>,
 }
 
 impl DoctorContext {
@@ -106,9 +113,15 @@ impl DoctorContext {
     )]
     #[must_use]
     pub fn from_process(paths: ToolboxPaths) -> Self {
+        let user_home = env::var_os("HOME").map(PathBuf::from);
+        let macos_host = if env::consts::OS == "macos" {
+            Some(probe_macos_host(user_home.as_deref(), paths.data_dir()))
+        } else {
+            None
+        };
         Self {
             paths,
-            user_home: env::var_os("HOME").map(PathBuf::from),
+            user_home,
             path_env: env::var_os("PATH"),
             fuse_device_path: PathBuf::from(DEFAULT_FUSE_DEVICE),
             usbmuxd_socket_paths: DEFAULT_USBMUXD_SOCKETS.iter().map(PathBuf::from).collect(),
@@ -117,6 +130,7 @@ impl DoctorContext {
             allow_loopback_http: false,
             os: env::consts::OS.to_owned(),
             arch: env::consts::ARCH.to_owned(),
+            macos_host,
         }
     }
 }
@@ -189,7 +203,7 @@ fn is_unix_socket(path: &Path) -> bool {
 /// Panics only if an internal check-count invariant is violated.
 #[must_use]
 pub fn run_doctor(ctx: &DoctorContext) -> DoctorReport {
-    let checks = vec![
+    let mut checks = vec![
         check_os_arch(ctx),
         check_disk_space(ctx),
         check_fuse_appimage(ctx),
@@ -210,8 +224,13 @@ pub fn run_doctor(ctx: &DoctorContext) -> DoctorReport {
         check_container_engine(ctx),
         check_xsim_runtime(ctx),
     ];
+    if ctx.os == "macos" {
+        checks.extend(check_macos_diagnostics(ctx.macos_host.as_ref()));
+        assert_eq!(checks.len(), 16);
+    } else {
+        assert_eq!(checks.len(), 11);
+    }
     let ok = checks.iter().all(|check| check.status != CheckStatus::Fail);
-    assert_eq!(checks.len(), 11);
     DoctorReport {
         ok,
         os: ctx.os.clone(),
@@ -574,6 +593,26 @@ fn check_container_engine(ctx: &DoctorContext) -> DoctorCheck {
 
 fn check_xsim_runtime(ctx: &DoctorContext) -> DoctorCheck {
     if ctx.os == "macos" {
+        if let Some(snapshot) = &ctx.macos_host {
+            if let Some(xcode) = snapshot.active_xcode() {
+                return DoctorCheck {
+                    id: String::from("xsim_runtime"),
+                    status: CheckStatus::Ok,
+                    summary: format!("native xcrun simctl via Xcode {}", xcode.version),
+                    detail: format!(
+                        "xtoolbox simctl passes through to {} (iOS SDK {})",
+                        xcode.path.display(),
+                        xcode.bundled_ios_sdk
+                    ),
+                };
+            }
+            return DoctorCheck {
+                id: String::from("xsim_runtime"),
+                status: CheckStatus::Warn,
+                summary: String::from("native xcrun simctl requires an active Xcode.app"),
+                detail: String::from("run 'xtoolbox setup' to install or activate Xcode.app"),
+            };
+        }
         return DoctorCheck {
             id: String::from("xsim_runtime"),
             status: CheckStatus::Ok,
@@ -610,6 +649,270 @@ fn check_xsim_runtime(ctx: &DoctorContext) -> DoctorCheck {
     }
 }
 
+fn check_macos_diagnostics(snapshot: Option<&MacHostSnapshot>) -> [DoctorCheck; 5] {
+    [
+        check_macos_host_info(snapshot),
+        check_rosetta_status(snapshot),
+        check_xcode_installation(snapshot),
+        check_macos_sim_runtimes(snapshot),
+        check_macos_compat_plan(snapshot),
+    ]
+}
+
+fn check_macos_host_info(snapshot: Option<&MacHostSnapshot>) -> DoctorCheck {
+    let Some(snap) = snapshot else {
+        return DoctorCheck {
+            id: String::from("macos_host"),
+            status: CheckStatus::Warn,
+            summary: String::from("macOS host probe snapshot unavailable"),
+            detail: String::from("host version and installed Xcode bundles were not probed"),
+        };
+    };
+    let Some(ver) = &snap.macos_version else {
+        return DoctorCheck {
+            id: String::from("macos_host"),
+            status: CheckStatus::Warn,
+            summary: format!(
+                "could not determine macOS version (arch {})",
+                snap.physical_arch
+            ),
+            detail: snap.probe_notes.join("; "),
+        };
+    };
+    let build = snap.macos_build.as_deref().unwrap_or("unknown");
+    let mode_note = if snap.command_line_tools_only {
+        "CommandLineTools active without Xcode.app"
+    } else if snap.active_developer_dir.is_some() {
+        "developer directory configured"
+    } else {
+        "no active developer directory configured"
+    };
+    DoctorCheck {
+        id: String::from("macos_host"),
+        status: CheckStatus::Ok,
+        summary: format!("macOS {ver} ({build}) on physical {}", snap.physical_arch),
+        detail: if snap.probe_notes.is_empty() {
+            mode_note.to_owned()
+        } else {
+            format!("{mode_note}; {}", snap.probe_notes.join("; "))
+        },
+    }
+}
+
+fn check_rosetta_status(snapshot: Option<&MacHostSnapshot>) -> DoctorCheck {
+    let Some(snap) = snapshot else {
+        return DoctorCheck {
+            id: String::from("rosetta"),
+            status: CheckStatus::Ok,
+            summary: String::from("Rosetta translation probe skipped"),
+            detail: String::from("host snapshot unavailable"),
+        };
+    };
+    if snap.running_under_rosetta {
+        DoctorCheck {
+            id: String::from("rosetta"),
+            status: CheckStatus::Warn,
+            summary: String::from("running x86_64 binary under Rosetta on Apple Silicon"),
+            detail: String::from(
+                "reinstall the native macos-aarch64 xtoolbox binary for native arm64 builds",
+            ),
+        }
+    } else {
+        DoctorCheck {
+            id: String::from("rosetta"),
+            status: CheckStatus::Ok,
+            summary: format!(
+                "native {} process on physical {}",
+                snap.process_arch, snap.physical_arch
+            ),
+            detail: String::from("no Rosetta 2 binary translation active"),
+        }
+    }
+}
+
+fn check_xcode_installation(snapshot: Option<&MacHostSnapshot>) -> DoctorCheck {
+    let Some(snap) = snapshot else {
+        return DoctorCheck {
+            id: String::from("xcode_installation"),
+            status: CheckStatus::Warn,
+            summary: String::from("Xcode discovery skipped (no macOS host snapshot)"),
+            detail: String::from("run 'xtoolbox setup --dry-run' on macOS to inspect Xcode.app"),
+        };
+    };
+    if let Some(active) = snap.active_xcode() {
+        return DoctorCheck {
+            id: String::from("xcode_installation"),
+            status: CheckStatus::Ok,
+            summary: format!(
+                "Xcode {} ({}) active (iOS SDK {})",
+                active.version, active.build, active.bundled_ios_sdk
+            ),
+            detail: active.path.display().to_string(),
+        };
+    }
+    if !snap.installed_xcodes.is_empty() {
+        return DoctorCheck {
+            id: String::from("xcode_installation"),
+            status: CheckStatus::Warn,
+            summary: format!(
+                "{} Xcode bundle(s) found but none active via xcode-select -p",
+                snap.installed_xcodes.len()
+            ),
+            detail: String::from(
+                "run 'sudo xcode-select -s <Xcode.app>/Contents/Developer' or 'xtoolbox setup'",
+            ),
+        };
+    }
+    DoctorCheck {
+        id: String::from("xcode_installation"),
+        status: CheckStatus::Warn,
+        summary: if snap.command_line_tools_only {
+            String::from("CommandLineTools installed without full Xcode.app")
+        } else {
+            String::from("no Xcode.app installation detected")
+        },
+        detail: String::from("run 'xtoolbox setup' to plan or install a compatible Xcode.app"),
+    }
+}
+
+fn check_macos_sim_runtimes(snapshot: Option<&MacHostSnapshot>) -> DoctorCheck {
+    let Some(snap) = snapshot else {
+        return DoctorCheck {
+            id: String::from("macos_sim_runtimes"),
+            status: CheckStatus::Warn,
+            summary: String::from("Simulator runtime discovery skipped"),
+            detail: String::from("no macOS host snapshot available"),
+        };
+    };
+    if snap.active_xcode().is_none() {
+        return DoctorCheck {
+            id: String::from("macos_sim_runtimes"),
+            status: CheckStatus::Warn,
+            summary: String::from("Simulator runtimes uninspected without active Xcode.app"),
+            detail: String::from("activate or install Xcode.app before running CoreSimulator"),
+        };
+    }
+    let ready_versions: Vec<String> = snap
+        .installed_runtimes
+        .iter()
+        .filter(|rt| rt.ready && rt.platform.eq_ignore_ascii_case("iOS"))
+        .map(|rt| format!("iOS {} ({})", rt.version, rt.build))
+        .collect();
+    if ready_versions.is_empty() {
+        DoctorCheck {
+            id: String::from("macos_sim_runtimes"),
+            status: CheckStatus::Warn,
+            summary: String::from("no Ready iOS Simulator runtimes registered"),
+            detail: String::from("run 'xtoolbox setup' or 'xcodebuild -downloadPlatform iOS'"),
+        }
+    } else {
+        DoctorCheck {
+            id: String::from("macos_sim_runtimes"),
+            status: CheckStatus::Ok,
+            summary: format!("{} Ready iOS runtime(s)", ready_versions.len()),
+            detail: ready_versions.join(", "),
+        }
+    }
+}
+
+fn check_macos_compat_plan(snapshot: Option<&MacHostSnapshot>) -> DoctorCheck {
+    let bundled = match bundled_compat_matrix() {
+        Ok(m) => effective_matrix(m, None),
+        Err(err) => {
+            return DoctorCheck {
+                id: String::from("macos_compat_plan"),
+                status: CheckStatus::Fail,
+                summary: String::from("corrupt embedded compatibility.json"),
+                detail: err.to_string(),
+            };
+        }
+    };
+    let Some(snap) = snapshot else {
+        return DoctorCheck {
+            id: String::from("macos_compat_plan"),
+            status: CheckStatus::Warn,
+            summary: String::from("compatibility plan skipped without macOS snapshot"),
+            detail: format!("embedded compatibility.json seq {}", bundled.sequence),
+        };
+    };
+    let Ok(facts) = snap.to_host_facts() else {
+        return DoctorCheck {
+            id: String::from("macos_compat_plan"),
+            status: CheckStatus::Warn,
+            summary: String::from("compatibility plan skipped (host macOS version missing)"),
+            detail: format!("embedded compatibility.json seq {}", bundled.sequence),
+        };
+    };
+    match resolve_macos_plan(
+        &bundled,
+        &facts,
+        &snap.installed_xcodes,
+        &snap.installed_runtimes,
+        &MacSetupRequest::default(),
+    ) {
+        Ok(plan) => format_compat_plan_ok(&plan),
+        Err(err) => DoctorCheck {
+            id: String::from("macos_compat_plan"),
+            status: CheckStatus::Warn,
+            summary: format!(
+                "compat check [{}]: {}",
+                compat_error_label(err.code),
+                err.message
+            ),
+            detail: err.remediation.join("; "),
+        },
+    }
+}
+
+fn format_compat_plan_ok(plan: &crate::apple_compat::MacProvisionPlan) -> DoctorCheck {
+    let xc_tag = artifact_action_label(plan.xcode_action);
+    let rt_tag = artifact_action_label(plan.runtime_action);
+    if plan.warnings.is_empty() {
+        return DoctorCheck {
+            id: String::from("macos_compat_plan"),
+            status: CheckStatus::Ok,
+            summary: format!(
+                "plan Xcode {} ({xc_tag}) + iOS {} ({rt_tag})",
+                plan.selected_xcode_version, plan.selected_runtime_version
+            ),
+            detail: format!("offline compatibility matrix seq {}", plan.matrix_sequence),
+        };
+    }
+    let warn_msg: Vec<&str> = plan.warnings.iter().map(|w| w.message.as_str()).collect();
+    DoctorCheck {
+        id: String::from("macos_compat_plan"),
+        status: CheckStatus::Warn,
+        summary: format!(
+            "plan Xcode {} + iOS {} ({} warning(s))",
+            plan.selected_xcode_version,
+            plan.selected_runtime_version,
+            plan.warnings.len()
+        ),
+        detail: warn_msg.join("; "),
+    }
+}
+
+const fn artifact_action_label(action: ProvisionArtifactAction) -> &'static str {
+    match action {
+        ProvisionArtifactAction::ReuseInstalled => "reuse",
+        ProvisionArtifactAction::DownloadAndInstall => "install",
+    }
+}
+
+const fn compat_error_label(code: CompatErrorCode) -> &'static str {
+    match code {
+        CompatErrorCode::HostMacosTooOld => "host_macos_too_old",
+        CompatErrorCode::UnknownHostMacosMajor => "unknown_host_macos_major",
+        CompatErrorCode::RuntimeRequiresNewerMacos => "runtime_requires_newer_macos",
+        CompatErrorCode::XcodeIncompatibleWithHost => "xcode_incompatible_with_host",
+        CompatErrorCode::NoVerifiedCombination => "no_verified_combination",
+        CompatErrorCode::UnknownXcode => "unknown_xcode",
+        CompatErrorCode::UnknownRuntime => "unknown_runtime",
+        CompatErrorCode::InsufficientDiskSpace => "insufficient_disk_space",
+        CompatErrorCode::InvalidInput => "invalid_input",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -635,6 +938,7 @@ mod tests {
             allow_loopback_http: false,
             os: String::from("linux"),
             arch: String::from("x86_64"),
+            macos_host: None,
         }
     }
 
@@ -756,5 +1060,127 @@ mod tests {
                 .status,
             CheckStatus::Fail
         );
+    }
+
+    #[test]
+    fn doctor_reports_macos_rosetta_clt_only_and_old_host() {
+        use crate::macos_host::COMMAND_LINE_TOOLS_DEV_DIR;
+
+        let dir = TempDir::new().unwrap();
+        let mut ctx = make_isolated_ctx(&dir);
+        ctx.os = String::from("macos");
+        ctx.arch = String::from("x86_64");
+        ctx.disk_space_floor_bytes = 1_024;
+        ctx.macos_host = Some(MacHostSnapshot {
+            macos_version: Some(String::from("15.6.1")),
+            macos_build: Some(String::from("24G90")),
+            product_name: Some(String::from("macOS")),
+            physical_arch: String::from("arm64"),
+            process_arch: String::from("x86_64"),
+            running_under_rosetta: true,
+            active_developer_dir: Some(PathBuf::from(COMMAND_LINE_TOOLS_DEV_DIR)),
+            command_line_tools_only: true,
+            installed_xcodes: Vec::new(),
+            installed_runtimes: Vec::new(),
+            available_disk_bytes: Some(80 * 1024 * 1024 * 1024),
+            probe_notes: Vec::new(),
+        });
+
+        let find_status =
+            |rep: &DoctorReport, id: &str| rep.checks.iter().find(|c| c.id == id).unwrap().status;
+
+        let clt_report = run_doctor(&ctx);
+        assert!(clt_report.ok);
+        assert_eq!(clt_report.checks.len(), 16);
+        assert_eq!(find_status(&clt_report, "macos_host"), CheckStatus::Ok);
+        assert_eq!(find_status(&clt_report, "rosetta"), CheckStatus::Warn);
+        assert_eq!(
+            find_status(&clt_report, "xcode_installation"),
+            CheckStatus::Warn
+        );
+        assert_eq!(
+            find_status(&clt_report, "macos_sim_runtimes"),
+            CheckStatus::Warn
+        );
+        assert_eq!(find_status(&clt_report, "xsim_runtime"), CheckStatus::Warn);
+        let compat_rosetta = clt_report
+            .checks
+            .iter()
+            .find(|c| c.id == "macos_compat_plan")
+            .unwrap();
+        assert_eq!(compat_rosetta.status, CheckStatus::Warn);
+        assert!(compat_rosetta.detail.contains("Rosetta 2"));
+
+        if let Some(snap) = ctx.macos_host.as_mut() {
+            snap.macos_version = Some(String::from("14.5"));
+        }
+        let old_report = run_doctor(&ctx);
+        assert!(old_report.ok);
+        let compat = old_report
+            .checks
+            .iter()
+            .find(|c| c.id == "macos_compat_plan")
+            .unwrap();
+        assert_eq!(compat.status, CheckStatus::Warn);
+        assert!(compat.summary.contains("host_macos_too_old"));
+    }
+
+    #[test]
+    fn doctor_reports_macos_ready_xcode_and_runtime() {
+        use crate::apple_compat::{InstalledRuntimeSummary, InstalledXcodeSummary};
+
+        let dir = TempDir::new().unwrap();
+        let mut ctx = make_isolated_ctx(&dir);
+        ctx.os = String::from("macos");
+        ctx.arch = String::from("aarch64");
+        ctx.disk_space_floor_bytes = 1_024;
+        ctx.macos_host = Some(MacHostSnapshot {
+            macos_version: Some(String::from("26.4")),
+            macos_build: Some(String::from("25E210")),
+            product_name: Some(String::from("macOS")),
+            physical_arch: String::from("arm64"),
+            process_arch: String::from("aarch64"),
+            running_under_rosetta: false,
+            active_developer_dir: Some(PathBuf::from(
+                "/Applications/Xcode-26.6.app/Contents/Developer",
+            )),
+            command_line_tools_only: false,
+            installed_xcodes: vec![InstalledXcodeSummary {
+                path: PathBuf::from("/Applications/Xcode-26.6.app"),
+                version: String::from("26.6"),
+                build: String::from("17F113"),
+                min_macos: String::from("26.2"),
+                bundled_ios_sdk: String::from("26.5"),
+                active: true,
+            }],
+            installed_runtimes: vec![InstalledRuntimeSummary {
+                platform: String::from("iOS"),
+                version: String::from("26.5"),
+                build: String::from("23F77"),
+                ready: true,
+            }],
+            available_disk_bytes: Some(80 * 1024 * 1024 * 1024),
+            probe_notes: Vec::new(),
+        });
+
+        let ready_report = run_doctor(&ctx);
+        assert!(ready_report.ok);
+        assert_eq!(ready_report.checks.len(), 16);
+        for id in [
+            "macos_host",
+            "rosetta",
+            "xcode_installation",
+            "macos_sim_runtimes",
+            "xsim_runtime",
+            "macos_compat_plan",
+        ] {
+            let status = ready_report
+                .checks
+                .iter()
+                .find(|c| c.id == id)
+                .unwrap()
+                .status;
+            assert_eq!(status, CheckStatus::Ok, "{id}");
+        }
     }
 }

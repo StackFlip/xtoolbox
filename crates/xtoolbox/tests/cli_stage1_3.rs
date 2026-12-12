@@ -714,4 +714,85 @@ mod stage1_3_tests {
         assert!(!dir.path().join("data/current").exists());
         assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0);
     }
+
+    #[cfg(unix)]
+    fn write_exec_script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "prepends mock uname directory onto existing PATH for POSIX installer test"
+    )]
+    fn install_sh_detects_apple_silicon_under_rosetta_and_keeps_intel_x86_64() {
+        let dir = TempDir::new().unwrap();
+        let fake_bin = dir.path().join("fake-bin");
+        fs::create_dir_all(&fake_bin).unwrap();
+        write_exec_script(
+            &fake_bin.join("uname"),
+            "#!/bin/sh\ncase \"${1:-}\" in\n  -s) echo Darwin ;;\n  -m) echo x86_64 ;;\n  *) echo unknown ;;\nesac\n",
+        );
+        let sysctl_arm64 = dir.path().join("sysctl-arm64");
+        write_exec_script(&sysctl_arm64, "#!/bin/sh\necho 1\n");
+        let sysctl_intel = dir.path().join("sysctl-intel");
+        write_exec_script(&sysctl_intel, "#!/bin/sh\necho 0\n");
+
+        let arm_tar = build_tar_gz_script("bin/xtoolbox", "#!/bin/sh\necho arm64-bin\n");
+        let x86_tar = build_tar_gz_script("bin/xtoolbox", "#!/bin/sh\necho x86_64-bin\n");
+        let sums = format!(
+            "{}  xtoolbox-macos-aarch64.tar.gz\n{}  xtoolbox-macos-x86_64.tar.gz\n",
+            sha256_hex(&arm_tar),
+            sha256_hex(&x86_tar)
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let (_hits, handle) = spawn_server(
+            listener,
+            vec![
+                ("/1.0.0/SHA256SUMS".into(), sums.clone().into_bytes()),
+                ("/1.0.0/xtoolbox-macos-aarch64.tar.gz".into(), arm_tar),
+                ("/1.0.0/SHA256SUMS".into(), sums.into_bytes()),
+                ("/1.0.0/xtoolbox-macos-x86_64.tar.gz".into(), x86_tar),
+            ],
+            4,
+        );
+
+        let install_sh = repo_root().join("install.sh");
+        let existing_path = std::env::var("PATH").unwrap_or_default();
+        let joined_path = format!("{}:{existing_path}", fake_bin.display());
+
+        for (tag, sysctl_bin, expected_body) in [
+            ("arm64-host", &sysctl_arm64, "arm64-bin"),
+            ("intel-host", &sysctl_intel, "x86_64-bin"),
+        ] {
+            let home = dir.path().join(tag);
+            let tmp = home.join("tmp");
+            fs::create_dir_all(&tmp).unwrap();
+            let out = Command::new("sh")
+                .arg(&install_sh)
+                .env("PATH", &joined_path)
+                .env("XTOOLBOX_SYSCTL_BIN", sysctl_bin)
+                .env("XTOOLBOX_HOME", &home)
+                .env("XTOOLBOX_VERSION", "1.0.0")
+                .env("XTOOLBOX_RELEASE_BASE_URL", &base_url)
+                .env("XTOOLBOX_SKIP_SETUP", "1")
+                .env("TMPDIR", &tmp)
+                .env_remove("XTOOLBOX_DATA_DIR")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{tag}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let installed = fs::read_to_string(home.join("data/bin/xtoolbox")).unwrap();
+            assert!(installed.contains(expected_body), "{tag}: {installed}");
+        }
+        handle.join().unwrap();
+    }
 }

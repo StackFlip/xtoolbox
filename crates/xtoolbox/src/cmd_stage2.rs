@@ -9,7 +9,6 @@ use std::process::{Command, ExitCode};
 
 use serde::Serialize;
 
-use xtoolbox_core::PRODUCT_NAME;
 use xtoolbox_core::apple_auth::{
     AppleCredentials, AppleSessionCookies, AuthSessionSummary, CookiePresence,
     DEFAULT_IDMSA_BASE_URL, IdmsaAuthState, IdmsaAuthStateKind, IdmsaClient, IdmsaConfig,
@@ -35,7 +34,11 @@ use xtoolbox_core::mobile_asset::{
     select_resolved_mobile_asset,
 };
 use xtoolbox_core::paths::ToolboxPaths;
-use xtoolbox_core::setup::{SetupEvent, SetupOptions, SetupReport, SetupStep, run_setup};
+use xtoolbox_core::setup::{
+    SetupDryRunOptions, SetupDryRunReport, SetupEvent, SetupOptions, SetupReport, SetupStep,
+    plan_setup_dry_run, run_setup,
+};
+use xtoolbox_core::{PRODUCT_NAME, validate_version_str};
 
 use xtoolbox_core::swift::{BoundedProcessOutput, run_command_bounded};
 use xtoolbox_core::xsim::{
@@ -54,12 +57,23 @@ struct AppleImportFlags {
     json: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum SetupRunMode {
+    #[default]
+    Execute,
+    DryRun,
+}
+
 #[derive(Debug, Default)]
 struct SetupFlags {
+    mode: SetupRunMode,
     redo: Option<SetupStep>,
-    from_installer: bool,
     engine: Option<ContainerEngine>,
     ios_runtime: Option<String>,
+    raw_ios_runtime: Option<String>,
+    xcode: Option<String>,
+    from_installer: bool,
+    allow_unverified: bool,
     json: bool,
 }
 
@@ -1037,7 +1051,7 @@ pub fn cmd_doctor(
     emit_doctor(&report, json, stdout, stderr)
 }
 
-/// Executes `xtoolbox setup [--engine podman|docker] [--redo <step>] [--from-installer] [--json]`.
+/// Executes `xtoolbox setup [--engine podman|docker] [--ios-runtime <ver>] [--xcode <ver>] [--dry-run] [--allow-unverified] [--redo <step>] [--from-installer] [--json]`.
 pub fn cmd_setup(
     args: &[String],
     paths: &ToolboxPaths,
@@ -1048,6 +1062,15 @@ pub fn cmd_setup(
         Ok(parsed) => parsed,
         Err(msg) => return fail_msg(stderr, &msg),
     };
+    if flags.mode == SetupRunMode::DryRun {
+        return run_setup_dry_run_cli(&flags, paths, stdout, stderr);
+    }
+    if flags.xcode.is_some() || flags.allow_unverified {
+        return fail_msg(
+            stderr,
+            "setup --xcode and --allow-unverified currently require --dry-run until live macOS provisioning lands",
+        );
+    }
     let mut ios_runtime = flags.ios_runtime;
     if !flags.json
         && ios_runtime.is_none()
@@ -1075,6 +1098,30 @@ pub fn cmd_setup(
     });
     match result {
         Ok(report) => emit_setup(&report, flags.json, stdout, stderr),
+        Err(err) => fail_msg(stderr, &err.to_string()),
+    }
+}
+
+fn run_setup_dry_run_cli(
+    flags: &SetupFlags,
+    paths: &ToolboxPaths,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let ios_runtime = if cfg!(target_os = "macos") {
+        flags.raw_ios_runtime.clone()
+    } else {
+        flags.ios_runtime.clone()
+    };
+    let options = SetupDryRunOptions {
+        xcode_version: flags.xcode.clone(),
+        ios_runtime,
+        engine: flags.engine,
+        allow_unverified: flags.allow_unverified,
+        ..SetupDryRunOptions::default()
+    };
+    match plan_setup_dry_run(paths, &options) {
+        Ok(report) => emit_setup_dry_run(&report, flags.json, stdout, stderr),
         Err(err) => fail_msg(stderr, &err.to_string()),
     }
 }
@@ -1118,9 +1165,25 @@ fn parse_engine_value(raw: &str) -> Result<ContainerEngine, String> {
     })
 }
 
-fn parse_ios_runtime_value(raw: &str) -> Result<String, String> {
-    normalize_ios_runtime_preference(raw)
-        .map_err(|err| format!("invalid iOS runtime '{raw}' for --ios-runtime: {err}"))
+fn parse_xcode_version_value(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    validate_version_str(trimmed)
+        .map_err(|err| format!("invalid Xcode version '{raw}' for --xcode: {err}"))?;
+    Ok(trimmed.to_owned())
+}
+
+fn apply_setup_equals_flag(flags: &mut SetupFlags, arg: &str) -> Result<(), String> {
+    if let Some(raw) = arg.strip_prefix("--engine=") {
+        flags.engine = Some(parse_engine_value(raw)?);
+    } else if let Some(raw) = arg.strip_prefix("--ios-runtime=") {
+        flags.ios_runtime = Some(parse_ios_runtime_value(raw)?);
+        flags.raw_ios_runtime = Some(raw.trim().to_owned());
+    } else if let Some(raw) = arg.strip_prefix("--xcode=") {
+        flags.xcode = Some(parse_xcode_version_value(raw)?);
+    } else {
+        return Err(format!("unknown option '{arg}' for setup"));
+    }
+    Ok(())
 }
 
 /// Renders arch-aware iOS Simulator runtime choices on `stderr` and reads one selection.
@@ -1169,6 +1232,11 @@ fn prompt_ios_runtime_choice(
     Some(recommended_ios_runtime_for_arch(host_arch).version)
 }
 
+fn parse_ios_runtime_value(raw: &str) -> Result<String, String> {
+    normalize_ios_runtime_preference(raw)
+        .map_err(|err| format!("invalid iOS runtime '{raw}' for --ios-runtime: {err}"))
+}
+
 fn parse_setup_args(args: &[String]) -> Result<SetupFlags, String> {
     let mut flags = SetupFlags::default();
     let mut idx = 0usize;
@@ -1176,6 +1244,8 @@ fn parse_setup_args(args: &[String]) -> Result<SetupFlags, String> {
         match arg {
             "--json" => flags.json = true,
             "--from-installer" => flags.from_installer = true,
+            "--dry-run" => flags.mode = SetupRunMode::DryRun,
+            "--allow-unverified" => flags.allow_unverified = true,
             "--engine" => {
                 idx = idx.saturating_add(1);
                 let val = args
@@ -1189,6 +1259,14 @@ fn parse_setup_args(args: &[String]) -> Result<SetupFlags, String> {
                     String::from("--ios-runtime requires a version such as 26.5 or 27.x")
                 })?;
                 flags.ios_runtime = Some(parse_ios_runtime_value(val)?);
+                flags.raw_ios_runtime = Some(val.trim().to_owned());
+            }
+            "--xcode" => {
+                idx = idx.saturating_add(1);
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| String::from("--xcode requires a version such as 26.6"))?;
+                flags.xcode = Some(parse_xcode_version_value(val)?);
             }
             "--redo" => {
                 idx = idx.saturating_add(1);
@@ -1202,15 +1280,7 @@ fn parse_setup_args(args: &[String]) -> Result<SetupFlags, String> {
                         .ok_or_else(|| format!("unknown setup step '{val}' for --redo"))?,
                 );
             }
-            _ => {
-                if let Some(raw) = arg.strip_prefix("--engine=") {
-                    flags.engine = Some(parse_engine_value(raw)?);
-                } else if let Some(raw) = arg.strip_prefix("--ios-runtime=") {
-                    flags.ios_runtime = Some(parse_ios_runtime_value(raw)?);
-                } else {
-                    return Err(format!("unknown option '{arg}' for setup"));
-                }
-            }
+            _ => apply_setup_equals_flag(&mut flags, arg)?,
         }
         idx = idx.saturating_add(1);
     }
@@ -1406,6 +1476,60 @@ fn emit_setup(
             report.state.steps.len()
         ),
     );
+    status
+}
+
+fn emit_setup_dry_run(
+    report: &SetupDryRunReport,
+    json: bool,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let status = if report.ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(EXIT_UNAVAILABLE)
+    };
+    if json {
+        let json_status = emit_json(report, stdout, stderr);
+        return if report.ok { json_status } else { status };
+    }
+    if !report.ok {
+        if let Some(err) = &report.macos_error {
+            write_line(
+                stderr,
+                format_args!("{PRODUCT_NAME} setup --dry-run: {}", err.message),
+            );
+            for step in &err.remediation {
+                write_line(stderr, format_args!("  remediation: {step}"));
+            }
+        } else {
+            write_line(
+                stderr,
+                format_args!("{PRODUCT_NAME} setup --dry-run failed"),
+            );
+        }
+        return status;
+    }
+    write_line(
+        stdout,
+        format_args!(
+            "{PRODUCT_NAME} setup --dry-run ({}-{}, matrix seq {}):",
+            report.os, report.arch, report.matrix_sequence
+        ),
+    );
+    for (idx, step) in report.planned_steps.iter().enumerate() {
+        let num = idx.saturating_add(1);
+        write_line(stdout, format_args!("  [{num}] {step}"));
+    }
+    if let Some(plan) = &report.macos_plan {
+        for warn in &plan.warnings {
+            write_line(
+                stderr,
+                format_args!("{PRODUCT_NAME} warning: {}", warn.message),
+            );
+        }
+    }
     status
 }
 
@@ -2029,7 +2153,22 @@ esac
 
         let eq_parsed = parse_setup_args(&strings(&["--ios-runtime=27.x"])).unwrap();
         assert_eq!(eq_parsed.ios_runtime.as_deref(), Some("27.0"));
+        assert_eq!(eq_parsed.raw_ios_runtime.as_deref(), Some("27.x"));
 
+        let mac_flags = parse_setup_args(&strings(&[
+            "--dry-run",
+            "--xcode",
+            "26.6",
+            "--allow-unverified",
+            "--ios-runtime=26.5",
+        ]))
+        .unwrap();
+        assert_eq!(mac_flags.mode, SetupRunMode::DryRun);
+        assert_eq!(mac_flags.xcode.as_deref(), Some("26.6"));
+        assert!(mac_flags.allow_unverified);
+        assert_eq!(mac_flags.raw_ios_runtime.as_deref(), Some("26.5"));
+
+        assert!(parse_setup_args(&strings(&["--xcode=../bad"])).is_err());
         assert!(parse_setup_args(&strings(&["--ios-runtime"])).is_err());
         assert!(parse_setup_args(&strings(&["--ios-runtime", "../bad"])).is_err());
 

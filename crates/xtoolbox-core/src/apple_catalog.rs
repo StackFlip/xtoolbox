@@ -226,6 +226,31 @@ pub struct CatalogEntry {
     pub sha256: Option<String>,
     /// Whether this entry requires an Apple Account session.
     pub requires_auth: bool,
+    /// Optional minimum `macOS` host version parsed from Apple's `hostRequirements`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_min_macos: Option<String>,
+    /// Optional minimum Xcode version parsed from Apple's `hostRequirements`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_min_xcode: Option<String>,
+}
+
+/// Mapping between an Xcode SDK build and its companion Simulator runtime build
+/// from Apple's `index2.dvtdownloadableindex` (`sdkToSimulatorMappings`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SdkToSimulatorMapping {
+    /// Xcode SDK build identifier (`sdkBuildUpdate`).
+    pub sdk_build_update: String,
+    /// Companion Simulator runtime build identifier (`simulatorBuildUpdate`).
+    pub simulator_build_update: String,
+    /// Optional SDK identifier (`sdkIdentifier`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sdk_identifier: Option<String>,
+    /// Optional downloadable Simulator runtime identifier (`simulatorIdentifier`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simulator_identifier: Option<String>,
+    /// Whether Apple marks this runtime as the default downloadable for the SDK.
+    #[serde(default)]
+    pub is_default: bool,
 }
 
 impl CatalogEntry {
@@ -427,6 +452,58 @@ pub(crate) fn catalog_error(message: impl Into<String>) -> CoreError {
     }
 }
 
+/// Extracts `sdkToSimulatorMappings` records from an `index2.dvtdownloadableindex` plist payload.
+///
+/// Returns an empty vector when the plist omits `sdkToSimulatorMappings`.
+///
+/// # Errors
+///
+/// Returns [`CoreError::DownloadFailed`] when plist bounds, UTF-8/plist syntax,
+/// or mapping array bounds are invalid.
+pub fn parse_sdk_to_simulator_mappings(
+    bytes: &[u8],
+) -> Result<Vec<SdkToSimulatorMapping>, CoreError> {
+    validate_simulator_plist_bounds(bytes)?;
+    let root = Value::from_reader(Cursor::new(bytes))
+        .map_err(|_| catalog_error("invalid simulator index plist"))?;
+    let root_dict = root
+        .as_dictionary()
+        .ok_or_else(|| catalog_error("simulator index root must be a dictionary"))?;
+    let Some(raw_mappings) = root_dict.get("sdkToSimulatorMappings") else {
+        return Ok(Vec::new());
+    };
+    let entries = raw_mappings
+        .as_array()
+        .ok_or_else(|| catalog_error("simulator index sdkToSimulatorMappings must be an array"))?;
+    if entries.len() > SIMULATOR_DOWNLOADABLES_MAX {
+        return Err(catalog_error(format!(
+            "simulator index exceeds {SIMULATOR_DOWNLOADABLES_MAX} SDK mappings"
+        )));
+    }
+    Ok(entries.iter().filter_map(parse_sdk_mapping_entry).collect())
+}
+
+fn parse_sdk_mapping_entry(item: &Value) -> Option<SdkToSimulatorMapping> {
+    let dict = item.as_dictionary()?;
+    let trimmed = |key: &str| {
+        dict.get(key)
+            .and_then(Value::as_string)
+            .map(str::trim)
+            .filter(|val| !val.is_empty())
+            .map(str::to_owned)
+    };
+    Some(SdkToSimulatorMapping {
+        sdk_build_update: trimmed("sdkBuildUpdate")?,
+        simulator_build_update: trimmed("simulatorBuildUpdate")?,
+        sdk_identifier: trimmed("sdkIdentifier"),
+        simulator_identifier: trimmed("simulatorIdentifier"),
+        is_default: dict
+            .get("isDefaultDownloadableForSdk")
+            .and_then(Value::as_boolean)
+            .unwrap_or(false),
+    })
+}
+
 fn parse_simulator_catalog(
     bytes: &[u8],
     allow_loopback_http: bool,
@@ -495,6 +572,7 @@ fn parse_simulator_entry(item: &Value, allow_loopback_http: bool) -> Option<Cata
     let asset_audience = extract_userinfo_str(dict, "AssetAudience")
         .or_else(|| text("assetAudience"))
         .map(str::to_owned);
+    let (host_min_macos, host_min_xcode) = extract_host_requirements(dict);
     let is_prerelease = [name, version, filename.as_str()]
         .into_iter()
         .any(is_prerelease_label);
@@ -516,6 +594,8 @@ fn parse_simulator_entry(item: &Value, allow_loopback_http: bool) -> Option<Cata
         sha256: parse_digest(text("sha256")).ok()?,
         requires_auth: text("authentication")
             .is_some_and(|value| !value.eq_ignore_ascii_case("none")),
+        host_min_macos,
+        host_min_xcode,
     })
 }
 
@@ -569,6 +649,24 @@ fn extract_userinfo_str<'a>(dict: &'a plist::Dictionary, key: &str) -> Option<&'
         .and_then(Value::as_dictionary)
         .and_then(|d| d.get(key))
         .and_then(Value::as_string)
+}
+
+fn extract_host_requirements(dict: &plist::Dictionary) -> (Option<String>, Option<String>) {
+    let Some(req) = dict.get("hostRequirements").and_then(Value::as_dictionary) else {
+        return (None, None);
+    };
+    let first_non_empty = |keys: &[&str]| {
+        keys.iter().find_map(|key| {
+            req.get(key)
+                .and_then(Value::as_string)
+                .map(str::trim)
+                .filter(|val| !val.is_empty())
+                .map(str::to_owned)
+        })
+    };
+    let min_macos = first_non_empty(&["minHostVersion", "minMacOSVersion", "minOSVersion"]);
+    let min_xcode = first_non_empty(&["minXcodeVersion", "minXCodeVersion"]);
+    (min_macos, min_xcode)
 }
 
 fn extract_simulator_architectures(dict: &plist::Dictionary) -> Vec<String> {
@@ -659,19 +757,7 @@ fn parse_xcode_entry(
         .strip_prefix("Xcode ")
         .filter(|version| base_version_key(version).is_some())
         .or(filename_version)?;
-    let architectures = file
-        .get("architectures")
-        .and_then(Json::as_array)
-        .map(|arr| {
-            let collected: Vec<String> = arr
-                .iter()
-                .filter_map(Json::as_str)
-                .map(str::to_owned)
-                .collect();
-            normalize_architectures(&collected)
-        })
-        .filter(|list| !list.is_empty())
-        .unwrap_or_else(|| vec![String::from("arm64"), String::from("x86_64")]);
+    let architectures = extract_xcode_architectures(file, name, filename);
     Some(CatalogEntry {
         id: filename.strip_suffix(".xip").unwrap_or(filename).into(),
         kind: CatalogArtifactKind::XcodeXip,
@@ -691,7 +777,43 @@ fn parse_xcode_entry(
         bytes,
         sha256: parse_digest(file.get("sha256").and_then(Json::as_str)).ok()?,
         requires_auth: true,
+        host_min_macos: None,
+        host_min_xcode: None,
     })
+}
+
+fn extract_xcode_architectures(file: &Json, name: &str, filename: &str) -> Vec<String> {
+    file.get("architectures")
+        .and_then(Json::as_array)
+        .map(|arr| {
+            let collected: Vec<String> = arr
+                .iter()
+                .filter_map(Json::as_str)
+                .map(str::to_owned)
+                .collect();
+            normalize_architectures(&collected)
+        })
+        .filter(|list| !list.is_empty())
+        .unwrap_or_else(|| infer_xcode_architectures(name, filename))
+}
+
+fn infer_xcode_architectures(name: &str, filename: &str) -> Vec<String> {
+    let name_lower = name.to_ascii_lowercase();
+    let file_lower = filename.to_ascii_lowercase();
+    let has = |needle: &str| name_lower.contains(needle) || file_lower.contains(needle);
+    if !has("universal")
+        && (has("apple_silicon")
+            || has("apple-silicon")
+            || has("apple silicon")
+            || has("arm64")
+            || has("aarch64"))
+    {
+        return vec![String::from("arm64")];
+    }
+    if !has("universal") && !has("arm64") && (has("intel") || has("x86_64")) {
+        return vec![String::from("x86_64")];
+    }
+    vec![String::from("arm64"), String::from("x86_64")]
 }
 
 pub(crate) fn safe_filename<'a>(name: &'a str, extension: &str) -> Option<&'a str> {
@@ -1541,5 +1663,95 @@ mod tests {
             "ios-27.0"
         );
         assert!(select_catalog_entry_for_arch(&entries, "ios-27.0", ArchFilter::X86_64).is_err());
+    }
+
+    #[test]
+    fn simulator_catalog_parses_host_requirements_and_sdk_mappings() {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>downloadables</key><array><dict>
+    <key>identifier</key><string>ios-26.5</string>
+    <key>name</key><string>iOS 26.5 Simulator Runtime</string>
+    <key>platform</key><string>com.apple.platform.iphonesimulator</string>
+    <key>version</key><string>26.5</string>
+    <key>downloadMethod</key><string>mobileAsset</string>
+    <key>hostRequirements</key><dict>
+      <key>minHostVersion</key><string>15.5</string>
+      <key>minXcodeVersion</key><string>26.0</string>
+    </dict>
+  </dict></array>
+  <key>sdkToSimulatorMappings</key><array>
+    <dict>
+      <key>sdkBuildUpdate</key><string>23F76</string>
+      <key>simulatorBuildUpdate</key><string>23F77</string>
+      <key>sdkIdentifier</key><string>com.apple.platform.iphoneos</string>
+      <key>simulatorIdentifier</key><string>com.apple.dmg.iPhoneSimulatorSDK26_5</string>
+      <key>isDefaultDownloadableForSdk</key><true/>
+    </dict>
+    <dict>
+      <key>sdkBuildUpdate</key><string>invalid-missing-sim</string>
+    </dict>
+  </array>
+</dict></plist>"#;
+        let entries = parse_simulator_catalog(xml, false).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].host_min_macos.as_deref(), Some("15.5"));
+        assert_eq!(entries[0].host_min_xcode.as_deref(), Some("26.0"));
+
+        let mappings = parse_sdk_to_simulator_mappings(xml).unwrap();
+        assert_eq!(mappings.len(), 1);
+        assert_eq!(mappings[0].sdk_build_update, "23F76");
+        assert_eq!(mappings[0].simulator_build_update, "23F77");
+        assert_eq!(
+            mappings[0].simulator_identifier.as_deref(),
+            Some("com.apple.dmg.iPhoneSimulatorSDK26_5")
+        );
+        assert!(mappings[0].is_default);
+
+        let no_mappings = br#"<?xml version="1.0"?><plist version="1.0"><dict><key>downloadables</key><array/></dict></plist>"#;
+        assert_eq!(
+            parse_sdk_to_simulator_mappings(no_mappings).unwrap(),
+            Vec::<SdkToSimulatorMapping>::new()
+        );
+        assert!(parse_sdk_to_simulator_mappings(b"not-a-plist").is_err());
+        assert!(parse_sdk_to_simulator_mappings(b"{{{invalid").is_err());
+    }
+
+    #[test]
+    fn xcode_catalog_infers_apple_silicon_vs_universal_architectures() {
+        let json = br#"{
+          "downloads": [
+            {
+              "name": "Xcode 26.6",
+              "files": [
+                {"filename": "Xcode_26.6_Apple_silicon.xip", "remotePath": "/Dev/Xcode_26.6_Apple_silicon.xip", "fileSize": 100},
+                {"filename": "Xcode_26.6_Universal.xip", "remotePath": "/Dev/Xcode_26.6_Universal.xip", "fileSize": 200}
+              ]
+            },
+            {
+              "name": "Xcode 16.4",
+              "files": [
+                {"filename": "Xcode_16.4.xip", "remotePath": "/Dev/Xcode_16.4.xip", "fileSize": 300},
+                {"filename": "Xcode_16.4.xip", "remotePath": "/Dev/Xcode_16.4_arm.xip", "fileSize": 400, "architectures": ["aarch64"]}
+              ]
+            }
+          ]
+        }"#;
+        let entries =
+            parse_xcode_catalog(json, "https://download.developer.apple.com", false).unwrap();
+        let find = |id: &str| entries.iter().find(|e| e.id == id).unwrap();
+        assert_eq!(find("Xcode_26.6_Apple_silicon").architectures, ["arm64"]);
+        assert_eq!(
+            find("Xcode_26.6_Universal").architectures,
+            ["arm64", "x86_64"]
+        );
+        let untagged: Vec<_> = entries.iter().filter(|e| e.id == "Xcode_16.4").collect();
+        assert_eq!(untagged.len(), 2);
+        assert!(untagged.iter().any(|e| e.architectures == ["arm64"]));
+        assert!(
+            untagged
+                .iter()
+                .any(|e| e.architectures == ["arm64", "x86_64"])
+        );
     }
 }

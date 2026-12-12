@@ -1114,6 +1114,8 @@ fn build_resolved_catalog_entry(
         bytes: resolved.bytes,
         sha256: Some(resolved.sha256.clone()),
         requires_auth: false,
+        host_min_macos: template.and_then(|entry| entry.host_min_macos.clone()),
+        host_min_xcode: template.and_then(|entry| entry.host_min_xcode.clone()),
     }
 }
 
@@ -1210,6 +1212,8 @@ mod tests {
             bytes: 0,
             sha256: None,
             requires_auth: false,
+            host_min_macos: None,
+            host_min_xcode: None,
         }
     }
 
