@@ -2147,7 +2147,7 @@ mod tests {
                  *) shift ;;\n\
                esac\n\
              done\n\
-             stat -c '%a' \"$cookie_file\" > \"{}\"\n\
+             (stat -c '%a' \"$cookie_file\" 2>/dev/null || stat -f '%Lp' \"$cookie_file\") > \"{}\"\n\
              grep -q 'SECRET_ADC_TOKEN' \"$cookie_file\"\n\
              printf '%s' 'aria2c-downloaded-xcode' > \"$out_dir/$out_file\"\n",
             argv_log.display(),

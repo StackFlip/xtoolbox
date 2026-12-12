@@ -25,8 +25,14 @@ use crate::{CoreError, unix_timestamp_secs};
 /// Exclusive advisory file lock guarding mutations to `DATA/apple/index.json` and `blobs/`.
 #[derive(Debug)]
 pub struct AppleStoreLock {
-    _file: File,
+    file: File,
     path: PathBuf,
+}
+
+impl Drop for AppleStoreLock {
+    fn drop(&mut self) {
+        if self.file.unlock().is_err() {}
+    }
 }
 
 impl AppleStoreLock {
@@ -48,7 +54,7 @@ impl AppleStoreLock {
             .map_err(|err| CoreError::io("open apple store lock", &path, &err))?;
         file.lock()
             .map_err(|err| CoreError::io("acquire apple store lock", &path, &err))?;
-        Ok(Self { _file: file, path })
+        Ok(Self { file, path })
     }
 
     /// Returns the underlying lock file path.

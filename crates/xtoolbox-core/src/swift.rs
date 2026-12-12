@@ -819,7 +819,10 @@ esac
         let log = fs::read_to_string(paths.swiftly_home_dir().join("calls.log")).unwrap();
         let lines: Vec<&str> = log.lines().collect();
         assert_eq!(lines.len(), 3);
-        let expected_pwd = paths.swiftly_home_dir().display().to_string();
+        let expected_pwd = fs::canonicalize(paths.swiftly_home_dir())
+            .unwrap()
+            .display()
+            .to_string();
         assert!(
             lines
                 .iter()

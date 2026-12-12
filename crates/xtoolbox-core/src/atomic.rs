@@ -148,9 +148,15 @@ pub fn swap_symlink_atomic(link_path: &Path, target: &Path) -> Result<(), CoreEr
 /// The lock is held for the lifetime of this guard and automatically released on drop.
 #[derive(Debug)]
 pub struct ComponentLock {
-    _file: File,
+    file: File,
     component: ComponentId,
     path: PathBuf,
+}
+
+impl Drop for ComponentLock {
+    fn drop(&mut self) {
+        if self.file.unlock().is_err() {}
+    }
 }
 
 impl ComponentLock {
@@ -165,7 +171,7 @@ impl ComponentLock {
         file.lock()
             .map_err(|err| CoreError::io("acquire component lock", &path, &err))?;
         Ok(Self {
-            _file: file,
+            file,
             component,
             path,
         })
@@ -183,7 +189,7 @@ impl ComponentLock {
         let (path, file) = open_lock_file(paths, component)?;
         match file.try_lock() {
             Ok(()) => Ok(Self {
-                _file: file,
+                file,
                 component,
                 path,
             }),

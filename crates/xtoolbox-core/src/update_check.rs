@@ -297,7 +297,17 @@ fn update_check_lock_path(paths: &ToolboxPaths) -> std::path::PathBuf {
     paths.locks_dir().join("update-check.lock")
 }
 
-fn try_acquire_update_check_lock(paths: &ToolboxPaths) -> Result<Option<File>, CoreError> {
+struct UpdateCheckLockGuard(File);
+
+impl Drop for UpdateCheckLockGuard {
+    fn drop(&mut self) {
+        if self.0.unlock().is_err() {}
+    }
+}
+
+fn try_acquire_update_check_lock(
+    paths: &ToolboxPaths,
+) -> Result<Option<UpdateCheckLockGuard>, CoreError> {
     let locks_dir = paths.locks_dir();
     ensure_dir(&locks_dir)?;
     let path = update_check_lock_path(paths);
@@ -309,7 +319,7 @@ fn try_acquire_update_check_lock(paths: &ToolboxPaths) -> Result<Option<File>, C
         .open(&path)
         .map_err(|err| CoreError::io("open update-check lock", &path, &err))?;
     match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
+        Ok(()) => Ok(Some(UpdateCheckLockGuard(file))),
         Err(fs::TryLockError::WouldBlock) => Ok(None),
         Err(fs::TryLockError::Error(err)) => Err(CoreError::io(
             "try acquire update-check lock",
@@ -602,6 +612,7 @@ mod tests {
         .unwrap();
         assert_eq!(contended.status, BackgroundCheckStatus::Throttled);
         assert_eq!(hits.load(Ordering::SeqCst), 0);
+        held.unlock().unwrap();
         drop(held);
 
         let switched = run_background_update_check(

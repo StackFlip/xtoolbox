@@ -957,7 +957,15 @@ pub fn download_and_import_catalog_entry(
     })
 }
 
-pub(crate) fn lock_catalog_download(path: &Path) -> Result<File, CoreError> {
+pub(crate) struct CatalogDownloadLock(File);
+
+impl Drop for CatalogDownloadLock {
+    fn drop(&mut self) {
+        if self.0.unlock().is_err() {}
+    }
+}
+
+pub(crate) fn lock_catalog_download(path: &Path) -> Result<CatalogDownloadLock, CoreError> {
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -966,7 +974,7 @@ pub(crate) fn lock_catalog_download(path: &Path) -> Result<File, CoreError> {
         .map_err(|err| CoreError::io("open catalog download lock", path, &err))?;
     lock.lock()
         .map_err(|err| CoreError::io("lock catalog download", path, &err))?;
-    Ok(lock)
+    Ok(CatalogDownloadLock(lock))
 }
 
 fn catalog_download_cookies(
