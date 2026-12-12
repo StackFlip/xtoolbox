@@ -6,9 +6,14 @@
 //! duplicated from the CLI.
 
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -36,6 +41,10 @@ pub const RPC_REQUEST_BYTES_MAX: usize = 65_536;
 /// Maximum accepted single-line JSON RPC response size (1 MiB).
 pub const RPC_RESPONSE_BYTES_MAX: usize = 1_048_576;
 
+// Keep time for the daemon to reply before the client gives up, even on cold boots.
+const RPC_COMMAND_TIMEOUT: Duration = Duration::from_secs(110);
+// A local peer needs only a short window to transfer a single bounded frame.
+const RPC_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 const RPC_CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(120);
 const RPC_CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -921,8 +930,7 @@ fn run_xsim_checked(
         ("internal_error", msg)
     })?;
     cmd.args(args);
-    let output = cmd
-        .output()
+    let output = rpc_command_output(&mut cmd, RPC_COMMAND_TIMEOUT)
         .map_err(|err| ("internal_error", format!("execute xsim failed: {err}")))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -944,6 +952,98 @@ fn run_xsim_checked(
     Ok(output.stdout)
 }
 
+// Keep raw bytes for binary property lists. The text probe helper decodes lossy UTF-8.
+#[cfg(unix)]
+fn rpc_command_output(cmd: &mut Command, timeout: Duration) -> io::Result<Output> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let result = collect_rpc_output(&mut child, timeout);
+    if result.is_err() {
+        // Also reap on overflow or a pipe error. The child may already have exited.
+        if let Err(_exited) = child.kill() {}
+        child.wait()?;
+    }
+    result
+}
+
+#[cfg(not(unix))]
+fn rpc_command_output(_cmd: &mut Command, _timeout: Duration) -> io::Result<Output> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "RPC commands require Unix",
+    ))
+}
+
+#[cfg(unix)]
+fn collect_rpc_output(child: &mut Child, timeout: Duration) -> io::Result<Output> {
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+    use std::os::fd::AsFd as _;
+
+    const POLL_MS: u64 = 5;
+
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("missing stdout"))?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("missing stderr"))?;
+    for fd in [stdout.as_fd(), stderr.as_fd()] {
+        fcntl_setfl(fd, fcntl_getfl(fd)? | OFlags::NONBLOCK)?;
+    }
+    let mut output = Vec::new();
+    let mut diagnostics = Vec::new();
+    let start = Instant::now();
+    // Nonblocking reads bound the wait even if a descendant retains a pipe.
+    for _ in 0..=timeout.as_millis().div_ceil(u128::from(POLL_MS)) {
+        if start.elapsed() >= timeout {
+            break;
+        }
+        let done = drain_rpc_pipe(&mut stdout, &mut output, RPC_RESPONSE_BYTES_MAX)?;
+        let errors_done = drain_rpc_pipe(
+            &mut stderr,
+            &mut diagnostics,
+            crate::swift::SUBPROCESS_OUTPUT_BYTES_MAX,
+        )?;
+        if let Some(status) = child.try_wait()?
+            && done
+            && errors_done
+        {
+            return Ok(Output {
+                status,
+                stdout: output,
+                stderr: diagnostics,
+            });
+        }
+        std::thread::sleep(Duration::from_millis(POLL_MS));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "RPC command timed out",
+    ))
+}
+
+#[cfg(unix)]
+fn drain_rpc_pipe(pipe: &mut impl Read, bytes: &mut Vec<u8>, cap: usize) -> io::Result<bool> {
+    let remaining = cap.saturating_sub(bytes.len()).saturating_add(1);
+    let result = pipe.take(remaining as u64).read_to_end(bytes);
+    if bytes.len() > cap {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "RPC command output exceeds byte limit",
+        ));
+    }
+    match result {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
 /// Sends one line-delimited JSON [`RpcRequest`] to a running `xtoolbox serve` UNIX domain socket
 /// and returns the bounded parsed [`RpcResponse`].
 ///
@@ -957,8 +1057,6 @@ pub fn send_rpc_request(
     socket_path: &Path,
     request: &RpcRequest,
 ) -> Result<RpcResponse, CoreError> {
-    use std::os::unix::net::UnixStream;
-
     let mut payload = serde_json::to_vec(request).map_err(|err| CoreError::Json {
         context: "encode RPC request",
         message: err.to_string(),
@@ -1072,63 +1170,112 @@ pub fn serve_unix_socket(
     paths: &ToolboxPaths,
     options: &ServeOptions,
 ) -> Result<ServeReport, CoreError> {
-    use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
-    use std::os::unix::net::UnixListener;
-
     let socket_path = options
         .socket_path
         .clone()
         .unwrap_or_else(|| paths.rpc_socket_path());
-    prepare_socket_parent(&socket_path)?;
-    match fs::symlink_metadata(&socket_path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(CoreError::ConfigInvalid {
-                    message: format!("refusing symlink at RPC socket '{}'", socket_path.display()),
-                });
-            }
-            if !meta.file_type().is_socket() {
-                return Err(CoreError::ConfigInvalid {
-                    message: format!(
-                        "refusing to replace non-socket file at '{}'",
-                        socket_path.display()
-                    ),
-                });
-            }
-            fs::remove_file(&socket_path)
-                .map_err(|err| CoreError::io("remove stale rpc socket", &socket_path, &err))?;
+    let (listener, _guard) = bind_rpc_socket(paths, &socket_path)?;
+    accept_loop(
+        paths,
+        &listener,
+        &socket_path,
+        options.max_requests,
+        RPC_FRAME_TIMEOUT,
+    )
+}
+
+#[cfg(unix)]
+fn bind_rpc_socket(
+    paths: &ToolboxPaths,
+    path: &Path,
+) -> Result<(UnixListener, SocketGuard), CoreError> {
+    prepare_socket_parent(paths, path)?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_socket() => {
+            probe_stale_socket(path)
+                .map_err(|err| CoreError::io("probe rpc socket", path, &err))?;
+            remove_same_socket(path, &meta)
+                .map_err(|err| CoreError::io("remove stale rpc socket", path, &err))?;
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(CoreError::io("stat rpc socket", &socket_path, &err)),
+        Ok(_) => {
+            return Err(CoreError::ConfigInvalid {
+                message: format!(
+                    "refusing symlink or non-socket file at '{}'",
+                    path.display()
+                ),
+            });
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(CoreError::io("stat rpc socket", path, &err)),
     }
-
-    let listener = UnixListener::bind(&socket_path)
-        .map_err(|err| CoreError::io("bind rpc socket", &socket_path, &err))?;
-    let _guard = SocketGuard {
-        path: socket_path.clone(),
+    let listener =
+        UnixListener::bind(path).map_err(|err| CoreError::io("bind rpc socket", path, &err))?;
+    let meta = fs::symlink_metadata(path)
+        .map_err(|err| CoreError::io("stat bound rpc socket", path, &err))?;
+    if !meta.file_type().is_socket() {
+        return Err(CoreError::ConfigInvalid {
+            message: String::from("bound RPC socket replaced"),
+        });
+    }
+    let guard = SocketGuard {
+        path: path.to_path_buf(),
+        meta,
     };
-    fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))
-        .map_err(|err| CoreError::io("chmod rpc socket", &socket_path, &err))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .map_err(|err| CoreError::io("chmod rpc socket", path, &err))?;
+    Ok((listener, guard))
+}
 
-    accept_loop(paths, &listener, &socket_path, options.max_requests)
+#[cfg(unix)]
+fn probe_stale_socket(path: &Path) -> io::Result<()> {
+    // UnixStream has no connect timeout. A full listen queue must fail closed at startup.
+    let path = path.to_path_buf();
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new().spawn(move || {
+        let result = UnixStream::connect(path).map(drop);
+        if let Err(_timed_out) = sender.send(result) {}
+    })?;
+    match receiver.recv_timeout(Duration::from_secs(1)) {
+        Ok(Err(err)) if err.kind() == io::ErrorKind::ConnectionRefused => Ok(()),
+        Ok(Err(err)) => Err(err),
+        Ok(Ok(())) => Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            "RPC listener already running",
+        )),
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "RPC connect probe timed out",
+        )),
+    }
 }
 
 #[cfg(unix)]
 struct SocketGuard {
     path: PathBuf,
+    meta: fs::Metadata,
+}
+
+#[cfg(unix)]
+fn remove_same_socket(path: &Path, original: &fs::Metadata) -> io::Result<()> {
+    let current = fs::symlink_metadata(path)?;
+    if current.file_type().is_socket()
+        && current.dev() == original.dev()
+        && current.ino() == original.ino()
+    {
+        fs::remove_file(path)?;
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
 impl Drop for SocketGuard {
     fn drop(&mut self) {
-        if fs::remove_file(&self.path).is_err() {}
+        if let Err(_err) = remove_same_socket(&self.path, &self.meta) {}
     }
 }
 
 #[cfg(unix)]
-fn prepare_socket_parent(socket_path: &Path) -> Result<(), CoreError> {
-    use std::os::unix::fs::PermissionsExt as _;
-
+fn prepare_socket_parent(paths: &ToolboxPaths, socket_path: &Path) -> Result<(), CoreError> {
     let Some(parent) = socket_path.parent() else {
         return Err(CoreError::ConfigInvalid {
             message: format!(
@@ -1138,24 +1285,50 @@ fn prepare_socket_parent(socket_path: &Path) -> Result<(), CoreError> {
         });
     };
     ensure_dir(parent)?;
-    fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
-        .map_err(|err| CoreError::io("chmod rpc socket dir", parent, &err))
+    let state = paths.state_dir();
+    if !parent.starts_with(state) {
+        return Ok(());
+    }
+    // Resolve nested overrides before chmod so a symlink or '..' cannot escape STATE.
+    let real_parent = fs::canonicalize(parent)
+        .map_err(|err| CoreError::io("resolve rpc socket dir", parent, &err))?;
+    let real_state =
+        fs::canonicalize(state).map_err(|err| CoreError::io("resolve state dir", state, &err))?;
+    if real_parent.starts_with(real_state) {
+        fs::set_permissions(&real_parent, fs::Permissions::from_mode(0o700))
+            .map_err(|err| CoreError::io("chmod rpc socket dir", parent, &err))?;
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
 fn accept_loop(
     paths: &ToolboxPaths,
-    listener: &std::os::unix::net::UnixListener,
+    listener: &UnixListener,
     socket_path: &Path,
     max_requests: Option<u64>,
+    timeout: Duration,
 ) -> Result<ServeReport, CoreError> {
     let mut requests_served: u64 = 0;
     let mut shutdown_requested = false;
 
     for stream_res in listener.incoming() {
-        let mut stream =
-            stream_res.map_err(|err| CoreError::io("accept rpc client", socket_path, &err))?;
-        let should_stop = handle_rpc_client(paths, &mut stream, socket_path)?;
+        let stream = match stream_res {
+            Ok(stream) => stream,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
+                ) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(CoreError::io("accept rpc client", socket_path, &err)),
+        };
+        // A probe, a stalled connection or a broken client is not a request.
+        let Ok(should_stop) = handle_rpc_client(paths, &stream, timeout) else {
+            continue;
+        };
         requests_served = requests_served.saturating_add(1);
         if should_stop {
             shutdown_requested = true;
@@ -1174,20 +1347,58 @@ fn accept_loop(
 }
 
 #[cfg(unix)]
+struct RpcFrame<'a> {
+    stream: &'a UnixStream,
+    deadline: Instant,
+}
+
+#[cfg(unix)]
+impl RpcFrame<'_> {
+    // Reset the kernel timeout to the remaining budget, even on partial progress.
+    fn remaining(&self) -> io::Result<Duration> {
+        self.deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or_else(|| io::ErrorKind::TimedOut.into())
+    }
+}
+
+#[cfg(unix)]
+impl Read for RpcFrame<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.remaining()?))?;
+        self.stream.read(buf)
+    }
+}
+
+#[cfg(unix)]
+impl Write for RpcFrame<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.remaining()?))?;
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+#[cfg(unix)]
 fn handle_rpc_client(
     paths: &ToolboxPaths,
-    stream: &mut std::os::unix::net::UnixStream,
-    socket_path: &Path,
-) -> Result<bool, CoreError> {
-    let reader_stream = stream
-        .try_clone()
-        .map_err(|err| CoreError::io("clone rpc stream", socket_path, &err))?;
+    stream: &UnixStream,
+    timeout: Duration,
+) -> io::Result<bool> {
+    let frame = RpcFrame {
+        stream,
+        deadline: Instant::now() + timeout,
+    };
     let cap = (RPC_REQUEST_BYTES_MAX as u64).saturating_add(1);
-    let mut reader = BufReader::new(reader_stream.take(cap));
+    let mut reader = BufReader::new(frame.take(cap));
     let mut raw = Vec::new();
-    reader
-        .read_until(b'\n', &mut raw)
-        .map_err(|err| CoreError::io("read rpc line", socket_path, &err))?;
+    if reader.read_until(b'\n', &mut raw)? == 0 {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
 
     let (response, should_stop) = if raw.len() > RPC_REQUEST_BYTES_MAX {
         (
@@ -1212,19 +1423,20 @@ fn handle_rpc_client(
         }
     };
 
-    let mut encoded = serde_json::to_vec(&response).map_err(|err| CoreError::Json {
-        context: "encode RPC response",
-        message: err.to_string(),
-    })?;
+    let mut encoded = serde_json::to_vec(&response)?;
     encoded.push(b'\n');
-    if let Err(_err) = stream.write_all(&encoded).and_then(|()| stream.flush()) {}
+    let mut writer = RpcFrame {
+        stream,
+        deadline: Instant::now() + timeout,
+    };
+    // A disconnected caller cannot undo a completed command, including shutdown.
+    if let Err(_disconnected) = writer.write_all(&encoded) {}
     Ok(should_stop)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::{PermissionsExt as _, symlink};
-    use std::os::unix::net::UnixStream;
+    use std::os::unix::fs::symlink;
     use std::thread;
 
     use tempfile::TempDir;
@@ -1239,6 +1451,129 @@ mod tests {
             ..EnvSnapshot::default()
         })
         .unwrap()
+    }
+
+    #[test]
+    fn rpc_refuses_live_socket_and_recovers_only_stale_sockets() {
+        let dir = TempDir::new().unwrap();
+        let paths = test_paths(&dir);
+        let path = dir.path().join("external.sock");
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let listener = UnixListener::bind(&path).unwrap();
+        assert!(matches!(
+            bind_rpc_socket(&paths, &path),
+            Err(CoreError::Io { .. })
+        ));
+        listener.set_nonblocking(true).unwrap();
+        // The connect probe reached the original listener and left its name intact.
+        drop(listener.accept().unwrap());
+        drop(UnixStream::connect(&path).unwrap());
+        drop(listener);
+        // Parallel process tests can inherit the listener briefly between fork and exec.
+        for _ in 0..50 {
+            if probe_stale_socket(&path).is_ok() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let (_listener, guard) = bind_rpc_socket(&paths, &path).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        drop(guard);
+        assert!(!path.exists());
+        fs::write(&path, "keep").unwrap();
+        assert!(bind_rpc_socket(&paths, &path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn rpc_cleanup_preserves_replacement_socket_and_secures_state() {
+        let dir = TempDir::new().unwrap();
+        let paths = test_paths(&dir);
+        let path = paths.rpc_socket_path();
+        let (_listener, guard) = bind_rpc_socket(&paths, &path).unwrap();
+        let mode = fs::metadata(paths.state_dir())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+        fs::remove_file(&path).unwrap();
+        let _replacement = UnixListener::bind(&path).unwrap();
+        drop(guard);
+        assert!(UnixStream::connect(&path).is_ok());
+    }
+
+    #[test]
+    fn rpc_timeout_and_empty_probe_do_not_stop_or_consume_request_budget() {
+        let dir = TempDir::new().unwrap();
+        let paths = test_paths(&dir);
+        let path = paths.rpc_socket_path();
+        let (listener, _guard) = bind_rpc_socket(&paths, &path).unwrap();
+        let mut stalled = UnixStream::connect(&path).unwrap();
+        stalled.write_all(b"{").unwrap();
+        drop(UnixStream::connect(&path).unwrap());
+        let mut healthy = UnixStream::connect(&path).unwrap();
+        healthy
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        healthy.write_all(b"{\"method\":\"shutdown\"}\n").unwrap();
+        let server = thread::spawn(move || {
+            accept_loop(&paths, &listener, &path, Some(1), Duration::from_millis(30))
+        });
+        let mut reply = String::new();
+        BufReader::new(healthy).read_line(&mut reply).unwrap();
+        assert!(reply.contains("\"shutting_down\":true"));
+        let report = server.join().unwrap().unwrap();
+        assert_eq!(report.requests_served, 1);
+        assert!(report.shutdown_requested);
+    }
+
+    #[test]
+    fn rpc_frame_sets_kernel_timeouts_and_honors_total_deadline() {
+        let dir = TempDir::new().unwrap();
+        let paths = test_paths(&dir);
+        let (server, mut client) = UnixStream::pair().unwrap();
+        client.write_all(b"{\"method\":\"ping\"}\n").unwrap();
+        assert!(!handle_rpc_client(&paths, &server, RPC_FRAME_TIMEOUT).unwrap());
+        assert!(server.read_timeout().unwrap().is_some());
+        assert!(server.write_timeout().unwrap().is_some());
+
+        let mut expired = RpcFrame {
+            stream: &server,
+            deadline: Instant::now(),
+        };
+        client.write_all(b"more").unwrap();
+        let err = expired.read_exact(&mut [0; 4]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        let err = expired.write_all(b"late").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn rpc_command_bounds_both_pipes_and_preserves_binary_stdout() {
+        let mut sleep = Command::new("sleep");
+        sleep.arg("10");
+        let err = rpc_command_output(&mut sleep, Duration::from_millis(30)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        for script in [
+            "exec dd if=/dev/zero bs=65536 count=17",
+            "exec dd if=/dev/zero bs=65536 count=17 >&2",
+        ] {
+            let mut flood = Command::new("sh");
+            flood.args(["-c", script]);
+            let err = rpc_command_output(&mut flood, Duration::from_secs(5)).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+        let mut binary = Command::new("printf");
+        binary.arg("\\377\\000");
+        let result = rpc_command_output(&mut binary, Duration::from_secs(5)).unwrap();
+        assert_eq!(result.stdout, [255, 0]);
     }
 
     #[test]
@@ -1692,27 +2027,14 @@ mod tests {
         );
 
         assert!(!call("sim.boot", serde_json::json!({"device": "--inject"})).ok);
-        assert!(
-            !call(
-                "sim.getenv",
-                serde_json::json!({"device": "U1", "variable": "A=B"})
-            )
-            .ok
-        );
-        assert!(
-            !call(
-                "sim.keychain",
-                serde_json::json!({"device": "U1", "action": "add-cert"})
-            )
-            .ok
-        );
-        assert!(
-            !call(
-                "sim.keychain",
-                serde_json::json!({"device": "U1", "action": "reset", "cert_path": "/tmp/a.pem"}),
-            )
-            .ok
-        );
+        let invalid_name = serde_json::json!({"device": "U1", "variable": "A=B"});
+        assert!(!call("sim.getenv", invalid_name).ok);
+        let missing_cert = serde_json::json!({"device": "U1", "action": "add-cert"});
+        assert!(!call("sim.keychain", missing_cert).ok);
+        let unexpected_cert = serde_json::json!({
+            "device": "U1", "action": "reset", "cert_path": "/tmp/a.pem"
+        });
+        assert!(!call("sim.keychain", unexpected_cert).ok);
 
         let logged = fs::read_to_string(&log_path).unwrap();
         assert!(logged.contains("simctl clone U1 Phone Copy"));

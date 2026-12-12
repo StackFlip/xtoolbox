@@ -294,7 +294,7 @@ mod stage4_3_cli_tests {
         let rpc_resp = send_http(
             &addr,
             &format!(
-                "POST /api/rpc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{rpc_body}",
+                "POST /api/rpc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{rpc_body}",
                 rpc_body.len()
             ),
         );
@@ -304,7 +304,7 @@ mod stage4_3_cli_tests {
         let mcp_resp = send_http(
             &addr,
             &format!(
-                "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{mcp_body}",
+                "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{mcp_body}",
                 mcp_body.len()
             ),
         );

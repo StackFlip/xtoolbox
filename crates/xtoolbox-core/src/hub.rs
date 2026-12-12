@@ -3,7 +3,7 @@
 //! Uses `std::net::TcpListener` with zero external HTTP dependencies and
 //! `#![forbid(unsafe_code)]`, enforcing loopback bind addresses (`127.0.0.1` /
 //! `[::1]` unless explicitly overridden), bounded headers (`16 KiB`), bounded
-//! bodies (`64 KiB`), and optional constant-time Bearer token authentication.
+//! bodies (`64 KiB`), and Bearer authentication required outside loopback.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -40,7 +40,7 @@ const HUB_IO_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct HubOptions {
     /// TCP socket address to bind (`127.0.0.1:<port>` or `[::1]:<port>`).
     pub bind_addr: Option<String>,
-    /// Allow binding to non-loopback addresses when explicitly requested.
+    /// Allow non-loopback addresses only with an explicit Bearer token.
     pub allow_non_loopback: bool,
     /// Optional Bearer authentication secret (redacted in logs and `Debug`).
     pub bearer_token: Option<Zeroizing<String>>,
@@ -132,6 +132,13 @@ impl HubServer {
         {
             return Err(CoreError::ConfigInvalid {
                 message: String::from("hub bearer token must not be empty"),
+            });
+        }
+        if !addr.ip().is_loopback() && options.bearer_token.is_none() {
+            return Err(CoreError::ConfigInvalid {
+                message: String::from(
+                    "non-loopback hub binds require a Bearer token via --token-env",
+                ),
             });
         }
         let listener = TcpListener::bind(addr).map_err(|err| CoreError::Io {
@@ -278,8 +285,14 @@ fn handle_connection(
     stream: &mut TcpStream,
     expected_token: Option<&str>,
 ) -> (bool, bool) {
-    if let Err(_err) = stream.set_read_timeout(Some(HUB_IO_TIMEOUT)) {}
-    if let Err(_err) = stream.set_write_timeout(Some(HUB_IO_TIMEOUT)) {}
+    let Ok(local_addr) = stream.local_addr() else {
+        return (false, false);
+    };
+    if stream.set_read_timeout(Some(HUB_IO_TIMEOUT)).is_err()
+        || stream.set_write_timeout(Some(HUB_IO_TIMEOUT)).is_err()
+    {
+        return (false, false);
+    }
     let Ok(writer_stream) = stream.try_clone() else {
         return (false, false);
     };
@@ -288,7 +301,7 @@ fn handle_connection(
 
     match read_http_request(&mut reader) {
         Ok(req) => {
-            let should_stop = dispatch_http(paths, &req, expected_token, &mut writer);
+            let should_stop = dispatch_http(paths, &req, local_addr, expected_token, &mut writer);
             (true, should_stop)
         }
         Err(HttpReadError::EmptyEof) => (false, false),
@@ -366,7 +379,15 @@ fn read_http_headers<R: Read>(
         let Some((name, val)) = line.trim_end_matches(['\r', '\n']).split_once(':') else {
             return Err(HttpReadError::BadRequest("malformed HTTP header line"));
         };
-        headers.insert(name.trim().to_ascii_lowercase(), val.trim().to_owned());
+        let name = name.trim().to_ascii_lowercase();
+        if matches!(
+            name.as_str(),
+            "origin" | "host" | "content-type" | "authorization" | "content-length"
+        ) && headers.contains_key(&name)
+        {
+            return Err(HttpReadError::BadRequest("duplicate HTTP header"));
+        }
+        headers.insert(name, val.trim().to_owned());
         count = count.saturating_add(1);
     }
     Err(HttpReadError::HeadersTooLarge)
@@ -442,6 +463,7 @@ fn read_bounded_header_line<R: Read>(
 fn dispatch_http(
     paths: &ToolboxPaths,
     req: &HttpRequest,
+    local_addr: SocketAddr,
     expected_token: Option<&str>,
     writer: &mut dyn Write,
 ) -> bool {
@@ -473,19 +495,19 @@ fn dispatch_http(
             handle_get_schema(req, writer);
             false
         }
-        ("POST", "/api/rpc") => {
+        ("POST", "/api/rpc" | "/mcp") => {
             if !is_request_authorized(req, expected_token) {
                 write_unauthorized(writer);
                 return false;
             }
-            handle_post_rpc(paths, &req.body, writer)
-        }
-        ("POST", "/mcp") => {
-            if !is_request_authorized(req, expected_token) {
-                write_unauthorized(writer);
+            if !validate_json_post(req, local_addr, writer) {
                 return false;
             }
-            handle_post_mcp(paths, &req.body, writer)
+            if req.path == "/api/rpc" {
+                handle_post_rpc(paths, &req.body, writer)
+            } else {
+                handle_post_mcp(paths, &req.body, writer)
+            }
         }
         (_, "/" | "/api/health" | "/api/schema" | "/api/rpc" | "/mcp") => {
             write_json_err(
@@ -501,6 +523,61 @@ fn dispatch_http(
             false
         }
     }
+}
+
+fn validate_json_post(req: &HttpRequest, local_addr: SocketAddr, writer: &mut dyn Write) -> bool {
+    if let Some(origin) = req.headers.get("origin")
+        && !is_local_origin(
+            origin,
+            req.headers.get("host").map(String::as_str),
+            local_addr,
+        )
+    {
+        write_json_err(
+            writer,
+            "403 Forbidden",
+            "forbidden_origin",
+            "expected the hub HTTP origin",
+        );
+        return false;
+    }
+    let is_json = req.headers.get("content-type").is_some_and(|value| {
+        let media_type = value
+            .split_once(';')
+            .map_or(value.as_str(), |(kind, _)| kind);
+        media_type.trim().eq_ignore_ascii_case("application/json")
+    });
+    if !is_json {
+        write_json_err(
+            writer,
+            "415 Unsupported Media Type",
+            "unsupported_media_type",
+            "expected Content-Type application/json",
+        );
+    }
+    is_json
+}
+
+fn is_local_origin(origin: &str, host: Option<&str>, local_addr: SocketAddr) -> bool {
+    // A rebinding site controls both Origin and Host. Trust only the accepted socket's address.
+    let Some(authority) = origin.strip_prefix("http://") else {
+        return false;
+    };
+    if host.is_none_or(|value| !authority.eq_ignore_ascii_case(value)) {
+        return false;
+    }
+    let port = local_addr.port();
+    if port == 80 {
+        let ip = match local_addr.ip() {
+            std::net::IpAddr::V4(ip) => ip.to_string(),
+            std::net::IpAddr::V6(ip) => format!("[{ip}]"),
+        };
+        if authority == ip || (local_addr.ip().is_loopback() && authority == "localhost") {
+            return true;
+        }
+    }
+    authority == local_addr.to_string()
+        || (local_addr.ip().is_loopback() && authority == format!("localhost:{port}"))
 }
 
 fn is_request_authorized(req: &HttpRequest, expected_token: Option<&str>) -> bool {
@@ -781,22 +858,103 @@ mod tests {
     }
 
     #[test]
+    fn hub_requires_auth_even_with_explicit_non_loopback_opt_in() {
+        let dir = TempDir::new().unwrap();
+        for token in [None, Some(Zeroizing::new(String::from(" ")))] {
+            let options = HubOptions {
+                bind_addr: Some(String::from("192.0.2.1:0")),
+                allow_non_loopback: true,
+                bearer_token: token,
+                max_requests: None,
+            };
+            assert!(matches!(
+                HubServer::bind(&test_paths(&dir), &options),
+                Err(CoreError::ConfigInvalid { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn browser_origin_must_match_scheme_host_and_local_port() {
+        let addr = "[::1]:7878".parse().unwrap();
+        for host in ["[::1]:7878", "localhost:7878"] {
+            assert!(is_local_origin(&format!("http://{host}"), Some(host), addr));
+        }
+        for origin in [
+            "https://[::1]:7878",
+            "http://[::1]:7879",
+            "http://[::1]:7878.evil.invalid",
+        ] {
+            assert!(!is_local_origin(origin, Some("[::1]:7878"), addr));
+        }
+        assert!(!is_local_origin(
+            "http://[::1]:7878",
+            Some("evil.invalid"),
+            addr
+        ));
+        let remote = "192.0.2.1:7878".parse().unwrap();
+        assert!(!is_local_origin(
+            "http://localhost:7878",
+            Some("localhost:7878"),
+            remote
+        ));
+    }
+
+    #[test]
+    fn hub_checks_local_origin_and_json_media_type_before_dispatch() {
+        let dir = TempDir::new().unwrap();
+        let server = HubServer::bind(
+            &test_paths(&dir),
+            &HubOptions {
+                bind_addr: Some(String::from("127.0.0.1:0")),
+                max_requests: Some(14),
+                ..HubOptions::default()
+            },
+        )
+        .unwrap();
+        let addr = server.local_addr();
+        let handle = thread::spawn(move || server.run().unwrap());
+        for path in ["/api/rpc", "/mcp"] {
+            let post = |host: &str, headers: &str| {
+                let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+                send_http(
+                    addr,
+                    &format!(
+                        "POST {path} HTTP/1.1\r\nHost: {host}\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    ),
+                )
+            };
+            let host = addr.to_string();
+            let json = "Content-Type: Application/JSON; charset=utf-8\r\n";
+            let same_origin = format!("Origin: http://{addr}\r\n{json}");
+            assert!(post(&host, &same_origin).starts_with("HTTP/1.1 200"));
+            assert!(post(&host, json).starts_with("HTTP/1.1 200"));
+            let rebound = format!("Origin: http://evil.invalid\r\n{json}");
+            assert!(post("evil.invalid", &rebound).starts_with("HTTP/1.1 403"));
+            assert!(post(&host, &format!("Origin: null\r\n{json}")).starts_with("HTTP/1.1 403"));
+            assert!(post(&host, "").starts_with("HTTP/1.1 415"));
+            assert!(post(&host, "Content-Type: text/plain\r\n").starts_with("HTTP/1.1 415"));
+            let duplicate = format!("Origin: http://evil.invalid\r\n{same_origin}");
+            assert!(post(&host, &duplicate).starts_with("HTTP/1.1 400"));
+        }
+        assert_eq!(handle.join().unwrap().requests_served, 14);
+    }
+
+    #[test]
     fn hub_serves_self_contained_ui_schema_rpc_mcp_and_enforces_auth_and_bounds() {
         assert!(!HUB_HTML.contains("http://"));
         assert!(!HUB_HTML.contains("https://"));
 
         let dir = TempDir::new().unwrap();
         let paths = test_paths(&dir);
-        let server = HubServer::bind(
-            &paths,
-            &HubOptions {
-                bind_addr: Some(String::from("127.0.0.1:0")),
-                allow_non_loopback: false,
-                bearer_token: Some(Zeroizing::new(String::from("top-secret-token"))),
-                max_requests: Some(8),
-            },
-        )
-        .unwrap();
+        let options = HubOptions {
+            bind_addr: Some(String::from("127.0.0.1:0")),
+            allow_non_loopback: false,
+            bearer_token: Some(Zeroizing::new(String::from("top-secret-token"))),
+            max_requests: Some(8),
+        };
+        let server = HubServer::bind(&paths, &options).unwrap();
         let addr = server.local_addr();
         let handle = thread::spawn(move || server.run().unwrap());
 
@@ -822,13 +980,13 @@ mod tests {
 
         let rpc_resp = send_http(
             addr,
-            "POST /api/rpc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer top-secret-token\r\nContent-Length: 24\r\n\r\n{\"id\":1,\"method\":\"ping\"}",
+            "POST /api/rpc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer top-secret-token\r\nContent-Type: application/json\r\nContent-Length: 24\r\n\r\n{\"id\":1,\"method\":\"ping\"}",
         );
         assert!(rpc_resp.contains("\"pong\":true"));
 
         let mcp_body = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
         let mcp_req = format!(
-            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer top-secret-token\r\nContent-Length: {}\r\n\r\n{mcp_body}",
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer top-secret-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{mcp_body}",
             mcp_body.len()
         );
         let mcp_resp = send_http(addr, &mcp_req);
@@ -843,7 +1001,7 @@ mod tests {
         assert!(hdr_err.starts_with("HTTP/1.1 431"));
 
         let big_body = format!(
-            "POST /api/rpc HTTP/1.1\r\nAuthorization: Bearer top-secret-token\r\nContent-Length: {}\r\n\r\n",
+            "POST /api/rpc HTTP/1.1\r\nAuthorization: Bearer top-secret-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
             HUB_BODY_BYTES_MAX + 1
         );
         let body_err = send_http(addr, &big_body);

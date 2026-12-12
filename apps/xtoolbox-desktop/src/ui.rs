@@ -3,11 +3,14 @@
 //! action buttons wired to [`RpcDaemonClient`] and `PolicyKit` planning.
 
 use std::fmt;
+use std::process::Command;
+use std::sync::Arc;
 
 use gpui::{
     AnyElement, App, Application, Bounds, Div, FocusHandle, Stateful, Window, WindowBounds,
     WindowOptions, div, prelude::*, px, rgb, size,
 };
+use xtoolbox_core::CoreError;
 
 use crate::client::{ComponentEntryPayload, RpcDaemonClient};
 use crate::state::{AppleArtifactRow, DesktopState, DesktopTab, ToastLevel, ToastMessage};
@@ -46,7 +49,9 @@ pub const DEFAULT_WINDOW_LAYOUT: WindowLayoutConfig = WindowLayoutConfig {
 /// Main GPUI window entity driving the 4 `xtoolbox` tabs over `STATE/rpc.sock`.
 pub struct ToolboxWindow {
     state: DesktopState,
-    client: RpcDaemonClient,
+    client: Arc<RpcDaemonClient>,
+    rpc_pending: bool,
+    install_pending: bool,
     focus_handle: FocusHandle,
 }
 
@@ -67,41 +72,87 @@ impl ToolboxWindow {
         let state = DesktopState::new(client.socket_path().to_path_buf());
         let mut window = Self {
             state,
-            client,
+            client: Arc::new(client),
+            rpc_pending: false,
+            install_pending: false,
             focus_handle: cx.focus_handle(),
         };
-        window.refresh_from_daemon();
+        window.refresh_from_daemon(cx);
         window
     }
 
-    /// Refreshes all 4 tabs from `xtoolbox serve` over `STATE/rpc.sock`.
-    pub fn refresh_from_daemon(&mut self) {
-        match self.client.fetch_snapshot() {
-            Ok(snapshot) => {
-                self.state.ingest_snapshot(&snapshot);
-                self.state.push_toast(
-                    ToastLevel::Success,
-                    format!("Synced state from {}", self.client.socket_path().display()),
-                );
-            }
-            Err(err) => self.state.record_rpc_error("daemon sync", &err),
+    fn run_rpc<T: Send + 'static>(
+        &mut self,
+        cx: &mut Context<'_, Self>,
+        action: &'static str,
+        call: impl FnOnce(&RpcDaemonClient) -> Result<T, CoreError> + Send + 'static,
+        apply: impl FnOnce(&mut Self, T, &mut Context<'_, Self>) + 'static,
+    ) {
+        // Keep one request in flight so an older snapshot cannot overwrite a later change.
+        if self.rpc_pending {
+            self.state.push_toast(
+                ToastLevel::Info,
+                "Wait for the current daemon request to finish",
+            );
+            return;
         }
+        self.rpc_pending = true;
+        let client = Arc::clone(&self.client);
+        let task = cx.background_spawn(async move { call(&client) });
+        cx.spawn(async move |view, cx| {
+            let result = task.await;
+            // A closed window no longer needs the result.
+            drop(view.update(cx, |this, cx| {
+                this.rpc_pending = false;
+                match result {
+                    Ok(value) => apply(this, value, cx),
+                    Err(err) => this.state.record_rpc_error(action, &err),
+                }
+                cx.notify();
+            }));
+        })
+        .detach();
     }
 
-    fn set_container_engine(&mut self, engine: &str) {
-        match self.client.engine_set(engine) {
-            Ok(_) => {
-                self.state.push_toast(
+    /// Refreshes all four tabs without waiting for the daemon on the UI thread.
+    pub fn refresh_from_daemon(&mut self, cx: &mut Context<'_, Self>) {
+        self.run_rpc(
+            cx,
+            "daemon sync",
+            RpcDaemonClient::fetch_snapshot,
+            |this, snapshot, _| {
+                this.state.ingest_snapshot(&snapshot);
+                this.state.push_toast(
+                    ToastLevel::Success,
+                    format!("Synced state from {}", this.client.socket_path().display()),
+                );
+            },
+        );
+    }
+
+    fn set_container_engine(&mut self, engine: &'static str, cx: &mut Context<'_, Self>) {
+        self.run_rpc(
+            cx,
+            "engine.set",
+            move |client| client.engine_set(engine),
+            move |this, _, cx| {
+                this.state.push_toast(
                     ToastLevel::Success,
                     format!("Configured container engine '{engine}'"),
                 );
-                self.refresh_from_daemon();
-            }
-            Err(err) => self.state.record_rpc_error("engine.set", &err),
-        }
+                this.refresh_from_daemon(cx);
+            },
+        );
     }
 
-    fn trigger_pkexec_install(&mut self) {
+    fn trigger_pkexec_install(&mut self, cx: &mut Context<'_, Self>) {
+        if self.install_pending {
+            self.state.push_toast(
+                ToastLevel::Info,
+                "PolicyKit installation already in progress",
+            );
+            return;
+        }
         let cmd = match self.state.plan_pkexec_install() {
             Ok(valid) => valid.clone(),
             Err(msg) => {
@@ -109,60 +160,79 @@ impl ToolboxWindow {
                 return;
             }
         };
-        let preview = cmd.display_command();
-        match cmd.to_command().spawn() {
-            Ok(_child) => self.state.push_toast(
-                ToastLevel::Info,
-                format!("Started PolicyKit onboarding: {preview}"),
-            ),
-            Err(err) => self.state.push_toast(
-                ToastLevel::Error,
-                format!("Failed to start '{preview}': {err}"),
-            ),
-        }
+        self.install_pending = true;
+        self.state.push_toast(
+            ToastLevel::Info,
+            format!("Requesting installation via {}", cmd.display_command()),
+        );
+        let task = cx.background_spawn(async move { run_install(&mut cmd.to_command()) });
+        cx.spawn(async move |view, cx| {
+            let toast = task.await;
+            drop(view.update(cx, |this, cx| {
+                this.install_pending = false;
+                this.state.push_toast(toast.level, toast.message);
+                cx.notify();
+            }));
+        })
+        .detach();
     }
 
-    fn trigger_rollback_plan(&mut self, component: &str) {
-        match self.client.rollback_plan(component) {
-            Ok(plan) => {
+    fn trigger_rollback_plan(&mut self, component: &str, cx: &mut Context<'_, Self>) {
+        let component = component.to_owned();
+        self.run_rpc(
+            cx,
+            "components.rollback_plan",
+            move |client| client.rollback_plan(&component),
+            |this, plan, _| {
                 let msg = if plan.can_rollback {
                     format!("Ready: {}", plan.cli_command)
                 } else {
                     plan.reason
-                        .unwrap_or_else(|| format!("No rollback target for {component}"))
+                        .unwrap_or_else(|| format!("No rollback target for {}", plan.component))
                 };
-                self.state.push_toast(ToastLevel::Info, msg);
-            }
-            Err(err) => self
-                .state
-                .record_rpc_error("components.rollback_plan", &err),
-        }
+                this.state.push_toast(ToastLevel::Info, msg);
+            },
+        );
     }
 
-    fn boot_device(&mut self, udid: &str) {
-        match self.client.sim_boot(udid, false) {
-            Ok(_) => {
-                self.state
-                    .push_toast(ToastLevel::Success, format!("Booted simulator {udid}"));
-                self.refresh_from_daemon();
-            }
-            Err(err) => self.state.record_rpc_error("sim.boot", &err),
-        }
+    fn boot_device(&mut self, udid: &str, cx: &mut Context<'_, Self>) {
+        let udid = udid.to_owned();
+        self.run_rpc(
+            cx,
+            "sim.boot",
+            move |client| {
+                client.sim_boot(&udid, false)?;
+                Ok(udid)
+            },
+            |this, device, cx| {
+                this.state
+                    .push_toast(ToastLevel::Success, format!("Booted simulator {device}"));
+                this.refresh_from_daemon(cx);
+            },
+        );
     }
 
-    fn shutdown_device(&mut self, udid: &str) {
-        match self.client.sim_shutdown(udid) {
-            Ok(_) => {
-                self.state
-                    .push_toast(ToastLevel::Info, format!("Shut down simulator {udid}"));
-                self.refresh_from_daemon();
-            }
-            Err(err) => self.state.record_rpc_error("sim.shutdown", &err),
-        }
+    fn shutdown_device(&mut self, udid: &str, cx: &mut Context<'_, Self>) {
+        let udid = udid.to_owned();
+        self.run_rpc(
+            cx,
+            "sim.shutdown",
+            move |client| {
+                client.sim_shutdown(&udid)?;
+                Ok(udid)
+            },
+            |this, device, cx| {
+                this.state
+                    .push_toast(ToastLevel::Info, format!("Shut down simulator {device}"));
+                this.refresh_from_daemon(cx);
+            },
+        );
     }
 
     fn render_header(&self, cx: &mut Context<'_, Self>) -> Div {
-        let status_label = if self.state.connected {
+        let status_label = if self.rpc_pending {
+            String::from("Contacting daemon...")
+        } else if self.state.connected {
             format!(
                 "Connected · {}",
                 self.state.toolbox_version.as_deref().unwrap_or("0.1.0-dev")
@@ -170,7 +240,9 @@ impl ToolboxWindow {
         } else {
             String::from("Daemon Offline")
         };
-        let status_color = if self.state.connected {
+        let status_color = if self.rpc_pending {
+            rgb(COLOR_MUTED)
+        } else if self.state.connected {
             rgb(COLOR_OK)
         } else {
             rgb(COLOR_ERR)
@@ -210,7 +282,7 @@ impl ToolboxWindow {
             )
             .child(
                 action_button("refresh-btn", "Refresh").on_click(cx.listener(|this, _, _, cx| {
-                    this.refresh_from_daemon();
+                    this.refresh_from_daemon(cx);
                     cx.notify();
                 })),
             )
@@ -315,7 +387,7 @@ impl ToolboxWindow {
             .child(
                 action_button(("rb", idx), "Check Rollback").on_click(cx.listener(
                     move |this, _, _, cx| {
-                        this.trigger_rollback_plan(&name);
+                        this.trigger_rollback_plan(&name, cx);
                         cx.notify();
                     },
                 )),
@@ -353,21 +425,21 @@ impl ToolboxWindow {
                             .gap_2()
                             .child(action_button("pkexec-btn", "Install via pkexec").on_click(
                                 cx.listener(|this, _, _, cx| {
-                                    this.trigger_pkexec_install();
+                                    this.trigger_pkexec_install(cx);
                                     cx.notify();
                                 }),
                             ))
                             .child(
                                 action_button("eng-podman", "Use Podman").on_click(cx.listener(
                                     |this, _, _, cx| {
-                                        this.set_container_engine("podman");
+                                        this.set_container_engine("podman", cx);
                                         cx.notify();
                                     },
                                 )),
                             )
                             .child(action_button("eng-docker", "Use Docker").on_click(
                                 cx.listener(|this, _, _, cx| {
-                                    this.set_container_engine("docker");
+                                    this.set_container_engine("docker", cx);
                                     cx.notify();
                                 }),
                             )),
@@ -428,14 +500,14 @@ impl ToolboxWindow {
                         .gap_2()
                         .child(action_button(("boot", idx), "Boot").on_click(cx.listener(
                             move |this, _, _, cx| {
-                                this.boot_device(&udid_boot);
+                                this.boot_device(&udid_boot, cx);
                                 cx.notify();
                             },
                         )))
                         .child(
                             action_button(("shut", idx), "Shutdown").on_click(cx.listener(
                                 move |this, _, _, cx| {
-                                    this.shutdown_device(&udid_shut);
+                                    this.shutdown_device(&udid_shut, cx);
                                     cx.notify();
                                 },
                             )),
@@ -497,6 +569,24 @@ impl Render for ToolboxWindow {
             .child(self.render_tab_bar(cx))
             .child(self.render_active_body(cx))
             .child(self.render_toasts(cx))
+    }
+}
+
+fn run_install(command: &mut Command) -> ToastMessage {
+    // status waits and reaps on the worker even if the view is released during elevation.
+    match command.status() {
+        Ok(status) if status.success() => ToastMessage {
+            level: ToastLevel::Success,
+            message: String::from("PolicyKit installation completed"),
+        },
+        Ok(status) => ToastMessage {
+            level: ToastLevel::Error,
+            message: format!("PolicyKit installation failed ({status})"),
+        },
+        Err(err) => ToastMessage {
+            level: ToastLevel::Error,
+            message: format!("Could not run PolicyKit installation: {err}"),
+        },
     }
 }
 
@@ -651,6 +741,19 @@ mod tests {
     use super::*;
 
     fn assert_render<T: Render>() {}
+
+    #[test]
+    fn onboarding_reports_success_failure_and_spawn_errors_without_elevation() {
+        let ok = run_install(&mut Command::new("true"));
+        assert_eq!(ok.level, ToastLevel::Success);
+        let mut refused = Command::new("sh");
+        refused.args(["-c", "exit 126"]);
+        let failure = run_install(&mut refused);
+        assert_eq!(failure.level, ToastLevel::Error);
+        assert!(failure.message.contains("126"));
+        let missing = run_install(&mut Command::new("/dev/null/missing"));
+        assert_eq!(missing.level, ToastLevel::Error);
+    }
 
     #[test]
     fn default_window_layout_is_positive_and_bounded() {
