@@ -23,6 +23,7 @@ pub mod env_setup;
 pub mod hub;
 pub mod installer;
 pub mod macos_host;
+pub mod macos_provision;
 pub mod manifest;
 pub mod mcp;
 pub mod mobile_asset;
