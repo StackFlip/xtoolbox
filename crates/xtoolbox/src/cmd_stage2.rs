@@ -398,6 +398,11 @@ fn emit_apple_result<T: Serialize>(
     ExitCode::SUCCESS
 }
 
+struct AuthenticatedAppleSession {
+    summary: AuthSessionSummary,
+    cookies: AppleSessionCookies,
+}
+
 fn apple_login(
     flags: &AppleOnlineFlags,
     keyring: &OsKeyring,
@@ -416,6 +421,22 @@ fn apple_login_with_input<R: Read>(
     open_input: impl FnOnce() -> Result<R, String>,
     stderr: &mut dyn Write,
 ) -> Result<AuthSessionSummary, String> {
+    let session =
+        authenticate_apple_session_with_input(flags, keyring, endpoints, tty, open_input, stderr)?;
+    if session.cookies.is_empty() {
+        return Err("Apple Account login returned no session cookies".into());
+    }
+    Ok(session.summary)
+}
+
+fn authenticate_apple_session_with_input<R: Read>(
+    flags: &AppleOnlineFlags,
+    keyring: &OsKeyring,
+    endpoints: &AppleEndpoints<'_>,
+    tty: bool,
+    open_input: impl FnOnce() -> Result<R, String>,
+    stderr: &mut dyn Write,
+) -> Result<AuthenticatedAppleSession, String> {
     if tty && (flags.login.password_stdin || flags.login.code_stdin) {
         return Err("--password-stdin and --code-stdin require piped input; omit them when using a terminal".into());
     }
@@ -468,7 +489,10 @@ fn apple_login_with_input<R: Read>(
             .store_session(account_name, cookies)
             .map_err(|err| err.to_string())?;
     }
-    Ok(state.summary(!flags.login.ephemeral))
+    Ok(AuthenticatedAppleSession {
+        summary: state.summary(!flags.login.ephemeral),
+        cookies: cookies.clone(),
+    })
 }
 
 const LOGIN_TERMINAL_PATH: &str = "/dev/tty";
@@ -632,8 +656,21 @@ fn load_apple_catalog(
     default_kind: CatalogKind,
     stderr: &mut dyn Write,
 ) -> Result<(Vec<CatalogEntry>, Option<AppleSessionCookies>), String> {
+    load_apple_catalog_with_session(flags, keyring, endpoints, default_kind, None, stderr)
+}
+
+fn load_apple_catalog_with_session(
+    flags: &AppleOnlineFlags,
+    keyring: &OsKeyring,
+    endpoints: &AppleEndpoints<'_>,
+    default_kind: CatalogKind,
+    initial_session: Option<AppleSessionCookies>,
+    stderr: &mut dyn Write,
+) -> Result<(Vec<CatalogEntry>, Option<AppleSessionCookies>), String> {
     let kind = flags.kind.unwrap_or(default_kind);
-    let mut cookies = if kind != CatalogKind::Simulator
+    let mut cookies = if let Some(in_memory) = initial_session {
+        (kind != CatalogKind::Simulator).then_some(in_memory)
+    } else if kind != CatalogKind::Simulator
         && let Some(account) = &flags.account
     {
         if kind == CatalogKind::Xip || keyring.availability().available {
@@ -696,12 +733,29 @@ fn apple_download(
     paths: &ToolboxPaths,
     stderr: &mut dyn Write,
 ) -> Result<CatalogDownloadOutcome, String> {
+    apple_download_with_session(flags, keyring, endpoints, paths, None, stderr)
+}
+
+fn apple_download_with_session(
+    flags: &AppleOnlineFlags,
+    keyring: &OsKeyring,
+    endpoints: &AppleEndpoints<'_>,
+    paths: &ToolboxPaths,
+    initial_session: Option<AppleSessionCookies>,
+    stderr: &mut dyn Write,
+) -> Result<CatalogDownloadOutcome, String> {
     let query = flags
         .query
         .as_deref()
         .ok_or("apple download requires a version, ID, or latest")?;
-    let (entries, mut session) =
-        load_apple_catalog(flags, keyring, endpoints, CatalogKind::Simulator, stderr)?;
+    let (entries, mut session) = load_apple_catalog_with_session(
+        flags,
+        keyring,
+        endpoints,
+        CatalogKind::Simulator,
+        initial_session,
+        stderr,
+    )?;
     let selected = select_catalog_entry_for_arch(&entries, query, flags.arch);
     let entry = match selected {
         Ok(entry) => entry,
@@ -2199,5 +2253,154 @@ esac
             prompt_ios_runtime_choice("x86_64", &mut explicit, &mut Vec::new()).as_deref(),
             Some("27.0")
         );
+    }
+
+    fn synthetic_xip(version: &str, body: &[u8]) -> Vec<u8> {
+        use flate2::{Compression, write::ZlibEncoder};
+
+        let toc = format!("<xar><toc><version>{version}</version></toc></xar>");
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(toc.as_bytes()).unwrap();
+        let comp = enc.finish().unwrap();
+        let mut out = Vec::with_capacity(28 + comp.len() + body.len());
+        out.extend_from_slice(b"xar!");
+        out.extend_from_slice(&28u16.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&(comp.len() as u64).to_be_bytes());
+        out.extend_from_slice(&(toc.len() as u64).to_be_bytes());
+        out.extend_from_slice(&1u32.to_be_bytes());
+        out.extend_from_slice(&comp);
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn ephemeral_xip_fixture_server(
+        xip: Vec<u8>,
+        sha: String,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        let len = xip.len();
+        fixture_server(6, move |headers, body| {
+            if headers.starts_with("POST /signin ") {
+                assert!(body.windows(12).any(|w| w == b"test-private"));
+                return (
+                    "HTTP/1.1 409 Conflict\r\nX-Apple-ID-Session-Id: mock-id\r\nscnt: mock-scnt\r\nContent-Length: 0"
+                        .into(),
+                    vec![],
+                );
+            }
+            if headers.starts_with("POST /verify/trusteddevice/securitycode ") {
+                assert!(body.windows(6).any(|w| w == b"123456"));
+                return (
+                    "HTTP/1.1 204 No Content\r\nContent-Length: 0".into(),
+                    vec![],
+                );
+            }
+            if headers.starts_with("GET /2sv/trust ") {
+                return (
+                    "HTTP/1.1 200 OK\r\nSet-Cookie: myacinfo=mock-private-myac; Path=/\r\nContent-Length: 0"
+                        .into(),
+                    vec![],
+                );
+            }
+            if headers.starts_with("POST /downloads ") {
+                assert!(headers.contains("myacinfo=mock-private-myac"));
+                let json = serde_json::json!({
+                    "downloads": [{
+                        "name": "Xcode 26.6",
+                        "files": [{
+                            "filename": "Xcode_26.6_Apple_silicon.xip",
+                            "remotePath": "/Dev/Xcode_26.6_Apple_silicon.xip",
+                            "fileSize": len,
+                            "sha256": sha,
+                        }]
+                    }]
+                });
+                let payload = serde_json::to_vec(&json).unwrap();
+                return (
+                    format!(
+                        "HTTP/1.1 200 OK\r\nSet-Cookie: ADCDownloadAuth=mock-private-adc; Path=/\r\nContent-Length: {}",
+                        payload.len()
+                    ),
+                    payload,
+                );
+            }
+            assert!(headers.contains("/Dev/Xcode_26.6_Apple_silicon.xip "));
+            assert!(headers.contains("ADCDownloadAuth=mock-private-adc"));
+            let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {}", xip.len());
+            let resp_body = if headers.starts_with("HEAD ") {
+                Vec::new()
+            } else {
+                xip.clone()
+            };
+            (hdr, resp_body)
+        })
+    }
+
+    #[test]
+    fn ephemeral_session_authenticates_and_downloads_xcode_without_keyring() {
+        use sha2::{Digest as _, Sha256};
+
+        let dir = TempDir::new().unwrap();
+        let paths = fixture_paths(&dir);
+        let keyring = keyring_for_fixture(&dir, None);
+        assert!(!keyring.availability().available);
+
+        let xip = synthetic_xip("26.6", b"ephemeral-xip-payload");
+        let sha = format!("{:x}", Sha256::digest(&xip));
+        let (url, server) = ephemeral_xip_fixture_server(xip, sha.clone());
+        let downloads_url = format!("{url}/downloads");
+        let mut endpoints = loopback_endpoints(&url);
+        endpoints.developer_downloads = &downloads_url;
+
+        let login_flags = parse_apple_online_flags(
+            "login",
+            &strings(&[
+                "--ephemeral",
+                "--account",
+                "dev@example.test",
+                "--password-stdin",
+                "--code-stdin",
+            ]),
+        )
+        .unwrap();
+        let mut input = b"test-private\n123456\n".as_slice();
+        let mut stderr = Vec::new();
+        let session = authenticate_apple_session_with_input(
+            &login_flags,
+            &keyring,
+            &endpoints,
+            false,
+            || Ok(&mut input),
+            &mut stderr,
+        )
+        .unwrap();
+        assert!(!session.summary.persisted_in_keyring);
+        assert!(session.cookies.has_download_auth());
+        assert_eq!(stderr, [] as [u8; 0]);
+
+        let dl_flags = parse_apple_online_flags(
+            "download",
+            &strings(&["26.6", "--kind", "xip", "--arch", "arm64"]),
+        )
+        .unwrap();
+        let mut dl_stderr = Vec::new();
+        let outcome = apple_download_with_session(
+            &dl_flags,
+            &keyring,
+            &endpoints,
+            &paths,
+            Some(session.cookies),
+            &mut dl_stderr,
+        )
+        .unwrap();
+        server.join().unwrap();
+
+        assert_eq!(outcome.import.record.sha256, sha);
+        assert_eq!(outcome.entry.architectures, ["arm64"]);
+        assert!(Path::new(&outcome.import.blob_path).is_file());
+        let rendered_err = String::from_utf8(dl_stderr).unwrap();
+        assert!(!rendered_err.contains("mock-private"));
+        let json = serde_json::to_string(&outcome).unwrap();
+        assert!(!json.contains("mock-private"));
     }
 }

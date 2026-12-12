@@ -1126,6 +1126,18 @@ fn probe_secret_service(bin: PathBuf, env: &KeyringProbeEnv) -> Result<(), CoreE
     ))
 }
 
+fn probe_macos_keychain(bin: PathBuf) -> Result<(), CoreError> {
+    let mut command = Command::new(bin);
+    command.arg("show-keychain-info");
+    let output = run_command_with_stdin_bounded(&mut command, Zeroizing::new(Vec::new()))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(keyring_error(
+        "macOS Keychain is locked or unavailable (headless SSH); unlock with 'security unlock-keychain' or use --ephemeral for an in-memory session",
+    ))
+}
+
 impl KeyringBackend for OsKeyring {
     fn availability(&self) -> KeyringAvailability {
         let mut availability = probe_keyring_availability(&self.env);
@@ -1133,9 +1145,15 @@ impl KeyringBackend for OsKeyring {
             return availability;
         }
         if let Some(bin) = self.executable() {
-            if self.env.os == "linux" && probe_secret_service(bin, &self.env).is_err() {
+            if self.env.os == "linux" && probe_secret_service(bin.clone(), &self.env).is_err() {
                 availability.available = false;
                 availability.reason = "D-Bus Secret Service is unavailable or locked".into();
+            } else if self.env.os == "macos"
+                && let Err(err) = probe_macos_keychain(bin)
+            {
+                availability.available = false;
+                availability.backend = "macos-keychain-locked";
+                availability.reason = err.to_string();
             }
         } else {
             availability.available = false;
@@ -2019,6 +2037,7 @@ esac"#,
             "security",
             r#"
 case "$1" in
+  show-keychain-info) exit 0 ;;
   -i) read -r line && printf '%s\n' "${line##* }" > session ;;
   find-generic-password) test -f session || exit 44
                         /bin/cat session ;;
@@ -2026,5 +2045,48 @@ case "$1" in
 esac"#,
         );
         assert_round_trip(&dir, &backend);
+    }
+
+    #[test]
+    fn security_locked_keychain_reports_locked_and_refuses_persistence() {
+        let (dir, _listener, backend) = mock_keyring(
+            "macos",
+            "security",
+            r#"
+case "$1" in
+  show-keychain-info)
+    if test -f locked; then
+      echo 'keychain-private-detail' >&2
+      exit 36
+    fi
+    exit 0 ;;
+  -i|find-generic-password|delete-generic-password)
+    echo 'keychain-private-detail' >&2
+    exit 36 ;;
+esac"#,
+        );
+        let unlocked = backend.availability();
+        assert!(unlocked.available);
+        assert_eq!(unlocked.backend, "macos-keychain");
+
+        fs::write(dir.path().join("locked"), "").unwrap();
+        let locked = backend.availability();
+        assert!(!locked.available);
+        assert_eq!(locked.backend, "macos-keychain-locked");
+        assert!(locked.reason.contains("security unlock-keychain"));
+        assert!(locked.reason.contains("--ephemeral"));
+        assert!(!locked.reason.contains("keychain-private-detail"));
+
+        let mut cookies = AppleSessionCookies::default();
+        cookies.merge_from_set_cookie_headers(["myacinfo=mock-private-cookie"]);
+        let store_err = backend
+            .store_session("developer@example.test", &cookies)
+            .unwrap_err();
+        assert!(matches!(store_err, CoreError::KeyringUnavailable { .. }));
+        assert!(!store_err.to_string().contains("keychain-private-detail"));
+
+        let load_err = backend.load_session("developer@example.test").unwrap_err();
+        assert!(matches!(load_err, CoreError::KeyringUnavailable { .. }));
+        assert!(!load_err.to_string().contains("keychain-private-detail"));
     }
 }
