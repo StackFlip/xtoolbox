@@ -9,7 +9,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -25,7 +25,9 @@ use crate::apple_auth::AppleSessionCookies;
 use crate::apple_store::ensure_disk_space;
 use crate::atomic::{ensure_dir, read_bounded, remove_file_best_effort, write_atomic};
 use crate::doctor::find_executable_in_path;
-use crate::downloader::{DOWNLOAD_BUFFER_BYTES, sha256_file_streaming};
+use crate::downloader::{
+    DOWNLOAD_BUFFER_BYTES, retry_interrupted, sha256_file_streaming, write_all_bounded,
+};
 use crate::manifest::{is_allowed_download_url, is_valid_sha256_hex, parse_download_url};
 use crate::swift::run_command_bounded;
 use crate::zsync::ByteRange;
@@ -1112,12 +1114,12 @@ fn copy_bounded_chunk<R: Read>(
                 message: String::from("chunk aborted due to sibling worker error"),
             });
         }
-        let count = reader
-            .read(&mut buffer)
-            .map_err(|_| CoreError::DownloadFailed {
+        let count = retry_interrupted(|| reader.read(&mut buffer)).map_err(|_| {
+            CoreError::DownloadFailed {
                 url: redact_url_for_diagnostics(url),
                 message: String::from("chunk stream read failed"),
-            })?;
+            }
+        })?;
         if count == 0 {
             break;
         }
@@ -1129,7 +1131,7 @@ fn copy_bounded_chunk<R: Read>(
             });
         }
         let slice = buffer.get(..count).unwrap_or(&[]);
-        file.write_all(slice)
+        write_all_bounded(file, slice)
             .map_err(|err| CoreError::io("write chunk", part_path, &err))?;
         written = next_written;
     }
@@ -1176,12 +1178,12 @@ fn stream_single_attempt(
     let mut buffer = vec![0u8; DOWNLOAD_BUFFER_BYTES];
     let mut total: u64 = 0;
     loop {
-        let count = reader
-            .read(&mut buffer)
-            .map_err(|_| CoreError::DownloadFailed {
+        let count = retry_interrupted(|| reader.read(&mut buffer)).map_err(|_| {
+            CoreError::DownloadFailed {
                 url: redact_url_for_diagnostics(&final_url),
                 message: "stream read failed".into(),
-            })?;
+            }
+        })?;
         if count == 0 {
             break;
         }
@@ -1193,7 +1195,7 @@ fn stream_single_attempt(
             });
         }
         let slice = buffer.get(..count).unwrap_or(&[]);
-        file.write_all(slice)
+        write_all_bounded(&mut file, slice)
             .map_err(|err| CoreError::io("write part file", part_path, &err))?;
         on_event(&DownloadEvent::Progress {
             bytes_downloaded: total,
@@ -1498,7 +1500,7 @@ impl Drop for CookieFileGuard {
     fn drop(&mut self) {
         if let Ok(mut file) = OpenOptions::new().write(true).open(&self.path) {
             let mut zeros = vec![0u8; self.byte_len.min(65_536)];
-            if let Err(_err) = file.write_all(&zeros) {}
+            if let Err(_err) = write_all_bounded(&mut file, &zeros) {}
             if let Err(_err) = file.sync_all() {}
             zeros.zeroize();
         }
@@ -1525,7 +1527,7 @@ fn create_cookie_jar_guard(
         .join(format!(".aria2-cookies.{}.{nonce}", std::process::id()));
 
     let mut file = open_private_0600_file(&jar_path)?;
-    let write_res = file.write_all(jar_secret.expose().as_bytes());
+    let write_res = write_all_bounded(&mut file, jar_secret.expose().as_bytes());
     let sync_res = file.sync_all();
     drop(file);
     let guard = CookieFileGuard {
@@ -1894,7 +1896,7 @@ fn parse_and_verify_content_range(
 
 #[cfg(test)]
 mod tests {
-    use std::io::{BufRead, BufReader};
+    use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
@@ -1903,6 +1905,35 @@ mod tests {
 
     use super::*;
     use crate::apple_auth::SecretString;
+    use crate::downloader::{EINTR_RETRIES_MAX, InterruptedReader};
+
+    #[test]
+    fn interrupted_chunk_reads_preserve_offset_and_length() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("asset.part");
+        let mut file = File::create(&path).unwrap();
+        file.write_all(b"ab").unwrap();
+        let reader = InterruptedReader::new(b"cd", EINTR_RETRIES_MAX);
+        let abort = AtomicBool::new(false);
+        assert_eq!(
+            copy_bounded_chunk(reader, &mut file, &path, "test", 2, &abort).unwrap(),
+            2
+        );
+        assert_eq!(fs::read(path).unwrap(), b"abcd");
+    }
+
+    #[test]
+    fn interrupted_chunk_reads_stop_at_limit_without_writing() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("asset.part");
+        let mut file = File::create(&path).unwrap();
+        let mut reader = InterruptedReader::new(b"ab", EINTR_RETRIES_MAX + 1);
+        let abort = AtomicBool::new(false);
+        let result = copy_bounded_chunk(&mut reader, &mut file, &path, "test", 2, &abort);
+        assert!(matches!(result, Err(CoreError::DownloadFailed { .. })));
+        assert_eq!(reader.calls, EINTR_RETRIES_MAX + 1);
+        assert_eq!(file.metadata().unwrap().len(), 0);
+    }
 
     fn sha256_hex(bytes: &[u8]) -> String {
         format!("{:x}", Sha256::digest(bytes))

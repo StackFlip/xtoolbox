@@ -9,7 +9,7 @@
 
 use std::cmp::Ordering;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use sha1::{Digest as _, Sha1};
@@ -17,7 +17,10 @@ use sha1::{Digest as _, Sha1};
 use crate::CoreError;
 use crate::artifact_downloader::NativeRangeDownloader;
 use crate::atomic::{ensure_dir, remove_file_best_effort, write_atomic};
-use crate::downloader::{DOWNLOAD_BUFFER_BYTES, DownloadClient, sha256_file_streaming};
+use crate::downloader::{
+    DOWNLOAD_BUFFER_BYTES, DownloadClient, retry_interrupted, sha256_file_streaming,
+    write_all_bounded,
+};
 use crate::manifest::{ASSET_BYTES_MAX, is_allowed_download_url};
 
 /// Supported `.zsync` control file format version.
@@ -1039,7 +1042,7 @@ impl RollingScanState {
 }
 
 fn compact_and_refill(
-    file: &mut File,
+    file: &mut impl Read,
     seed_path: &Path,
     buf: &mut Vec<u8>,
     cursor: &mut usize,
@@ -1056,11 +1059,10 @@ fn compact_and_refill(
         let want = buf_cap.saturating_sub(buf.len()).min(DOWNLOAD_BUFFER_BYTES);
         let old_len = buf.len();
         buf.resize(old_len.saturating_add(want), 0);
-        let got = file
-            .read(buf.get_mut(old_len..).unwrap_or(&mut []))
+        let got = read_full_or_eof(file, buf.get_mut(old_len..).unwrap_or(&mut []))
             .map_err(|err| CoreError::io("read zsync seed binary", seed_path, &err))?;
         buf.truncate(old_len.saturating_add(got));
-        if got == 0 {
+        if got < want {
             *eof = true;
             break;
         }
@@ -1490,11 +1492,11 @@ fn write_matched_seed_blocks(
         seed.seek(SeekFrom::Start(*seed_offset))
             .map_err(|err| CoreError::io("seek seed offset", seed_path, &err))?;
         let slice = buf.get_mut(..copy_len).unwrap_or(&mut []);
-        seed.read_exact(slice)
+        read_matched_block(&mut seed, slice)
             .map_err(|err| CoreError::io("read matched seed block", seed_path, &err))?;
         part.seek(SeekFrom::Start(target_offset))
             .map_err(|err| CoreError::io("seek .part offset", part_path, &err))?;
-        part.write_all(slice)
+        write_all_bounded(&mut part, slice)
             .map_err(|err| CoreError::io("write matched block to .part", part_path, &err))?;
     }
     part.sync_all()
@@ -1555,10 +1557,18 @@ fn url_origin(url: &str) -> Option<&str> {
     )
 }
 
-fn read_full_or_eof(file: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {
+fn read_matched_block(file: &mut impl Read, buf: &mut [u8]) -> std::io::Result<()> {
+    if read_full_or_eof(file, buf)? != buf.len() {
+        return Err(std::io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(())
+}
+
+fn read_full_or_eof(file: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
     let mut filled = 0usize;
     while filled < buf.len() {
-        let read_count = file.read(buf.get_mut(filled..).unwrap_or(&mut []))?;
+        let remaining = buf.get_mut(filled..).unwrap_or(&mut []);
+        let read_count = retry_interrupted(|| file.read(remaining))?;
         if read_count == 0 {
             break;
         }
@@ -1634,7 +1644,7 @@ pub fn is_safe_seed_file(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{BufRead, BufReader};
+    use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
@@ -1645,7 +1655,59 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::downloader::DownloadConfig;
+    use crate::downloader::{DownloadConfig, EINTR_RETRIES_MAX, InterruptedReader};
+
+    #[test]
+    fn interrupted_block_reads_keep_short_final_block_and_report_eof() {
+        let mut reader = InterruptedReader::new(b"ab", EINTR_RETRIES_MAX);
+        let mut buf = [0; 3];
+        assert_eq!(read_full_or_eof(&mut reader, &mut buf).unwrap(), 2);
+        assert_eq!(buf, *b"ab\0");
+    }
+
+    #[test]
+    fn interrupted_block_reads_stop_at_limit() {
+        let mut reader = InterruptedReader::new(b"ab", EINTR_RETRIES_MAX + 1);
+        let err = read_full_or_eof(&mut reader, &mut [0; 2]).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+        assert_eq!(reader.calls, EINTR_RETRIES_MAX + 1);
+    }
+
+    #[test]
+    fn interrupted_seed_refill_preserves_unconsumed_bytes() {
+        let mut reader = InterruptedReader::new(b"cd", EINTR_RETRIES_MAX);
+        let mut buf = b"ab".to_vec();
+        let mut cursor = 1;
+        let mut eof = false;
+        compact_and_refill(
+            &mut reader,
+            Path::new("seed"),
+            &mut buf,
+            &mut cursor,
+            4,
+            &mut eof,
+        )
+        .unwrap();
+        assert_eq!(buf, b"bcd");
+        assert_eq!(cursor, 0);
+        assert!(eof);
+    }
+
+    #[test]
+    fn truncated_matched_seed_block_is_rejected() {
+        let dir = TempDir::new().unwrap();
+        let seed = dir.path().join("seed");
+        let part = dir.path().join("asset.part");
+        fs::write(&seed, b"ab").unwrap();
+        let result = write_matched_seed_blocks(&seed, &part, 3, 3, &[Some(0)]);
+        assert!(matches!(
+            result,
+            Err(CoreError::Io {
+                operation: "read matched seed block",
+                ..
+            })
+        ));
+    }
 
     fn sha256_hex(bytes: &[u8]) -> String {
         encode_lower_hex(&Sha256::digest(bytes))

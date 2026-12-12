@@ -5,7 +5,7 @@
 //! verifying SHA-256 digests against the minisign-verified manifest.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
@@ -34,6 +34,32 @@ pub const DOWNLOAD_RETRIES_MAX: u32 = 3;
 
 /// Fixed 64 KiB streaming I/O buffer size.
 pub const DOWNLOAD_BUFFER_BYTES: usize = 65_536;
+
+/// Tolerate bursts of signals while bounding retries without I/O progress.
+pub(crate) const EINTR_RETRIES_MAX: usize = 64;
+
+/// Retry a single I/O operation. A successful short transfer resets the budget.
+pub(crate) fn retry_interrupted<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for _ in 0..EINTR_RETRIES_MAX {
+        match operation() {
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            result => return result,
+        }
+    }
+    operation()
+}
+
+/// Bound interruptions per write and advance only past bytes already written.
+pub(crate) fn write_all_bounded(writer: &mut impl Write, mut bytes: &[u8]) -> io::Result<()> {
+    while !bytes.is_empty() {
+        let count = retry_interrupted(|| writer.write(bytes))?;
+        if count == 0 {
+            return Err(ErrorKind::WriteZero.into());
+        }
+        bytes = bytes.get(count..).ok_or(ErrorKind::InvalidData)?;
+    }
+    Ok(())
+}
 
 /// Configuration for [`DownloadClient`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -367,8 +393,7 @@ pub fn sha256_file_streaming(path: &Path) -> Result<(String, u64), CoreError> {
     let mut total_bytes: u64 = 0;
 
     loop {
-        let read_count = file
-            .read(&mut buffer)
+        let read_count = retry_interrupted(|| file.read(&mut buffer))
             .map_err(|err| CoreError::io("read file for sha256", path, &err))?;
         if read_count == 0 {
             break;
@@ -425,7 +450,7 @@ fn stream_to_part<R: Read>(
     let mut buffer = vec![0u8; DOWNLOAD_BUFFER_BYTES];
     let mut total = start_offset;
     loop {
-        let count = reader.read(&mut buffer).map_err(|err| {
+        let count = retry_interrupted(|| reader.read(&mut buffer)).map_err(|err| {
             if let Err(_err) = file.sync_all() {}
             DownloadAttemptError::Retryable {
                 error: CoreError::DownloadFailed {
@@ -446,7 +471,7 @@ fn stream_to_part<R: Read>(
             }));
         }
         let slice = buffer.get(..count).unwrap_or(&[]);
-        file.write_all(slice).map_err(|err| {
+        write_all_bounded(&mut file, slice).map_err(|err| {
             DownloadAttemptError::Fatal(CoreError::io("write part file", part_path, &err))
         })?;
     }
@@ -458,13 +483,20 @@ fn stream_to_part<R: Read>(
 
 fn read_body_bounded<R: Read>(url: &str, reader: R, max_bytes: u64) -> Result<Vec<u8>, CoreError> {
     let mut out = Vec::new();
-    reader
-        .take(max_bytes.saturating_add(1))
-        .read_to_end(&mut out)
-        .map_err(|err| CoreError::DownloadFailed {
-            url: url.to_owned(),
-            message: err.to_string(),
+    let mut reader = reader.take(max_bytes.saturating_add(1));
+    let mut buffer = vec![0u8; DOWNLOAD_BUFFER_BYTES];
+    while reader.limit() > 0 {
+        let count = retry_interrupted(|| reader.read(&mut buffer)).map_err(|err| {
+            CoreError::DownloadFailed {
+                url: url.to_owned(),
+                message: err.to_string(),
+            }
         })?;
+        if count == 0 {
+            break;
+        }
+        out.extend_from_slice(buffer.get(..count).unwrap_or(&[]));
+    }
     if (out.len() as u64) > max_bytes {
         return Err(CoreError::DownloadFailed {
             url: url.to_owned(),
@@ -519,6 +551,37 @@ fn encode_lower_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Interrupt each one-byte read, including the final EOF probe.
+#[cfg(test)]
+pub(crate) struct InterruptedReader<'a> {
+    data: &'a [u8],
+    interruptions: usize,
+    pub(crate) calls: usize,
+}
+
+#[cfg(test)]
+impl<'a> InterruptedReader<'a> {
+    pub(crate) fn new(data: &'a [u8], interruptions: usize) -> Self {
+        Self {
+            data,
+            interruptions,
+            calls: 0,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Read for InterruptedReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.calls += 1;
+        if !self.calls.is_multiple_of(self.interruptions + 1) {
+            return Err(ErrorKind::Interrupted.into());
+        }
+        let len = buf.len().min(1);
+        self.data.read(buf.get_mut(..len).unwrap_or(&mut []))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::{BufRead, BufReader, Cursor};
@@ -530,6 +593,96 @@ mod tests {
     use crate::manifest::load_cached_manifest;
     use crate::paths::EnvSnapshot;
     use tempfile::TempDir;
+
+    #[derive(Default)]
+    struct ShortWriter {
+        bytes: Vec<u8>,
+        interruptions: usize,
+    }
+
+    impl Write for ShortWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.bytes.len() == 1 && self.interruptions > 0 {
+                self.interruptions -= 1;
+                return Err(ErrorKind::Interrupted.into());
+            }
+            self.bytes.write(buf.first_chunk::<1>().unwrap())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn interrupted_writes_retry_only_remaining_bytes_and_stop_at_limit() {
+        let mut writer = ShortWriter {
+            interruptions: EINTR_RETRIES_MAX,
+            ..Default::default()
+        };
+        write_all_bounded(&mut writer, b"abc").unwrap();
+        assert_eq!(writer.bytes, b"abc");
+        let mut writer = ShortWriter {
+            interruptions: EINTR_RETRIES_MAX + 1,
+            ..Default::default()
+        };
+        let err = write_all_bounded(&mut writer, b"abc").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Interrupted);
+        assert_eq!(writer.interruptions, 0);
+        assert_eq!(writer.bytes, b"a");
+        let mut full: &mut [u8] = &mut [];
+        let err = write_all_bounded(&mut full, b"a").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::WriteZero);
+    }
+
+    #[test]
+    fn interrupted_retry_does_not_mask_other_errors() {
+        let mut calls = 0;
+        let result: io::Result<usize> = retry_interrupted(|| {
+            calls += 1;
+            Err(ErrorKind::TimedOut.into())
+        });
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn interrupted_part_reads_resume_after_each_short_read() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("asset.part");
+        fs::write(&path, b"ab").unwrap();
+        let reader = InterruptedReader::new(b"cd", EINTR_RETRIES_MAX);
+        assert!(stream_to_part(&path, reader, 2, 4, "test").is_ok());
+        assert_eq!(fs::read(path).unwrap(), b"abcd");
+    }
+
+    #[test]
+    fn interrupted_part_reads_stop_at_limit_and_keep_partial_data() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("asset.part");
+        let mut reader = InterruptedReader::new(b"cd", EINTR_RETRIES_MAX + 1);
+        let result = stream_to_part(&path, b"ab".chain(&mut reader), 0, 4, "test");
+        assert!(matches!(
+            result,
+            Err(DownloadAttemptError::Retryable {
+                reset_part: false,
+                ..
+            })
+        ));
+        assert_eq!(reader.calls, EINTR_RETRIES_MAX + 1);
+        assert_eq!(fs::read(path).unwrap(), b"ab");
+    }
+
+    #[test]
+    fn interrupted_metadata_reads_respect_both_limits() {
+        let reader = InterruptedReader::new(b"ab", EINTR_RETRIES_MAX);
+        assert_eq!(read_body_bounded("test", reader, 2).unwrap(), b"ab");
+        let reader = InterruptedReader::new(b"abc", 1);
+        assert!(read_body_bounded("test", reader, 2).is_err());
+        let mut reader = InterruptedReader::new(b"ab", EINTR_RETRIES_MAX + 1);
+        assert!(read_body_bounded("test", &mut reader, 2).is_err());
+        assert_eq!(reader.calls, EINTR_RETRIES_MAX + 1);
+    }
 
     fn test_client() -> DownloadClient {
         DownloadClient::new(DownloadConfig {
