@@ -20,6 +20,9 @@ use minisign::{KeyPair, PublicKey, SecretKey, SecretKeyBox};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tar::{Archive, Builder, EntryType, Header};
+use xtoolbox_core::apple_compat::{
+    COMPAT_MATRIX_BYTES_MAX, bundled_compat_sha256, parse_and_validate_compat_json,
+};
 use xtoolbox_core::archive::extract_tar_gz_safe;
 use xtoolbox_core::atomic::{
     ensure_dir, read_bounded, remove_dir_best_effort, remove_file_best_effort, write_atomic,
@@ -421,6 +424,75 @@ pub struct PromoteReleaseReport {
     pub public_key_base64: String,
     /// Always `true` when both source verification and destination self-verification succeed.
     pub ok: bool,
+}
+
+/// Options for [`run_compat_check`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompatCheckOptions {
+    /// Path to candidate `compatibility.json`.
+    pub file: PathBuf,
+    /// Require the file's SHA-256 digest to match the compiled-in matrix in `xtoolbox-core`.
+    pub require_embedded_match: bool,
+}
+
+/// Output metadata returned by [`run_compat_check`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompatCheckReport {
+    /// Validated `compatibility.json` path.
+    pub file: PathBuf,
+    /// Matrix schema version.
+    pub schema: u32,
+    /// Matrix release sequence number.
+    pub sequence: u64,
+    /// Exact UTF-8 file length in bytes.
+    pub bytes: u64,
+    /// Lowercase hex SHA-256 digest of the validated file.
+    pub sha256: String,
+    /// Number of Xcode rows validated.
+    pub xcodes: usize,
+    /// Number of Simulator runtime rows validated.
+    pub runtimes: usize,
+    /// Whether the file digest matches the compiled-in `xtoolbox-core` matrix.
+    pub matches_embedded: bool,
+}
+
+/// Validates an offline `compatibility.json` matrix file against all release and schema gates.
+///
+/// # Errors
+///
+/// Returns [`ReleaseError`] on unsafe symlinks, size violations, schema/semantic validation
+/// errors, or an embedded digest mismatch when `options.require_embedded_match` is set.
+pub fn run_compat_check(options: &CompatCheckOptions) -> Result<CompatCheckReport, ReleaseError> {
+    let meta = fs::symlink_metadata(&options.file)
+        .map_err(|err| ReleaseError::io("stat compatibility matrix", &options.file, &err))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(ReleaseError::PathUnsafe {
+            path: options.file.clone(),
+            reason: String::from("compatibility matrix must be a regular non-symlink file"),
+        });
+    }
+    let max_bytes = u64::try_from(COMPAT_MATRIX_BYTES_MAX).unwrap_or(60_000);
+    let raw = read_bounded(&options.file, max_bytes)?;
+    let matrix = parse_and_validate_compat_json(&raw)?;
+    let sha256 = format!("{:x}", Sha256::digest(&raw));
+    let matches_embedded = sha256 == bundled_compat_sha256();
+    if options.require_embedded_match && !matches_embedded {
+        return Err(ReleaseError::VerificationFailed(format!(
+            "'{}' SHA-256 ({sha256}) does not match compiled-in xtoolbox-core compatibility.json ({})",
+            options.file.display(),
+            bundled_compat_sha256()
+        )));
+    }
+    Ok(CompatCheckReport {
+        file: options.file.clone(),
+        schema: matrix.schema,
+        sequence: matrix.sequence,
+        bytes: u64::try_from(raw.len()).unwrap_or(0),
+        sha256,
+        xcodes: matrix.xcodes.len(),
+        runtimes: matrix.runtimes.len(),
+        matches_embedded,
+    })
 }
 
 struct RedactedSecretKey(SecretKey);
@@ -3841,6 +3913,32 @@ mod tests {
                 filename: None,
                 url: None,
                 blocksize: 512,
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn compat_check_validates_committed_matrix_and_rejects_tampered() {
+        let matrix_path = PathBuf::from("../../crates/xtoolbox-core/data/compatibility.json");
+        let report = run_compat_check(&CompatCheckOptions {
+            file: matrix_path,
+            require_embedded_match: true,
+        })
+        .unwrap();
+        assert_eq!(report.schema, 1);
+        assert!(report.sequence >= 2_026_121_201);
+        assert!(report.matches_embedded);
+        assert!(report.xcodes >= 5);
+        assert!(report.runtimes >= 5);
+
+        let dir = TempDir::new().unwrap();
+        let bad_file = dir.path().join("bad-compat.json");
+        fs::write(&bad_file, b"{}").unwrap();
+        assert!(
+            run_compat_check(&CompatCheckOptions {
+                file: bad_file,
+                require_embedded_match: false,
             })
             .is_err()
         );

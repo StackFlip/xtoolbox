@@ -1,0 +1,358 @@
+{
+  "schema": 1,
+  "sequence": 2026121201,
+  "generated_at": "2026-12-12T00:00:00Z",
+  "macos_known_max": "26.6",
+  "sources": [
+    {
+      "id": "apple_xcode_support",
+      "label": "developer.apple.com/support/xcode/",
+      "retrieved_at": "2026-12-12T00:00:00Z"
+    },
+    {
+      "id": "apple_simulator_index",
+      "label": "devimages-cdn.apple.com/downloads/xcode/simulators/index2.dvtdownloadableindex",
+      "retrieved_at": "2026-12-12T00:00:00Z"
+    },
+    {
+      "id": "apple_pallas_v2",
+      "label": "gdmf.apple.com/v2/assets",
+      "retrieved_at": "2026-12-12T00:00:00Z"
+    }
+  ],
+  "macos_releases": [
+    {
+      "major": 26,
+      "codename": "Tahoe",
+      "latest_known": "26.6",
+      "archs": ["arm64", "x86_64"]
+    },
+    {
+      "major": 15,
+      "codename": "Sequoia",
+      "latest_known": "15.7",
+      "archs": ["arm64", "x86_64"]
+    }
+  ],
+  "xcodes": [
+    {
+      "version": "27.2",
+      "build": "18C40",
+      "channel": "release",
+      "macos_min": "26.6",
+      "macos_max": "27",
+      "archs": ["arm64"],
+      "bundled_ios_sdk": "27.2",
+      "simulator_ios_min": "17.0",
+      "evidence": "derived",
+      "variants": [
+        {
+          "id": "apple_silicon",
+          "archs": ["arm64"],
+          "filename_hint": "Xcode_27.2_Apple_silicon.xip",
+          "approx_download_bytes": 4300000000,
+          "approx_expanded_bytes": 16000000000
+        }
+      ]
+    },
+    {
+      "version": "27.0",
+      "build": "18A390",
+      "channel": "release",
+      "macos_min": "26.6",
+      "macos_max": "27",
+      "archs": ["arm64"],
+      "bundled_ios_sdk": "27.0",
+      "simulator_ios_min": "17.0",
+      "evidence": "derived",
+      "variants": [
+        {
+          "id": "apple_silicon",
+          "archs": ["arm64"],
+          "filename_hint": "Xcode_27.0_Apple_silicon.xip",
+          "approx_download_bytes": 4200000000,
+          "approx_expanded_bytes": 15500000000
+        }
+      ]
+    },
+    {
+      "version": "26.6",
+      "build": "17F113",
+      "channel": "release",
+      "macos_min": "26.2",
+      "macos_max": "26",
+      "archs": ["arm64", "x86_64"],
+      "bundled_ios_sdk": "26.5",
+      "simulator_ios_min": "15.0",
+      "evidence": "derived",
+      "variants": [
+        {
+          "id": "apple_silicon",
+          "archs": ["arm64"],
+          "filename_hint": "Xcode_26.6_Apple_silicon.xip",
+          "approx_download_bytes": 4100000000,
+          "approx_expanded_bytes": 15000000000
+        },
+        {
+          "id": "universal",
+          "archs": ["arm64", "x86_64"],
+          "filename_hint": "Xcode_26.6_Universal.xip",
+          "approx_download_bytes": 8000000000,
+          "approx_expanded_bytes": 28000000000
+        }
+      ]
+    },
+    {
+      "version": "26.5",
+      "build": "17F65",
+      "channel": "release",
+      "macos_min": "26.2",
+      "macos_max": "26",
+      "archs": ["arm64", "x86_64"],
+      "bundled_ios_sdk": "26.5",
+      "simulator_ios_min": "15.0",
+      "evidence": "derived",
+      "variants": [
+        {
+          "id": "apple_silicon",
+          "archs": ["arm64"],
+          "filename_hint": "Xcode_26.5_Apple_silicon.xip",
+          "approx_download_bytes": 4100000000,
+          "approx_expanded_bytes": 15000000000
+        },
+        {
+          "id": "universal",
+          "archs": ["arm64", "x86_64"],
+          "filename_hint": "Xcode_26.5_Universal.xip",
+          "approx_download_bytes": 8000000000,
+          "approx_expanded_bytes": 28000000000
+        }
+      ]
+    },
+    {
+      "version": "26.4.1",
+      "build": "17E192",
+      "channel": "release",
+      "macos_min": "26.2",
+      "macos_max": "26",
+      "archs": ["arm64", "x86_64"],
+      "bundled_ios_sdk": "26.4",
+      "simulator_ios_min": "15.0",
+      "evidence": "derived",
+      "variants": [
+        {
+          "id": "apple_silicon",
+          "archs": ["arm64"],
+          "filename_hint": "Xcode_26.4.1_Apple_silicon.xip",
+          "approx_download_bytes": 4000000000,
+          "approx_expanded_bytes": 14800000000
+        },
+        {
+          "id": "universal",
+          "archs": ["arm64", "x86_64"],
+          "filename_hint": "Xcode_26.4.1_Universal.xip",
+          "approx_download_bytes": 7900000000,
+          "approx_expanded_bytes": 27500000000
+        }
+      ]
+    },
+    {
+      "version": "26.3",
+      "build": "17C529",
+      "channel": "release",
+      "macos_min": "15.6",
+      "macos_max": "26",
+      "archs": ["arm64", "x86_64"],
+      "bundled_ios_sdk": "26.2",
+      "simulator_ios_min": "15.0",
+      "evidence": "derived",
+      "variants": [
+        {
+          "id": "apple_silicon",
+          "archs": ["arm64"],
+          "filename_hint": "Xcode_26.3_Apple_silicon.xip",
+          "approx_download_bytes": 3800000000,
+          "approx_expanded_bytes": 14000000000
+        },
+        {
+          "id": "universal",
+          "archs": ["arm64", "x86_64"],
+          "filename_hint": "Xcode_26.3_Universal.xip",
+          "approx_download_bytes": 7500000000,
+          "approx_expanded_bytes": 26000000000
+        }
+      ]
+    },
+    {
+      "version": "16.4",
+      "build": "16F6",
+      "channel": "release",
+      "macos_min": "15.2",
+      "macos_max": "15",
+      "archs": ["arm64", "x86_64"],
+      "bundled_ios_sdk": "18.5",
+      "simulator_ios_min": "15.0",
+      "evidence": "derived",
+      "variants": [
+        {
+          "id": "universal",
+          "archs": ["arm64", "x86_64"],
+          "filename_hint": "Xcode_16.4.xip",
+          "approx_download_bytes": 7200000000,
+          "approx_expanded_bytes": 25000000000
+        }
+      ]
+    }
+  ],
+  "runtimes": [
+    {
+      "platform": "iOS",
+      "version": "27.2",
+      "build": "24C40",
+      "channel": "release",
+      "macos_min": "26.6",
+      "macos_max": null,
+      "xcode_min": "27.2",
+      "xcode_max": null,
+      "archs": ["arm64"],
+      "evidence": "derived",
+      "variants": [
+        {
+          "arch": "arm64",
+          "identifier": "com.apple.dmg.iPhoneSimulatorSDK27_2_arm64",
+          "approx_download_bytes": 8800000000,
+          "approx_installed_bytes": 10200000000
+        }
+      ]
+    },
+    {
+      "platform": "iOS",
+      "version": "27.0",
+      "build": "24A336",
+      "channel": "release",
+      "macos_min": "26.6",
+      "macos_max": null,
+      "xcode_min": "27.0",
+      "xcode_max": null,
+      "archs": ["arm64"],
+      "evidence": "derived",
+      "variants": [
+        {
+          "arch": "arm64",
+          "identifier": "com.apple.dmg.iPhoneSimulatorSDK27_0_arm64",
+          "approx_download_bytes": 8700000000,
+          "approx_installed_bytes": 10000000000
+        }
+      ]
+    },
+    {
+      "platform": "iOS",
+      "version": "26.5",
+      "build": "23F77",
+      "channel": "release",
+      "macos_min": "26.2",
+      "macos_max": null,
+      "xcode_min": "26.5",
+      "xcode_max": null,
+      "archs": ["arm64", "x86_64"],
+      "evidence": "derived",
+      "variants": [
+        {
+          "arch": "arm64",
+          "identifier": "com.apple.dmg.iPhoneSimulatorSDK26_5_arm64",
+          "approx_download_bytes": 8522901969,
+          "approx_installed_bytes": 9800000000
+        },
+        {
+          "arch": "universal",
+          "identifier": "com.apple.dmg.iPhoneSimulatorSDK26_5",
+          "approx_download_bytes": 10603484383,
+          "approx_installed_bytes": 12000000000
+        }
+      ]
+    },
+    {
+      "platform": "iOS",
+      "version": "26.4",
+      "build": "23E240",
+      "channel": "release",
+      "macos_min": "26.2",
+      "macos_max": null,
+      "xcode_min": "26.4.1",
+      "xcode_max": null,
+      "archs": ["arm64", "x86_64"],
+      "evidence": "derived",
+      "variants": [
+        {
+          "arch": "arm64",
+          "identifier": "com.apple.dmg.iPhoneSimulatorSDK26_4_arm64",
+          "approx_download_bytes": 8400000000,
+          "approx_installed_bytes": 9600000000
+        },
+        {
+          "arch": "universal",
+          "identifier": "com.apple.dmg.iPhoneSimulatorSDK26_4",
+          "approx_download_bytes": 10400000000,
+          "approx_installed_bytes": 11800000000
+        }
+      ]
+    },
+    {
+      "platform": "iOS",
+      "version": "26.2",
+      "build": "23C54",
+      "channel": "release",
+      "macos_min": "15.6",
+      "macos_max": null,
+      "xcode_min": "26.3",
+      "xcode_max": null,
+      "archs": ["arm64", "x86_64"],
+      "evidence": "derived",
+      "variants": [
+        {
+          "arch": "arm64",
+          "identifier": "com.apple.dmg.iPhoneSimulatorSDK26_2_arm64",
+          "approx_download_bytes": 7900000000,
+          "approx_installed_bytes": 9200000000
+        },
+        {
+          "arch": "universal",
+          "identifier": "com.apple.dmg.iPhoneSimulatorSDK26_2",
+          "approx_download_bytes": 9800000000,
+          "approx_installed_bytes": 11200000000
+        }
+      ]
+    },
+    {
+      "platform": "iOS",
+      "version": "18.5",
+      "build": "22F77",
+      "channel": "release",
+      "macos_min": "15.2",
+      "macos_max": null,
+      "xcode_min": "16.4",
+      "xcode_max": null,
+      "archs": ["arm64", "x86_64"],
+      "evidence": "derived",
+      "variants": [
+        {
+          "arch": "arm64",
+          "identifier": "com.apple.dmg.iPhoneSimulatorSDK18_5_arm64",
+          "approx_download_bytes": 7400000000,
+          "approx_installed_bytes": 8600000000
+        },
+        {
+          "arch": "universal",
+          "identifier": "com.apple.dmg.iPhoneSimulatorSDK18_5",
+          "approx_download_bytes": 9100000000,
+          "approx_installed_bytes": 10500000000
+        }
+      ]
+    }
+  ],
+  "support_overrides": [],
+  "linux_xsim_defaults": {
+    "x86_64": "26.5",
+    "arm64": "27.0"
+  }
+}

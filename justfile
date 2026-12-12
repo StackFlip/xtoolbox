@@ -17,6 +17,7 @@ tools-check:
     cd tools/xtoolbox-release && CLIPPY_CONF_DIR=../.. cargo clippy --all-targets --offline -- -D warnings
     cd tools/xtoolbox-release && RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items --offline
     cd tools/xtoolbox-release && cargo test --offline
+    cd tools/xtoolbox-release && cargo run --offline -- compat-check --file ../../crates/xtoolbox-core/data/compatibility.json --require-embedded-match --json >/dev/null
 
 # Check standalone App Store Connect upload spike offline
 spike-check:

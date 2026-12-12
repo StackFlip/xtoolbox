@@ -11,10 +11,10 @@ use std::process::ExitCode;
 use serde::Serialize;
 use xtoolbox_core::manifest::{Channel, PRODUCTION_MINISIGN_PUBKEY};
 use xtoolbox_release::{
-    BuildManifestOptions, BuildZsyncOptions, KeygenOptions, PackageTarballOptions,
-    PromoteReleaseOptions, PromoteVerifyOptions, ReleaseError, SecretKeySource,
-    VerifyReleaseOptions, run_build_manifest, run_build_zsync, run_keygen, run_package_tarball,
-    run_promote_release, run_verify_release,
+    BuildManifestOptions, BuildZsyncOptions, CompatCheckOptions, KeygenOptions,
+    PackageTarballOptions, PromoteReleaseOptions, PromoteVerifyOptions, ReleaseError,
+    SecretKeySource, VerifyReleaseOptions, run_build_manifest, run_build_zsync, run_compat_check,
+    run_keygen, run_package_tarball, run_promote_release, run_verify_release,
 };
 
 const USAGE: &str = "\
@@ -34,6 +34,7 @@ Usage:
       (--secret-key <path> | --secret-key-env <VAR>)
       [--published-at <RFC3339-UTC>] [--require-production-pubkey]
       [--verify-binary-format] [--require-static-linux] [--allow-loopback-http] [--json]
+  xtoolbox-release compat-check --file <path> [--require-embedded-match] [--json]
 ";
 
 #[derive(Debug)]
@@ -61,6 +62,10 @@ enum ParsedCommand {
     },
     Promote {
         options: PromoteReleaseOptions,
+        json: bool,
+    },
+    CompatCheck {
+        options: CompatCheckOptions,
         json: bool,
     },
 }
@@ -147,40 +152,83 @@ fn execute_command(cmd: ParsedCommand, stdout: &mut impl Write) -> Result<(), Re
             emit_output(stdout, json, &report, &text)
         }
         ParsedCommand::BuildManifest { options, json } => {
-            let report = run_build_manifest(&options)?;
-            let text = format!(
-                "built {} manifest {} ({} targets) -> {}",
-                report.channel.as_str(),
-                report.version,
-                report.xtoolbox_targets.len(),
-                report.manifest_path.display()
-            );
-            emit_output(stdout, json, &report, &text)
+            execute_build_manifest(&options, json, stdout)
         }
         ParsedCommand::VerifyRelease { options, json } => {
-            let report = run_verify_release(&options)?;
-            let text = format!(
-                "verified {} release {} ({} tarballs) in {}",
-                report.channel.as_str(),
-                report.version,
-                report.verified_targets.len(),
-                report.dir.display()
-            );
-            emit_output(stdout, json, &report, &text)
+            execute_verify_release(&options, json, stdout)
         }
-        ParsedCommand::Promote { options, json } => {
-            let report = run_promote_release(&options)?;
-            let text = format!(
-                "promoted {} release {} -> {} ({} tarballs) in {}",
-                report.from_channel.as_str(),
-                report.version,
-                report.to_channel.as_str(),
-                report.promoted_targets.len(),
-                report.out_dir.display()
-            );
-            emit_output(stdout, json, &report, &text)
+        ParsedCommand::Promote { options, json } => execute_promote(&options, json, stdout),
+        ParsedCommand::CompatCheck { options, json } => {
+            execute_compat_check(&options, json, stdout)
         }
     }
+}
+
+fn execute_build_manifest(
+    options: &BuildManifestOptions,
+    json: bool,
+    stdout: &mut impl Write,
+) -> Result<(), ReleaseError> {
+    let report = run_build_manifest(options)?;
+    let text = format!(
+        "built {} manifest {} ({} targets) -> {}",
+        report.channel.as_str(),
+        report.version,
+        report.xtoolbox_targets.len(),
+        report.manifest_path.display()
+    );
+    emit_output(stdout, json, &report, &text)
+}
+
+fn execute_verify_release(
+    options: &VerifyReleaseOptions,
+    json: bool,
+    stdout: &mut impl Write,
+) -> Result<(), ReleaseError> {
+    let report = run_verify_release(options)?;
+    let text = format!(
+        "verified {} release {} ({} tarballs) in {}",
+        report.channel.as_str(),
+        report.version,
+        report.verified_targets.len(),
+        report.dir.display()
+    );
+    emit_output(stdout, json, &report, &text)
+}
+
+fn execute_promote(
+    options: &PromoteReleaseOptions,
+    json: bool,
+    stdout: &mut impl Write,
+) -> Result<(), ReleaseError> {
+    let report = run_promote_release(options)?;
+    let text = format!(
+        "promoted {} release {} -> {} ({} tarballs) in {}",
+        report.from_channel.as_str(),
+        report.version,
+        report.to_channel.as_str(),
+        report.promoted_targets.len(),
+        report.out_dir.display()
+    );
+    emit_output(stdout, json, &report, &text)
+}
+
+fn execute_compat_check(
+    options: &CompatCheckOptions,
+    json: bool,
+    stdout: &mut impl Write,
+) -> Result<(), ReleaseError> {
+    let report = run_compat_check(options)?;
+    let text = format!(
+        "verified compatibility matrix {} (schema {}, seq {}, {} xcodes, {} runtimes, embedded_match={})",
+        report.file.display(),
+        report.schema,
+        report.sequence,
+        report.xcodes,
+        report.runtimes,
+        report.matches_embedded
+    );
+    emit_output(stdout, json, &report, &text)
 }
 
 fn write_json(stdout: &mut impl Write, value: &impl Serialize) -> Result<(), ReleaseError> {
@@ -212,6 +260,7 @@ fn parse_command(args: &[String]) -> Result<ParsedCommand, ReleaseError> {
         "build-manifest" => parse_build_manifest(rest),
         "verify-release" => parse_verify_release(rest),
         "promote" => parse_promote(rest),
+        "compat-check" => parse_compat_check(rest),
         other => Err(ReleaseError::InvalidArgument(format!(
             "unknown subcommand '{other}'"
         ))),
@@ -576,6 +625,41 @@ fn parse_promote(args: &[String]) -> Result<ParsedCommand, ReleaseError> {
     }
 
     finish_promote(b)
+}
+
+fn parse_compat_check(args: &[String]) -> Result<ParsedCommand, ReleaseError> {
+    let mut file: Option<PathBuf> = None;
+    let mut require_embedded_match = false;
+    let mut json = false;
+    let mut idx = 0;
+
+    while let Some(arg) = args.get(idx).map(String::as_str) {
+        match arg {
+            "-h" | "--help" => return Ok(ParsedCommand::Help),
+            "--require-embedded-match" => require_embedded_match = true,
+            "--json" => json = true,
+            "--file" => file = Some(PathBuf::from(next_flag_value(args, &mut idx, arg)?)),
+            other => {
+                return Err(ReleaseError::InvalidArgument(format!(
+                    "unknown compat-check flag '{other}'"
+                )));
+            }
+        }
+        idx += 1;
+    }
+
+    let Some(file) = file else {
+        return Err(ReleaseError::InvalidArgument(String::from(
+            "compat-check requires --file <path>",
+        )));
+    };
+    Ok(ParsedCommand::CompatCheck {
+        options: CompatCheckOptions {
+            file,
+            require_embedded_match,
+        },
+        json,
+    })
 }
 
 fn finish_promote(b: PromoteFlags) -> Result<ParsedCommand, ReleaseError> {
@@ -1006,5 +1090,18 @@ mod tests {
             &mut err,
         );
         assert_eq!(code, ExitCode::FAILURE);
+    }
+
+    #[test]
+    fn cli_compat_check_validates_embedded_matrix_json() {
+        let parsed = run_json_ok(&[
+            "compat-check",
+            "--file",
+            "../../crates/xtoolbox-core/data/compatibility.json",
+            "--require-embedded-match",
+            "--json",
+        ]);
+        assert_eq!(parsed["schema"], 1);
+        assert_eq!(parsed["matches_embedded"], true);
     }
 }
