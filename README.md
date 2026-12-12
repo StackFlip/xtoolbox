@@ -3,7 +3,7 @@
 A single-binary iOS development toolbox manager for Linux (with macOS passthrough),
 built in Rust by [StackFlip](https://stackflip.dev) (`xtoolbox.dev`).
 
-> **Status:** Stages 1, 2.1–2.2, 3, 4.1–4.4, and Stage 4.5 local prep are
+> **Status:** Stages 1, 2.1, 3, 4.1–4.4, and Stage 4.5 local prep are
 > complete and verified offline/loopback (`just check` passes across the
 > workspace, `tools/xtoolbox-release`, `spikes/asc-upload-spike`,
 > `apps/xtoolbox-desktop`, and `actions/setup-xsim`): versioned store,
@@ -18,7 +18,14 @@ built in Rust by [StackFlip](https://stackflip.dev) (`xtoolbox.dev`).
 > `rpc` / stdio `mcp` / loopback `hub`), standalone GPUI `0.2.2` desktop client
 > (`apps/xtoolbox-desktop/`), clean-room App Store distribution codesign
 > (`xtoolbox sign`), `actions/setup-xsim`, and 4-target `--emit-zsync` release
-> packaging prep.
+> packaging prep. The Stage 2.2 upload spike is ready for live testing.
+>
+> [ADR-0006](docs/adr/0006-macos-auto-setup-and-offline-compat-matrix.md)
+> PRs 1 through 3A are implemented locally. macOS users can check their host
+> and use the bundled matrix to plan Xcode and iOS Simulator setup. Live
+> provisioning (PRs 3B through 5) awaits the
+> [rented-Mac spike](spikes/macos-setup-spike/README.md).
+>
 > **Parked external gates:** Stage 4.5 `xsim`/`xdev` final re-sync, committing
 > `PRODUCTION_MINISIGN_PUBKEY`, live hosted GitHub Actions CI & `setup-xsim`
 > runs, and Stage 2.2/2.3 `xtoolbox upload` once an Apple Developer Account is
@@ -26,24 +33,29 @@ built in Rust by [StackFlip](https://stackflip.dev) (`xtoolbox.dev`).
 
 ## Goal
 
-- **Automatic iOS development setup on macOS (planned goal):** Download `xtoolbox`
-  and it sets everything up automatically like Vite+. On a fresh Mac,
-  `xtoolbox setup` is planned to take a machine from downloading `xtoolbox` to
-  a working, host-compatible `Xcode.app` and iOS Simulator runtime (handling
-  required Apple Account authentication, Xcode license acceptance, and system
-  permission prompts with zero manual Xcode downloads or Mac App Store
-  navigation).
-  - *Ships today:* Apple Account IDMSA auth + OS keyring (`apple login`/`status`),
-    Apple Developer and simulator catalog lookup, official-CDN parallel
-    downloads (`apple catalog`/`download`/`import`), unauthenticated
-    MobileAsset/Pallas runtime resolution, Linux `xtool` SDK install
-    (`apple install-sdk`), arch-aware iOS Simulator runtime selection in
-    `setup` (`--ios-runtime`), and macOS `xcrun simctl` passthrough.
-  - *Planned goal (not yet shipped; under council design):* offline-capable
-    host macOS/architecture compatibility resolution (e.g., release-bundled
-    `compatibility.json`), automatic native `Xcode.app` extraction and
-    activation (`xip`/`xcode-select`/`xcodebuild`), and native macOS Simulator
-    runtime installation.
+- **Automatic iOS development setup on macOS** is the goal. Today, run
+  `xtoolbox doctor` to inspect a Mac. Preview setup as a regular user with
+  the following command. Add `--json` to skip the CLI's periodic background
+  update check and keep the preview offline.
+
+  ```text
+  xtoolbox setup --dry-run [--xcode <version>] [--ios-runtime <version>] [--allow-unverified] [--json]
+  ```
+
+  - The bundled `compatibility.json` matrix and `xtoolbox-release compat-check`
+    support offline planning. `install.sh` checks `hw.optional.arm64` under
+    Rosetta. Read-only discovery in `macos_host.rs` feeds five macOS `doctor`
+    checks for the host, Rosetta, Xcode, installed runtimes and compatibility.
+    The `geteuid()` guard rejects root for both setup and dry runs.
+  - Persistent Apple Account login probes macOS Keychain availability. An in-memory
+    cookie handoff supports same-process downloads in tests. A separate
+    `apple login --ephemeral` invocation saves no new session for later commands.
+    Existing commands include `apple catalog`, `apple download`, `apple import`,
+    Linux `apple install-sdk` and macOS `xcrun simctl` passthrough.
+  - The dry run previews what to reuse or acquire. Automatic sign-in and
+    downloads during setup, native Xcode expansion and activation, license
+    consent, first launch and Simulator runtime installation remain gated
+    on the spike.
 - **One static binary, zero runtime friction:** a static musl Rust binary on Linux
   (no FUSE requirement, no glibc version pinning) managing versioned installs,
   minisign-verified manifests, atomic activation swaps, and offline rollback.
@@ -56,7 +68,7 @@ built in Rust by [StackFlip](https://stackflip.dev) (`xtoolbox.dev`).
   using the user's own Apple Account session (`xcodes` model, with parallel
   multi-connection Range acceleration) or via manual `apple import`, and shares
   them safely across tools without ever hosting, redistributing, or modifying
-  Apple files. During `xtoolbox setup` (`--ios-runtime`), it recommends the
+  Apple files. During Linux `xtoolbox setup` (`--ios-runtime`), it recommends the
   native iOS Simulator runtime for the host architecture (`iOS 26.5` on `x86_64`,
   `iOS 27.x` on `arm64`) while letting the user pick explicitly.
 - **Native App Store Connect upload (`xtoolbox upload`):** Transporter.app-grade
@@ -118,6 +130,7 @@ xtoolbox/
     xtoolbox-core/        Pure Rust core library (stores, manifests, auth, catalogs, setup)
     xtoolbox/             Thin CLI binary entry point
   spikes/
+    macos-setup-spike/    Rented-Mac verification runbook and read-only probe
     asc-upload-spike/     Standalone Stage 2.2 ASC ASSET-only upload spike (excluded)
   tools/
     xtoolbox-release/     Standalone minisign manifest & release packaging CLI (excluded)
