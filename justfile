@@ -42,6 +42,7 @@ actions-check:
 scripts-check:
     sh -n install.sh
     sh -n scripts/build-release.sh
+    sh -n spikes/macos-setup-spike/probe.sh
     ! grep -rn '#\[allow(' crates/ apps/xtoolbox-desktop/src/ spikes/asc-upload-spike/src/ tools/xtoolbox-release/src/
 
 # Run full offline verification suite

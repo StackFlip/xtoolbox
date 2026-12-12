@@ -22,3 +22,7 @@ consequences. Start here for why `xtoolbox` is shaped the way it is.
   `.xtool-version` pins, one-command `xtoolbox run` (with bounded cold-boot
   `FBSOpenApplicationService` retry), and `xtoolbox serve` (`0600`
   `STATE/rpc.sock` JSON RPC daemon).
+- [0006](0006-macos-auto-setup-and-offline-compat-matrix.md): automatic macOS
+  iOS setup (`setup`), embedded offline `compatibility.json` + validator,
+  separate SDK-vs-runtime modeling, Rosetta-safe host probes, fail-closed root
+  guard, and rented-Mac empirical spike gate.
