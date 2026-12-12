@@ -28,12 +28,11 @@ test("resolveTarget maps all 4 official targets and rejects unsupported hosts", 
   assert.throws(() => resolveTarget({ platform: "linux", arch: "ia32" }), /Unsupported/);
 });
 
-test("dry-run plans all 4 targets cleanly with zero commands executed", () => {
+test("dry-run plans supported xsim and passthrough targets cleanly with zero commands executed", () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "setup-xsim-test-"));
   try {
     const cases = [
       { platform: "linux", arch: "x64", expectedPlatform: "linux-x86_64", expectedEngine: "podman", runtimeArch: "universal" },
-      { platform: "linux", arch: "arm64", expectedPlatform: "linux-aarch64", expectedEngine: "podman", runtimeArch: "arm64" },
       { platform: "darwin", arch: "x64", expectedPlatform: "macos-x86_64", expectedEngine: "macos-passthrough", runtimeArch: "universal" },
       { platform: "darwin", arch: "arm64", expectedPlatform: "macos-aarch64", expectedEngine: "macos-passthrough", runtimeArch: "arm64" },
     ];
@@ -64,7 +63,8 @@ test("dry-run plans all 4 targets cleanly with zero commands executed", () => {
       assert.equal(plan.platform, c.expectedPlatform);
       assert.equal(plan.engine, c.expectedEngine);
       assert.equal(plan.runtime_arch, c.runtimeArch);
-      assert.equal(plan.read_only_dmg_mount, true);
+      assert.equal(plan.read_only_dmg_mount, false);
+      assert.equal(outputs["read-only-dmg-mount"], "false");
       assert.equal(plan.zero_xcode_input, true);
       assert.equal(plan.env.CI, "true");
       assert.equal(plan.env.XTOOLBOX_NO_UPDATE_CHECK, "1");
@@ -118,7 +118,65 @@ test("enforces read-only DMG and zero-Xcode invariants and rejects negative spac
   assert.throws(() => formatGitHubOutput({ bad: "a\nb" }), /newline/);
 });
 
-test("executes read-only DMG import + stage-runtime pipeline on Linux arm64 with mock commands", () => {
+test("Linux arm64 has a Toolbox release but no xsim asset, including in prep and dry runs", () => {
+  const template = new URL("../../../release/components.template.json", import.meta.url);
+  const release = JSON.parse(fs.readFileSync(template, "utf8"));
+  assert.deepEqual(release.xtoolbox_targets, SUPPORTED_TARGETS);
+  assert.deepEqual(Object.keys(release.components.xsim.assets), ["linux-x86_64"]);
+  assert.equal(release.components.xsim.oci.platform, "linux/amd64");
+  for (const options of [
+    { prepOnly: true },
+    { rawInputs: { dryRun: true } },
+    { rawInputs: { engine: "docker", runtimeArch: "universal" } },
+    { arch: "x64", rawInputs: { targetOverride: "linux-aarch64" } },
+  ]) {
+    assert.throws(
+      () => runSetupXsim({
+        platform: "linux",
+        arch: "arm64",
+        env: {},
+        execFn: () => assert.fail("unsupported runner executed a command"),
+        ...options,
+      }),
+      /xsim.*linux-aarch64/
+    );
+  }
+});
+
+test("hosted caches never receive Apple Artifact Store or runtime directories", () => {
+  const action = fs.readFileSync(new URL("../action.yml", import.meta.url), "utf8");
+  assert.match(action, /cache-runtimes:\n(?:    .*\n)*?    default: "false"/);
+  assert.doesNotMatch(action, /actions\/cache|blobs-dir|runtimes-dir/);
+  for (const cacheRuntimes of [undefined, "true", "false"]) {
+    const { plan, outputs } = runSetupXsim({
+      platform: "linux",
+      arch: "x64",
+      rawInputs: { cacheRuntimes },
+      env: {},
+      prepOnly: true,
+    });
+    assert.equal(plan.cache_runtimes, false);
+    assert.equal("blobs_dir" in plan, false);
+    assert.equal("runtimes_dir" in plan, false);
+    assert.equal(outputs["read-only-dmg-mount"], "false");
+    assert.doesNotMatch(formatGitHubOutput(outputs), /blobs-dir|runtimes-dir|apple\/blobs|data\/runtimes/);
+  }
+});
+
+test("no DMG mount is reported for macOS passthrough or Linux without a runtime", () => {
+  for (const platform of ["darwin", "linux"]) {
+    const { outputs } = runSetupXsim({
+      platform,
+      arch: "x64",
+      env: {},
+      existsFn: () => true,
+      execFn: () => ({ stdout: "{}" }),
+    });
+    assert.equal(outputs["read-only-dmg-mount"], "false");
+  }
+});
+
+test("Linux DMG import and staging alone do not prove a read-only mount", () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "setup-xsim-exec-"));
   try {
     const fakeDmg = path.join(tmpRoot, "iOS_26.5_Simulator_Runtime.dmg");
@@ -130,7 +188,7 @@ test("executes read-only DMG import + stage-runtime pipeline on Linux arm64 with
 
     const { plan, outputs } = runSetupXsim({
       platform: "linux",
-      arch: "arm64",
+      arch: "x64",
       rawInputs: {
         engine: "docker",
         iosRuntime: "26.5",
@@ -145,11 +203,20 @@ test("executes read-only DMG import + stage-runtime pipeline on Linux arm64 with
         if (args[0] === "apple" && args[1] === "import") {
           return { stdout: JSON.stringify({ record: { sha256: fakeSha } }), stderr: "" };
         }
+        if (args[1] === "stage-runtime") {
+          return { stdout: JSON.stringify({
+            artifact_sha256: fakeSha,
+            runtime_version: "26.5",
+            runtime_dir: path.join(homeDir, "data/runtimes/ios/26.5"),
+            reference_id: "xsim-runtime-26.5",
+          }) };
+        }
         return { stdout: "{}", stderr: "" };
       },
     });
 
-    assert.equal(plan.platform, "linux-aarch64");
+    assert.equal(plan.platform, "linux-x86_64");
+    assert.equal(outputs["read-only-dmg-mount"], "false");
     assert.equal(outputs.engine, "docker");
     assert.ok(calls.some((c) => c[1] === "setup" && c[3] === "docker"));
     assert.ok(calls.some((c) => c[1] === "apple" && c[2] === "import" && c[4] === "--copy"));
@@ -179,4 +246,63 @@ test("buildSetupPlan selects unauthenticated MobileAsset Pallas download when ru
     "universal",
     "--json",
   ]);
+});
+
+test("DMG-only staging uses the same fallback version for the command and output", () => {
+  const { plan, outputs } = runSetupXsim({
+    platform: "linux",
+    arch: "x64",
+    env: { RUNNER_TEMP: "/tmp" },
+    rawInputs: { runtimeDmgPath: "/tmp/runtime.dmg", dryRun: true },
+  });
+  const stages = plan.steps.filter((step) => step.id === "stage-runtime-ref");
+  assert.equal(stages.length, 1);
+  assert.equal(stages[0].args[3], "staged");
+  assert.equal(outputs["runtime-path"], "/tmp/xtoolbox-home/data/runtimes/ios/staged");
+  assert.equal(outputs["read-only-dmg-mount"], "false");
+});
+
+test("read-only mount requires the matching staged DMG and verified mount options", () => {
+  const sha = "b".repeat(64);
+  const runtime = "/tmp/xtoolbox-home/data/runtimes/ios/26.5";
+  const blob = `/tmp/xtoolbox-home/data/apple/blobs/sha256/${sha}`;
+  const run = (options, override = {}) => runSetupXsim({
+    platform: "linux",
+    arch: "x64",
+    env: { RUNNER_TEMP: "/tmp" },
+    rawInputs: { iosRuntime: "26.5" },
+    existsFn: () => true,
+    execFn: (cmd, args) => {
+      if (args[1] === "download") {
+        return { stdout: JSON.stringify({ import: { record: { sha256: sha } } }) };
+      }
+      if (args[1] === "stage-runtime") {
+        return { stdout: JSON.stringify({
+          artifact_sha256: sha,
+          runtime_version: "26.5",
+          runtime_dir: runtime,
+          reference_id: "xsim-runtime-26.5",
+          ...override,
+        }) };
+      }
+      if (cmd === "findmnt") {
+        assert.deepEqual(args, ["--source", blob, "--mountpoint", runtime, "--noheadings", "--output", "VFS-OPTIONS"]);
+        if (options === null) throw new Error("mount unavailable");
+        return { stdout: options };
+      }
+      return { stdout: "{}" };
+    },
+  });
+  for (const options of [null, "", "rw,noexec", "errors=remount-ro", "ro,rw", "ro\nrw"]) {
+    assert.equal(run(options).outputs["read-only-dmg-mount"], "false");
+  }
+  assert.equal(run("ro,nosuid\n").outputs["read-only-dmg-mount"], "true");
+  for (const mismatch of [
+    { artifact_sha256: "c".repeat(64) },
+    { runtime_version: "27" },
+    { runtime_dir: "/tmp/unrelated" },
+    { reference_id: "" },
+  ]) {
+    assert.throws(() => run("ro", mismatch), /stage-runtime/);
+  }
 });

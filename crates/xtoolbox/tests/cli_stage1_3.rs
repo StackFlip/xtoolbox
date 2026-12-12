@@ -546,6 +546,81 @@ mod stage1_3_tests {
 
     #[cfg(unix)]
     #[test]
+    fn install_sh_signals_exit_after_cleaning_downloads() {
+        let dir = TempDir::new().unwrap();
+        let tmp = dir.path().join("tmp");
+        fs::create_dir(&tmp).unwrap();
+        let path = format!("{}:/usr/bin:/bin", dir.path().display());
+        write_exec_script(
+            &dir.path().join("curl"),
+            "#!/bin/sh\nkill -\"$SIGNAL\" \"$PPID\"\n",
+        );
+        for (signal, code) in [("INT", 130), ("TERM", 143), ("HUP", 129)] {
+            let out = run_install_sh(
+                &repo_root().join("install.sh"),
+                dir.path(),
+                &tmp,
+                "http://127.0.0.1:1",
+                &[("PATH", &path), ("SIGNAL", signal)],
+            );
+            assert_eq!(out.status.code(), Some(code), "{signal}");
+            assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0);
+            assert!(!dir.path().join("data").exists());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn install_sh_bsd_mv_replaces_directory_symlink_without_unlinking() {
+        let dir = TempDir::new().unwrap();
+        let tmp = dir.path().join("tmp");
+        fs::create_dir(&tmp).unwrap();
+        let path = format!("{}:/usr/bin:/bin", dir.path().display());
+        // Emulate BSD mv on Linux. Plain mv follows current into the old version.
+        write_exec_script(
+            &dir.path().join("mv"),
+            r#"#!/bin/sh
+case "$1" in
+    -T*) exit 1 ;;
+    -h) shift; exec /bin/mv -T "$@" ;;
+    -f) if [ "$2" = -h ]; then shift 2; exec /bin/mv -Tf "$@"; fi ;;
+esac
+exec /bin/mv "$@"
+"#,
+        );
+        write_exec_script(
+            &dir.path().join("ln"),
+            "#!/bin/sh\n[ \"$1\" = -s ] || exit 1\nexec /bin/ln \"$@\"\n",
+        );
+        let (base_url, handle) = start_install_sh_server();
+        for version in ["latest", "1.2.4"] {
+            let out = run_install_sh(
+                &repo_root().join("install.sh"),
+                dir.path(),
+                &tmp,
+                &base_url,
+                &[
+                    ("PATH", &path),
+                    ("XTOOLBOX_VERSION", version),
+                    ("XTOOLBOX_SKIP_SETUP", "1"),
+                ],
+            );
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        handle.join().unwrap();
+        assert_eq!(
+            fs::read_link(dir.path().join("data/current")).unwrap(),
+            Path::new("versions/1.2.4")
+        );
+        assert!(dir.path().join("data/bin/xtoolbox").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn install_sh_verifies_sha256_swaps_atomically_and_hands_off_setup() {
         let install_sh = repo_root().join("install.sh");
         assert!(

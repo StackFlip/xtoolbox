@@ -30,7 +30,7 @@ inputs:
     required: false
     default: "auto"
   runtime-dmg-path:
-    description: Optional pre-staged simulator runtime .dmg path (stored read-only in DATA/apple/blobs/sha256; never unpacked).
+    description: Optional simulator runtime .dmg path to copy into the Apple Artifact Store without unpacking.
     required: false
     default: ""
   read-only-dmg:
@@ -46,9 +46,9 @@ inputs:
     required: false
     default: ""
   cache-runtimes:
-    description: Cache DATA/apple/blobs and DATA/runtimes across GitHub Actions runs ("true" or "false").
+    description: Deprecated and ignored. Apple Artifacts are never saved to hosted caches.
     required: false
-    default: "true"
+    default: "false"
   dry-run:
     description: Emit deterministic JSON setup plan without network requests or container launches ("true" or "false").
     required: false
@@ -65,13 +65,13 @@ outputs:
     description: Resolved execution engine ("podman", "docker", or "macos-passthrough").
     value: ${{ steps.setup.outputs.engine }}
   runtime-path:
-    description: Resolved iOS simulator runtime staging directory (or empty if ios-runtime omitted).
+    description: Linux staging directory, empty when no runtime is requested or on macOS.
     value: ${{ steps.setup.outputs.runtime-path }}
   platform:
-    description: Resolved target platform key (linux-x86_64, linux-aarch64, macos-aarch64, macos-x86_64).
+    description: Resolved target platform key (linux-x86_64, macos-aarch64, macos-x86_64).
     value: ${{ steps.setup.outputs.platform }}
   read-only-dmg-mount:
-    description: Confirms read-only DMG reference enforcement ("true").
+    description: "True only for a verified read-only DMG mount. Staging a reference alone returns false."
     value: ${{ steps.setup.outputs.read-only-dmg-mount }}
   zero-xcode-input:
     description: Confirms zero Xcode.xip / interactive Apple ID enforcement ("true").
@@ -80,35 +80,6 @@ outputs:
 runs:
   using: composite
   steps:
-    - name: Resolve xtoolbox paths and validate setup inputs
-      id: prep
-      shell: bash
-      env:
-        INPUT_VERSION: ${{ inputs.version }}
-        INPUT_CHANNEL: ${{ inputs.channel }}
-        INPUT_ENGINE: ${{ inputs.engine }}
-        INPUT_IOS_RUNTIME: ${{ inputs.ios-runtime }}
-        INPUT_RUNTIME_ARCH: ${{ inputs.runtime-arch }}
-        INPUT_RUNTIME_DMG_PATH: ${{ inputs.runtime-dmg-path }}
-        INPUT_READ_ONLY_DMG: ${{ inputs.read-only-dmg }}
-        INPUT_NO_XCODE_TOUCH: ${{ inputs.no-xcode-touch }}
-        INPUT_XTOOLBOX_HOME: ${{ inputs.xtoolbox-home }}
-        INPUT_CACHE_RUNTIMES: ${{ inputs.cache-runtimes }}
-        INPUT_DRY_RUN: ${{ inputs.dry-run }}
-      run: node "${{ github.action_path }}/scripts/setup-xsim.mjs" --prep
-
-    - name: Restore cached Apple runtime store and staged runtimes
-      if: inputs.cache-runtimes == 'true' && inputs.dry-run != 'true'
-      uses: actions/cache@v4
-      with:
-        path: |
-          ${{ steps.prep.outputs.blobs-dir }}
-          ${{ steps.prep.outputs.runtimes-dir }}
-        key: xsim-${{ steps.prep.outputs.platform }}-${{ inputs.ios-runtime || 'none' }}-${{ inputs.runtime-arch }}-${{ hashFiles(inputs.runtime-dmg-path) }}
-        restore-keys: |
-          xsim-${{ steps.prep.outputs.platform }}-${{ inputs.ios-runtime || 'none' }}-
-          xsim-${{ steps.prep.outputs.platform }}-
-
     - name: Configure xtoolbox, xsim, and simulator runtime
       id: setup
       shell: bash

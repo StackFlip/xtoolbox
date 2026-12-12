@@ -18,6 +18,8 @@ const VALID_ENGINES = new Set(["auto", "podman", "docker"]);
 const VALID_RUNTIME_ARCHS = new Set(["auto", "universal", "arm64", "x86_64"]);
 const VERSION_RE = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/;
 const SHELL_META_RE = /[\0\r\n$`|;&><()"'\\]/;
+// Reading the local mount table should finish within seconds even on a busy runner.
+const MOUNT_PROBE_TIMEOUT_MS = 5000;
 const DEFAULT_RELEASE_BASE_URL = "https://xtoolbox.dev/releases";
 
 /**
@@ -110,6 +112,11 @@ function validatePathInput(raw, fieldName) {
  * Validates all action inputs and enforces read-only DMG + zero-Xcode.xip invariants.
  */
 export function validateInputs(rawInputs = {}, env = process.env, target = resolveTarget()) {
+  // The release template pins only the Linux x86_64 xsim asset and linux/amd64 OCI image.
+  if (!target.isMacos && target.platform !== "linux-x86_64") {
+    throw new Error(`No xsim release for ${target.platform}. Use a linux-x86_64 runner.`);
+  }
+
   const readOnlyDmg = parseStrictBool(rawInputs.readOnlyDmg ?? env.INPUT_READ_ONLY_DMG, "read-only-dmg", true);
   if (!readOnlyDmg) {
     throw new Error(
@@ -178,10 +185,11 @@ export function validateInputs(rawInputs = {}, env = process.env, target = resol
   const rawHome = validatePathInput(rawInputs.xtoolboxHome ?? env.INPUT_XTOOLBOX_HOME, "xtoolbox-home");
   const baseTemp = validatePathInput(env.RUNNER_TEMP || os.tmpdir(), "RUNNER_TEMP") || os.tmpdir();
   const xtoolboxHome = rawHome ? path.resolve(rawHome) : path.resolve(baseTemp, "xtoolbox-home");
-  const cacheRuntimes = parseStrictBool(
+  // Validate the legacy input but never enable hosted caching of Apple Artifacts.
+  parseStrictBool(
     rawInputs.cacheRuntimes ?? env.INPUT_CACHE_RUNTIMES,
     "cache-runtimes",
-    true
+    false
   );
   const dryRun = parseStrictBool(rawInputs.dryRun ?? env.INPUT_DRY_RUN, "dry-run", false);
 
@@ -200,7 +208,7 @@ export function validateInputs(rawInputs = {}, env = process.env, target = resol
     readOnlyDmg: true,
     noXcodeTouch: true,
     xtoolboxHome,
-    cacheRuntimes,
+    cacheRuntimes: false,
     dryRun,
     releaseBaseUrl: releaseBaseUrl.replace(/\/+$/, ""),
     target,
@@ -208,7 +216,7 @@ export function validateInputs(rawInputs = {}, env = process.env, target = resol
 }
 
 /**
- * Builds a deterministic, side-effect-free setup plan across all 4 targets.
+ * Builds a deterministic, side-effect-free setup plan for a validated target.
  */
 export function buildSetupPlan(cfg) {
   const dataDir = path.join(cfg.xtoolboxHome, "data");
@@ -216,11 +224,11 @@ export function buildSetupPlan(cfg) {
   const configDir = path.join(cfg.xtoolboxHome, "config");
   const stateDir = path.join(cfg.xtoolboxHome, "state");
   const binDir = path.join(dataDir, "bin");
-  const blobsDir = path.join(dataDir, "apple", "blobs", "sha256");
   const runtimesDir = path.join(dataDir, "runtimes");
   const xtoolboxPath = path.join(binDir, "xtoolbox");
   const simctlPath = cfg.target.isMacos ? "/usr/bin/xcrun" : path.join(binDir, "simctl");
-  const runtimePath = cfg.iosRuntime ? path.join(runtimesDir, "ios", cfg.iosRuntime) : "";
+  const runtimeVersion = cfg.iosRuntime || (cfg.runtimeDmgPath ? "staged" : "");
+  const runtimePath = !cfg.target.isMacos && runtimeVersion ? path.join(runtimesDir, "ios", runtimeVersion) : "";
 
   const envVars = {
     CI: "true",
@@ -277,42 +285,26 @@ export function buildSetupPlan(cfg) {
     );
 
     if (cfg.runtimeDmgPath) {
-      steps.push(
-        {
-          id: "import-readonly-dmg",
-          cmd: xtoolboxPath,
-          args: ["apple", "import", cfg.runtimeDmgPath, "--copy", "--yes", "--json"],
-          note: "Store DMG read-only in DATA/apple/blobs/sha256 without unpacking 45 GB DMG",
-        },
-        {
-          id: "stage-runtime-ref",
-          cmd: xtoolboxPath,
-          args: ["apple", "stage-runtime", "<SHA256>", cfg.iosRuntime || "staged", "--json"],
-        }
-      );
+      steps.push({
+        id: "import-readonly-dmg",
+        cmd: xtoolboxPath,
+        args: ["apple", "import", cfg.runtimeDmgPath, "--copy", "--yes", "--json"],
+        note: "Copy the DMG into the Apple Artifact Store without unpacking it",
+      });
     } else if (cfg.iosRuntime) {
-      steps.push(
-        {
-          id: "download-mobileasset-runtime",
-          cmd: xtoolboxPath,
-          args: [
-            "apple",
-            "download",
-            cfg.iosRuntime,
-            "--kind",
-            "simulator",
-            "--arch",
-            cfg.runtimeArch,
-            "--json",
-          ],
-          note: "Unauthenticated Pallas/MobileAsset CDN download (zero Apple ID / zero Xcode.xip)",
-        },
-        {
-          id: "stage-runtime-ref",
-          cmd: xtoolboxPath,
-          args: ["apple", "stage-runtime", "<SHA256>", cfg.iosRuntime, "--json"],
-        }
-      );
+      steps.push({
+        id: "download-mobileasset-runtime",
+        cmd: xtoolboxPath,
+        args: ["apple", "download", cfg.iosRuntime, "--kind", "simulator", "--arch", cfg.runtimeArch, "--json"],
+        note: "Unauthenticated Pallas/MobileAsset CDN download (zero Apple ID / zero Xcode.xip)",
+      });
+    }
+    if (runtimeVersion) {
+      steps.push({
+        id: "stage-runtime-ref",
+        cmd: xtoolboxPath,
+        args: ["apple", "stage-runtime", "<SHA256>", runtimeVersion, "--json"],
+      });
     }
 
     steps.push({
@@ -332,15 +324,13 @@ export function buildSetupPlan(cfg) {
     runtime_arch: cfg.runtimeArch,
     ios_runtime: cfg.iosRuntime,
     cache_runtimes: cfg.cacheRuntimes,
-    read_only_dmg_mount: true,
+    read_only_dmg_mount: false,
     zero_xcode_input: true,
     xtoolbox_home: cfg.xtoolboxHome,
     data_dir: dataDir,
     cache_dir: cacheDir,
     config_dir: configDir,
     state_dir: stateDir,
-    blobs_dir: blobsDir,
-    runtimes_dir: runtimesDir,
     xtoolbox_path: xtoolboxPath,
     simctl_path: simctlPath,
     runtime_path: runtimePath,
@@ -370,8 +360,6 @@ function writeGitHubFiles(plan, env) {
     platform: plan.platform,
     "read-only-dmg-mount": String(plan.read_only_dmg_mount),
     "zero-xcode-input": String(plan.zero_xcode_input),
-    "blobs-dir": plan.blobs_dir,
-    "runtimes-dir": plan.runtimes_dir,
   };
   if (env.GITHUB_OUTPUT) {
     fs.appendFileSync(env.GITHUB_OUTPUT, formatGitHubOutput(outputs), "utf8");
@@ -390,6 +378,7 @@ function defaultExec(cmd, args, env) {
     env: { ...process.env, ...env },
     encoding: "utf8",
     shell: false,
+    timeout: cmd === "findmnt" ? MOUNT_PROBE_TIMEOUT_MS : undefined,
   });
   if (res.error) {
     throw res.error;
@@ -400,6 +389,36 @@ function defaultExec(cmd, args, env) {
     );
   }
   return { stdout: res.stdout || "", stderr: res.stderr || "" };
+}
+
+function verifyRuntimeReference(stdout, plan, sha256) {
+  const receipt = JSON.parse(stdout || "{}");
+  const version = path.basename(plan.runtime_path);
+  if (
+    receipt?.artifact_sha256 !== sha256 ||
+    receipt.runtime_version !== version ||
+    receipt.reference_id !== `xsim-runtime-${version}` ||
+    receipt.runtime_dir !== plan.runtime_path
+  ) {
+    throw new Error("stage-runtime receipt does not match the requested DMG and runtime");
+  }
+}
+
+// Staging protects a reference against deletion. Only the kernel can confirm a mount.
+function hasReadOnlyDmgMount(plan, sha256, execFn) {
+  const blob = path.join(plan.env.XSIM_APPLE_STORE, "blobs", "sha256", sha256);
+  const args = ["--source", blob, "--mountpoint", plan.runtime_path, "--noheadings", "--output", "VFS-OPTIONS"];
+  let result;
+  try {
+    result = execFn("findmnt", args, plan.env);
+  } catch {
+    // A missing probe or an absent mount cannot attest to a read-only mount.
+    return false;
+  }
+  const options = result.stdout.trim();
+  if (!options || /[\r\n]/.test(options)) return false;
+  const flags = options.split(",");
+  return flags.includes("ro") && !flags.includes("rw");
 }
 
 /**
@@ -430,16 +449,19 @@ export function runSetupXsim({
       continue;
     }
     const resolvedArgs = step.args.map((arg) => (arg === "<SHA256>" ? stagedHash : arg));
-    if ((step.id === "import-readonly-dmg" || step.id === "download-mobileasset-runtime") && cfg.runtimeDmgPath && !existsFn(cfg.runtimeDmgPath)) {
+    if (step.id === "import-readonly-dmg" && !existsFn(cfg.runtimeDmgPath)) {
       throw new Error(`Specified runtime-dmg-path does not exist: '${cfg.runtimeDmgPath}'`);
     }
     const result = execFn(step.cmd, resolvedArgs, plan.env);
     if (step.id === "import-readonly-dmg" || step.id === "download-mobileasset-runtime") {
       const parsed = JSON.parse(result.stdout || "{}");
       stagedHash = parsed?.record?.sha256 || parsed?.import?.record?.sha256 || "";
-      if (!/^[a-f0-9]{64}$/.test(stagedHash)) {
+      if (typeof stagedHash !== "string" || !/^[a-f0-9]{64}$/.test(stagedHash)) {
         throw new Error(`Expected 64-hex sha256 from ${step.id} JSON output`);
       }
+    } else if (step.id === "stage-runtime-ref") {
+      verifyRuntimeReference(result.stdout, plan, stagedHash);
+      plan.read_only_dmg_mount = hasReadOnlyDmgMount(plan, stagedHash, execFn);
     }
   }
 

@@ -11,6 +11,7 @@ TMP_DIR=""
 STAGING_DIR=""
 BACKUP_DIR=""
 SWAP_TARGET_DIR=""
+LINK_STAGING_DIR=""
 
 LATEST_MAX_BYTES=1024
 SUMS_MAX_BYTES=65536
@@ -27,8 +28,14 @@ cleanup() {
     if [ -n "${STAGING_DIR}" ] && [ -d "${STAGING_DIR}" ]; then
         rm -rf "${STAGING_DIR}"
     fi
+    if [ -n "${LINK_STAGING_DIR}" ] && [ -d "${LINK_STAGING_DIR}" ]; then
+        rm -rf "${LINK_STAGING_DIR}"
+    fi
 }
-trap cleanup EXIT HUP INT TERM
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+trap 'cleanup; exit 129' HUP
 
 die() {
     printf 'xtoolbox install.sh: %s\n' "$1" >&2
@@ -228,14 +235,21 @@ swap_symlink() {
     link_dir=$(dirname "${link_path}")
     link_base=$(basename "${link_path}")
     mkdir -p "${link_dir}"
-    tmp_link="${link_dir}/.${link_base}.new.$$"
-    rm -f "${tmp_link}"
+    # Keep the temporary link on the destination filesystem for a single rename.
+    LINK_STAGING_DIR=$(mktemp -d "${link_dir}/.${link_base}.new.XXXXXX")
+    tmp_link="${LINK_STAGING_DIR}/link"
     ln -s "${target}" "${tmp_link}"
-    if mv -T -f "${tmp_link}" "${link_path}" 2>/dev/null; then
-        return 0
+    if ! mv -T -f "${tmp_link}" "${link_path}" 2>/dev/null; then
+        # BSD mv needs -h to replace a directory symlink without following it.
+        if [ -d "${link_path}" ]; then
+            [ -L "${link_path}" ] || die "refusing to replace directory '${link_path}'"
+            mv -f -h "${tmp_link}" "${link_path}"
+        else
+            mv -f "${tmp_link}" "${link_path}"
+        fi
     fi
-    rm -f "${tmp_link}"
-    ln -sfn "${target}" "${link_path}"
+    rmdir "${LINK_STAGING_DIR}"
+    LINK_STAGING_DIR=""
 }
 
 main() {

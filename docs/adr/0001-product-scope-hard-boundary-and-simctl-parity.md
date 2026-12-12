@@ -26,7 +26,7 @@ tools with mismatched lifecycles:
   clean native tool without running macOS `Transporter.app` / `xcrun altool` or
   Java `iTMSTransporter`.
 
-Draft 1 (`/home/sal/xtoolbox-design.html`, 2026-10-22) predated SpringBoard
+Draft 1 (`xtoolbox-design.html`, 2026-10-22) predated SpringBoard
 booting, source-built Darling, Metal-in-v1, `simctl` symlink dispatch, the joint
 release bar, and native App Store Connect uploads. Draft 2 (`xtoolbox-plan.html`)
 supersedes it and requires a strict separation so `xtoolbox` can advance in
@@ -39,7 +39,7 @@ parallel without destabilizing or coupling to `xsim-linux`.
 `xtoolbox` owns five responsibilities:
 
 1. **Component lifecycle:** installing, verifying, activating, updating, pinning,
-   and rolling back `xtoolbox`, `xtool`, `swift`, and—once Stage 3 unlocks—`xsim`
+   and rolling back `xtoolbox`, `xtool`, `swift`, and `xsim` (once Stage 3 unlocks)
    from a single minisign-signed Manifest.
 2. **Apple Artifact Store & Onboarding:** acquires `Xcode.xip` and iOS
    simulator runtime DMGs via user-authenticated direct download from Apple's

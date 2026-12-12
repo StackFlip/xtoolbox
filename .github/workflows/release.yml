@@ -126,29 +126,17 @@ jobs:
               fh.write(f"enforce_version={enforce_version}\n")
           PY
 
-      - name: Validate bundled Apple compatibility matrix
-        run: |
-          set -eu
-          python3 - <<'PY'
-          import json
-          import pathlib
-          import sys
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
 
-          compat_path = pathlib.Path("crates/xtoolbox-core/data/compatibility.json")
-          if not compat_path.is_file() or compat_path.is_symlink():
-              sys.exit("crates/xtoolbox-core/data/compatibility.json must be a regular non-symlink file")
-          raw = compat_path.read_bytes()
-          if len(raw) == 0 or len(raw) > 60000:
-              sys.exit(f"compatibility.json size {len(raw)} out of 1..=60000 range")
-          text = raw.decode("utf-8")
-          if "://" in text:
-              sys.exit("compatibility.json must not contain URL schemes ('://')")
-          data = json.loads(text)
-          if data.get("schema") != 1 or not isinstance(data.get("sequence"), int) or data["sequence"] <= 0:
-              sys.exit("compatibility.json missing valid schema==1 and positive integer sequence")
-          if not data.get("xcodes") or not data.get("runtimes"):
-              sys.exit("compatibility.json xcodes and runtimes must be non-empty")
-          PY
+      - name: Validate bundled Apple compatibility matrix
+        working-directory: tools/xtoolbox-release
+        run: >-
+          cargo run --locked -- compat-check
+          --file ../../crates/xtoolbox-core/data/compatibility.json
+          --require-embedded-match --json
 
   build:
     name: Build (${{ matrix.target }})
