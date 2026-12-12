@@ -2,7 +2,7 @@
 
 //! CLI entry point for `xtoolbox-release` (ADR-001 & ADR-002).
 //!
-//! Subcommands: `keygen`, `package-tarball`, `build-manifest`, `verify-release`.
+//! Prepares and verifies signed release bundles and manages release metadata.
 
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -26,6 +26,9 @@ Usage:
       [--filename <name>] [--url <url>] [--blocksize <N>] [--json]
   xtoolbox-release build-manifest --spec <spec.json> --channel <stable|nightly> --out-dir <dir>
       [--artifacts-dir <dir>] (--secret-key <path> | --secret-key-env <VAR>)
+      [--require-production-pubkey] [--allow-loopback-http] [--json]
+  xtoolbox-release prepare-release --spec <spec.json> --channel <stable|nightly> --out-dir <dir>
+      --artifacts-dir <dir> (--secret-key <path> | --secret-key-env <VAR>)
       [--require-production-pubkey] [--allow-loopback-http] [--json]
   xtoolbox-release verify-release --dir <release-dir> --channel <stable|nightly>
       (--pubkey <base64> | --use-production-pubkey)
@@ -180,13 +183,17 @@ fn execute_build_manifest(
     stdout: &mut impl Write,
 ) -> Result<(), ReleaseError> {
     let report = run_build_manifest(options)?;
-    let text = format!(
+    let mut text = format!(
         "built {} manifest {} ({} targets) -> {}",
         report.channel.as_str(),
         report.version,
         report.xtoolbox_targets.len(),
         report.manifest_path.display()
     );
+    if let Some(path) = &report.sha256sums_signature_path {
+        text.push_str("\nsigned SHA256SUMS -> ");
+        text.push_str(&path.display().to_string());
+    }
     emit_output(stdout, json, &report, &text)
 }
 
@@ -197,7 +204,7 @@ fn execute_verify_release(
 ) -> Result<(), ReleaseError> {
     let report = run_verify_release(options)?;
     let text = format!(
-        "verified {} release {} ({} tarballs) in {}",
+        "verified {} release {} ({} tarballs, signed SHA256SUMS) in {}",
         report.channel.as_str(),
         report.version,
         report.verified_targets.len(),
@@ -338,7 +345,7 @@ fn parse_command(args: &[String]) -> Result<ParsedCommand, ReleaseError> {
         "keygen" => parse_keygen(rest),
         "package-tarball" => parse_package_tarball(rest),
         "build-zsync" => parse_build_zsync(rest),
-        "build-manifest" => parse_build_manifest(rest),
+        "build-manifest" | "prepare-release" => parse_build_manifest(subcommand, rest),
         "verify-release" => parse_verify_release(rest),
         "promote" => parse_promote(rest),
         "compat-check" => parse_compat_check(rest),
@@ -485,7 +492,7 @@ struct BuildManifestBuilder {
     json: bool,
 }
 
-fn parse_build_manifest(args: &[String]) -> Result<ParsedCommand, ReleaseError> {
+fn parse_build_manifest(command: &str, args: &[String]) -> Result<ParsedCommand, ReleaseError> {
     let mut b = BuildManifestBuilder::default();
     let mut idx = 0;
 
@@ -509,32 +516,40 @@ fn parse_build_manifest(args: &[String]) -> Result<ParsedCommand, ReleaseError> 
             }
             other => {
                 return Err(ReleaseError::InvalidArgument(format!(
-                    "unknown build-manifest flag '{other}'"
+                    "unknown {command} flag '{other}'"
                 )));
             }
         }
         idx += 1;
     }
 
-    finish_build_manifest(b)
+    finish_build_manifest(command, b)
 }
 
-fn finish_build_manifest(b: BuildManifestBuilder) -> Result<ParsedCommand, ReleaseError> {
+fn finish_build_manifest(
+    command: &str,
+    b: BuildManifestBuilder,
+) -> Result<ParsedCommand, ReleaseError> {
     let Some(spec_path) = b.spec_path else {
-        return Err(ReleaseError::InvalidArgument(String::from(
-            "build-manifest requires --spec <spec.json>",
+        return Err(ReleaseError::InvalidArgument(format!(
+            "{command} requires --spec <spec.json>"
         )));
     };
     let Some(channel) = b.channel else {
-        return Err(ReleaseError::InvalidArgument(String::from(
-            "build-manifest requires --channel <stable|nightly>",
+        return Err(ReleaseError::InvalidArgument(format!(
+            "{command} requires --channel <stable|nightly>"
         )));
     };
     let Some(out_dir) = b.out_dir else {
-        return Err(ReleaseError::InvalidArgument(String::from(
-            "build-manifest requires --out-dir <dir>",
+        return Err(ReleaseError::InvalidArgument(format!(
+            "{command} requires --out-dir <dir>"
         )));
     };
+    if command == "prepare-release" && b.artifacts_dir.is_none() {
+        return Err(ReleaseError::InvalidArgument(String::from(
+            "prepare-release requires --artifacts-dir <dir>",
+        )));
+    }
     let secret_key = match (b.secret_key_file, b.secret_key_env) {
         (Some(path), None) => SecretKeySource::File(path),
         (None, Some(var)) => SecretKeySource::EnvVar(var),
@@ -544,8 +559,8 @@ fn finish_build_manifest(b: BuildManifestBuilder) -> Result<ParsedCommand, Relea
             )));
         }
         (None, None) => {
-            return Err(ReleaseError::InvalidArgument(String::from(
-                "build-manifest requires --secret-key <path> or --secret-key-env <VAR>",
+            return Err(ReleaseError::InvalidArgument(format!(
+                "{command} requires --secret-key <path> or --secret-key-env <VAR>"
             )));
         }
     };
@@ -904,7 +919,7 @@ mod tests {
         fs::write(&spec_path, serde_json::to_vec(&spec).unwrap()).unwrap();
 
         let built = run_json_ok(&[
-            "build-manifest",
+            "prepare-release",
             "--spec",
             spec_path.to_str().unwrap(),
             "--channel",
@@ -918,6 +933,10 @@ mod tests {
             "--json",
         ]);
         assert_eq!(built["version"], "0.2.0");
+        assert_eq!(
+            built["sha256sums_signature_path"],
+            serde_json::json!(rel_dir.join("SHA256SUMS.minisig"))
+        );
 
         let vr = run_json_ok(&[
             "verify-release",
@@ -930,6 +949,29 @@ mod tests {
             "--json",
         ]);
         assert_eq!(vr["ok"], true);
+        assert_eq!(
+            vr["sha256sums_signature_path"],
+            built["sha256sums_signature_path"]
+        );
+    }
+
+    #[test]
+    fn prepare_release_requires_artifacts_for_signed_checksums() {
+        let args = vec_args(&[
+            "prepare-release",
+            "--spec",
+            "spec.json",
+            "--channel",
+            "stable",
+            "--out-dir",
+            "release",
+            "--secret-key",
+            "release.key",
+        ]);
+        assert!(matches!(
+            parse_command(&args),
+            Err(ReleaseError::InvalidArgument(message)) if message.contains("--artifacts-dir")
+        ));
     }
 
     #[test]

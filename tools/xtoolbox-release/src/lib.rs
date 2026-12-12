@@ -36,6 +36,7 @@ use xtoolbox_core::manifest::{
     AssetSpec, Channel, CompatRule, ComponentStatus, MANIFEST_BYTES_MAX, MANIFEST_SCHEMA_VERSION,
     MINISIG_BYTES_MAX, ManifestComponents, PRODUCTION_MINISIGN_PUBKEY, SignedManifest,
     ToolboxReleaseEntry, is_allowed_download_url, is_valid_sha256_hex, verify_and_parse_manifest,
+    verify_manifest_signature,
 };
 use xtoolbox_core::zsync::{
     ZSYNC_CONTROL_BYTES_MAX, ZSYNC_DEFAULT_BLOCKSIZE, ZsyncBuildOptions, ZsyncControl,
@@ -332,17 +333,22 @@ pub struct BuildManifestReport {
     pub latest_path: PathBuf,
     /// Written `SHA256SUMS` path when `--artifacts-dir` was supplied.
     pub sha256sums_path: Option<PathBuf>,
+    /// Written `SHA256SUMS.minisig` path when the release includes tarballs.
+    pub sha256sums_signature_path: Option<PathBuf>,
     /// Base64 minisign public key derived from the signing key.
     pub public_key_base64: String,
     /// Sorted `xtoolbox` platform targets included in the manifest.
     pub xtoolbox_targets: Vec<String>,
 }
 
+/// `prepare-release` uses the same output as `build-manifest --artifacts-dir`.
+pub type PrepareReleaseReport = BuildManifestReport;
+
 /// Options for [`run_verify_release`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifyReleaseOptions {
     /// Release directory containing `manifest.json`, `manifest.json.minisig`, `SHA256SUMS`,
-    /// `<channel>/latest`, and release tarballs.
+    /// `SHA256SUMS.minisig`, `<channel>/latest`, and release tarballs.
     pub dir: PathBuf,
     /// Expected release channel (`stable` or `nightly`).
     pub channel: Channel,
@@ -372,6 +378,8 @@ pub struct VerifyReleaseReport {
     pub verified_targets: Vec<String>,
     /// Number of verified `SHA256SUMS` entries.
     pub sha256sums_entries: usize,
+    /// Detached signature verified against the exact `SHA256SUMS` bytes.
+    pub sha256sums_signature_path: PathBuf,
     /// Always `true` when verification succeeds.
     pub ok: bool,
 }
@@ -1114,7 +1122,7 @@ fn reject_apple_artifact_path(path: &Path) -> Result<(), ReleaseError> {
 
 /// Builds, signs, self-verifies, and atomically writes `manifest.json`,
 /// `manifest.json.minisig`, `<channel>/latest`, and (when `--artifacts-dir` is given)
-/// `SHA256SUMS` plus verified release tarballs.
+/// `SHA256SUMS`, `SHA256SUMS.minisig`, and verified release tarballs.
 ///
 /// # Errors
 ///
@@ -1167,8 +1175,9 @@ pub fn run_build_manifest(
         options.require_production_pubkey,
     )?;
 
-    write_release_outputs(
-        options,
+    write_release_bundle(
+        &options.out_dir,
+        &secret_key,
         &manifest,
         &manifest_bytes,
         &signature_text,
@@ -1179,7 +1188,7 @@ pub fn run_build_manifest(
 
 /// Verifies a complete release directory against `options.pubkey` and `options.channel`.
 ///
-/// Checks exact release-directory file set, minisign signature, schema v1 validity,
+/// Checks the release-directory file set, both minisign signatures, schema v1 validity,
 /// ADR-001/ADR-002 policy, `<channel>/latest`, `SHA256SUMS`, compressed size + SHA-256
 /// agreement before extraction, tarball archive safety, and optional executable format /
 /// static Linux ELF linkage checks.
@@ -1224,7 +1233,12 @@ pub fn run_verify_release(
     enforce_manifest_policy(&manifest)?;
 
     verify_latest_pointer(&options.dir, options.channel, &manifest.xtoolbox.version)?;
-    let sums = read_and_parse_sha256sums(&options.dir.join("SHA256SUMS"))?;
+    let sha256sums_signature_path = options.dir.join("SHA256SUMS.minisig");
+    let sums = read_and_verify_sha256sums(
+        &options.dir.join("SHA256SUMS"),
+        &sha256sums_signature_path,
+        &options.pubkey,
+    )?;
     let verified_targets =
         verify_tarballs_against_manifest(options, &manifest, &sums, &dir_tarballs)?;
     verify_zsync_sidecars(options, &manifest, &dir_zsyncs)?;
@@ -1237,6 +1251,7 @@ pub fn run_verify_release(
         published_at: manifest.published_at,
         verified_targets,
         sha256sums_entries: sums.len(),
+        sha256sums_signature_path,
         ok: true,
     })
 }
@@ -1293,7 +1308,7 @@ pub fn run_promote_release(
     )?;
     let _report = write_release_bundle(
         &options.out_dir,
-        Channel::Stable,
+        &secret_key,
         &promoted,
         &manifest_bytes,
         &signature_text,
@@ -2189,28 +2204,9 @@ fn sign_and_verify_manifest(
     Ok((sig_text, pubkey_b64))
 }
 
-fn write_release_outputs(
-    options: &BuildManifestOptions,
-    manifest: &SignedManifest,
-    manifest_bytes: &[u8],
-    signature_text: &str,
-    discovered: &[DiscoveredTarball],
-    public_key_base64: String,
-) -> Result<BuildManifestReport, ReleaseError> {
-    write_release_bundle(
-        &options.out_dir,
-        options.channel,
-        manifest,
-        manifest_bytes,
-        signature_text,
-        discovered,
-        public_key_base64,
-    )
-}
-
 fn write_release_bundle(
     out_dir: &Path,
-    channel: Channel,
+    secret_key: &RedactedSecretKey,
     manifest: &SignedManifest,
     manifest_bytes: &[u8],
     signature_text: &str,
@@ -2220,15 +2216,15 @@ fn write_release_bundle(
     ensure_dir(out_dir)?;
     let manifest_path = out_dir.join("manifest.json");
     let signature_path = out_dir.join("manifest.json.minisig");
-    let channel_dir = out_dir.join(channel.as_str());
+    let channel_dir = out_dir.join(manifest.channel.as_str());
     refuse_symlink_if_present(&channel_dir, "channel directory")?;
     let latest_path = channel_dir.join("latest");
     refuse_symlink_if_present(&manifest_path, "manifest.json")?;
     refuse_symlink_if_present(&signature_path, "manifest.json.minisig")?;
     refuse_symlink_if_present(&latest_path, "latest pointer")?;
 
-    let sha256sums_path = if discovered.is_empty() {
-        None
+    let (sha256sums_path, sha256sums_signature_path) = if discovered.is_empty() {
+        (None, None)
     } else {
         let mut sums_text = String::new();
         for item in discovered {
@@ -2244,10 +2240,13 @@ fn write_release_bundle(
             sums_text.push_str(&item.filename);
             sums_text.push('\n');
         }
-        let sums_path = out_dir.join("SHA256SUMS");
-        refuse_symlink_if_present(&sums_path, "SHA256SUMS")?;
-        write_atomic(&sums_path, sums_text.as_bytes())?;
-        Some(sums_path)
+        let (sums_path, sig_path) = write_signed_sha256sums(
+            out_dir,
+            sums_text.as_bytes(),
+            secret_key,
+            &public_key_base64,
+        )?;
+        (Some(sums_path), Some(sig_path))
     };
 
     write_atomic(&manifest_path, manifest_bytes)?;
@@ -2264,9 +2263,35 @@ fn write_release_bundle(
         signature_path,
         latest_path,
         sha256sums_path,
+        sha256sums_signature_path,
         public_key_base64,
         xtoolbox_targets,
     })
+}
+
+fn write_signed_sha256sums(
+    out_dir: &Path,
+    sums: &[u8],
+    secret_key: &RedactedSecretKey,
+    pubkey: &str,
+) -> Result<(PathBuf, PathBuf), ReleaseError> {
+    let sums_path = out_dir.join("SHA256SUMS");
+    let sig_path = out_dir.join("SHA256SUMS.minisig");
+    refuse_symlink_if_present(&sums_path, "SHA256SUMS")?;
+    refuse_symlink_if_present(&sig_path, "SHA256SUMS.minisig")?;
+    let signature = minisign::sign(
+        None,
+        &secret_key.0,
+        Cursor::new(sums),
+        Some("xtoolbox SHA256SUMS"),
+        None,
+    )
+    .map_err(|err| ReleaseError::Crypto(format!("sign SHA256SUMS: {err}")))?
+    .to_string();
+    verify_sha256sums_signature(sums, &signature, pubkey)?;
+    write_atomic(&sums_path, sums)?;
+    write_atomic(&sig_path, signature.as_bytes())?;
+    Ok((sums_path, sig_path))
 }
 
 fn copy_artifact_if_needed(source: &Path, dest: &Path) -> Result<(), ReleaseError> {
@@ -2332,9 +2357,37 @@ fn verify_latest_pointer(
     Ok(())
 }
 
-fn read_and_parse_sha256sums(path: &Path) -> Result<BTreeMap<String, String>, ReleaseError> {
+fn verify_sha256sums_signature(
+    sums: &[u8],
+    signature: &str,
+    pubkey: &str,
+) -> Result<(), ReleaseError> {
+    // The minisign decoder ignores trailing lines and the untrusted comment prefix.
+    if !signature.starts_with("untrusted comment: ") || signature.lines().count() != 4 {
+        return Err(ReleaseError::VerificationFailed(String::from(
+            "malformed SHA256SUMS.minisig",
+        )));
+    }
+    verify_manifest_signature(sums, signature, pubkey).map_err(|err| {
+        ReleaseError::VerificationFailed(format!("invalid SHA256SUMS.minisig: {err}"))
+    })
+}
+
+fn read_and_verify_sha256sums(
+    path: &Path,
+    signature_path: &Path,
+    pubkey: &str,
+) -> Result<BTreeMap<String, String>, ReleaseError> {
     refuse_symlink_if_present(path, "SHA256SUMS")?;
+    refuse_symlink_if_present(signature_path, "SHA256SUMS.minisig")?;
     let bytes = read_bounded(path, SHA256SUMS_BYTES_MAX)?;
+    let signature = read_bounded(signature_path, MINISIG_BYTES_MAX).map_err(|err| {
+        ReleaseError::VerificationFailed(format!("cannot read SHA256SUMS.minisig: {err}"))
+    })?;
+    let signature = std::str::from_utf8(&signature).map_err(|err| {
+        ReleaseError::VerificationFailed(format!("SHA256SUMS.minisig is not UTF-8: {err}"))
+    })?;
+    verify_sha256sums_signature(&bytes, signature, pubkey)?;
     let text = String::from_utf8(bytes)
         .map_err(|err| ReleaseError::VerificationFailed(format!("SHA256SUMS not UTF-8: {err}")))?;
 
@@ -2510,7 +2563,7 @@ fn classify_release_entry(
     found_zsyncs: &mut BTreeSet<String>,
 ) -> Result<(), ReleaseError> {
     match name {
-        "manifest.json" | "manifest.json.minisig" | "SHA256SUMS" => {
+        "manifest.json" | "manifest.json.minisig" | "SHA256SUMS" | "SHA256SUMS.minisig" => {
             if !file_type.is_file() {
                 return Err(ReleaseError::VerificationFailed(format!(
                     "expected '{name}' in '{}' to be a regular file",
@@ -3190,6 +3243,56 @@ mod tests {
     }
 
     #[test]
+    fn verifies_sha256sums_signature_over_exact_bytes() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let (keys, out) = build_synthetic_release(dir.path());
+        let options = verify_opts(out.clone(), keys.public_key_base64);
+        let sums_path = out.join("SHA256SUMS");
+        let mut sums = fs::read(&sums_path)?;
+        let signature = fs::read_to_string(out.join("SHA256SUMS.minisig"))?;
+        verify_manifest_signature(&sums, &signature, &options.pubkey)?;
+        assert!(run_verify_release(&options)?.ok);
+
+        // The checksum parser ignores blank lines. The signature must cover them.
+        sums.push(b'\n');
+        fs::write(sums_path, sums)?;
+        assert!(matches!(
+            run_verify_release(&options),
+            Err(ReleaseError::VerificationFailed(message)) if message.contains("SHA256SUMS.minisig")
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_missing_malformed_and_forged_sha256sums_signature() -> std::io::Result<()> {
+        let dir = TempDir::new()?;
+        let (keys, out) = build_synthetic_release(dir.path());
+        let options = verify_opts(out.clone(), keys.public_key_base64);
+        let path = out.join("SHA256SUMS.minisig");
+        let assert_rejected = || {
+            assert!(matches!(
+                run_verify_release(&options),
+                Err(ReleaseError::VerificationFailed(message)) if message.contains("SHA256SUMS.minisig")
+            ));
+        };
+        let mut trailing = fs::read(&path)?;
+        trailing.extend_from_slice(b"extra line\n");
+        fs::remove_file(&path)?;
+        assert_rejected();
+        for invalid in [
+            b"invalid".to_vec(),
+            vec![0xff],
+            vec![b'a'; 4097],
+            trailing,
+            fs::read(out.join("manifest.json.minisig"))?,
+        ] {
+            fs::write(&path, invalid)?;
+            assert_rejected();
+        }
+        Ok(())
+    }
+
+    #[test]
     fn full_release_verify_succeeds_and_detects_tampering() {
         let dir = TempDir::new().unwrap();
         let (keys, out_dir) = build_synthetic_release(dir.path());
@@ -3406,46 +3509,52 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn generated_release_works_with_install_sh_over_loopback_http() {
-        let dir = TempDir::new().unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let base_url = format!("http://{}", listener.local_addr().unwrap());
-        let (archive_name, release_dir, _keys) = build_loopback_host_release(dir.path(), &base_url);
+    fn generated_release_works_with_install_sh_over_loopback_http() -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
 
-        let server = spawn_static_server(
-            listener,
-            vec![
-                (
-                    "/stable/latest".into(),
-                    fs::read(release_dir.join("stable/latest")).unwrap(),
-                ),
-                (
-                    "/1.2.3/SHA256SUMS".into(),
-                    fs::read(release_dir.join("SHA256SUMS")).unwrap(),
-                ),
-                (
-                    format!("/1.2.3/{archive_name}"),
-                    fs::read(release_dir.join(&archive_name)).unwrap(),
-                ),
-            ],
-            3,
-        );
+        let dir = TempDir::new()?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let base_url = format!("http://{}", listener.local_addr()?);
+        let (archive_name, release_dir, keys) = build_loopback_host_release(dir.path(), &base_url);
+
+        // The release fixture has already verified both signatures cryptographically.
+        // Check that install.sh passes the exact verified files to minisign.
+        let verifier = dir.path().join("minisign");
+        fs::write(
+            &verifier,
+            r#"#!/bin/sh
+set -eu
+[ "$4" = "$XTOOLBOX_MINISIGN_PUBKEY" ]
+cmp "$6" "$RELEASE_DIR/SHA256SUMS"
+cmp "$8" "$RELEASE_DIR/SHA256SUMS.minisig"
+"#,
+        )?;
+        fs::set_permissions(verifier, fs::Permissions::from_mode(0o755))?;
+
+        let mut routes = vec![(
+            "/stable/latest".into(),
+            fs::read(release_dir.join("stable/latest"))?,
+        )];
+        for name in ["SHA256SUMS", "SHA256SUMS.minisig", &archive_name] {
+            routes.push((format!("/1.2.3/{name}"), fs::read(release_dir.join(name))?));
+        }
+        let server = spawn_static_server(listener, routes, 4);
 
         let home = dir.path().join("home");
         let tmp = dir.path().join("tmp");
-        fs::create_dir_all(&tmp).unwrap();
+        fs::create_dir_all(&tmp)?;
         let install_sh = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../install.sh");
-        let out = Command::new("sh")
+        let out = Command::new("/bin/sh")
             .arg(&install_sh)
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+            .env("RELEASE_DIR", &release_dir)
+            .env("XTOOLBOX_MINISIGN_PUBKEY", keys.public_key_base64)
             .env("XTOOLBOX_HOME", &home)
             .env("XTOOLBOX_RELEASE_BASE_URL", &base_url)
             .env("XTOOLBOX_SKIP_SETUP", "0")
             .env("TMPDIR", &tmp)
-            .env_remove("XTOOLBOX_DATA_DIR")
-            .env_remove("XTOOLBOX_VERSION")
-            .output()
-            .unwrap();
-        server.join().unwrap();
+            .output()?;
 
         assert!(
             out.status.success(),
@@ -3453,9 +3562,11 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         assert_eq!(
-            fs::read_to_string(home.join("handoff.log")).unwrap().trim(),
+            fs::read_to_string(home.join("handoff.log"))?.trim(),
             "setup --from-installer"
         );
+        assert!(server.join().is_ok());
+        Ok(())
     }
 
     #[test]

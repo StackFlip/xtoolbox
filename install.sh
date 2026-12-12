@@ -2,7 +2,8 @@
 set -eu
 
 # Thin POSIX installer for xtoolbox (ADR-002).
-# Verifies release tarball SHA-256 against SHA256SUMS, places the versioned
+# Authenticates SHA256SUMS when minisign is available or required, verifies
+# the release tarball SHA-256 against it, places the versioned
 # binary atomically under DATA/versions/<ver>, swaps DATA/current and
 # DATA/bin/xtoolbox, and hands off to `xtoolbox setup --from-installer`
 # (which enforces full minisign verification on manifest.json).
@@ -15,6 +16,7 @@ LINK_STAGING_DIR=""
 
 LATEST_MAX_BYTES=1024
 SUMS_MAX_BYTES=65536
+SUMS_SIG_MAX_BYTES=4096
 ARCHIVE_MAX_BYTES=268435456
 EXTRACTED_MAX_BYTES=536870912
 
@@ -272,6 +274,17 @@ main() {
         esac
     fi
 
+    verify_signature=0
+    if command -v minisign >/dev/null 2>&1; then
+        verify_signature=1
+    elif [ "${XTOOLBOX_REQUIRE_SIGNATURE:-0}" = "1" ]; then
+        die "XTOOLBOX_REQUIRE_SIGNATURE=1 requires minisign on PATH"
+    else
+        printf '%s\n' \
+            "xtoolbox install.sh: minisign unavailable, falling back to TLS + SHA-256." \
+            "Install minisign and set XTOOLBOX_REQUIRE_SIGNATURE=1 to enforce signature verification." >&2
+    fi
+
     TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/xtoolbox-install.XXXXXX")
 
     version="${XTOOLBOX_VERSION:-latest}"
@@ -288,6 +301,13 @@ main() {
     archive_file="${TMP_DIR}/${archive_name}"
 
     fetch_file "${sums_url}" "${sums_file}" "${SUMS_MAX_BYTES}"
+    if [ "${verify_signature}" = "1" ]; then
+        pubkey="${XTOOLBOX_MINISIGN_PUBKEY:-RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3}"
+        sums_sig_file="${TMP_DIR}/SHA256SUMS.minisig"
+        fetch_file "${sums_url}.minisig" "${sums_sig_file}" "${SUMS_SIG_MAX_BYTES}"
+        minisign -V -q -P "${pubkey}" -m "${sums_file}" -x "${sums_sig_file}" ||
+            die "signature verification failed for SHA256SUMS.minisig"
+    fi
     fetch_file "${archive_url}" "${archive_file}" "${ARCHIVE_MAX_BYTES}"
 
     expected_sha=$(extract_expected_sha256 "${sums_file}" "${archive_name}")

@@ -331,6 +331,7 @@ jobs:
             release-out/xtoolbox-macos-aarch64.tar.gz \
             release-out/xtoolbox-macos-aarch64.tar.gz.zsync \
             release-out/SHA256SUMS \
+            release-out/SHA256SUMS.minisig \
             release-out/manifest.json \
             release-out/manifest.json.minisig \
             "release-out/${CHANNEL}/latest" \
