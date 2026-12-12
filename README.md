@@ -98,7 +98,9 @@ a test IPA. The main CLI does not yet provide `xtoolbox upload`.
 - `xtoolbox sign` verifies the profile signature against its embedded signer
   and stages app changes privately before replacing the bundle. Release checks
   compare each packaged archive with the length and SHA-1 in its advertised
-  `.zsync` file.
+  `.zsync` file. `xtoolbox-release` also signs and verifies `SHA256SUMS.minisig`,
+  published alongside `SHA256SUMS` so `install.sh` authenticates checksums
+  when `minisign` is present or `XTOOLBOX_REQUIRE_SIGNATURE=1` is set.
   See the [roadmap](docs/roadmap.md) for verification limits.
 
 ## Hard Boundary with `xsim`
@@ -123,7 +125,7 @@ xtoolbox/
   clippy.toml             70-line function limit and production safety rules
   CLAUDE.md               Agent operating rules (symlinked by AGENTS.md)
   GLOSSARY.md             Canonical project vocabulary
-  install.sh              POSIX installer bootstrap (SHA256SUMS + setup handoff)
+  install.sh              POSIX installer bootstrap (SHA256SUMS[.minisig] + setup handoff)
   docs/
     STYLE.md              TigerStyle engineering guide for xtoolbox
     roadmap.md            Detailed stage status, gates, and verification baseline
@@ -172,8 +174,8 @@ See [docs/roadmap.md](docs/roadmap.md) for per-substage details, operator checkl
 just check
 ```
 
-The local Linux run passed **370 offline and loopback tests** across the
-workspace (290), release tool (36), upload spike (27), headless desktop
+The local Linux run passed **376 offline and loopback tests** across the
+workspace (293), release tool (39), upload spike (27), headless desktop
 client (7) and setup action (10). See the
 [verification baseline](docs/roadmap.md#current-verification-baseline)
 for the scope of each suite.

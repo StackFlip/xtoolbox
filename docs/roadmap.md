@@ -176,16 +176,16 @@ All formerly deferred `Post-v1` tracks are promoted into the `v1.0` baseline (ze
 
 ## Current Verification Baseline
 
-On Linux, `just check` passed **370 offline and loopback tests** across the
+On Linux, `just check` passed **376 offline and loopback tests** across the
 five suites below. The release matrix dry run, script checks and earlier live
 rehearsals are excluded from that count.
 
 | Suite | Command Scope | Passing Tests | Caveats |
 | --- | --- | --- | --- |
-| Root workspace (`just rust-check`) | `fmt`, `check --workspace --all-targets --offline`, `clippy --offline -D warnings`, `doc --offline -D warnings`, `test --workspace --offline` | **290** (`227` core, `11` CLI binary, `52` across 8 CLI integration suites) | Offline/loopback/mocked tests; live Apple IDMSA/SRP, real OS keyrings, live CDN MobileAsset/`.zsync` downloads, real Apple Dev codesign certs, and live iOS 27 Tailnet/LLDB sessions remain unverified |
+| Root workspace (`just rust-check`) | `fmt`, `check --workspace --all-targets --offline`, `clippy --offline -D warnings`, `doc --offline -D warnings`, `test --workspace --offline` | **293** (`227` core, `11` CLI binary, `55` across 8 CLI integration suites) | Offline/loopback/mocked tests; live Apple IDMSA/SRP, real OS keyrings, live CDN MobileAsset/`.zsync` downloads, real Apple Dev codesign certs, and live iOS 27 Tailnet/LLDB sessions remain unverified |
 | `apps/xtoolbox-desktop` (`just desktop-check`) | `fmt`, `check --all-targets --offline`, `clippy --offline -D warnings`, `doc --offline -D warnings`, `cargo test --offline` | **7** (`6` lib, `1` bin) | Headless unit/CLI/0600-socket tests only; never opens live GPUI windows or touches GPU |
 | `actions/setup-xsim` (`just actions-check`) | `node --test actions/setup-xsim/scripts/setup-xsim.test.mjs` | **10** | Three supported plans, Linux arm64 rejection, DMG mount fixtures and hosted cache exclusion. Hosted execution awaits Stage 4.5 |
-| `tools/xtoolbox-release` (`just tools-check`) | `fmt`, `check --all-targets --offline`, `clippy --offline -D warnings`, `doc --offline -D warnings`, `cargo test --offline` | **36** (`27` lib, `9` bin) | Offline `compat-check`, synthetic ELF/Mach-O fixtures, loopback `install.sh`, `promote`, `build-zsync`, `xdev` template validation, & `TempDir`; hosted GitHub Actions CI & 4-target release builds have not yet executed on hosted runners |
+| `tools/xtoolbox-release` (`just tools-check`) | `fmt`, `check --all-targets --offline`, `clippy --offline -D warnings`, `doc --offline -D warnings`, `cargo test --offline` | **39** (`29` lib, `10` bin) | Offline `compat-check`, `SHA256SUMS.minisig` signing/verification, synthetic ELF/Mach-O fixtures, loopback `install.sh`, `promote`, `build-zsync`, `xdev` template validation, & `TempDir`; hosted GitHub Actions CI & 4-target release builds have not yet executed on hosted runners |
 | `spikes/asc-upload-spike` (`just spike-check`) | `fmt`, `check --all-targets --offline`, `clippy --offline -D warnings`, `doc --offline -D warnings`, `cargo test --offline` | **27** (`23` lib, `4` bin) | Offline & loopback HTTP fixtures; awaiting live `.ipa` + Apple Dev account |
 | Release matrix dry-run | `./scripts/build-release.sh --dry-run-matrix --emit-zsync` | **4 targets** | Offline matrix/guardrail check (`linux-x86_64`, `linux-aarch64`, `macos-x86_64`, `macos-aarch64`) |
 | Stage 4.1 `xdev` sibling rehearsal | Isolated `XTOOLBOX_HOME` running `xtoolbox-release build-manifest` + `verify-release --verify-binary-format`, `xtoolbox install xdev --allow-loopback-http`, `which xdev`, `xtoolbox xdev --version`/`doctor`/`plan` | **Passed** (`issues: []`, `pending_packages: []`, plus `music-app` live USB iPad build and install) | Signed loopback manifest used an ephemeral keypair (`xtoolbox-release`); public tag still awaits `PRODUCTION_MINISIGN_PUBKEY` and hosted CI runners |
