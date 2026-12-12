@@ -26,6 +26,24 @@ built in Rust by [StackFlip](https://stackflip.dev) (`xtoolbox.dev`).
 
 ## Goal
 
+- **Automatic iOS development setup on macOS (planned goal):** Download `xtoolbox`
+  and it sets everything up automatically like Vite+. On a fresh Mac,
+  `xtoolbox setup` is planned to take a machine from downloading `xtoolbox` to
+  a working, host-compatible `Xcode.app` and iOS Simulator runtime (handling
+  required Apple Account authentication, Xcode license acceptance, and system
+  permission prompts with zero manual Xcode downloads or Mac App Store
+  navigation).
+  - *Ships today:* Apple Account IDMSA auth + OS keyring (`apple login`/`status`),
+    Apple Developer and simulator catalog lookup, official-CDN parallel
+    downloads (`apple catalog`/`download`/`import`), unauthenticated
+    MobileAsset/Pallas runtime resolution, Linux `xtool` SDK install
+    (`apple install-sdk`), arch-aware iOS Simulator runtime selection in
+    `setup` (`--ios-runtime`), and macOS `xcrun simctl` passthrough.
+  - *Planned goal (not yet shipped; under council design):* offline-capable
+    host macOS/architecture compatibility resolution (e.g., release-bundled
+    `compatibility.json`), automatic native `Xcode.app` extraction and
+    activation (`xip`/`xcode-select`/`xcodebuild`), and native macOS Simulator
+    runtime installation.
 - **One static binary, zero runtime friction:** a static musl Rust binary on Linux
   (no FUSE requirement, no glibc version pinning) managing versioned installs,
   minisign-verified manifests, atomic activation swaps, and offline rollback.
