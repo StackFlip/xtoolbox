@@ -104,10 +104,14 @@ mod stage4_4_cli_tests {
         pem_wrap("PRIVATE KEY", &pkcs8)
     }
 
-    fn build_synthetic_cert_der() -> Vec<u8> {
+    fn synthetic_issuer() -> Vec<u8> {
         let oid_cn = der_tlv(0x06, &[0x55, 0x04, 0x03]);
         let cn = der_tlv(0x30, &[oid_cn, der_tlv(0x0c, b"iPhone Dist Test")].concat());
-        let name = der_tlv(0x30, &der_tlv(0x31, &cn));
+        der_tlv(0x30, &der_tlv(0x31, &cn))
+    }
+
+    fn build_synthetic_cert_der() -> Vec<u8> {
+        let name = synthetic_issuer();
         let validity = der_tlv(
             0x30,
             &[
@@ -153,23 +157,91 @@ mod stage4_4_cli_tests {
         )
     }
 
-    fn build_cms_mobileprovision(
-        cert_der: &[u8],
-        exp_iso: &str,
-        get_task_allow: bool,
-        provisioned_devices: bool,
-    ) -> Vec<u8> {
+    #[derive(Clone, Copy)]
+    enum ProfileFixture {
+        Distribution,
+        Expired,
+        Development,
+    }
+
+    impl ProfileFixture {
+        // Precomputed with p256 ECDSA and the synthetic PKCS#8 key above.
+        // The signed bytes are der_tlv(0x31, &profile_attributes(plist, oid_data)).
+        const fn signature(self) -> &'static [u8] {
+            match self {
+                Self::Distribution => &[
+                    48, 68, 2, 32, 71, 132, 198, 123, 55, 119, 183, 125, 88, 160, 115, 75, 127,
+                    128, 132, 75, 77, 167, 246, 195, 193, 127, 50, 143, 230, 99, 45, 196, 137, 116,
+                    27, 213, 2, 32, 30, 176, 2, 194, 237, 14, 166, 231, 112, 48, 44, 242, 218, 133,
+                    47, 150, 104, 180, 78, 7, 81, 112, 53, 170, 253, 101, 8, 82, 15, 45, 164, 69,
+                ],
+                Self::Expired => &[
+                    48, 69, 2, 33, 0, 244, 208, 6, 207, 59, 198, 96, 224, 227, 215, 161, 163, 192,
+                    25, 217, 174, 178, 159, 205, 114, 234, 216, 197, 193, 49, 17, 77, 228, 168,
+                    159, 234, 58, 2, 32, 51, 34, 140, 255, 246, 76, 79, 163, 122, 91, 94, 86, 21,
+                    217, 160, 40, 27, 118, 34, 141, 164, 169, 68, 136, 99, 93, 41, 119, 134, 226,
+                    92, 64,
+                ],
+                Self::Development => &[
+                    48, 70, 2, 33, 0, 153, 38, 192, 189, 85, 158, 228, 31, 70, 249, 27, 120, 209,
+                    142, 221, 166, 68, 193, 218, 172, 173, 241, 167, 183, 73, 187, 151, 193, 52,
+                    171, 231, 157, 2, 33, 0, 192, 227, 37, 229, 51, 130, 124, 163, 222, 94, 70,
+                    125, 108, 131, 87, 152, 80, 42, 120, 2, 223, 91, 6, 21, 230, 162, 174, 143, 23,
+                    124, 79, 160,
+                ],
+            }
+        }
+    }
+
+    fn profile_attributes(plist: &[u8], oid_data: &[u8]) -> Vec<u8> {
+        use sha2::{Digest as _, Sha256};
+
+        let content_type = der_tlv(0x06, &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 9, 3]);
+        let message_digest = der_tlv(0x06, &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 9, 4]);
+        let digest = der_tlv(0x04, &Sha256::digest(plist));
+        [
+            der_tlv(0x30, &[content_type, der_tlv(0x31, oid_data)].concat()),
+            der_tlv(0x30, &[message_digest, der_tlv(0x31, &digest)].concat()),
+        ]
+        .concat()
+    }
+
+    fn profile_signer_info(attrs: &[u8], sha256: &[u8], signature: &[u8]) -> Vec<u8> {
+        let sid = der_tlv(
+            0x30,
+            &[synthetic_issuer(), vec![0x02, 0x02, 0x11, 0x22]].concat(),
+        );
+        let algorithm = der_tlv(
+            0x30,
+            &der_tlv(0x06, &[0x2a, 0x86, 0x48, 0xce, 0x3d, 4, 3, 2]),
+        );
+        der_tlv(
+            0x30,
+            &[
+                vec![0x02, 0x01, 0x01],
+                sid,
+                sha256.to_vec(),
+                der_tlv(0xa0, attrs),
+                algorithm,
+                der_tlv(0x04, signature),
+            ]
+            .concat(),
+        )
+    }
+
+    fn build_cms_mobileprovision(cert_der: &[u8], fixture: ProfileFixture) -> Vec<u8> {
+        let exp_iso = match fixture {
+            ProfileFixture::Expired => "2020-01-01T00:00:00Z",
+            ProfileFixture::Distribution | ProfileFixture::Development => "2035-01-01T00:00:00Z",
+        };
+        let development = matches!(fixture, ProfileFixture::Development);
         let cert_b64 = base64_encode(cert_der);
-        let devices_xml = if provisioned_devices {
+        let devices_xml = if development {
             "<key>ProvisionedDevices</key><array><string>00008110-DEV</string></array>"
         } else {
             ""
         };
-        let gta = if get_task_allow {
-            "<true/>"
-        } else {
-            "<false/>"
-        };
+        let gta = if development { "<true/>" } else { "<false/>" };
         let plist = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
              <plist version=\"1.0\"><dict>\
@@ -192,27 +264,33 @@ mod stage4_4_cli_tests {
             0x06,
             &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02],
         );
+        let attrs = profile_attributes(plist.as_bytes(), &oid_data);
         let eci = der_tlv(
             0x30,
             &[oid_data, der_tlv(0xa0, &der_tlv(0x04, plist.as_bytes()))].concat(),
         );
-        let alg_set = der_tlv(
-            0x31,
-            &der_tlv(
-                0x30,
-                &[
-                    der_tlv(
-                        0x06,
-                        &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01],
-                    ),
-                    vec![0x05, 0x00],
-                ]
-                .concat(),
-            ),
+        let sha256 = der_tlv(
+            0x30,
+            &[
+                der_tlv(
+                    0x06,
+                    &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01],
+                ),
+                vec![0x05, 0x00],
+            ]
+            .concat(),
         );
+        let signer = profile_signer_info(&attrs, &sha256, fixture.signature());
         let sd = der_tlv(
             0x30,
-            &[vec![0x02, 0x01, 0x01], alg_set, eci, der_tlv(0x31, &[])].concat(),
+            &[
+                vec![0x02, 0x01, 0x01],
+                der_tlv(0x31, &sha256),
+                eci,
+                der_tlv(0xa0, cert_der),
+                der_tlv(0x31, &signer),
+            ]
+            .concat(),
         );
         der_tlv(0x30, &[oid_sd, der_tlv(0xa0, &sd)].concat())
     }
@@ -287,7 +365,7 @@ mod stage4_4_cli_tests {
         fs::write(&key_path, build_synthetic_pkcs8_pem()).unwrap();
         fs::write(
             &profile_path,
-            build_cms_mobileprovision(&cert_der, "2035-01-01T00:00:00Z", false, false),
+            build_cms_mobileprovision(&cert_der, ProfileFixture::Distribution),
         )
         .unwrap();
 
@@ -410,7 +488,7 @@ mod stage4_4_cli_tests {
         let expired_prof = f.dir.path().join("expired.mobileprovision");
         fs::write(
             &expired_prof,
-            build_cms_mobileprovision(&f.cert_der, "2020-01-01T00:00:00Z", false, false),
+            build_cms_mobileprovision(&f.cert_der, ProfileFixture::Expired),
         )
         .unwrap();
         let exp_out = run_cli(
@@ -433,7 +511,7 @@ mod stage4_4_cli_tests {
         let dev_prof = f.dir.path().join("dev.mobileprovision");
         fs::write(
             &dev_prof,
-            build_cms_mobileprovision(&f.cert_der, "2035-01-01T00:00:00Z", true, true),
+            build_cms_mobileprovision(&f.cert_der, ProfileFixture::Development),
         )
         .unwrap();
         let dev_out = run_cli(

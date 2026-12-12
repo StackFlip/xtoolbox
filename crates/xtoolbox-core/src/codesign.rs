@@ -23,7 +23,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{Cursor, Read, Write};
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use p256::ecdsa::signature::{Signer as _, Verifier as _};
@@ -39,7 +41,9 @@ use zip::CompressionMethod;
 use zip::write::{SimpleFileOptions, ZipWriter};
 
 use crate::archive::validate_archive_rel_path;
-use crate::atomic::{ensure_dir, read_bounded, remove_file_best_effort, write_atomic};
+use crate::atomic::{
+    ensure_dir, read_bounded, remove_dir_best_effort, remove_file_best_effort, write_atomic,
+};
 use crate::{CoreError, unix_timestamp_secs};
 
 /// Mach-O 64-bit little-endian magic (`MH_MAGIC_64`).
@@ -306,6 +310,28 @@ impl<'a> DerCursor<'a> {
 
     const fn is_empty(&self) -> bool {
         self.offset >= self.bytes.len()
+    }
+
+    fn finish(&self) -> Result<(), CoreError> {
+        if !self.is_empty() {
+            return Err(codesign_err("unexpected trailing ASN.1 data".to_owned()));
+        }
+        Ok(())
+    }
+
+    fn expect_algorithm(&mut self, oid: &[u8]) -> Result<(), CoreError> {
+        let algorithm = self.expect_tag(0x30, "AlgorithmIdentifier")?;
+        let mut fields = Self::new(algorithm.value);
+        if fields.expect_tag(0x06, "algorithm")?.value != oid {
+            return Err(codesign_err("unsupported CMS algorithm".to_owned()));
+        }
+        if oid == OID_SHA256
+            && !fields.is_empty()
+            && !fields.expect_tag(0x05, "NULL")?.value.is_empty()
+        {
+            return Err(codesign_err("invalid SHA-256 parameters".to_owned()));
+        }
+        fields.finish()
     }
 
     fn next_elem(&mut self) -> Result<DerElem<'a>, CoreError> {
@@ -611,27 +637,35 @@ pub fn parse_and_validate_mobileprovision(
     now_unix: Option<i64>,
 ) -> Result<ProvisioningProfile, CoreError> {
     let cms_bytes = read_bounded(path, MOBILEPROVISION_BYTES_MAX)?;
-    let plist_bytes = extract_cms_econtent_data(&cms_bytes)?;
-    let value = Value::from_reader_xml(Cursor::new(&plist_bytes)).map_err(|err| {
-        codesign_err(format!(
-            "failed to parse XML plist inside '{}': {err}",
-            path.display()
-        ))
-    })?;
-    let dict = value.as_dictionary().ok_or_else(|| {
-        codesign_err(format!(
-            "'{}' embedded plist must be a dictionary",
-            path.display()
-        ))
-    })?;
+    validate_profile_bytes(&cms_bytes, expected_bundle_id, signer_cert_der, now_unix)
+}
+
+fn validate_profile_bytes(
+    cms_bytes: &[u8],
+    expected_bundle_id: Option<&str>,
+    signer_cert_der: Option<&[u8]>,
+    now_unix: Option<i64>,
+) -> Result<ProvisioningProfile, CoreError> {
+    let (sd, mut eci) = parse_cms_signed_data(cms_bytes)?;
+    let econtent = eci.expect_tag(0xa0, "encapContentInfo.eContent [0]")?;
+    eci.finish()?;
+    let plist_bytes = collect_octet_strings(econtent.value)?;
+    // This checks integrity against the embedded signer, not Apple root trust.
+    verify_cms_signer(sd, &plist_bytes)?;
+    let value = Value::from_reader_xml(Cursor::new(&plist_bytes))
+        .map_err(|err| codesign_err(format!("invalid profile XML plist: {err}")))?;
+    let dict = value
+        .as_dictionary()
+        .ok_or_else(|| codesign_err("profile plist must be a dictionary".to_owned()))?;
     let profile = decode_profile_dictionary(dict)?;
     validate_profile_distribution_policy(&profile, expected_bundle_id, signer_cert_der, now_unix)?;
     Ok(profile)
 }
 
-fn extract_cms_econtent_data(cms_bytes: &[u8]) -> Result<Vec<u8>, CoreError> {
+fn parse_cms_signed_data(cms_bytes: &[u8]) -> Result<(DerCursor<'_>, DerCursor<'_>), CoreError> {
     let mut root = DerCursor::new(cms_bytes);
     let content_info = root.expect_tag(0x30, "CMS ContentInfo")?;
+    root.finish()?;
     let mut ci = DerCursor::new(content_info.value);
     let ct_oid = parse_der_oid(&ci.next_elem()?)?;
     if ct_oid != OID_ID_SIGNED_DATA {
@@ -640,11 +674,15 @@ fn extract_cms_econtent_data(cms_bytes: &[u8]) -> Result<Vec<u8>, CoreError> {
         ));
     }
     let content_box = ci.expect_tag(0xa0, "SignedData [0]")?;
+    ci.finish()?;
     let mut cb = DerCursor::new(content_box.value);
     let signed_data = cb.expect_tag(0x30, "SignedData")?;
+    cb.finish()?;
     let mut sd = DerCursor::new(signed_data.value);
     let _version = sd.expect_tag(0x02, "SignedData.version")?;
-    let _digest_algs = sd.expect_tag(0x31, "SignedData.digestAlgorithms")?;
+    let mut algorithms = DerCursor::new(sd.expect_tag(0x31, "SignedData.digestAlgorithms")?.value);
+    algorithms.expect_algorithm(OID_SHA256)?;
+    algorithms.finish()?;
     let encap_seq = sd.expect_tag(0x30, "encapContentInfo")?;
 
     let mut eci = DerCursor::new(encap_seq.value);
@@ -654,13 +692,13 @@ fn extract_cms_econtent_data(cms_bytes: &[u8]) -> Result<Vec<u8>, CoreError> {
             "CMS encapContentInfo is not id-data (1.2.840.113549.1.7.1)".to_owned(),
         ));
     }
-    let econtent_box = eci.expect_tag(0xa0, "encapContentInfo.eContent [0]")?;
-    collect_octet_strings(econtent_box.value)
+    Ok((sd, eci))
 }
 
 fn collect_octet_strings(bytes: &[u8]) -> Result<Vec<u8>, CoreError> {
     let mut cur = DerCursor::new(bytes);
     let first = cur.next_elem()?;
+    cur.finish()?;
     if first.tag == 0x04 {
         return Ok(first.value.to_vec());
     }
@@ -924,95 +962,50 @@ fn collect_bundle_resource_hashes(
     executable_name: &str,
 ) -> Result<ResourceDigestMap, CoreError> {
     let mut out = BTreeMap::new();
-    let mut total_entries: usize = 0;
-    walk_bundle_resources_recursive(
-        app_dir,
-        app_dir,
-        executable_name,
-        0,
-        &mut total_entries,
-        &mut out,
-    )?;
+    for (name, meta) in bundle_entries(app_dir)? {
+        if meta.is_file() && !should_skip_code_resource(&name, executable_name) {
+            let digests = hash_resource_file_sha1_sha256(&app_dir.join(&name))?;
+            out.insert(name, digests);
+        }
+    }
     Ok(out)
 }
 
-fn walk_bundle_resources_recursive(
-    root: &Path,
-    dir: &Path,
-    executable_name: &str,
-    depth: usize,
-    total_entries: &mut usize,
-    out: &mut ResourceDigestMap,
-) -> Result<(), CoreError> {
-    if depth > BUNDLE_DEPTH_MAX {
-        return Err(codesign_err(format!(
-            "app bundle directory depth exceeds {BUNDLE_DEPTH_MAX}"
-        )));
-    }
-    let mut children = Vec::new();
-    let rd = fs::read_dir(dir).map_err(|err| CoreError::io("read .app dir", dir, &err))?;
-    for entry_res in rd {
-        let entry = entry_res.map_err(|err| CoreError::io("read .app entry", dir, &err))?;
-        children.push(entry.path());
-    }
-    children.sort();
-    for child in children {
-        *total_entries = total_entries.saturating_add(1);
-        if *total_entries > BUNDLE_ENTRIES_MAX {
-            return Err(codesign_err(format!(
-                "app bundle entries exceed {BUNDLE_ENTRIES_MAX}-entry cap"
-            )));
+// Signing, sealing and packaging must agree on the set of permitted files.
+// Ordered relative paths put each directory before its children when copying.
+fn bundle_entries(root: &Path) -> Result<BTreeMap<String, fs::Metadata>, CoreError> {
+    let mut entries = BTreeMap::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let children =
+            fs::read_dir(&dir).map_err(|err| CoreError::io("read bundle dir", &dir, &err))?;
+        for child in children {
+            if entries.len() >= BUNDLE_ENTRIES_MAX {
+                return Err(codesign_err("app bundle entry limit exceeded".to_owned()));
+            }
+            let path = child
+                .map_err(|err| CoreError::io("read bundle entry", &dir, &err))?
+                .path();
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|_| codesign_err("bundle child escaped root".to_owned()))?;
+            if rel.components().count() > BUNDLE_DEPTH_MAX {
+                return Err(codesign_err("app bundle nesting depth exceeded".to_owned()));
+            }
+            let name = sanitize_bundle_rel_path(rel)?;
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|err| CoreError::io("inspect bundle entry", &path, &err))?;
+            if meta.is_dir() {
+                pending.push(path);
+            } else if !meta.is_file() {
+                return Err(codesign_err(format!(
+                    "symlink or special file in bundle: '{name}'"
+                )));
+            }
+            entries.insert(name, meta);
         }
-        visit_bundle_child(root, &child, executable_name, depth, total_entries, out)?;
     }
-    Ok(())
-}
-
-fn visit_bundle_child(
-    root: &Path,
-    child: &Path,
-    executable_name: &str,
-    depth: usize,
-    total_entries: &mut usize,
-    out: &mut ResourceDigestMap,
-) -> Result<(), CoreError> {
-    let meta = fs::symlink_metadata(child)
-        .map_err(|err| CoreError::io("stat bundle file", child, &err))?;
-    if meta.file_type().is_symlink() {
-        return Err(codesign_err(format!(
-            "symlinks are forbidden inside app bundle: '{}'",
-            child.display()
-        )));
-    }
-    let rel = child
-        .strip_prefix(root)
-        .map_err(|_| codesign_err("bundle child escaped root".to_owned()))?;
-    let rel_str = sanitize_bundle_rel_path(rel)?;
-    if meta.is_dir() {
-        if rel_str == "_CodeSignature" {
-            return Ok(());
-        }
-        return walk_bundle_resources_recursive(
-            root,
-            child,
-            executable_name,
-            depth.saturating_add(1),
-            total_entries,
-            out,
-        );
-    }
-    if !meta.is_file() {
-        return Err(codesign_err(format!(
-            "unsupported special file inside app bundle: '{}'",
-            child.display()
-        )));
-    }
-    if should_skip_code_resource(&rel_str, executable_name) {
-        return Ok(());
-    }
-    let digests = hash_resource_file_sha1_sha256(child)?;
-    out.insert(rel_str, digests);
-    Ok(())
+    Ok(entries)
 }
 
 fn sanitize_bundle_rel_path(rel: &Path) -> Result<String, CoreError> {
@@ -1470,65 +1463,32 @@ fn verify_cms_signature_blob(
     code_directory: &[u8],
 ) -> Result<ParsedCert, CoreError> {
     let wrapper_payload = unwrap_cs_blob(cms_blob, CSMAGIC_BLOBWRAPPER, "CMS wrapper")?;
-    let mut root = DerCursor::new(wrapper_payload);
-    let ci_seq = root.expect_tag(0x30, "CMS ContentInfo")?;
-    let mut ci = DerCursor::new(ci_seq.value);
-    if parse_der_oid(&ci.next_elem()?)? != OID_ID_SIGNED_DATA {
-        return Err(codesign_err(
-            "CMS signature ContentInfo is not id-signedData".to_owned(),
-        ));
-    }
-    let sd_box = ci.expect_tag(0xa0, "SignedData [0]")?;
-    let mut sb = DerCursor::new(sd_box.value);
-    let sd_seq = sb.expect_tag(0x30, "SignedData")?;
-    let mut sd = DerCursor::new(sd_seq.value);
-    let _ver = sd.expect_tag(0x02, "SignedData.version")?;
-    let _algs = sd.expect_tag(0x31, "SignedData.digestAlgorithms")?;
-    let encap = sd.expect_tag(0x30, "SignedData.encapContentInfo")?;
-    if parse_der_oid(&DerCursor::new(encap.value).next_elem()?)? != OID_ID_DATA {
-        return Err(codesign_err(
-            "CMS encapContentInfo must reference id-data".to_owned(),
-        ));
-    }
-
-    let next = sd.next_elem()?;
-    if next.tag != 0xa0 {
-        return Err(codesign_err(
-            "CMS SignedData missing embedded signer certificate".to_owned(),
-        ));
-    }
-    let cert_elem = DerCursor::new(next.value).expect_tag(0x30, "Certificate")?;
-    let cert = parse_x509_cert_der(cert_elem.full_tlv)?;
-    let signer_infos = sd.expect_tag(0x31, "SignedData.signerInfos")?;
-    verify_signer_info_set(signer_infos.value, &cert, code_directory)?;
-    Ok(cert)
+    let (sd, eci) = parse_cms_signed_data(wrapper_payload)?;
+    eci.finish()?;
+    verify_cms_signer(sd, code_directory)
 }
 
-fn verify_signer_info_set(
-    signer_infos_bytes: &[u8],
-    cert: &ParsedCert,
-    code_directory: &[u8],
-) -> Result<(), CoreError> {
-    let mut sis = DerCursor::new(signer_infos_bytes);
+fn verify_cms_signer(mut sd: DerCursor<'_>, content: &[u8]) -> Result<ParsedCert, CoreError> {
+    let certificates = sd.expect_tag(0xa0, "SignedData.certificates")?;
+    let signer_infos = sd.expect_tag(0x31, "SignedData.signerInfos")?;
+    sd.finish()?;
+    let mut sis = DerCursor::new(signer_infos.value);
     let si_seq = sis.expect_tag(0x30, "SignerInfo")?;
+    sis.finish()?;
     let mut si = DerCursor::new(si_seq.value);
     let _ver = si.expect_tag(0x02, "SignerInfo.version")?;
     let signer_id_seq = si.expect_tag(0x30, "SignerInfo.sid")?;
     let mut sid = DerCursor::new(signer_id_seq.value);
     let issuer = sid.expect_tag(0x30, "IssuerAndSerialNumber.issuer")?;
     let serial = sid.expect_tag(0x02, "IssuerAndSerialNumber.serialNumber")?;
-    if issuer.full_tlv != cert.issuer_tlv.as_slice()
-        || serial.full_tlv != cert.serial_tlv.as_slice()
-    {
-        return Err(codesign_err(
-            "CMS SignerInfo IssuerAndSerialNumber does not match embedded certificate".to_owned(),
-        ));
-    }
-    let _digest_alg = si.expect_tag(0x30, "SignerInfo.digestAlgorithm")?;
+    sid.finish()?;
+    let cert = find_cms_signer(certificates.value, issuer.full_tlv, serial.full_tlv)?;
+    si.expect_algorithm(OID_SHA256)?;
     let signed_attrs = si.expect_tag(0xa0, "SignerInfo.signedAttrs [0]")?;
-    verify_signed_attrs_digest(signed_attrs.value, &Sha256::digest(code_directory))?;
-    let _sig_alg = si.expect_tag(0x30, "SignerInfo.signatureAlgorithm")?;
+    verify_signed_attrs_digest(signed_attrs.value, &Sha256::digest(content))?;
+    si.expect_algorithm(OID_ECDSA_WITH_SHA256)?;
     let sig_octet = si.expect_tag(0x04, "SignerInfo.signature")?;
+    si.finish()?;
 
     let signed_set = der_set(signed_attrs.value);
     let ecdsa_sig = Signature::from_der(sig_octet.value)
@@ -1536,13 +1496,32 @@ fn verify_signer_info_set(
     cert.verifying_key
         .verify(&signed_set, &ecdsa_sig)
         .map_err(|err| codesign_err(format!("ECDSA CMS signature verification failed: {err}")))?;
-    Ok(())
+    Ok(cert)
 }
 
-fn verify_signed_attrs_digest(
-    attrs_bytes: &[u8],
-    expected_cd_sha256: &[u8],
-) -> Result<(), CoreError> {
+fn find_cms_signer(bytes: &[u8], issuer: &[u8], serial: &[u8]) -> Result<ParsedCert, CoreError> {
+    // A short certificate chain is sufficient for a single distribution signer.
+    const CERTIFICATES_MAX: usize = 16;
+    let mut certs = DerCursor::new(bytes);
+    let mut signer = None;
+    for _ in 0..CERTIFICATES_MAX {
+        if certs.is_empty() {
+            break;
+        }
+        let elem = certs.expect_tag(0x30, "Certificate")?;
+        let cert = parse_x509_cert_der(elem.full_tlv)?;
+        if issuer == cert.issuer_tlv && serial == cert.serial_tlv {
+            if signer.is_some() {
+                return Err(codesign_err("ambiguous CMS signer certificate".to_owned()));
+            }
+            signer = Some(cert);
+        }
+    }
+    certs.finish()?;
+    signer.ok_or_else(|| codesign_err("CMS signer certificate missing".to_owned()))
+}
+
+fn verify_signed_attrs_digest(attrs_bytes: &[u8], expected_sha256: &[u8]) -> Result<(), CoreError> {
     let mut cur = DerCursor::new(attrs_bytes);
     let mut found_ct = false;
     let mut found_md = false;
@@ -1551,13 +1530,20 @@ fn verify_signed_attrs_digest(
         let mut attr = DerCursor::new(attr_seq.value);
         let oid = parse_der_oid(&attr.next_elem()?)?;
         let vals = attr.expect_tag(0x31, "Attribute.values")?;
-        let first_val = DerCursor::new(vals.value).next_elem()?;
-        if oid == OID_CONTENT_TYPE && parse_der_oid(&first_val)? == OID_ID_DATA {
+        attr.finish()?;
+        let mut values = DerCursor::new(vals.value);
+        let first_val = values.next_elem()?;
+        if oid == OID_CONTENT_TYPE {
+            values.finish()?;
+            if found_ct || parse_der_oid(&first_val)? != OID_ID_DATA {
+                return Err(codesign_err("invalid CMS contentType".to_owned()));
+            }
             found_ct = true;
-        } else if oid == OID_MESSAGE_DIGEST && first_val.tag == 0x04 {
-            if first_val.value != expected_cd_sha256 {
+        } else if oid == OID_MESSAGE_DIGEST {
+            values.finish()?;
+            if found_md || first_val.tag != 0x04 || first_val.value != expected_sha256 {
                 return Err(codesign_err(
-                    "CMS messageDigest does not match CodeDirectory SHA-256".to_owned(),
+                    "invalid CMS messageDigest for signed content".to_owned(),
                 ));
             }
             found_md = true;
@@ -2151,6 +2137,30 @@ fn hex_lower(bytes: &[u8]) -> String {
 // Deterministic .ipa Assembly
 // ============================================================================
 
+// Check the nearest existing ancestor before creating any missing output directories.
+fn check_ipa_destination(app: &Path, output: &Path) -> Result<(), CoreError> {
+    let root =
+        fs::canonicalize(app).map_err(|err| CoreError::io("resolve app directory", app, &err))?;
+    for ancestor in output.ancestors().skip(1) {
+        let path = if ancestor.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            ancestor
+        };
+        match fs::canonicalize(path) {
+            Ok(parent) if parent.starts_with(&root) => {
+                return Err(codesign_err(
+                    "IPA output must be outside the app bundle".to_owned(),
+                ));
+            }
+            Ok(_) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(CoreError::io("resolve IPA directory", path, &err)),
+        }
+    }
+    Err(codesign_err("invalid IPA destination".to_owned()))
+}
+
 fn assemble_ipa_zip(
     app_dir: &Path,
     out_ipa: &Path,
@@ -2172,23 +2182,25 @@ fn assemble_ipa_zip(
         ensure_dir(parent)?;
     }
 
-    let result = write_ipa_zip_contents(app_dir, &tmp_path, app_name, executable_name);
+    let out_file = File::create_new(&tmp_path)
+        .map_err(|err| CoreError::io("create temporary .ipa", &tmp_path, &err))?;
+    let result =
+        write_ipa_zip_contents(app_dir, out_file, app_name, executable_name).and_then(|()| {
+            fs::rename(&tmp_path, out_ipa)
+                .map_err(|err| CoreError::io("commit signed .ipa archive", out_ipa, &err))
+        });
     if result.is_err() {
         remove_file_best_effort(&tmp_path);
     }
-    result?;
-    fs::rename(&tmp_path, out_ipa)
-        .map_err(|err| CoreError::io("commit signed .ipa archive", out_ipa, &err))
+    result
 }
 
 fn write_ipa_zip_contents(
     app_dir: &Path,
-    tmp_path: &Path,
+    out_file: File,
     app_name: &str,
     executable_name: &str,
 ) -> Result<(), CoreError> {
-    let out_file = File::create(tmp_path)
-        .map_err(|err| CoreError::io("create temporary .ipa", tmp_path, &err))?;
     let mut writer = ZipWriter::new(out_file);
     let dir_opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
     writer
@@ -2198,15 +2210,17 @@ fn write_ipa_zip_contents(
         .add_directory(format!("Payload/{app_name}/"), dir_opts)
         .map_err(|err| codesign_err(format!("zip error creating bundle root: {err}")))?;
 
-    let mut files = Vec::new();
-    collect_all_bundle_files(app_dir, app_dir, 0, &mut files)?;
-    files.sort();
-    for (rel_path, full_path) in files {
+    for (rel_path, meta) in bundle_entries(app_dir)? {
+        if meta.is_dir() {
+            continue;
+        }
+        let full_path = app_dir.join(&rel_path);
         let zip_entry = format!("Payload/{app_name}/{rel_path}");
-        let mode = if rel_path == executable_name {
+        let mode = meta.permissions().mode() & 0o777;
+        let mode = if rel_path == executable_name && mode & 0o111 == 0 {
             0o755
         } else {
-            0o644
+            mode
         };
         let file_opts = SimpleFileOptions::default()
             .compression_method(CompressionMethod::Deflated)
@@ -2235,44 +2249,85 @@ fn write_ipa_zip_contents(
     Ok(())
 }
 
-fn collect_all_bundle_files(
-    root: &Path,
-    dir: &Path,
-    depth: usize,
-    out: &mut Vec<(String, PathBuf)>,
+struct SigningStage(PathBuf);
+
+impl SigningStage {
+    fn create(app: &Path) -> Result<Self, CoreError> {
+        static NONCE: AtomicU64 = AtomicU64::new(0);
+        let nonce = NONCE.fetch_add(1, Ordering::Relaxed);
+        let path = app.with_file_name(format!(".xtoolbox-sign-{}-{nonce}", std::process::id()));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .map_err(|err| CoreError::io("create private signing directory", &path, &err))?;
+        Ok(Self(path))
+    }
+
+    fn copy_bundle(&self, app: &Path, executable: &str) -> Result<PathBuf, CoreError> {
+        let name = app
+            .file_name()
+            .ok_or_else(|| codesign_err("missing bundle name".to_owned()))?;
+        let staged = self.0.join(name);
+        ensure_dir(&staged)?;
+        for (name, meta) in bundle_entries(app)? {
+            let dest = staged.join(&name);
+            if meta.is_dir() {
+                fs::DirBuilder::new()
+                    .mode(meta.permissions().mode() & 0o777)
+                    .create(&dest)
+                    .map_err(|err| CoreError::io("create bundle directory", &dest, &err))?;
+            } else {
+                let cap = if name == executable {
+                    MACHO_BYTES_MAX
+                } else {
+                    RESOURCE_FILE_BYTES_MAX
+                };
+                copy_bundle_file(&app.join(&name), &dest, cap, &meta)?;
+            }
+        }
+        Ok(staged)
+    }
+}
+
+impl Drop for SigningStage {
+    fn drop(&mut self) {
+        // After a successful exchange this holds the superseded bundle.
+        remove_dir_best_effort(&self.0);
+    }
+}
+
+fn copy_bundle_file(
+    source: &Path,
+    dest: &Path,
+    cap: u64,
+    meta: &fs::Metadata,
 ) -> Result<(), CoreError> {
-    if depth > BUNDLE_DEPTH_MAX {
-        return Err(codesign_err("app bundle nesting depth exceeded".to_owned()));
+    use rustix::fs::{Mode, OFlags, open};
+
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let src = File::from(
+        open(source, flags, Mode::empty())
+            .map_err(|err| CoreError::io("open bundle file", source, &err.into()))?,
+    );
+    let mut out = File::create_new(dest)
+        .map_err(|err| CoreError::io("create staged bundle file", dest, &err))?;
+    let copied = std::io::copy(&mut src.take(cap.saturating_add(1)), &mut out)
+        .map_err(|err| CoreError::io("copy bundle file", source, &err))?;
+    if copied > cap {
+        return Err(CoreError::FileTooLarge {
+            path: source.to_owned(),
+            limit_bytes: cap,
+        });
     }
-    let mut children = Vec::new();
-    for entry_res in fs::read_dir(dir).map_err(|err| CoreError::io("read bundle dir", dir, &err))? {
-        children.push(
-            entry_res
-                .map_err(|err| CoreError::io("read bundle entry", dir, &err))?
-                .path(),
-        );
+    if copied != meta.len() {
+        return Err(codesign_err(
+            "bundle file changed during staging".to_owned(),
+        ));
     }
-    children.sort();
-    for child in children {
-        let meta = fs::symlink_metadata(&child)
-            .map_err(|err| CoreError::io("stat bundle child", &child, &err))?;
-        if meta.file_type().is_symlink() {
-            return Err(codesign_err(format!(
-                "symlinks forbidden in bundle: '{}'",
-                child.display()
-            )));
-        }
-        if meta.is_dir() {
-            collect_all_bundle_files(root, &child, depth + 1, out)?;
-        } else if meta.is_file() {
-            let rel = child
-                .strip_prefix(root)
-                .map_err(|_| codesign_err("bundle file escaped root".to_owned()))?;
-            let rel_str = sanitize_bundle_rel_path(rel)?;
-            out.push((rel_str, child));
-        }
-    }
-    Ok(())
+    out.set_permissions(fs::Permissions::from_mode(
+        meta.permissions().mode() & 0o777,
+    ))
+    .map_err(|err| CoreError::io("preserve bundle file permissions", dest, &err))
 }
 
 // ============================================================================
@@ -2304,8 +2359,9 @@ pub fn execute_app_sign(req: &AppSignRequest) -> Result<AppSignReport, CoreError
             "signing certificate expired at UNIX {not_after}"
         )));
     }
-    let profile = parse_and_validate_mobileprovision(
-        &req.profile_path,
+    let profile_bytes = read_bounded(&req.profile_path, MOBILEPROVISION_BYTES_MAX)?;
+    let profile = validate_profile_bytes(
+        &profile_bytes,
         Some(&bundle.bundle_id),
         Some(&cert.der),
         req.now_unix,
@@ -2317,7 +2373,21 @@ pub fn execute_app_sign(req: &AppSignRequest) -> Result<AppSignReport, CoreError
         return build_dry_run_report(req, &bundle, &profile);
     }
 
-    sign_and_commit_bundle(req, &bundle, &cert, &profile, &entitlements_dict)
+    let stage = SigningStage::create(&req.app_dir)?;
+    let staged = stage.copy_bundle(&req.app_dir, &bundle.executable_name)?;
+    let staged_bundle = read_bundle_metadata(&staged)?;
+    if staged_bundle.info_plist_bytes != bundle.info_plist_bytes {
+        return Err(codesign_err("Info.plist changed during staging".to_owned()));
+    }
+    write_atomic(&staged.join("embedded.mobileprovision"), &profile_bytes)?;
+    sign_and_commit_bundle(
+        req,
+        &staged,
+        &staged_bundle,
+        &cert,
+        &profile,
+        &entitlements_dict,
+    )
 }
 
 fn build_dry_run_report(
@@ -2347,6 +2417,7 @@ fn build_dry_run_report(
 
 fn sign_and_commit_bundle(
     req: &AppSignRequest,
+    staged: &Path,
     bundle: &BundleMeta,
     cert: &ParsedCert,
     profile: &ProvisioningProfile,
@@ -2364,15 +2435,9 @@ fn sign_and_commit_bundle(
         ));
     }
 
-    let profile_bytes = read_bounded(&req.profile_path, MOBILEPROVISION_BYTES_MAX)?;
-    write_atomic(
-        &req.app_dir.join("embedded.mobileprovision"),
-        &profile_bytes,
-    )?;
-
-    let resource_hashes = collect_bundle_resource_hashes(&req.app_dir, &bundle.executable_name)?;
+    let resource_hashes = collect_bundle_resource_hashes(staged, &bundle.executable_name)?;
     let code_res_xml = build_code_resources_xml(&resource_hashes)?;
-    let code_sig_dir = req.app_dir.join("_CodeSignature");
+    let code_sig_dir = staged.join("_CodeSignature");
     ensure_dir(&code_sig_dir)?;
     write_atomic(&code_sig_dir.join("CodeResources"), &code_res_xml)?;
 
@@ -2385,15 +2450,41 @@ fn sign_and_commit_bundle(
         entitlements_dict,
         &code_res_xml,
     )?;
-    write_atomic(&bundle.executable_path, &signed_macho)?;
+    let exe = &bundle.executable_path;
+    let permissions = fs::metadata(exe)
+        .map_err(|err| CoreError::io("inspect Mach-O permissions", exe, &err))?
+        .permissions();
+    write_atomic(exe, &signed_macho)?;
+    fs::set_permissions(exe, permissions)
+        .map_err(|err| CoreError::io("restore Mach-O permissions", exe, &err))?;
 
-    let mut report = verify_app_distribution_signature(&req.app_dir, None, req.now_unix)?;
+    let mut report = verify_app_distribution_signature(staged, None, req.now_unix)?;
     report.mode = String::from("signed");
+    report.app_dir = req.app_dir.display().to_string();
     if let Some(ipa_out) = &req.output_ipa {
-        assemble_ipa_zip(&req.app_dir, ipa_out, &bundle.executable_name)?;
+        check_ipa_destination(&req.app_dir, ipa_out)?;
+        check_ipa_destination(staged, ipa_out)?;
+        assemble_ipa_zip(staged, ipa_out, &bundle.executable_name)?;
         report.output_ipa = Some(ipa_out.display().to_string());
     }
+    exchange_bundle(staged, &req.app_dir)?;
     Ok(report)
+}
+
+fn exchange_bundle(staged: &Path, app: &Path) -> Result<(), CoreError> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+
+    let meta = fs::symlink_metadata(app)
+        .map_err(|err| CoreError::io("inspect app permissions", app, &err))?;
+    if !meta.is_dir() {
+        return Err(codesign_err(
+            "app directory changed during signing".to_owned(),
+        ));
+    }
+    fs::set_permissions(staged, meta.permissions())
+        .map_err(|err| CoreError::io("preserve app permissions", staged, &err))?;
+    renameat_with(CWD, staged, CWD, app, RenameFlags::EXCHANGE)
+        .map_err(|err| CoreError::io("atomically exchange signed bundle", app, &err.into()))
 }
 
 fn build_signed_macho_bytes(
@@ -2564,15 +2655,44 @@ mod tests {
         Value::Dictionary(dict)
             .to_writer_xml(&mut plist_xml)
             .unwrap();
-        let eci = der_seq(
+        sign_test_profile(&plist_xml)
+    }
+
+    fn sign_test_profile(plist_xml: &[u8]) -> Vec<u8> {
+        // The profile signer and the app distribution signer have different keys.
+        let key = SigningKey::from_slice(&[0x31; 32]).unwrap();
+        let cert = parse_x509_cert_der(&build_synthetic_x509_cert(&key, "350101000000Z")).unwrap();
+        let attrs = build_signed_attrs_inner(&Sha256::digest(plist_xml));
+        let signature: Signature = key.sign(&der_set(&attrs));
+        let sha_alg = der_seq(&[der_oid(OID_SHA256), der_null()].concat());
+        let signer = der_seq(
             &[
-                der_oid(OID_ID_DATA),
-                der_explicit(0, &der_octet_string(&plist_xml)),
+                der_integer_u8(1),
+                der_seq(&[cert.issuer_tlv, cert.serial_tlv].concat()),
+                sha_alg.clone(),
+                der_explicit(0, &attrs),
+                der_seq(&der_oid(OID_ECDSA_WITH_SHA256)),
+                der_octet_string(signature.to_der().as_bytes()),
             ]
             .concat(),
         );
-        let sha_alg = der_seq(&[der_oid(OID_SHA256), der_null()].concat());
-        let sd = der_seq(&[der_integer_u8(1), der_set(&sha_alg), eci, der_set(&[])].concat());
+        let eci = der_seq(
+            &[
+                der_oid(OID_ID_DATA),
+                der_explicit(0, &der_octet_string(plist_xml)),
+            ]
+            .concat(),
+        );
+        let sd = der_seq(
+            &[
+                der_integer_u8(1),
+                der_set(&sha_alg),
+                eci,
+                der_explicit(0, &cert.der),
+                der_set(&signer),
+            ]
+            .concat(),
+        );
         der_seq(&[der_oid(OID_ID_SIGNED_DATA), der_explicit(0, &sd)].concat())
     }
 
@@ -2672,6 +2792,97 @@ mod tests {
             verify_only: false,
             now_unix: Some(1_760_000_000),
         }
+    }
+
+    #[test]
+    fn rejects_tampered_profile_payload_and_signature() {
+        let f = build_fixture(2_000_000_000);
+        let validate =
+            || parse_and_validate_mobileprovision(&f.profile_path, None, None, Some(1_760_000_000));
+        validate().unwrap();
+        let mut cms = fs::read(&f.profile_path).unwrap();
+        let name = b"StackFlip Dist";
+        let pos = cms.windows(name.len()).position(|w| w == name).unwrap();
+        cms[pos] = b'X';
+        fs::write(&f.profile_path, &cms).unwrap();
+        assert!(validate().is_err());
+        cms[pos] = b'S';
+        *cms.last_mut().unwrap() ^= 1;
+        fs::write(&f.profile_path, &cms).unwrap();
+        assert!(validate().is_err());
+    }
+
+    #[test]
+    fn failed_signing_preserves_original_bundle_and_removes_staging() {
+        let f = build_fixture(2_000_000_000);
+        let executable = f.app_dir.join("SampleApp");
+        fs::write(&executable, b"invalid Mach-O").unwrap();
+        let embedded = f.app_dir.join("embedded.mobileprovision");
+        fs::write(&embedded, b"original").unwrap();
+        let before = fs::read_dir(f.dir.path()).unwrap().count();
+        assert!(execute_app_sign(&base_sign_request(&f, None)).is_err());
+        assert_eq!(fs::read(embedded).unwrap(), b"original");
+        assert_eq!(fs::read(executable).unwrap(), b"invalid Mach-O");
+        assert!(!f.app_dir.join("_CodeSignature").exists());
+        assert_eq!(fs::read_dir(f.dir.path()).unwrap().count(), before);
+    }
+
+    #[test]
+    fn failed_packaging_after_verification_leaves_input_and_other_files_intact() {
+        let f = build_fixture(2_000_000_000);
+        let original = fs::read(f.app_dir.join("SampleApp")).unwrap();
+        let output = f.dir.path().join("output.ipa");
+        fs::create_dir(&output).unwrap();
+        let before = fs::read_dir(f.dir.path()).unwrap().count();
+        assert!(execute_app_sign(&base_sign_request(&f, Some(output))).is_err());
+        assert_eq!(fs::read(f.app_dir.join("SampleApp")).unwrap(), original);
+        assert!(!f.app_dir.join("embedded.mobileprovision").exists());
+        assert!(!f.app_dir.join("_CodeSignature").exists());
+        assert_eq!(fs::read_dir(f.dir.path()).unwrap().count(), before);
+    }
+
+    #[test]
+    fn packaging_cannot_write_inside_input_through_a_directory_alias() {
+        let f = build_fixture(2_000_000_000);
+        let alias = f.dir.path().join("output");
+        std::os::unix::fs::symlink(&f.app_dir, &alias).unwrap();
+        let ipa = alias.join("nested/SampleApp.ipa");
+        assert!(execute_app_sign(&base_sign_request(&f, Some(ipa))).is_err());
+        assert!(!f.app_dir.join("nested").exists());
+        assert!(!f.app_dir.join("_CodeSignature").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signing_preserves_executable_and_helper_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let f = build_fixture(2_000_000_000);
+        let executable = f.app_dir.join("SampleApp");
+        let helper = f.app_dir.join("Base.lproj/helper");
+        fs::write(&helper, b"helper").unwrap();
+        fs::set_permissions(&f.app_dir, fs::Permissions::from_mode(0o750)).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o751)).unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o750)).unwrap();
+        let ipa = f.dir.path().join("SampleApp.ipa");
+        let report = execute_app_sign(&base_sign_request(&f, Some(ipa.clone()))).unwrap();
+        assert_eq!(report.app_dir, f.app_dir.display().to_string());
+        assert_eq!(
+            fs::metadata(&f.app_dir).unwrap().permissions().mode() & 0o777,
+            0o750
+        );
+        assert_eq!(
+            fs::metadata(executable).unwrap().permissions().mode() & 0o777,
+            0o751
+        );
+        assert_eq!(
+            fs::metadata(helper).unwrap().permissions().mode() & 0o777,
+            0o750
+        );
+        let mut archive = ZipArchive::new(File::open(ipa).unwrap()).unwrap();
+        let entry = archive
+            .by_name("Payload/SampleApp.app/Base.lproj/helper")
+            .unwrap();
+        assert_eq!(entry.unix_mode().unwrap() & 0o777, 0o750);
     }
 
     #[test]

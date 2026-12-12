@@ -1008,7 +1008,7 @@ mod tests {
         );
         assert_eq!(
             detect_package_manager_owner(Path::new(
-                "/home/sal/.local/share/xtoolbox/versions/1.0.0/bin/xtoolbox"
+                "/home/example/.local/share/xtoolbox/versions/1.0.0/bin/xtoolbox"
             )),
             None
         );

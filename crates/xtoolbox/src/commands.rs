@@ -331,7 +331,9 @@ fn build_status(paths: &ToolboxPaths, cwd: Option<&Path>) -> Result<StatusOutput
     }
 
     let compat_warnings = match load_cached_manifest(paths, PRODUCTION_MINISIGN_PUBKEY, false) {
-        Ok(Some(manifest)) => collect_compat_warnings(store, &manifest)?,
+        Ok(Some(manifest)) if manifest.channel == channel => {
+            collect_compat_warnings(store, &manifest)?
+        }
         _ => Vec::new(),
     };
 
@@ -395,7 +397,9 @@ fn apply_pin_change(
 
     let store = ComponentStore::new(paths);
     let compat_warnings = match load_cached_manifest(paths, PRODUCTION_MINISIGN_PUBKEY, false) {
-        Ok(Some(manifest)) => collect_compat_warnings(store, &manifest).unwrap_or_default(),
+        Ok(Some(manifest)) if manifest.channel == config.effective_channel(TOOLBOX_VERSION) => {
+            collect_compat_warnings(store, &manifest).unwrap_or_default()
+        }
         _ => Vec::new(),
     };
 
@@ -549,7 +553,8 @@ fn run_background_update_op(
         allow_loopback_http: flags.allow_loopback_http,
         retries_max: 1,
         ..DownloadConfig::default()
-    });
+    })
+    .with_manifest_channel(channel);
     let env_vars = UpdateCheckEnv::from_process();
     match run_background_update_check(
         paths,
@@ -596,10 +601,11 @@ fn resolve_manifest(
     let client = DownloadClient::new(DownloadConfig {
         allow_loopback_http: flags.allow_loopback_http,
         ..DownloadConfig::default()
-    });
+    })
+    .with_manifest_channel(channel);
 
     if flags.source == ManifestSource::Offline {
-        let Some(cached) = load_cached_manifest(paths, pubkey, flags.allow_loopback_http)? else {
+        let Some(cached) = client.cached_manifest(paths, pubkey)? else {
             return Err(CoreError::ManifestInvalid {
                 message: String::from("no verified cached manifest found for --offline"),
             });

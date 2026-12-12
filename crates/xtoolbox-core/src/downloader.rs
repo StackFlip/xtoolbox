@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 
 use crate::atomic::{ensure_dir, remove_file_best_effort, write_atomic};
 use crate::manifest::{
-    AssetSpec, ComponentId, MANIFEST_BYTES_MAX, MINISIG_BYTES_MAX, SignedManifest,
+    AssetSpec, Channel, ComponentId, MANIFEST_BYTES_MAX, MINISIG_BYTES_MAX, SignedManifest,
     is_allowed_download_url, verify_and_parse_manifest,
 };
 use crate::paths::ToolboxPaths;
@@ -94,6 +94,7 @@ pub struct DownloadClient {
     agent: ureq::Agent,
     stream_agent: ureq::Agent,
     config: DownloadConfig,
+    manifest_channel: Option<Channel>,
 }
 
 fn build_http_agent(config: &DownloadConfig, streaming: bool) -> ureq::Agent {
@@ -134,7 +135,59 @@ impl DownloadClient {
             agent,
             stream_agent,
             config,
+            manifest_channel: None,
         }
+    }
+
+    /// Binds both network and offline Manifest verification to the requested Channel.
+    #[must_use]
+    pub const fn with_manifest_channel(mut self, channel: Channel) -> Self {
+        self.manifest_channel = Some(channel);
+        self
+    }
+
+    fn check_manifest_channel(&self, manifest: &SignedManifest) -> Result<(), CoreError> {
+        if let Some(expected) = self.manifest_channel
+            && manifest.channel != expected
+        {
+            return Err(CoreError::ManifestInvalid {
+                message: format!(
+                    "manifest channel '{}' does not match requested channel '{}'",
+                    manifest.channel.as_str(),
+                    expected.as_str()
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Reads both signed files under the same lock used to publish the pair.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on lock, signature, schema or Channel validation failure.
+    pub fn cached_manifest(
+        &self,
+        paths: &ToolboxPaths,
+        public_key: &str,
+    ) -> Result<Option<SignedManifest>, CoreError> {
+        if !paths
+            .cache_dir()
+            .try_exists()
+            .map_err(|err| CoreError::io("inspect cache", paths.cache_dir(), &err))?
+        {
+            return Ok(None);
+        }
+        let _lock = lock_manifest_cache(paths)?;
+        let cached = crate::manifest::load_cached_manifest(
+            paths,
+            public_key,
+            self.config.allow_loopback_http,
+        )?;
+        if let Some(manifest) = &cached {
+            self.check_manifest_channel(manifest)?;
+        }
+        Ok(cached)
     }
 
     /// Returns whether loopback plain HTTP URLs are permitted by this client.
@@ -221,8 +274,8 @@ impl DownloadClient {
             self.config.allow_loopback_http,
         )?;
 
-        write_atomic(&paths.manifest_cache_path(), &manifest_bytes)?;
-        write_atomic(&paths.manifest_sig_cache_path(), sig_text.as_bytes())?;
+        self.check_manifest_channel(&verified)?;
+        cache_manifest_pair(paths, &manifest_bytes, sig_text.as_bytes())?;
         Ok(verified)
     }
 
@@ -314,6 +367,81 @@ impl DownloadClient {
 
         handle_download_response(response, part_path, existing_bytes, asset)
     }
+}
+
+fn lock_manifest_cache(paths: &ToolboxPaths) -> Result<File, CoreError> {
+    let dir = paths.cache_dir();
+    let lock = File::open(dir).map_err(|err| CoreError::io("open manifest cache", dir, &err))?;
+    lock.lock()
+        .map_err(|err| CoreError::io("lock manifest cache", dir, &err))?;
+    Ok(lock)
+}
+
+// Keep the existing public cache paths. During migration each link resolves to
+// exactly the bytes it replaces, even if the process exits between the two links.
+fn link_cached_file(cache: &Path, name: &str, limit: u64) -> Result<(), CoreError> {
+    let path = cache.join(name);
+    let relative = Path::new("downloads/manifest").join(name);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_symlink() && fs::read_link(&path).as_ref().ok() == Some(&relative) => {
+            return Ok(());
+        }
+        Ok(meta) if meta.is_file() => {
+            let old = crate::atomic::read_bounded(&path, limit)?;
+            write_atomic(&cache.join(&relative), &old)?;
+        }
+        Ok(_) => {
+            return Err(CoreError::ManifestInvalid {
+                message: format!("unexpected cache entry '{}'", path.display()),
+            });
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(CoreError::io("inspect cached manifest", &path, &err)),
+    }
+    crate::atomic::swap_symlink_atomic(&path, &relative)
+}
+
+fn cache_manifest_pair(paths: &ToolboxPaths, manifest: &[u8], sig: &[u8]) -> Result<(), CoreError> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+
+    let downloads = paths.downloads_dir();
+    ensure_dir(&downloads)?;
+    let _lock = lock_manifest_cache(paths)?;
+    let current = downloads.join("manifest");
+    ensure_dir(&current)?;
+    if !fs::symlink_metadata(&current)
+        .map_err(|err| CoreError::io("inspect manifest directory", &current, &err))?
+        .is_dir()
+    {
+        return Err(CoreError::ManifestInvalid {
+            message: String::from("unsafe manifest directory"),
+        });
+    }
+    link_cached_file(
+        paths.cache_dir(),
+        "manifest.json.minisig",
+        MINISIG_BYTES_MAX,
+    )?;
+    link_cached_file(paths.cache_dir(), "manifest.json", MANIFEST_BYTES_MAX)?;
+
+    // Readers of the public links see only complete generations. The lock also
+    // prevents a CLI read from straddling the exchange on two separate opens.
+    let stage = downloads.join(format!(".manifest-{}", std::process::id()));
+    fs::create_dir(&stage).map_err(|err| CoreError::io("stage manifest pair", &stage, &err))?;
+    let result = (|| {
+        write_atomic(&stage.join("manifest.json"), manifest)?;
+        write_atomic(&stage.join("manifest.json.minisig"), sig)?;
+        renameat_with(CWD, &stage, CWD, &current, RenameFlags::EXCHANGE)
+            .map_err(|err| CoreError::io("publish manifest pair", &current, &err.into()))?;
+        if let Ok(dir) = File::open(&downloads)
+            && dir.sync_all().is_err()
+        {}
+        Ok(())
+    })();
+    remove_file_best_effort(&stage.join("manifest.json"));
+    remove_file_best_effort(&stage.join("manifest.json.minisig"));
+    let _cleanup = fs::remove_dir(&stage);
+    result
 }
 
 fn handle_download_response(
@@ -897,13 +1025,13 @@ mod tests {
         assert!(matches!(err2, CoreError::ByteCountMismatch { .. }));
     }
 
-    #[test]
-    fn fetches_verifies_and_caches_signed_manifest_over_loopback() {
-        let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
-        let pubkey = kp.pk.to_base64();
+    fn serve_manifest(
+        kp: &minisign::KeyPair,
+        channel: Channel,
+    ) -> (String, thread::JoinHandle<()>) {
         let manifest_bytes = serde_json::to_vec(&serde_json::json!({
             "schema": 1,
-            "channel": "stable",
+            "channel": channel,
             "published_at": "2026-12-03T00:00:00Z",
             "xtoolbox": {
                 "version": "1.0.0",
@@ -949,23 +1077,105 @@ mod tests {
             }),
         ]);
 
+        (format!("{base_url}/manifest.json"), handle)
+    }
+
+    #[test]
+    fn fetches_verifies_and_caches_signed_manifest_over_loopback() {
+        let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let pubkey = kp.pk.to_base64();
         let dir = TempDir::new().unwrap();
         let paths = ToolboxPaths::resolve(&EnvSnapshot {
             xtoolbox_home: Some(dir.path().to_path_buf()),
             ..EnvSnapshot::default()
         })
         .unwrap();
-
-        let fetched = test_client()
-            .fetch_and_verify_manifest(&paths, &format!("{base_url}/manifest.json"), &pubkey)
+        let stable = test_client().with_manifest_channel(Channel::Stable);
+        let nightly = test_client().with_manifest_channel(Channel::Nightly);
+        let (url, handle) = serve_manifest(&kp, Channel::Stable);
+        let fetched = stable
+            .fetch_and_verify_manifest(&paths, &url, &pubkey)
             .unwrap();
         handle.join().unwrap();
-
         assert_eq!(fetched.xtoolbox.version, "1.0.0");
-        let cached = load_cached_manifest(&paths, &pubkey, true)
-            .unwrap()
+        assert!(matches!(
+            nightly.cached_manifest(&paths, &pubkey),
+            Err(CoreError::ManifestInvalid { .. })
+        ));
+
+        let (url, handle) = serve_manifest(&kp, Channel::Nightly);
+        assert!(matches!(
+            stable.fetch_and_verify_manifest(&paths, &url, &pubkey),
+            Err(CoreError::ManifestInvalid { .. })
+        ));
+        handle.join().unwrap();
+        assert_eq!(
+            load_cached_manifest(&paths, &pubkey, true).unwrap(),
+            Some(fetched)
+        );
+
+        let (url, handle) = serve_manifest(&kp, Channel::Nightly);
+        let updated = nightly
+            .fetch_and_verify_manifest(&paths, &url, &pubkey)
             .unwrap();
-        assert_eq!(cached, fetched);
+        handle.join().unwrap();
+        assert_eq!(
+            nightly.cached_manifest(&paths, &pubkey).unwrap(),
+            Some(updated)
+        );
+    }
+
+    #[test]
+    fn failed_signature_publication_keeps_previous_manifest() {
+        let dir = TempDir::new().unwrap();
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(dir.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        fs::create_dir_all(paths.manifest_sig_cache_path()).unwrap();
+        fs::write(paths.manifest_cache_path(), b"original").unwrap();
+        assert!(cache_manifest_pair(&paths, b"new", b"signature").is_err());
+        assert_eq!(fs::read(paths.manifest_cache_path()).unwrap(), b"original");
+    }
+
+    #[test]
+    fn interrupted_legacy_migration_and_concurrent_writers_keep_pairs_together() {
+        let dir = TempDir::new().unwrap();
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(dir.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        let collision = paths
+            .downloads_dir()
+            .join(format!(".manifest-{}", std::process::id()));
+        fs::create_dir_all(&collision).unwrap();
+        fs::write(paths.manifest_cache_path(), b"legacy").unwrap();
+        fs::write(paths.manifest_sig_cache_path(), b"old signature").unwrap();
+        assert!(cache_manifest_pair(&paths, b"new", b"new signature").is_err());
+        assert_eq!(fs::read(paths.manifest_cache_path()).unwrap(), b"legacy");
+        assert_eq!(
+            fs::read(paths.manifest_sig_cache_path()).unwrap(),
+            b"old signature"
+        );
+        fs::remove_dir(&collision).unwrap();
+
+        let start = std::sync::Barrier::new(2);
+        thread::scope(|scope| {
+            let write = |id: u8| {
+                start.wait();
+                cache_manifest_pair(&paths, &[id], &[id, id]).unwrap();
+            };
+            scope.spawn(move || write(1));
+            write(2);
+        });
+        let manifest = fs::read(paths.manifest_cache_path()).unwrap();
+        assert!(manifest == [1] || manifest == [2]);
+        assert_eq!(
+            fs::read(paths.manifest_sig_cache_path()).unwrap(),
+            manifest.repeat(2)
+        );
     }
 
     fn write_slow_chunks(

@@ -822,6 +822,7 @@ where
     };
     let (source_deleted, source_deletion_pending) = finalize_cross_fs_source(
         source_path,
+        source_id,
         placement.cross_fs_copied,
         options,
         confirm_delete,
@@ -839,6 +840,7 @@ where
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SourceIdentity {
+    modified: std::time::SystemTime,
     bytes: u64,
     #[cfg(unix)]
     dev: u64,
@@ -850,25 +852,28 @@ fn capture_source_identity(path: &Path) -> Result<(SourceIdentity, bool), CoreEr
     let sym_meta = fs::symlink_metadata(path)
         .map_err(|err| CoreError::io("stat apple artifact", path, &err))?;
     let is_symlink = sym_meta.file_type().is_symlink();
-    let meta =
-        fs::metadata(path).map_err(|err| CoreError::io("stat artifact target", path, &err))?;
-    Ok((metadata_to_identity(&meta), is_symlink))
+    let meta = if is_symlink {
+        fs::metadata(path).map_err(|err| CoreError::io("stat artifact target", path, &err))?
+    } else {
+        sym_meta
+    };
+    Ok((metadata_to_identity(path, &meta)?, is_symlink))
 }
 
-fn metadata_to_identity(meta: &fs::Metadata) -> SourceIdentity {
+fn metadata_to_identity(path: &Path, meta: &fs::Metadata) -> Result<SourceIdentity, CoreError> {
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        SourceIdentity {
-            bytes: meta.len(),
-            dev: meta.dev(),
-            ino: meta.ino(),
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        SourceIdentity { bytes: meta.len() }
-    }
+    use std::os::unix::fs::MetadataExt as _;
+
+    Ok(SourceIdentity {
+        modified: meta
+            .modified()
+            .map_err(|err| CoreError::io("read artifact mtime", path, &err))?,
+        bytes: meta.len(),
+        #[cfg(unix)]
+        dev: meta.dev(),
+        #[cfg(unix)]
+        ino: meta.ino(),
+    })
 }
 
 fn ensure_index_capacity_for(
@@ -930,7 +935,7 @@ fn place_blob_for_import(
             Ok(()) => {
                 let moved_meta = fs::metadata(blob_path)
                     .map_err(|err| CoreError::io("verify moved blob identity", blob_path, &err))?;
-                if metadata_to_identity(&moved_meta) != source_id {
+                if metadata_to_identity(blob_path, &moved_meta)? != source_id {
                     return Err(CoreError::ArtifactInvalid {
                         path: blob_path.to_path_buf(),
                         message: String::from("source artifact mutated concurrently during move"),
@@ -958,6 +963,7 @@ fn place_blob_for_import(
 
 fn finalize_cross_fs_source<F>(
     source_path: &Path,
+    source_id: SourceIdentity,
     cross_fs_copied: bool,
     options: &ImportOptions,
     mut confirm_delete: F,
@@ -972,9 +978,93 @@ where
     if !confirmed {
         return Ok((false, true));
     }
-    fs::remove_file(source_path)
-        .map_err(|err| CoreError::io("remove imported source artifact", source_path, &err))?;
+    let meta = fs::symlink_metadata(source_path)
+        .map_err(|err| CoreError::io("recheck imported source", source_path, &err))?;
+    check_deletion_candidate(source_path, &meta, source_id)?;
+    remove_confirmed_source(source_path, source_id)?;
     Ok((true, false))
+}
+
+fn check_deletion_candidate(
+    path: &Path,
+    meta: &fs::Metadata,
+    expected: SourceIdentity,
+) -> Result<(), CoreError> {
+    if !meta.is_file() || metadata_to_identity(path, meta)? != expected {
+        return Err(CoreError::ArtifactInvalid {
+            path: path.to_owned(),
+            message: String::from("source changed after import, refusing deletion"),
+        });
+    }
+    Ok(())
+}
+
+// Move into a private directory before unlinking. A replacement racing the first
+// check must pass a second check here or be returned without overwriting anything.
+fn remove_confirmed_source(path: &Path, expected: SourceIdentity) -> Result<(), CoreError> {
+    use rustix::fs::{CWD, Mode, OFlags, RenameFlags, open, renameat_with};
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+
+    let nonce = PART_NONCE.fetch_add(1, Ordering::Relaxed);
+    let dir = path.with_file_name(format!(".xtoolbox-import-{}-{nonce}", std::process::id()));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|err| CoreError::io("create private removal directory", &dir, &err))?;
+    let result = (|| {
+        let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::RDONLY;
+        let private = File::from(
+            open(&dir, flags, Mode::empty())
+                .map_err(|err| CoreError::io("open removal directory", &dir, &err.into()))?,
+        );
+        let meta = private
+            .metadata()
+            .map_err(|err| CoreError::io("inspect removal directory", &dir, &err))?;
+        if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o077 != 0 {
+            return Err(CoreError::ArtifactInvalid {
+                path: dir.clone(),
+                message: String::from("removal directory is not private"),
+            });
+        }
+        renameat_with(CWD, path, &private, "source", RenameFlags::NOREPLACE)
+            .map_err(|err| CoreError::io("isolate imported source", path, &err.into()))?;
+        let removal = unlink_isolated_source(&private, path, expected);
+        if removal.is_err() {
+            renameat_with(&private, "source", CWD, path, RenameFlags::NOREPLACE).map_err(
+                |err| {
+                    CoreError::io(
+                        "restore retained source from",
+                        dir.join("source"),
+                        &err.into(),
+                    )
+                },
+            )?;
+        }
+        removal
+    })();
+    // Never recursively remove a retained file if restoration failed.
+    let _cleanup = fs::remove_dir(&dir);
+    result
+}
+
+fn unlink_isolated_source(
+    private: &File,
+    path: &Path,
+    expected: SourceIdentity,
+) -> Result<(), CoreError> {
+    use rustix::fs::{AtFlags, Mode, OFlags, openat, unlinkat};
+
+    let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::RDONLY;
+    let held = File::from(
+        openat(private, "source", flags, Mode::empty())
+            .map_err(|err| CoreError::io("open isolated source", path, &err.into()))?,
+    );
+    let meta = held
+        .metadata()
+        .map_err(|err| CoreError::io("inspect isolated source", path, &err))?;
+    check_deletion_candidate(path, &meta, expected)?;
+    unlinkat(private, "source", AtFlags::empty())
+        .map_err(|err| CoreError::io("remove imported source artifact", path, &err.into()))
 }
 
 fn try_deduplicate_blob(
@@ -1077,7 +1167,7 @@ fn stream_copy_and_hash(
         let meta = reader
             .metadata()
             .map_err(|err| CoreError::io("stat open artifact", source_path, &err))?;
-        if metadata_to_identity(&meta) != expected_id {
+        if metadata_to_identity(source_path, &meta)? != expected_id {
             return Err(CoreError::ArtifactInvalid {
                 path: source_path.to_path_buf(),
                 message: String::from("source artifact replaced before copy"),
@@ -1664,6 +1754,60 @@ mod tests {
         assert!(second.source_deleted);
         assert!(!second.source_deletion_pending);
         assert!(!confirmed_src.exists());
+    }
+
+    #[test]
+    fn cross_fs_confirmation_cannot_delete_replaced_or_modified_source() {
+        for replace in [true, false] {
+            let (dir, paths) = make_paths();
+            let source = dir.path().join("Xcode.xip");
+            let original = build_synthetic_xip("16.4", b"original");
+            fs::write(&source, &original).unwrap();
+            let modified = fs::metadata(&source).unwrap().modified().unwrap();
+            let mut changed = original.clone();
+            *changed.last_mut().unwrap() ^= 1;
+            let options = ImportOptions {
+                disk_space_floor_bytes: 1_024,
+                force_cross_fs: true,
+                ..ImportOptions::default()
+            };
+            let result = import_artifact_with_confirm(&paths, &source, &options, |path| {
+                if replace {
+                    fs::rename(path, path.with_extension("old")).unwrap();
+                }
+                fs::write(path, &changed).unwrap();
+                let timestamp = if replace {
+                    modified
+                } else {
+                    std::time::UNIX_EPOCH
+                };
+                File::options()
+                    .write(true)
+                    .open(path)
+                    .unwrap()
+                    .set_modified(timestamp)
+                    .unwrap();
+                true
+            });
+            assert!(matches!(result, Err(CoreError::ArtifactInvalid { .. })));
+            assert_eq!(fs::read(&source).unwrap(), changed);
+            let index = load_index(&paths).unwrap();
+            let hash = index.artifacts.keys().next().unwrap();
+            assert_eq!(fs::read(blob_path_for(&paths, hash)).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn replacement_after_restat_is_restored_without_deletion() {
+        let (dir, _) = make_paths();
+        let path = dir.path().join("archive.xip");
+        fs::write(&path, b"first").unwrap();
+        let (id, _) = capture_source_identity(&path).unwrap();
+        fs::rename(&path, dir.path().join("prior")).unwrap();
+        fs::write(&path, b"other").unwrap();
+        assert!(remove_confirmed_source(&path, id).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"other");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]

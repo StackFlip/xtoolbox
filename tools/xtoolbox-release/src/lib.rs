@@ -39,7 +39,7 @@ use xtoolbox_core::manifest::{
 };
 use xtoolbox_core::zsync::{
     ZSYNC_CONTROL_BYTES_MAX, ZSYNC_DEFAULT_BLOCKSIZE, ZsyncBuildOptions, ZsyncControl,
-    ZsyncHashLengths, write_zsync_file,
+    ZsyncHashLengths, build_zsync_for_file, write_zsync_file,
 };
 use xtoolbox_core::{CoreError, unix_timestamp_secs, validate_version_str};
 use zeroize::Zeroizing;
@@ -2876,6 +2876,23 @@ fn verify_zsync_sidecars(
     manifest: &SignedManifest,
     dir_zsyncs: &BTreeSet<String>,
 ) -> Result<(), ReleaseError> {
+    for (target, asset) in &manifest.xtoolbox.assets {
+        if let Some(url) = &asset.zsync {
+            let name = format!("xtoolbox-{target}.tar.gz.zsync");
+            if !is_allowed_download_url(url, options.allow_loopback_http)
+                || !url.ends_with(&format!("/{name}"))
+            {
+                return Err(ReleaseError::VerificationFailed(format!(
+                    "manifest zsync URL '{url}' for '{target}' is invalid"
+                )));
+            }
+            if !dir_zsyncs.contains(&name) {
+                return Err(ReleaseError::VerificationFailed(format!(
+                    "missing advertised zsync sidecar '{name}'"
+                )));
+            }
+        }
+    }
     for zsync_name in dir_zsyncs {
         let target = target_from_zsync_filename(zsync_name).ok_or_else(|| {
             ReleaseError::VerificationFailed(format!("invalid zsync filename '{zsync_name}'"))
@@ -2891,16 +2908,27 @@ fn verify_zsync_sidecars(
         let ctrl = ZsyncControl::parse(&raw)?;
         if ctrl.length != asset.bytes {
             return Err(ReleaseError::VerificationFailed(format!(
-                "zsync sidecar '{zsync_name}' length {} mismatches manifest bytes {}",
-                ctrl.length, asset.bytes
+                "zsync sidecar '{zsync_name}' length does not match manifest bytes"
             )));
         }
-        if let Some(url) = &asset.zsync
-            && (!is_allowed_download_url(url, options.allow_loopback_http)
-                || !url.ends_with(zsync_name.as_str()))
-        {
+        let archive = format!("xtoolbox-{target}.tar.gz");
+        // Reuse the core streaming SHA-1 implementation with the smallest block table.
+        let actual = build_zsync_for_file(
+            &options.dir.join(&archive),
+            &ZsyncBuildOptions {
+                url: archive,
+                blocksize: xtoolbox_core::zsync::ZSYNC_BLOCKSIZE_MAX,
+                ..ZsyncBuildOptions::default()
+            },
+        )?;
+        if ctrl.length != actual.length {
             return Err(ReleaseError::VerificationFailed(format!(
-                "manifest zsync URL '{url}' for '{target}' is invalid"
+                "zsync sidecar '{zsync_name}' length does not match packaged tarball"
+            )));
+        }
+        if ctrl.sha1 != actual.sha1 {
+            return Err(ReleaseError::VerificationFailed(format!(
+                "zsync sidecar '{zsync_name}' SHA-1 does not match packaged tarball"
             )));
         }
     }
@@ -4199,30 +4227,33 @@ mod tests {
                 "macos-x86_64",
             ]
         );
-        let verified = run_verify_release(&VerifyReleaseOptions {
+        let options = VerifyReleaseOptions {
             dir: release_dir.clone(),
             channel: Channel::Nightly,
-            pubkey: keys.public_key_base64.clone(),
+            pubkey: keys.public_key_base64,
             allow_loopback_http: false,
             verify_binary_format: false,
             require_static_linux: false,
-        })
-        .unwrap();
+        };
+        let verified = run_verify_release(&options).unwrap();
         assert_eq!(verified.verified_targets.len(), 4);
 
-        let bad_zsync = release_dir.join("xtoolbox-linux-x86_64.tar.gz.zsync");
-        fs::write(bad_zsync, b"bad zsync").unwrap();
-        assert!(
-            run_verify_release(&VerifyReleaseOptions {
-                dir: release_dir,
-                channel: Channel::Nightly,
-                pubkey: keys.public_key_base64,
-                allow_loopback_http: false,
-                verify_binary_format: false,
-                require_static_linux: false,
-            })
-            .is_err()
-        );
+        let sidecar = release_dir.join("xtoolbox-linux-x86_64.tar.gz.zsync");
+        let mut control = ZsyncControl::parse(&fs::read(&sidecar).unwrap()).unwrap();
+        fs::remove_file(&sidecar).unwrap();
+        assert!(run_verify_release(&options).is_err());
+
+        control.length += 1;
+        fs::write(&sidecar, control.encode().unwrap()).unwrap();
+        assert!(run_verify_release(&options).is_err());
+
+        control.length -= 1;
+        control.sha1 = "0".repeat(40);
+        fs::write(&sidecar, control.encode().unwrap()).unwrap();
+        assert!(run_verify_release(&options).is_err());
+
+        fs::write(sidecar, b"bad zsync").unwrap();
+        assert!(run_verify_release(&options).is_err());
     }
 
     #[test]
