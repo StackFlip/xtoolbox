@@ -1286,7 +1286,7 @@ mod tests {
         assert_eq!(bad_fresh.error.unwrap().code, "invalid_request");
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     fn seed_mock_xsim_script(paths: &ToolboxPaths, log_path: &Path) {
         use std::os::unix::fs::PermissionsExt as _;
 
@@ -1344,7 +1344,7 @@ mod tests {
             .unwrap();
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     fn spawn_rpc_bg(paths: ToolboxPaths, max_requests: u64) -> thread::JoinHandle<ServeReport> {
         thread::spawn(move || {
             serve_unix_socket(
@@ -1358,7 +1358,7 @@ mod tests {
         })
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn send_rpc_request_drives_mock_xsim_sim_control_methods() {
         let dir = TempDir::new().unwrap();
@@ -1502,7 +1502,7 @@ mod tests {
         assert_eq!(bad_rb.error.unwrap().code, "invalid_request");
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn dispatches_stage_i_sim_verbs_and_rejects_bad_params() {
         let dir = TempDir::new().unwrap();
@@ -1582,7 +1582,7 @@ mod tests {
         assert!(logged.contains("simctl keychain U1 reset"));
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn dispatches_stage_g_pool_verbs_and_rejects_bad_ttl() {
         let dir = TempDir::new().unwrap();

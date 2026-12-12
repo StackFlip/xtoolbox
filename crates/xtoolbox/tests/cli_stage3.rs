@@ -3,16 +3,27 @@
 #[cfg(test)]
 mod stage3_cli_tests {
     use std::fs;
+    #[cfg(not(target_os = "macos"))]
     use std::io::{BufRead, BufReader, Cursor, Write};
+    #[cfg(not(target_os = "macos"))]
     use std::net::TcpListener;
+    #[cfg(not(target_os = "macos"))]
     use std::os::unix::fs::{PermissionsExt, symlink};
+    #[cfg(not(target_os = "macos"))]
     use std::path::Path;
-    use std::process::{Command, Output};
+    use std::process::Command;
+    #[cfg(not(target_os = "macos"))]
+    use std::process::Output;
+    #[cfg(not(target_os = "macos"))]
     use std::thread;
 
+    #[cfg(not(target_os = "macos"))]
     use flate2::Compression;
+    #[cfg(not(target_os = "macos"))]
     use flate2::write::GzEncoder;
+    #[cfg(not(target_os = "macos"))]
     use sha2::{Digest, Sha256};
+    #[cfg(not(target_os = "macos"))]
     use tar::{Builder, Header};
     use tempfile::TempDir;
 
@@ -20,10 +31,12 @@ mod stage3_cli_tests {
         env!("CARGO_BIN_EXE_xtoolbox")
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn sha256_hex(bytes: &[u8]) -> String {
         format!("{:x}", Sha256::digest(bytes))
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn build_tar_gz_script(rel_path: &str, script_body: &str) -> Vec<u8> {
         let encoder = GzEncoder::new(Vec::new(), Compression::fast());
         let mut builder = Builder::new(encoder);
@@ -37,6 +50,7 @@ mod stage3_cli_tests {
         builder.into_inner().unwrap().finish().unwrap()
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn build_mock_xsim_tar(version: &str) -> Vec<u8> {
         let script = format!(
             "#!/bin/sh\n\
@@ -51,6 +65,7 @@ mod stage3_cli_tests {
         build_tar_gz_script("bin/xsim", &script)
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn handle_http_request(mut stream: std::net::TcpStream, routes: &[(String, Vec<u8>)]) {
         let mut reader = BufReader::new(stream.try_clone().unwrap());
         let mut req_line = String::new();
@@ -84,6 +99,7 @@ mod stage3_cli_tests {
         if let Err(_err) = res.and_then(|()| stream.flush()) {}
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn spawn_static_server(
         listener: TcpListener,
         routes: Vec<(String, Vec<u8>)>,
@@ -97,6 +113,7 @@ mod stage3_cli_tests {
         })
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn build_signed_xsim_manifest(
         kp: &minisign::KeyPair,
         server_url: &str,
@@ -141,6 +158,7 @@ mod stage3_cli_tests {
         (raw, sig)
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn run_cli(home: &Path, args: &[&str]) -> Output {
         Command::new(bin_path())
             .env("XTOOLBOX_HOME", home)
@@ -156,6 +174,7 @@ mod stage3_cli_tests {
             .unwrap()
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn run_manifest_cli(home: &Path, prefix: &[&str], url: &str, pubkey: &str) -> Output {
         let mut args: Vec<&str> = prefix.to_vec();
         args.extend([
@@ -169,6 +188,7 @@ mod stage3_cli_tests {
         run_cli(home, &args)
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn write_mock_executable(dir: &Path, name: &str, body: &str) {
         let path = dir.join(name);
         fs::write(&path, body).unwrap();

@@ -2,23 +2,34 @@
 
 #[cfg(test)]
 mod stage4_3_cli_tests {
+    #[cfg(all(unix, not(target_os = "macos")))]
     use std::fs;
+    #[cfg(all(unix, not(target_os = "macos")))]
     use std::io::{BufRead, BufReader, Read, Write as _};
+    #[cfg(all(unix, not(target_os = "macos")))]
     use std::net::TcpStream;
+    #[cfg(all(unix, not(target_os = "macos")))]
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::Path;
-    use std::process::{Command, Output, Stdio};
+    #[cfg(all(unix, not(target_os = "macos")))]
+    use std::process::Stdio;
+    use std::process::{Command, Output};
+    #[cfg(all(unix, not(target_os = "macos")))]
     use std::time::Duration;
 
     use tempfile::TempDir;
+    #[cfg(all(unix, not(target_os = "macos")))]
     use xtoolbox_core::manifest::ComponentId;
+    #[cfg(all(unix, not(target_os = "macos")))]
     use xtoolbox_core::paths::{EnvSnapshot, ToolboxPaths};
+    #[cfg(all(unix, not(target_os = "macos")))]
     use xtoolbox_core::store::{ComponentStore, InstallSentinel};
 
     fn bin_path() -> &'static str {
         env!("CARGO_BIN_EXE_xtoolbox")
     }
 
+    #[cfg(all(unix, not(target_os = "macos")))]
     fn resolve_home_paths(home: &Path) -> ToolboxPaths {
         ToolboxPaths::resolve(&EnvSnapshot {
             xtoolbox_home: Some(home.to_path_buf()),
@@ -37,6 +48,7 @@ mod stage4_3_cli_tests {
             .unwrap()
     }
 
+    #[cfg(all(unix, not(target_os = "macos")))]
     fn seed_mock_xsim(paths: &ToolboxPaths, log_path: &Path) {
         let store = ComponentStore::new(paths);
         let lock = store.acquire_lock(ComponentId::Xsim).unwrap();
@@ -78,6 +90,7 @@ mod stage4_3_cli_tests {
             .unwrap();
     }
 
+    #[cfg(all(unix, not(target_os = "macos")))]
     fn send_http(addr: &str, raw_request: &str) -> String {
         let mut stream = TcpStream::connect(addr).unwrap();
         stream
@@ -128,7 +141,7 @@ mod stage4_3_cli_tests {
         assert_eq!(bad.stdout, [] as [u8; 0]);
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn cli_stage4_3_mcp_serves_stdio_ndjson_with_mock_xsim() {
         let dir = TempDir::new().unwrap();
@@ -191,7 +204,7 @@ mod stage4_3_cli_tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     fn spawn_test_hub(
         home: &Path,
         token: &str,
@@ -231,7 +244,7 @@ mod stage4_3_cli_tests {
         (child, stderr_reader, addr)
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn cli_stage4_3_hub_serves_loopback_enforces_token_and_keeps_secret_out_of_logs() {
         let dir = TempDir::new().unwrap();

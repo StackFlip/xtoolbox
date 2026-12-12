@@ -33,6 +33,7 @@ pub const SUBPROCESS_TIMEOUT_SECS: u64 = 60;
 pub const SWIFT_INSTALL_TIMEOUT_SECS: u64 = 7_200;
 
 /// Maximum bytes read from `/etc/os-release` or `/usr/lib/os-release`.
+#[cfg(target_os = "linux")]
 const OS_RELEASE_BYTES_MAX: u64 = 65_536;
 
 /// Maximum binary size accepted when copying `swiftly` into `DATA/tools/swift/bin` (128 MiB).
@@ -362,6 +363,7 @@ fn ensure_swiftly_present(paths: &ToolboxPaths) -> Result<(), CoreError> {
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", test))]
 #[derive(Default)]
 struct OsReleaseFields {
     id_like: String,
@@ -395,6 +397,7 @@ fn detect_host_swiftly_platform_fallback() -> Option<&'static str> {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_swiftly_platform_fallback(os_release: &str) -> Option<&'static str> {
     let fields = extract_os_release_fields(os_release);
     if let Some(ubuntu) = map_ubuntu_codename(&fields.ubuntu_codename) {
@@ -431,6 +434,7 @@ pub(crate) fn parse_swiftly_platform_fallback(os_release: &str) -> Option<&'stat
     None
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn extract_os_release_fields(os_release: &str) -> OsReleaseFields {
     let mut fields = OsReleaseFields::default();
     for line in os_release.lines().take(256) {
@@ -456,6 +460,7 @@ fn extract_os_release_fields(os_release: &str) -> OsReleaseFields {
     fields
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn strip_os_release_quotes(raw: &str) -> &str {
     for quote in ['"', '\''] {
         if let Some(inner) = raw.strip_prefix(quote).and_then(|s| s.strip_suffix(quote)) {
@@ -465,10 +470,12 @@ fn strip_os_release_quotes(raw: &str) -> &str {
     raw
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn has_os_like_token(id_like: &str, needle: &str) -> bool {
     id_like.split_whitespace().any(|tok| tok == needle)
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn map_ubuntu_codename(codename: &str) -> Option<&'static str> {
     match codename {
         "resolute" => Some("ubuntu26.04"),
@@ -480,6 +487,7 @@ fn map_ubuntu_codename(codename: &str) -> Option<&'static str> {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn map_ubuntu_version(version_id: &str) -> Option<&'static str> {
     match version_id {
         "26.04" => Some("ubuntu26.04"),
@@ -491,6 +499,7 @@ fn map_ubuntu_version(version_id: &str) -> Option<&'static str> {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn map_debian_codename(codename: &str) -> Option<&'static str> {
     match codename {
         "trixie" => Some("debian13"),

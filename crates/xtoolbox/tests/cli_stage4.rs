@@ -73,6 +73,7 @@ mod stage4_cli_tests {
             .unwrap()
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn write_sample_app(dir: &Path, bundle_id: &str) -> std::path::PathBuf {
         let app = dir.join("Sample.app");
         fs::create_dir_all(&app).unwrap();
@@ -88,6 +89,7 @@ mod stage4_cli_tests {
         app
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn build_mock_xsim_script(calls_log: &Path, initial_state: &str) -> String {
         format!(
             "#!/bin/sh\n\

@@ -12,13 +12,20 @@ use serde::{Deserialize, Serialize};
 
 use crate::apple_store::{AppleArtifactKind, add_reference, list_artifacts, resolve_artifact_hash};
 use crate::atomic::{ensure_dir, read_bounded};
+#[cfg(not(target_os = "macos"))]
 use crate::config::ToolboxConfig;
 use crate::doctor::find_executable_in_os_path;
-use crate::manifest::{ComponentId, MANIFEST_BYTES_MAX};
+#[cfg(not(target_os = "macos"))]
+use crate::manifest::ComponentId;
+use crate::manifest::MANIFEST_BYTES_MAX;
 use crate::paths::ToolboxPaths;
+#[cfg(not(target_os = "macos"))]
 use crate::project::discover_project_pins;
+#[cfg(not(target_os = "macos"))]
 use crate::store::ComponentStore;
-use crate::swift::{IsolatedSwiftlyProvider, run_command_bounded};
+#[cfg(not(target_os = "macos"))]
+use crate::swift::IsolatedSwiftlyProvider;
+use crate::swift::run_command_bounded;
 use crate::{CoreError, validate_version_str};
 
 /// Environment variable selecting or overriding the `xsim` OCI container engine.
@@ -629,6 +636,10 @@ fn is_executable_file(path: &Path) -> bool {
 /// Returns [`CoreError::NoActiveVersion`] when `xsim` is not installed on non-macOS hosts,
 /// or propagates config/pin/store lookup errors.
 #[cfg(target_os = "macos")]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "cross-platform API returns Result on non-macOS hosts where xsim resolution is fallible"
+)]
 pub fn build_xsim_command(
     _paths: &ToolboxPaths,
     _cwd: Option<&Path>,
