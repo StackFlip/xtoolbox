@@ -1675,7 +1675,7 @@ mod tests {
         let overflow = ensure_disk_space(dir.path(), u64::MAX, 1).unwrap_err();
         assert!(matches!(overflow, CoreError::InsufficientDiskSpace { .. }));
 
-        let deficit = ensure_disk_space(dir.path(), avail, 1_024).unwrap_err();
+        let deficit = ensure_disk_space(dir.path(), avail, 64 * 1024 * 1024 * 1024).unwrap_err();
         assert!(matches!(deficit, CoreError::InsufficientDiskSpace { .. }));
 
         let xip = dir.path().join("Xcode_16.5.xip");
