@@ -511,6 +511,26 @@ fn check_compat(ctx: &DoctorContext) -> DoctorCheck {
             }
         };
 
+    match manifest.cached_channel_warning(&ctx.paths) {
+        Ok(None) => {}
+        Ok(Some(detail)) => {
+            return DoctorCheck {
+                id: String::from("compat"),
+                status: CheckStatus::Warn,
+                summary: String::from("cached manifest channel mismatch"),
+                detail,
+            };
+        }
+        Err(err) => {
+            return DoctorCheck {
+                id: String::from("compat"),
+                status: CheckStatus::Fail,
+                summary: String::from("failed to read the configured channel"),
+                detail: err.to_string(),
+            };
+        }
+    }
+
     let store = ComponentStore::new(&ctx.paths);
     match collect_compat_warnings(store, &manifest) {
         Ok(warnings) if warnings.is_empty() => DoctorCheck {
@@ -952,6 +972,39 @@ mod tests {
             arch: String::from("x86_64"),
             macos_host: None,
         }
+    }
+
+    #[test]
+    fn compat_warns_on_channel_mismatch() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let mut ctx = make_isolated_ctx(&dir);
+        ctx.manifest_pubkey = crate::manifest::tests::write_signed_cache(&ctx.paths)?;
+        let mut config = ToolboxConfig {
+            channel: Some(crate::manifest::Channel::Stable),
+            ..ToolboxConfig::default()
+        };
+        config.save(&ctx.paths)?;
+        assert_eq!(check_compat(&ctx).status, CheckStatus::Ok);
+        config.channel = Some(crate::manifest::Channel::Nightly);
+        config.save(&ctx.paths)?;
+        let check = check_compat(&ctx);
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert!(check.detail.contains("stable"));
+        assert!(check.detail.contains("nightly"));
+        assert!(check.detail.contains("xtoolbox update --check"));
+        Ok(())
+    }
+
+    #[test]
+    fn compat_fails_on_tampered_or_incomplete_cache() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let mut ctx = make_isolated_ctx(&dir);
+        ctx.manifest_pubkey = crate::manifest::tests::write_signed_cache(&ctx.paths)?;
+        fs::write(ctx.paths.manifest_cache_path(), b"tampered")?;
+        assert_eq!(check_compat(&ctx).status, CheckStatus::Fail);
+        fs::remove_file(ctx.paths.manifest_cache_path())?;
+        assert_eq!(check_compat(&ctx).status, CheckStatus::Fail);
+        Ok(())
     }
 
     #[test]

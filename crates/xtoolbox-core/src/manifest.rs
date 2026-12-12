@@ -2,14 +2,18 @@
 //! checks, `xsim` OCI release pins, and compatibility matrix evaluation (ADR-001..004).
 
 use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read as _};
+use std::path::Path;
 
 use minisign_verify::{PublicKey, Signature};
+use rustix::fs::{Mode, OFlags, open, openat};
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 
-use crate::atomic::read_bounded;
+use crate::config::ToolboxConfig;
 use crate::paths::ToolboxPaths;
-use crate::{CoreError, validate_version_str};
+use crate::{CoreError, TOOLBOX_VERSION, validate_version_str};
 
 /// Current signed manifest JSON schema version (ADR-002).
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
@@ -363,6 +367,23 @@ pub struct SignedManifest {
 }
 
 impl SignedManifest {
+    /// A valid signature can outlive a change to the configured release channel.
+    pub(crate) fn cached_channel_warning(
+        &self,
+        paths: &ToolboxPaths,
+    ) -> Result<Option<String>, CoreError> {
+        let configured = ToolboxConfig::load(paths)?.effective_channel(TOOLBOX_VERSION);
+        if self.channel == configured {
+            return Ok(None);
+        }
+        Ok(Some(format!(
+            "cached manifest channel '{}' does not match configured channel '{}'. \
+             Run 'xtoolbox update --check' to refresh it.",
+            self.channel.as_str(),
+            configured.as_str()
+        )))
+    }
+
     /// Verifies that `current_version` satisfies `xtoolbox.min_version_to_apply`.
     ///
     /// # Errors
@@ -552,7 +573,7 @@ pub fn parse_and_validate_manifest(
 
 /// Loads and re-verifies `CACHE/manifest.json` + `CACHE/manifest.json.minisig`.
 ///
-/// Returns `Ok(None)` when no cached manifest exists yet.
+/// Returns `Ok(None)` only when both public cache entries are absent.
 ///
 /// # Errors
 ///
@@ -565,11 +586,30 @@ pub fn load_cached_manifest(
 ) -> Result<Option<SignedManifest>, CoreError> {
     let manifest_path = paths.manifest_cache_path();
     let sig_path = paths.manifest_sig_cache_path();
-    if !manifest_path.is_file() || !sig_path.is_file() {
-        return Ok(None);
-    }
-    let manifest_bytes = read_bounded(&manifest_path, MANIFEST_BYTES_MAX)?;
-    let sig_bytes = read_bounded(&sig_path, MINISIG_BYTES_MAX)?;
+    let (manifest_kind, sig_kind) = match (cache_kind(&manifest_path)?, cache_kind(&sig_path)?) {
+        (None, None) => return Ok(None),
+        (Some(manifest), Some(sig)) => (manifest, sig),
+        _ => {
+            return Err(CoreError::ManifestSignatureInvalid {
+                message: String::from(
+                    "incomplete cached manifest pair. Run 'xtoolbox update --check'",
+                ),
+            });
+        }
+    };
+    // Hold one generation across both reads. The downloader may already hold the cache lock.
+    let managed = if manifest_kind.is_symlink() || sig_kind.is_symlink() {
+        Some(open_managed_directory(paths)?)
+    } else {
+        None
+    };
+    let manifest_bytes = read_cache_file(
+        &manifest_path,
+        manifest_kind,
+        managed.as_ref(),
+        MANIFEST_BYTES_MAX,
+    )?;
+    let sig_bytes = read_cache_file(&sig_path, sig_kind, managed.as_ref(), MINISIG_BYTES_MAX)?;
     let sig_text =
         String::from_utf8(sig_bytes).map_err(|err| CoreError::ManifestSignatureInvalid {
             message: format!("signature file is not UTF-8: {err}"),
@@ -577,6 +617,78 @@ pub fn load_cached_manifest(
     let verified =
         verify_and_parse_manifest(&manifest_bytes, &sig_text, public_key, allow_loopback_http)?;
     Ok(Some(verified))
+}
+
+fn cache_kind(path: &Path) -> Result<Option<fs::FileType>, CoreError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta.file_type())),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(CoreError::io("inspect cached manifest", path, &err)),
+    }
+}
+
+fn invalid_cache_entry(path: &Path) -> CoreError {
+    CoreError::ManifestSignatureInvalid {
+        message: format!("invalid cached manifest entry '{}'", path.display()),
+    }
+}
+
+fn open_managed_directory(paths: &ToolboxPaths) -> Result<File, CoreError> {
+    let downloads = paths.downloads_dir();
+    let manifest = downloads.join("manifest");
+    for path in [&downloads, &manifest] {
+        if !fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()) {
+            return Err(invalid_cache_entry(path));
+        }
+    }
+    let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::RDONLY;
+    let parent =
+        open(&downloads, flags, Mode::empty()).map_err(|_| invalid_cache_entry(&downloads))?;
+    let directory = openat(parent, "manifest", flags, Mode::empty())
+        .map_err(|_| invalid_cache_entry(&manifest))?;
+    Ok(File::from(directory))
+}
+
+fn read_cache_file(
+    path: &Path,
+    kind: fs::FileType,
+    managed: Option<&File>,
+    limit_bytes: u64,
+) -> Result<Vec<u8>, CoreError> {
+    let invalid = || invalid_cache_entry(path);
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let fd = if kind.is_file() {
+        open(path, flags, Mode::empty())
+            .map_err(|err| CoreError::io("open cached file", path, &err.into()))?
+    } else if kind.is_symlink() {
+        let name = path.file_name().ok_or_else(invalid)?;
+        let relative = Path::new("downloads/manifest").join(name);
+        let target = fs::read_link(path).map_err(|_| invalid())?;
+        if target.as_os_str() != relative.as_os_str() {
+            return Err(invalid());
+        }
+        if !fs::symlink_metadata(path.with_file_name(relative)).is_ok_and(|meta| meta.is_file()) {
+            return Err(invalid());
+        }
+        openat(managed.ok_or_else(invalid)?, name, flags, Mode::empty()).map_err(|_| invalid())?
+    } else {
+        return Err(invalid());
+    };
+    let file = File::from(fd);
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        return Err(invalid());
+    }
+    let mut bytes = Vec::new();
+    file.take(limit_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| CoreError::io("read cached file", path, &err))?;
+    if bytes.len() as u64 > limit_bytes {
+        return Err(CoreError::FileTooLarge {
+            path: path.to_owned(),
+            limit_bytes,
+        });
+    }
+    Ok(bytes)
 }
 
 /// Checks whether a string is a valid 64-character lowercase hexadecimal SHA-256 digest.
@@ -817,10 +929,159 @@ fn parse_compat_req(raw: &str) -> Result<VersionReq, CoreError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::io::Cursor;
+    use std::os::unix::fs::symlink;
 
     use super::*;
+    use crate::paths::EnvSnapshot;
+    use tempfile::TempDir;
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn cache_paths(dir: &TempDir) -> TestResult<ToolboxPaths> {
+        Ok(ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(dir.path().to_owned()),
+            ..EnvSnapshot::default()
+        })?)
+    }
+
+    pub(crate) fn write_signed_cache(paths: &ToolboxPaths) -> TestResult<String> {
+        let bytes = sample_manifest_json("0.1.0");
+        let (key, signature) = sign_fixture(&bytes);
+        fs::create_dir_all(paths.cache_dir())?;
+        fs::write(paths.manifest_cache_path(), bytes)?;
+        fs::write(paths.manifest_sig_cache_path(), signature)?;
+        Ok(key)
+    }
+
+    fn write_managed_cache(paths: &ToolboxPaths) -> TestResult<String> {
+        let key = write_signed_cache(paths)?;
+        fs::create_dir_all(paths.downloads_dir().join("manifest"))?;
+        for path in [paths.manifest_cache_path(), paths.manifest_sig_cache_path()] {
+            let name = path.file_name().ok_or("missing cache file name")?;
+            let relative = Path::new("downloads/manifest").join(name);
+            fs::rename(&path, paths.cache_dir().join(&relative))?;
+            symlink(relative, path)?;
+        }
+        Ok(key)
+    }
+
+    fn assert_invalid_cache(paths: &ToolboxPaths, key: &str) {
+        assert!(matches!(
+            load_cached_manifest(paths, key, false),
+            Err(CoreError::ManifestSignatureInvalid { .. })
+        ));
+    }
+
+    #[test]
+    fn cached_manifest_absent_only_when_both_files_are_missing() -> TestResult {
+        let dir = TempDir::new()?;
+        let paths = cache_paths(&dir)?;
+        assert!(load_cached_manifest(&paths, PRODUCTION_MINISIGN_PUBKEY, false)?.is_none());
+        let key = write_signed_cache(&paths)?;
+        fs::remove_file(paths.manifest_sig_cache_path())?;
+        assert_invalid_cache(&paths, &key);
+        fs::remove_file(paths.manifest_cache_path())?;
+        fs::write(paths.manifest_sig_cache_path(), b"orphan")?;
+        assert_invalid_cache(&paths, &key);
+        Ok(())
+    }
+
+    #[test]
+    fn cached_manifest_accepts_managed_links_and_regular_files_during_migration() -> TestResult {
+        let dir = TempDir::new()?;
+        let paths = cache_paths(&dir)?;
+        let key = write_managed_cache(&paths)?;
+        let managed = load_cached_manifest(&paths, &key, false)?;
+        assert_eq!(managed.as_ref().map(|m| m.channel), Some(Channel::Stable));
+        let target = paths.downloads_dir().join("manifest/manifest.json");
+        fs::rename(target, paths.manifest_cache_path())?;
+        assert_eq!(load_cached_manifest(&paths, &key, false)?, managed);
+        Ok(())
+    }
+
+    #[test]
+    fn cached_manifest_rejects_unmanaged_links_and_directories_on_either_side() -> TestResult {
+        let dir = TempDir::new()?;
+        let paths = cache_paths(&dir)?;
+        for path in [paths.manifest_cache_path(), paths.manifest_sig_cache_path()] {
+            let key = write_signed_cache(&paths)?;
+            let external = dir.path().join("external");
+            fs::rename(&path, &external)?;
+            symlink(&external, &path)?;
+            assert_invalid_cache(&paths, &key);
+            fs::remove_file(external)?;
+            assert_invalid_cache(&paths, &key);
+            fs::remove_file(&path)?;
+            fs::create_dir(&path)?;
+            assert_invalid_cache(&paths, &key);
+            fs::remove_dir(path)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cached_manifest_bounds_both_managed_files() -> TestResult {
+        let dir = TempDir::new()?;
+        let paths = cache_paths(&dir)?;
+        let key = write_managed_cache(&paths)?;
+        for (path, limit_bytes) in [
+            (paths.manifest_sig_cache_path(), MINISIG_BYTES_MAX),
+            (paths.manifest_cache_path(), MANIFEST_BYTES_MAX),
+        ] {
+            let file = File::options().write(true).open(&path)?;
+            let length = file.metadata()?.len();
+            file.set_len(limit_bytes.saturating_add(1))?;
+            assert_eq!(
+                load_cached_manifest(&paths, &key, false),
+                Err(CoreError::FileTooLarge { path, limit_bytes })
+            );
+            file.set_len(length)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cached_manifest_rejects_aliases_even_when_they_resolve_to_signed_bytes() -> TestResult {
+        let dir = TempDir::new()?;
+        let paths = cache_paths(&dir)?;
+        let key = write_managed_cache(&paths)?;
+        let path = paths.manifest_cache_path();
+        for target in [
+            paths.downloads_dir().join("manifest/manifest.json"),
+            "downloads/manifest/../manifest/manifest.json".into(),
+            "downloads/./manifest/manifest.json".into(),
+        ] {
+            fs::remove_file(&path)?;
+            symlink(target, &path)?;
+            assert_invalid_cache(&paths, &key);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cached_manifest_rejects_redirected_managed_directories_and_targets() -> TestResult {
+        let dir = TempDir::new()?;
+        let paths = cache_paths(&dir)?;
+        let key = write_managed_cache(&paths)?;
+        let downloads = paths.downloads_dir();
+        let external = dir.path().join("external");
+        for path in [
+            downloads.clone(),
+            downloads.join("manifest"),
+            downloads.join("manifest/manifest.json"),
+            downloads.join("manifest/manifest.json.minisig"),
+        ] {
+            fs::rename(&path, &external)?;
+            assert_invalid_cache(&paths, &key);
+            symlink(&external, &path)?;
+            assert_invalid_cache(&paths, &key);
+            fs::remove_file(&path)?;
+            fs::rename(&external, &path)?;
+        }
+        Ok(())
+    }
 
     fn sample_manifest_json(min_version: &str) -> Vec<u8> {
         let json = serde_json::json!({

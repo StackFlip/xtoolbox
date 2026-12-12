@@ -1,6 +1,6 @@
 # Roadmap
 
-Status as of **2026-12-12** at local commit `e63c2be`. The project follows the
+Local status as of **2026-12-13**. The project follows the
 [ADR-001](adr/0001-product-scope-hard-boundary-and-simctl-parity.md) component boundary,
 the [ADR-002](adr/0002-static-binary-layout-manifests-and-stores.md) static layout and non-redistribution rules,
 the [ADR-003](adr/0003-native-app-store-connect-uploader.md) upload contract,
@@ -14,33 +14,62 @@ plus [ADR-005](adr/0005-project-pins-run-and-rpc-daemon.md) for `.xtool-version`
 | **Stage 0** | **Done** | Repo bootstrap, [TigerStyle guide](STYLE.md), [glossary](../GLOSSARY.md), [dependency allowlist](dependencies.md), ADR-001..003 + 2026-12-03 ADR-002 amendment | Complete (`21833ce`, `138a0f4`, `e1d75dc`, `8a12b75`) |
 | **Stage 1 (1.1–1.4)** | **Done (locally validated)** | Static core, XDG/`XTOOLBOX_HOME` store, atomic swaps/rollback, minisign manifests, isolated `swiftly`, `env`/`implode`, `install.sh`, release/CI tooling | Real Linux `xtool`/`swiftly` upstream pins populated and locally rehearsed; remaining gate: operator keygen (`PRODUCTION_MINISIGN_PUBKEY` / `XTOOLBOX_MINISIGN_SECRET_KEY`) and hosted GitHub Actions CI & 4-target release workflows |
 | **Stage 2.1** | **Done (fixture-tested)** | Content-addressed Apple Artifact Store, OS keyring, shared IDMSA auth, parallel `ArtifactDownloader`, Apple catalogs & SDK handoff, non-`xsim` `doctor`, resumable `setup` | Live Apple IDMSA/SRP sign-in, real OS keyrings (D-Bus Secret Service / macOS Keychain), and live `mobileAsset` / Apple CDN simulator runtime downloads remain untested until verified with a real Apple Account |
-| **Stage 2.2** | **Deferred to last (Spike ready)** | Standalone `ASSET`-only ASC uploader spike (`spikes/asc-upload-spike/`) supporting `v1` `.p8` JWT and `iris` cookie | **Deferred to very end** — awaits Apple Developer account + throwaway `.ipa` |
-| **Stage 2.3** | **Deferred to last (Pending 2.2)** | Native `xtoolbox upload` (`Transporter.app` UX, preflight, 3-tier auth with `APP_MANAGER` `.p8` auto-mint, chunked upload, polling) | **Deferred to very end** — gated on Stage 2.2 empirical findings |
+| **Stage 2.2** | **Deferred to last (Spike ready)** | Standalone `ASSET`-only ASC uploader spike (`spikes/asc-upload-spike/`) supporting `v1` `.p8` JWT and `iris` cookie | Awaits Apple Developer account + throwaway `.ipa` |
+| **Stage 2.3** | **Deferred to last (Pending 2.2)** | Native `xtoolbox upload` (`Transporter.app` UX, preflight, 3-tier auth with `APP_MANAGER` `.p8` auto-mint, chunked upload, polling) | Gated on Stage 2.2 empirical findings |
 | **Stage 3 (3.1–3.2)** | **Local plumbing done (parked)** | Refreshed `xsim` release + `OciRuntimePin` contract, `Podman` default + `Docker` option onboarding (`--engine`), Linux `simctl`/`xsim` & `argv[0]=simctl` dispatch (`XSIM_*`), `doctor` OCI/runtime checks, `apple stage-runtime` DMG reference protection ([ADR-004](adr/0004-xsim-oci-release-contract-and-linux-simctl.md)) | Local rehearsal passed; **parked** until `xsim` completes v1.0 Baseline Stages A–I |
 | **Stage 4.1** | **Done (`xdev` sibling)** | `ComponentId::Xdev`, `xtoolbox install xdev`, `xtoolbox xdev` (with exported `XTOOLBOX_HOME` / `XTOOLBOX_DATA_DIR` / `XTOOLBOX_CACHE_DIR` / `XTOOLBOX_XTOOL` / `XTOOLBOX_DARWIN_SDK` / `XTOOLBOX_SIMCTL`), optional `doctor`, `usbmuxd`-only Linux setup, pinned `release/components.template.json`, isolated loopback rehearsal | Shipped locally; also delivered `.xtool-version` pins, `xtoolbox run`, `xtoolbox serve`/`rpc` (`STATE/rpc.sock`), and `xtoolbox-release promote` ([ADR-005](adr/0005-project-pins-run-and-rpc-daemon.md)) |
 | **Stage 4.2** | **Done (offline & loopback verified)** | Clean-room unauthenticated Apple MobileAsset v2 / Pallas (`gdmf.apple.com/v2/assets` -> `updates.cdn-apple.com`, JWS & JSON decoding, multi-OS + `--arch` `universal`/`arm64`/`x86_64` filtering, 20 GiB disk floor, and **fail-closed cryptographic SHA-256 verification** straight into `DATA/apple/blobs/sha256/<sha256>` via `mobile_asset.rs` / `apple_catalog.rs`) + managed Linux Swift/LLDB shadow setup (`lldb-setup`), pure-Rust `.ips` + thin/fat Mach-O crash symbolication (`symbolicate`), USB & iOS 27 Tailnet wireless workflows (`device`), multi-distro onboarding (`distro` covering Arch/Omarchy, NixOS, Debian/Ubuntu, Fedora/RHEL, openSUSE), and experimental `no-xcode` (`sdk-free`) sysroot mode (`apple sdk-mode`) | Offline/loopback CLI & core suites pass; live Apple CDN MobileAsset DMG download, live LLDB debug session, and live iOS 27 Tailnet device run await host/device verification |
-| **Stage 4.3** | **Done (offline & loopback verified)** | Declarative 27-command `COMMAND_TABLE` (`command_schema.rs`, `xtoolbox schema`) describing shared operations across CLI JSON, `STATE/rpc.sock` (`rpc.rs` covering `schema.list`, `policykit.plan`, `components.list`, `components.rollback_plan`, Stage I `simctl` verbs, Stage G `sim.pool.*`), pure-Rust stdio MCP (`mcp.rs`, `xtoolbox mcp`), zero-dep loopback HTTP/1.1 Browser Hub & Streamable HTTP MCP (`hub.rs`, `xtoolbox hub` with optional constant-time Bearer token auth), and standalone excluded GPUI `0.2.2` desktop client (`apps/xtoolbox-desktop/`, speaking exclusively over `0600 STATE/rpc.sock` with validated `pkexec` PolicyKit planning, 4-tab `DesktopState`, and `--dry-run --json` probe) | Offline/loopback & headless desktop checks pass; interactive GPUI window launch & live `xsim` Stage G/I integration await Stage 4.5 `xsim` re-sync |
+| **Stage 4.3** | **Done (offline & loopback verified)** | Declarative 28-command `COMMAND_TABLE` (`command_schema.rs`, `xtoolbox schema`) describes shared operations across CLI JSON, `STATE/rpc.sock` (`rpc.rs` covering `schema.list`, `policykit.plan`, `components.list`, `components.rollback_plan`, Stage I `simctl` verbs, Stage G `sim.pool.*`), pure-Rust stdio MCP (`mcp.rs`, `xtoolbox mcp`), zero-dep loopback HTTP/1.1 Browser Hub & Streamable HTTP MCP (`hub.rs`, `xtoolbox hub` with Bearer tokens required outside loopback), and standalone excluded GPUI `0.2.2` desktop client (`apps/xtoolbox-desktop/`, speaking exclusively over `0600 STATE/rpc.sock` with validated `pkexec` PolicyKit planning, 4-tab `DesktopState`, and `--dry-run --json` probe) | Offline/loopback & headless desktop checks pass; interactive GPUI window launch & live `xsim` Stage G/I integration await Stage 4.5 `xsim` re-sync |
 | **Stage 4.4** | **Done (offline & loopback verified)** | Pure-Rust RFC 1320 MD4 + zsync 0.6.2 rolling checksum delta transfer (`zsync.rs`) layered onto `NativeRangeDownloader` (`artifact_downloader.rs`, wired into `xtool` upgrades in `installer.rs`) with fail-closed SHA-256 verification & full-archive fallback, `xtoolbox-release build-zsync` + `.zsync` verification, and clean-room App Store distribution codesigning (`codesign.rs`, `xtoolbox sign` CLI with `.mobileprovision` policy checks, `CodeResources` v2, Mach-O `LC_CODE_SIGNATURE` SuperBlob, ECDSA P-256 CMS `SignedData`, zeroized `SecretPem`, tamper verification, and `.ipa` packaging) | Offline/loopback suites pass; live CDN `.zsync` upgrade & real Apple Developer signing certificate runs remain external gates |
-| **Stage 4.5** | **Local prep done · Joint Public Release Gate** | **Local prep done:** `actions/setup-xsim` composite GitHub Action (zero-dep ESM driver with offline plans for all 4 targets, Linux DMG reference staging without unpacking, and zero `Xcode.xip` input) and 4-target `--emit-zsync` / `--dry-run-matrix` packaging prep in `scripts/build-release.sh` & `.github/workflows/release.yml`. **Parked external gates:** re-sync polished `xsim` (Stages A–I) + `xdev` (Stages 4.2–5.3), commit `PRODUCTION_MINISIGN_PUBKEY`, live-verify hosted GitHub Actions CI + `setup-xsim` + 4-target signed releases, and finalize Stage 2.2/2.3 `xtoolbox upload` when Apple Dev Account is ready | Hosted CI/release verification, `PRODUCTION_MINISIGN_PUBKEY`, `xsim` Stage 4.5 sync, and Stage 2.2/2.3 Apple Dev Account `upload` |
-| **macOS setup** | **PRs 1 through 3A implemented locally** | [ADR-0006](adr/0006-macos-auto-setup-and-offline-compat-matrix.md) offline planning, host discovery, diagnostics and session handling | [Rented-Mac spike](../spikes/macos-setup-spike/README.md) before live provisioning in PRs 3B through 5 |
+| **Stage 4.5** | **Local prep done · Joint Public Release Gate** | **Local prep done:** `actions/setup-xsim` composite GitHub Action (zero-dep ESM driver with plans for Linux x86_64 and both macOS architectures, Linux DMG reference staging without unpacking, and zero `Xcode.xip` input) and 4-target `--emit-zsync` / `--dry-run-matrix` packaging prep in `scripts/build-release.sh` & `.github/workflows/release.yml`. **Parked external gates:** re-sync polished `xsim` (Stages A–I) + `xdev` (Stages 4.2–5.3), commit `PRODUCTION_MINISIGN_PUBKEY`, live-verify hosted GitHub Actions CI + `setup-xsim` + 4-target signed releases, and finalize Stage 2.2/2.3 `xtoolbox upload` when Apple Dev Account is ready | Hosted CI/release verification, `PRODUCTION_MINISIGN_PUBKEY`, `xsim` Stage 4.5 sync, and Stage 2.2/2.3 Apple Dev Account `upload` |
+| **macOS setup** | **Offline planning available** | [ADR-0006](adr/0006-macos-auto-setup-and-offline-compat-matrix.md) offline planning, host discovery, diagnostics and session handling | [Rented-Mac spike](../spikes/macos-setup-spike/README.md) before live provisioning |
 
 ---
 
+## Wave 2 and 3 security and UX hardening
+
+- **Offline planning.** The planner resolves Xcode and the Simulator runtime
+  together. Reuse depends on local build, minimum macOS and SDK evidence.
+  Forced combinations carry an unverified warning. Setup rejects root
+  before prompting. RPC, MCP and the Hub expose the same read-only
+  `setup.plan` operation. `xtoolbox-release compat-verify-index` compares
+  runtime floors with local Simulator plists and SDK mappings.
+- **Local services.** RPC protects active listeners, checks socket identity
+  before cleanup and bounds client frames and subprocess output. The Hub
+  validates browser origins and JSON media types. Non-loopback binds require
+  explicit opt-in and a Bearer token. GPUI runs RPC requests and PolicyKit
+  installs in background workers and reports the child process result.
+- **Signed releases.** The downloader verifies the requested channel and
+  publishes the Manifest and detached signature together. Readers accept
+  regular files and only the managed relative links under
+  `CACHE/downloads/manifest/`. Missing partners, redirected directories,
+  chained links and invalid signatures fail verification. Only two absent
+  entries count as an empty cache. On a channel mismatch, `doctor` skips
+  compatibility evaluation and warns. The `setup` components step requires
+  action, including on resume. Run `xtoolbox update --check` to refresh.
+- **File integrity.** Signing verifies profile contents against the embedded
+  P-256 signer before checking policy. This does not establish Apple root
+  trust. The app is signed and verified in a private staging directory before
+  an atomic exchange. Cross-filesystem imports recheck the original before
+  deletion. Release verification checks the archive length and SHA-1 recorded
+  in advertised `.zsync` files. The bootstrap script exits on signals and
+  replaces staged links atomically on GNU and BSD systems.
+
 ## Stage Details
 
-### Stage 0 — Foundations & ADRs (`Done`, 2026-12-03)
+### Stage 0 · Foundations & ADRs (`Done`, 2026-12-03)
 
 Commits: `21833ce`, `138a0f4`, `e1d75dc`, `8a12b75`.
 
 - Bootstrapped the `xtoolbox` Cargo workspace with `#![forbid(unsafe_code)]`, TigerStyle Clippy thresholds (`clippy.toml`, 70-line function limit, zero `unwrap`/`expect`/`panic`/unchecked slice indexing in production), [GLOSSARY.md](../GLOSSARY.md), and [dependencies.md](dependencies.md).
 - Accepted [ADR-001](adr/0001-product-scope-hard-boundary-and-simctl-parity.md) (`xsim` Hard Boundary, Joint v1.0 Linux-first release, prefixed CLI default, Apple `simctl` parity), [ADR-002](adr/0002-static-binary-layout-manifests-and-stores.md) (static musl layout, signed manifests, atomic activation/rollback, isolated `swiftly`, Apple Artifact Store + 2026-12-03 user-authenticated direct Apple download amendment), and [ADR-003](adr/0003-native-app-store-connect-uploader.md) (native Rust `xtoolbox upload` + Stage 2.2 validation spike).
 
-### Stage 1 — Static Core, Signed Manifests, `xtool`/`Swift`, and Release Tooling (`Done (locally validated)`, 2026-12-03)
+### Stage 1 · Static Core, Signed Manifests, `xtool`/`Swift`, and Release Tooling (`Done (locally validated)`, 2026-12-03)
 
-- **1.1 — Core Store, Layout & Dispatch (`e50c43d`, `329b681`):** XDG and `XTOOLBOX_HOME` resolution (`DATA`, `CACHE`, `CONFIG`, `STATE`), per-component advisory file locks, atomic symlink/`active.json` activation and offline rollback via `previous.json`, `config.toml`, prefixed dispatch (`xtoolbox xtool|swift|simctl|xsim`), `argv[0]` shim dispatch with `XTOOLBOX_BYPASS`, and the internal `SwiftProvider` seam.
-- **1.2 — Signed Manifests & Atomic Installer (`8d13e8a`, `329b681`):** Pure-Rust Ed25519 minisign signature verification (`manifest.json` + `manifest.json.minisig`), `stable`/`nightly` channels, per-component pins and `compat` matrix warnings, bounded path-traversal/symlink-escape `.tar.gz` extraction, resumable HTTP Range downloader with streaming SHA-256 verification, 10-step atomic installer, and package-manager self-update refusal guard.
-- **1.3 — `swiftly`, Environment Setup & Bootstrap (`9ddb0e6`, `35cf839`):** `IsolatedSwiftlyProvider` (`SWIFTLY_HOME_DIR` / `SWIFTLY_BIN_DIR` under `DATA/tools/swift/`), `env setup` / `implode`, 24-hour detached background `update --check` with interactive TTY stderr notice, and thin POSIX `install.sh` bootstrap (`SHA256SUMS` check -> atomic `DATA/current` swap -> `xtoolbox setup --from-installer`).
-- **1.4 — Release & CI Tooling (`d10da25`, `ec4391e`, `016396c`):** Standalone `tools/xtoolbox-release` crate (`keygen`, deterministic `package-tarball`, `build-manifest` enforcing ADR-001 preview-only empty-asset `xsim`, placeholder pin rejection, ADR-002 Apple artifact exclusion across `url`/`zsync`/`sig`, and compiled-in `PRODUCTION_MINISIGN_PUBKEY` checks, plus `verify-release` with strict directory allowlisting, hash-before-gunzip, and ELF static / Mach-O binary format checks), `release/components.template.json` (verified Linux `xtool 1.24.0` and immutable `swiftly 1.2.0` / `Swift 6.4.3` pins), `scripts/build-release.sh`, `.github/workflows/ci.yml` + `release.yml` (4-target matrix with native `ubuntu-24.04-arm` musl and isolated pre-built CI signer), `ureq 3.4.0` streaming idle-timeout handling, `swiftly init` derivative `--platform` fallback, and the [releasing runbook](releasing.md).
+- **1.1 · Core Store, Layout & Dispatch (`e50c43d`, `329b681`):** XDG and `XTOOLBOX_HOME` resolution (`DATA`, `CACHE`, `CONFIG`, `STATE`), per-component advisory file locks, atomic symlink/`active.json` activation and offline rollback via `previous.json`, `config.toml`, prefixed dispatch (`xtoolbox xtool|swift|simctl|xsim`), `argv[0]` shim dispatch with `XTOOLBOX_BYPASS`, and the internal `SwiftProvider` seam.
+- **1.2 · Signed Manifests & Atomic Installer (`8d13e8a`, `329b681`):** Pure-Rust Ed25519 minisign signature verification (`manifest.json` + `manifest.json.minisig`), `stable`/`nightly` channels, per-component pins and `compat` matrix warnings, bounded path-traversal/symlink-escape `.tar.gz` extraction, resumable HTTP Range downloader with streaming SHA-256 verification, 10-step atomic installer, and package-manager self-update refusal guard.
+- **1.3 · `swiftly`, Environment Setup & Bootstrap (`9ddb0e6`, `35cf839`):** `IsolatedSwiftlyProvider` (`SWIFTLY_HOME_DIR` / `SWIFTLY_BIN_DIR` under `DATA/tools/swift/`), `env setup` / `implode`, 24-hour detached background `update --check` with interactive TTY stderr notice, and thin POSIX `install.sh` bootstrap (`SHA256SUMS` check -> atomic `DATA/current` swap -> `xtoolbox setup --from-installer`).
+- **1.4 · Release & CI Tooling (`d10da25`, `ec4391e`, `016396c`):** Standalone `tools/xtoolbox-release` crate (`keygen`, deterministic `package-tarball`, `build-manifest` enforcing ADR-001 preview-only empty-asset `xsim`, placeholder pin rejection, ADR-002 Apple artifact exclusion across `url`/`zsync`/`sig`, and compiled-in `PRODUCTION_MINISIGN_PUBKEY` checks, plus `verify-release` with strict directory allowlisting, hash-before-gunzip, and ELF static / Mach-O binary format checks), `release/components.template.json` (verified Linux `xtool 1.24.0` and immutable `swiftly 1.2.0` / `Swift 6.4.3` pins), `scripts/build-release.sh`, `.github/workflows/ci.yml` + `release.yml` (4-target matrix with native `ubuntu-24.04-arm` musl and isolated pre-built CI signer), `ureq 3.4.0` streaming idle-timeout handling, `swiftly init` derivative `--platform` fallback, and the [releasing runbook](releasing.md).
 - **Validation boundary:** Validated locally via offline unit/CLI tests, synthetic ELF/Mach-O fixtures, and an isolated `XTOOLBOX_HOME` rehearsal covering loopback `install.sh`, live GitHub `xtool 1.24.0` install & `--version` smoke check, and live `swift.org` `swiftly 1.2.0` download/Pop!_OS fallback/`--version`/`list-available 6.4` (`Swift 6.4.3`). Full 1.05 GiB Swift `6.4.3` toolchain tarball download was not waited out on the ~270 KiB/s WAN link, and hosted GitHub Actions CI (`ubuntu-latest`, `ubuntu-24.04-arm`, `macos-latest`) plus live 4-target release runs have not yet executed on hosted runners.
 
 **Operator checklist before cutting the first public binary tag:**
@@ -48,7 +77,7 @@ Commits: `21833ce`, `138a0f4`, `e1d75dc`, `8a12b75`.
 2. **[Done for Linux]** Verified upstream Linux `xtool 1.24.0` and immutable `swiftly 1.2.0` (`Swift 6.4.3`) SHA-256 digests and exact byte counts are populated in `release/components.template.json` (placeholder pins remain rejected by `build-manifest`).
 3. Verify green hosted `.github/workflows/ci.yml` (`musl-static` + Ubuntu/macOS jobs) and dry-run `.github/workflows/release.yml` on the `nightly` channel.
 
-### Stage 2.1 — Apple Artifact Store, Auth, Catalogs & Onboarding (`Done (fixture-tested)`, 2026-12-03)
+### Stage 2.1 · Apple Artifact Store, Auth, Catalogs & Onboarding (`Done (fixture-tested)`, 2026-12-03)
 
 Commits: `b6541b0`, `376c164`, `b8b9a11`, `529801a`, `3874dfc`.
 
@@ -58,7 +87,7 @@ Commits: `b6541b0`, `376c164`, `b8b9a11`, `529801a`, `3874dfc`.
 - **Diagnostics & Onboarding:** Sub-second non-`xsim` `xtoolbox doctor --json` and idempotent, resumable `xtoolbox setup` wizard (including Linux Darwin SDK status verification and respecting the ADR-001 Hard Boundary with no `xsim` container/GPU probes).
 - **Validation boundary:** Automated tests verified Stage 2.1 flows strictly against loopback HTTP servers, synthetic plist/catalog fixtures, and mock `secret-tool` / `xtool` scripts, plus a live unauthenticated `dvtdownloadableindex` simulator catalog fetch confirming all `Release Candidate` entries report `is_prerelease: true`. Live Apple IDMSA/SRP authentication, real OS keyrings (live Linux D-Bus Secret Service and macOS Keychain), and live `mobileAsset` / Apple CDN simulator runtime downloads remain unverified pending a live Apple Account run.
 
-### Stage 2.2 — App Store Connect `ASSET`-Only Upload Spike (`Deferred to last · Spike ready`, 2026-12-03)
+### Stage 2.2 · App Store Connect `ASSET`-Only Upload Spike (`Deferred to last · Spike ready`, 2026-12-03)
 
 Commits: `3cf2fc1`, `0471c94`.
 
@@ -69,15 +98,15 @@ Commits: `3cf2fc1`, `0471c94`.
   3. Accepted `sourceFileChecksums` algorithms (`MD5` vs `SHA_256`) and gzip/`iris` header behavior.
   4. Real multi-tens-of-MB upload chunk sizes, concurrency, and retry stability.
 
-### Stage 2.3 — Native `xtoolbox upload` (`Deferred to last · Pending 2.2`)
+### Stage 2.3 · Native `xtoolbox upload` (`Deferred to last · Pending 2.2`)
 
 - Promote validated upload transport from `spikes/asc-upload-spike/` into `xtoolbox-core` and wire `xtoolbox upload <path.ipa> [--json]`.
 - Implement the full `Transporter.app`-style CLI flow: local IPA preflight, team & app auto-matching from `CFBundleIdentifier`, three-tier auth (`APP_MANAGER` `.p8` auto-mint stored in `OsKeyring`, `myacinfo` `iris` fallback, CI `.p8` flags/env), chunked upload, TestFlight processing poll, and minimal `AppStoreInfo.plist` generation if Stage 2.2 shows Apple requires `ASSET_DESCRIPTION`.
 
-### Stage 3 — `xsim` Integration (`Local plumbing done · Parked until xsim Stages A–I complete`, 2026-12-11)
+### Stage 3 · `xsim` Integration (`Local plumbing done · Parked until xsim Stages A–I complete`, 2026-12-11)
 
-- **3.1 — Signed `xsim` Release Contract & OCI Engine Onboarding:** Aligned with [ADR-004](adr/0004-xsim-oci-release-contract-and-linux-simctl.md): added `OciRuntimePin` metadata (`repository`, `tag`, `digest`, `image_id`, `platform`, plus `gpl_source_*`) to `manifest.json`, promoted `ComponentId::Xsim` to `ComponentStatus::Stable` in `RESERVED_COMPONENT_SLOTS` and `release/components.template.json` (pinned to `xsim 0.1.0-dev` host tarball `sha256:669143d6dc20dc336dfcb4b63358f27903c83560fb19592adbe94d1cc3440556` and `ghcr.io/stackflip/xsim-runtime:wave6.27e` `sha256:c6ee5488830f9fc28154757110fa4b0275bb8ed8e542f97102b7e5928dda84d3`), enforced `validate_xsim_policy` in `xtoolbox-release`, wired `bin/xsim version --json` smoke checks in `installer.rs`, added `SetupStep::ContainerEngine` + `xtoolbox setup --engine podman|docker` persisted in `CONFIG/config.toml` with distro `sudo`/`pkexec` (`dev.stackflip.xsim.install-engine`) install planning, and added `container_engine` + `xsim_runtime` (`11` total checks) to `xtoolbox doctor --json`.
-- **3.2 — Linux `simctl`/`xsim` Dispatch & Runtime Reference Protection:** Wired `xtoolbox simctl`, bare `argv[0] = simctl` symlinks, `xtoolbox xsim`, and `xtoolbox which simctl|xsim` to active `ComponentId::Xsim` on Linux while preserving macOS `xcrun simctl` passthrough, exporting `XSIM_APPLE_STORE`, `XSIM_RUNTIMES_DIR`, `XSIM_STATE_DIR`, `XSIM_CONFIG_DIR`, and `XSIM_ENGINE` cleanly; added bounded `discover_ios_runtimes` (`DATA/runtimes/` + `DATA/runtimes/ios/`) and `xtoolbox apple stage-runtime <hash> <version>` creating `xsim-runtime-<version>` blob references that protect staged runtime DMGs from `xtoolbox apple remove`.
+- **3.1 · Signed `xsim` Release Contract & OCI Engine Onboarding:** Aligned with [ADR-004](adr/0004-xsim-oci-release-contract-and-linux-simctl.md): added `OciRuntimePin` metadata (`repository`, `tag`, `digest`, `image_id`, `platform`, plus `gpl_source_*`) to `manifest.json`, promoted `ComponentId::Xsim` to `ComponentStatus::Stable` in `RESERVED_COMPONENT_SLOTS` and `release/components.template.json` (pinned to `xsim 0.1.0-dev` host tarball `sha256:669143d6dc20dc336dfcb4b63358f27903c83560fb19592adbe94d1cc3440556` and `ghcr.io/stackflip/xsim-runtime:wave6.27e` `sha256:c6ee5488830f9fc28154757110fa4b0275bb8ed8e542f97102b7e5928dda84d3`), enforced `validate_xsim_policy` in `xtoolbox-release`, wired `bin/xsim version --json` smoke checks in `installer.rs`, added `SetupStep::ContainerEngine` + `xtoolbox setup --engine podman|docker` persisted in `CONFIG/config.toml` with distro `sudo`/`pkexec` (`dev.stackflip.xsim.install-engine`) install planning, and added `container_engine` + `xsim_runtime` (`11` total checks) to `xtoolbox doctor --json`.
+- **3.2 · Linux `simctl`/`xsim` Dispatch & Runtime Reference Protection:** Wired `xtoolbox simctl`, bare `argv[0] = simctl` symlinks, `xtoolbox xsim`, and `xtoolbox which simctl|xsim` to active `ComponentId::Xsim` on Linux while preserving macOS `xcrun simctl` passthrough, exporting `XSIM_APPLE_STORE`, `XSIM_RUNTIMES_DIR`, `XSIM_STATE_DIR`, `XSIM_CONFIG_DIR`, and `XSIM_ENGINE` cleanly; added bounded `discover_ios_runtimes` (`DATA/runtimes/` + `DATA/runtimes/ios/`) and `xtoolbox apple stage-runtime <hash> <version>` creating `xsim-runtime-<version>` blob references that protect staged runtime DMGs from `xtoolbox apple remove`.
 - **Live Joint Rehearsal:** Verified in isolated `XTOOLBOX_HOME` sandboxes combining `xtoolbox 0.1.0-dev` and Stage 4.4 `xsim 0.1.0-dev` (`wave6.27e`):
   1. Single-engine SpringBoard baseline: `xtoolbox-release verify-release --verify-binary-format`, `setup --engine podman`, `install xsim` (`version --json`), `doctor --json` (`container_engine=ok`, `xsim_runtime=ok`), `which simctl`/`xsim`, `simctl list runtimes`, `create`/`boot` (`7.77 s`)/`bootstatus`/`io screenshot` (`1170x2532` Home screen), bare `simctl list devices --json`, `compat audit --strict` (`27` logs, `0` fatal/Tier-1/Tier-2, `28` Tier-3), clean teardown.
   2. Dual-engine `install.sh` + `KingfisherApp.app` loop: real `install.sh --from-installer` bootstrap -> `env on` (bare `simctl` symlink) -> **Podman** (`7.57 s` boot, `KingfisherApp` `MAD=111.14`, `35` logs, `0` fatal/Tier-1/Tier-2, `64` Tier-3) -> switch `setup --engine docker` -> **Docker** on a dedicated device (`7.26 s` boot, `KingfisherApp` `MAD=111.10`, `27` logs, `0` fatal/Tier-1/Tier-2, `64` Tier-3) -> crisp visual frames on both engines and clean teardown (separate per-engine simulator devices avoid rootless Podman subuid permission conflicts on `session/device/data`).
@@ -90,7 +119,7 @@ Commits: `3cf2fc1`, `0471c94`.
 - **Stage 5.2:** Added `xtoolbox-release promote` + `.github/workflows/promote.yml` (`nightly` -> `stable` manifest promotion with Ed25519 signature verification and binary-format checks), added simulator control RPCs (`engine.set`, `sim.devices`, `sim.runtimes`, `sim.boot`, `sim.shutdown`, `sim.terminate`, `sim.openurl`), shipped the `xtoolbox rpc` CLI client, extended `xtoolbox run` with `--terminate-existing`, `--screenshot` (`5 s` post-launch settle), and `--open-url`, and synced `release/components.template.json` to refreshed `xsim 0.1.0-dev` (`sha256:c61cb9eb745790d347158e5644590c9e374b6724f77cffa93d4bf06012091c8a`, OCI `sha256:91353a61712b9012c7bed30d29e0094129ea11b8806c209b81faf97e00d5256f`).
 - **Live Stage 5.2 rehearsal (`XTOOLBOX_HOME` isolated, `Podman`, iOS `26.5`):** `xtoolbox-release promote` + `verify-release --channel stable --verify-binary-format` -> `install xsim` -> `xtoolbox serve` (`9` requests over `0600` `rpc.sock`) -> `ping` / `engine.set` / `sim.runtimes` / `sim.devices` / `sim.boot` (`8.38 s`, settled Home `nonblack_frac=0.3553`) -> `xtoolbox run --screenshot` (`KingfisherApp.app`, `pid=3135`, crisp `1170x2532` frame `nonblack_frac=1.0`, `mean_luma=119.09`) -> `sim.terminate` -> `simctl io recordVideo --duration 4` (`22` frames, `294,253` bytes, `h264`, `1170x2532`, `yuv420p`) -> `sim.openurl` `https://stackflip.dev` (visibly rendered MobileSafari loading `stackflip.dev`, `nonblack_frac=0.9897`, `mean_luma=232.9`) -> `xsim compat audit --strict` (`35` logs, `0` fatal/Tier-1/Tier-2, `244` expected Tier-3) -> clean `sim.shutdown` / `shutdown` / `simctl delete` (`0` lingering containers). Remaining before public **v1.0** cut: `PRODUCTION_MINISIGN_PUBKEY`, hosted CI/release workflows, Stage 2.2/2.3 `xtoolbox upload`, and macOS packaging.
 
-### Stages 4.2–4.5 — Promoted v1.0 Baseline & Joint v1.0 Release (`4.2–4.4 + 4.5 prep Done offline`, 2026-12-11)
+### Stages 4.2–4.5 · Promoted v1.0 Baseline & Joint v1.0 Release (`4.2–4.4 + 4.5 prep Done offline`, 2026-12-11)
 
 All formerly deferred `Post-v1` tracks are promoted into the `v1.0` baseline (zero deferred backlog outside Stage 2.2/2.3 Apple Developer Account timing), incorporating the 2026-12-11 Architecture Council moves:
 
@@ -98,18 +127,20 @@ All formerly deferred `Post-v1` tracks are promoted into the `v1.0` baseline (ze
 - **Stage 4.2 (`e5f8c44`, Done offline & loopback verified):**
   - Implemented unauthenticated Apple MobileAsset v2 / Pallas resolver (`mobile_asset.rs`, JWS & JSON decoding, fail-closed SHA-256 verification before committing into `DATA/apple/blobs/sha256/<sha256>`, 20 GiB disk floor `MOBILE_ASSET_DISK_FLOOR_BYTES`, and multi-OS + `--arch` `universal`/`arm64`/`x86_64`/`all` filtering in `apple_catalog.rs` and `cmd_stage2.rs`) while preserving ADR-002 non-redistribution rules and `xtoolbox apple import`.
   - Shipped managed Linux Swift/LLDB shadow setup (`xtoolbox lldb-setup`), pure-Rust `.ips` + thin/fat Mach-O crash symbolication (`xtoolbox symbolicate`), USB & iOS 27 Tailnet wireless device planning (`xtoolbox device`), multi-distro onboarding (`xtoolbox distro` covering Arch/Omarchy, NixOS, Debian/Ubuntu, Fedora/RHEL, openSUSE), and experimental `no-xcode` (`sdk-free`) sysroot mode (`xtoolbox apple sdk-mode`).
-- **Stage 4.3 (`a8e11df`, Done offline & loopback verified):**
-  - Added the declarative 27-command `COMMAND_TABLE` (`command_schema.rs`, `xtoolbox schema`) describing shared operations across CLI JSON, `STATE/rpc.sock` (`rpc.rs`), pure-Rust stdio JSON-RPC 2.0 MCP (`mcp.rs`, `xtoolbox mcp`), and zero-dependency loopback HTTP/1.1 Browser Hub + Streamable HTTP MCP (`hub.rs`, `xtoolbox hub` with optional constant-time Bearer token auth).
+- **Stage 4.3 (started in `a8e11df`, verified offline and on loopback)**
+  - The declarative 28-command `COMMAND_TABLE` (`command_schema.rs`, `xtoolbox schema`) describes shared operations across CLI JSON, `STATE/rpc.sock` (`rpc.rs`), pure-Rust stdio JSON-RPC 2.0 MCP (`mcp.rs`, `xtoolbox mcp`), and zero-dependency loopback HTTP/1.1 Browser Hub + Streamable HTTP MCP (`hub.rs`, `xtoolbox hub` with Bearer tokens required outside loopback).
   - Shipped the standalone excluded GPUI `0.2.2` desktop client (`apps/xtoolbox-desktop/`) speaking exclusively over `0600 STATE/rpc.sock` with validated `PolicyKit` `pkexec` command planning (`dev.stackflip.xsim.install-engine`), 4-tab headless `DesktopState`, GPUI `ToolboxWindow`, and `--dry-run --json` probing (leaving core `xtoolbox` static-musl clean).
 - **Stage 4.4 (`8c552cd`, Done offline & loopback verified):**
   - Layered a pure-Rust RFC 1320 MD4 + zsync 0.6.2 rolling checksum delta engine (`zsync.rs`) onto `NativeRangeDownloader` (`artifact_downloader.rs`, wired into `xtool` upgrades in `installer.rs`) with fail-closed SHA-256 verification and automatic full-archive fallback, plus `build-zsync` and `.zsync` verification in `tools/xtoolbox-release`.
   - Implemented clean-room App Store distribution codesigning and verification (`codesign.rs`, `xtoolbox sign` CLI) supporting `.mobileprovision` CMS/plist policy checks, deterministic `_CodeSignature/CodeResources` (v2 SHA-256), Mach-O `LC_CODE_SIGNATURE` SuperBlob, ECDSA P-256 CMS `SignedData`, zeroized `SecretPem`, tamper verification, and `.ipa` (`Payload/<App>.app`) assembly.
 - **Stage 4.5 (Local prep done in `8c552cd`; Joint Public Release Gate parked on external gates):**
-  - **Local prep complete:** Added `actions/setup-xsim` composite GitHub Action (zero-dep ESM driver + `node --test` suite covering plans for all 4 targets, Linux DMG reference staging without unpacking, and zero `Xcode.xip` input) and `--emit-zsync` / `--dry-run-matrix` 4-target packaging prep in `scripts/build-release.sh` and `.github/workflows/release.yml`, plus `desktop-check` & `actions-check` wiring in `justfile` and `.github/workflows/ci.yml`.
-  - **Action limits.** The release template currently pins `xsim` for Linux
-    x86_64 only. Staging records a reference to a DMG. The tests do not verify
-    a mounted runtime. Keep `cache-runtimes` set to `false` to prevent the
-    action from uploading Apple Artifacts to the workflow cache.
+  - **Local prep complete:** Added `actions/setup-xsim` composite GitHub Action (zero-dep ESM driver + `node --test` suite covering three supported plans and Linux arm64 rejection, Linux DMG reference staging without unpacking, and zero `Xcode.xip` input) and `--emit-zsync` / `--dry-run-matrix` 4-target packaging prep in `scripts/build-release.sh` and `.github/workflows/release.yml`, plus `desktop-check` & `actions-check` wiring in `justfile` and `.github/workflows/ci.yml`.
+  - The action rejects Linux arm64 even in a dry run because only Linux
+    x86_64 has an `xsim` asset. macOS uses `xcrun simctl` passthrough. The
+    deprecated `cache-runtimes` input is ignored and Apple Artifacts stay
+    out of hosted caches. A Linux staging receipt records a DMG reference.
+    Reporting a read-only mount also requires matching kernel mount data.
+    Offline tests exercise these checks with fixtures.
   - **Parked external gates:** Re-sync final `xsim` (Stages A–I) + `xdev` (Stages 4.2–5.3) into `xtoolbox`, commit `PRODUCTION_MINISIGN_PUBKEY`, live-verify hosted GitHub Actions CI + `setup-xsim` + 4-target signed releases, and finalize Stage 2.2/2.3 `xtoolbox upload` once an Apple Developer Account is available.
 
 ### macOS setup progress under [ADR-0006](adr/0006-macos-auto-setup-and-offline-compat-matrix.md)
@@ -125,13 +156,17 @@ All formerly deferred `Post-v1` tracks are promoted into the `v1.0` baseline (ze
   Both setup modes reject root using `geteuid()`. On macOS,
   `xtoolbox setup --dry-run [--xcode <version>] [--ios-runtime <version>] [--allow-unverified] [--json]`
   reports a plan or a compatibility error without signing in or installing software.
-  Use `--json` or set `XTOOLBOX_NO_UPDATE_CHECK=1` to suppress the separate
-  background update check in interactive sessions.
+  Text and JSON dry runs both skip update notices and background checks.
 - **PR 3A (`e63c2be`)** adds a bounded `security show-keychain-info` probe for
   a locked or unavailable macOS Keychain. Loopback tests exercise the handoff
   of ephemeral session cookies from login to catalog lookup and download in
   one process. The CLI flag `--ephemeral` belongs to `apple login` only.
-- **PRs 3B through 5** await the [rented-Mac spike](../spikes/macos-setup-spike/README.md).
+- Offline tests of [provisioning](../crates/xtoolbox-core/src/macos_provision.rs)
+  use isolated bundles and mock host operations. They cover signature and
+  identity checks, placement without overwriting an existing bundle, explicit
+  consent, resuming activation and adding a runtime. The system adapter blocks
+  live changes.
+- **Live provisioning** awaits the [rented-Mac spike](../spikes/macos-setup-spike/README.md).
   Verify live sign-in, Keychain behavior over SSH, archive variants, privileges,
   runtime formats, host constraints and disk usage before wiring automatic
   acquisition, Xcode expansion and activation, license consent, first launch
@@ -141,14 +176,16 @@ All formerly deferred `Post-v1` tracks are promoted into the `v1.0` baseline (ze
 
 ## Current Verification Baseline
 
-The local baseline covers offline tests and loopback fixtures. Live rehearsals are listed separately below.
+On Linux, `just check` passed **370 offline and loopback tests** across the
+five suites below. The release matrix dry run, script checks and earlier live
+rehearsals are excluded from that count.
 
 | Suite | Command Scope | Passing Tests | Caveats |
 | --- | --- | --- | --- |
-| Root workspace (`just rust-check`) | `fmt`, `check --workspace --all-targets --offline`, `clippy --offline -D warnings`, `doc --offline -D warnings`, `test --workspace --offline` | **227** (`168` `xtoolbox-core`, `9` `xtoolbox` bin, `50` across 8 CLI suites) | Offline/loopback/mocked tests; live Apple IDMSA/SRP, real OS keyrings, live CDN MobileAsset/`.zsync` downloads, real Apple Dev codesign certs, and live iOS 27 Tailnet/LLDB sessions remain unverified |
-| `apps/xtoolbox-desktop` (`just desktop-check`) | `fmt`, `check --all-targets --offline`, `clippy --offline -D warnings`, `doc --offline -D warnings`, `cargo test --offline` | **6** (`5` lib, `1` bin) | Headless unit/CLI/0600-socket tests only; never opens live GPUI windows or touches GPU |
-| `actions/setup-xsim` (`just actions-check`) | `node --test actions/setup-xsim/scripts/setup-xsim.test.mjs` | **5** | Pure ESM offline fixture tests for all 4 matrix targets (`dry-run`, DMG reference planning, zero `Xcode.xip`); live hosted runner verification awaits Stage 4.5 |
-| `tools/xtoolbox-release` (`just tools-check`) | `fmt`, `check --all-targets --offline`, `clippy --offline -D warnings`, `doc --offline -D warnings`, `cargo test --offline` | **31** (`23` lib, `8` bin) | Offline `compat-check`, synthetic ELF/Mach-O fixtures, loopback `install.sh`, `promote`, `build-zsync`, `xdev` template validation, & `TempDir`; hosted GitHub Actions CI & 4-target release builds have not yet executed on hosted runners |
+| Root workspace (`just rust-check`) | `fmt`, `check --workspace --all-targets --offline`, `clippy --offline -D warnings`, `doc --offline -D warnings`, `test --workspace --offline` | **290** (`227` core, `11` CLI binary, `52` across 8 CLI integration suites) | Offline/loopback/mocked tests; live Apple IDMSA/SRP, real OS keyrings, live CDN MobileAsset/`.zsync` downloads, real Apple Dev codesign certs, and live iOS 27 Tailnet/LLDB sessions remain unverified |
+| `apps/xtoolbox-desktop` (`just desktop-check`) | `fmt`, `check --all-targets --offline`, `clippy --offline -D warnings`, `doc --offline -D warnings`, `cargo test --offline` | **7** (`6` lib, `1` bin) | Headless unit/CLI/0600-socket tests only; never opens live GPUI windows or touches GPU |
+| `actions/setup-xsim` (`just actions-check`) | `node --test actions/setup-xsim/scripts/setup-xsim.test.mjs` | **10** | Three supported plans, Linux arm64 rejection, DMG mount fixtures and hosted cache exclusion. Hosted execution awaits Stage 4.5 |
+| `tools/xtoolbox-release` (`just tools-check`) | `fmt`, `check --all-targets --offline`, `clippy --offline -D warnings`, `doc --offline -D warnings`, `cargo test --offline` | **36** (`27` lib, `9` bin) | Offline `compat-check`, synthetic ELF/Mach-O fixtures, loopback `install.sh`, `promote`, `build-zsync`, `xdev` template validation, & `TempDir`; hosted GitHub Actions CI & 4-target release builds have not yet executed on hosted runners |
 | `spikes/asc-upload-spike` (`just spike-check`) | `fmt`, `check --all-targets --offline`, `clippy --offline -D warnings`, `doc --offline -D warnings`, `cargo test --offline` | **27** (`23` lib, `4` bin) | Offline & loopback HTTP fixtures; awaiting live `.ipa` + Apple Dev account |
 | Release matrix dry-run | `./scripts/build-release.sh --dry-run-matrix --emit-zsync` | **4 targets** | Offline matrix/guardrail check (`linux-x86_64`, `linux-aarch64`, `macos-x86_64`, `macos-aarch64`) |
 | Stage 4.1 `xdev` sibling rehearsal | Isolated `XTOOLBOX_HOME` running `xtoolbox-release build-manifest` + `verify-release --verify-binary-format`, `xtoolbox install xdev --allow-loopback-http`, `which xdev`, `xtoolbox xdev --version`/`doctor`/`plan` | **Passed** (`issues: []`, `pending_packages: []`, plus `music-app` live USB iPad build and install) | Signed loopback manifest used an ephemeral keypair (`xtoolbox-release`); public tag still awaits `PRODUCTION_MINISIGN_PUBKEY` and hosted CI runners |

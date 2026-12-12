@@ -641,6 +641,10 @@ fn should_skip_completed_step(
     if existing.status != StepStatus::Completed {
         return false;
     }
+    if step == SetupStep::Components {
+        // A cached signature or the configured channel can change between runs.
+        return run_components_step(paths, options).0 == StepStatus::Completed;
+    }
     if step == SetupStep::Verify {
         return !any_executed && run_verify_step(paths, state).0 == StepStatus::Completed;
     }
@@ -791,11 +795,19 @@ fn run_components_step(paths: &ToolboxPaths, options: &SetupOptions) -> (StepSta
         .as_ref()
         .is_some_and(|ctx| ctx.allow_loopback_http);
 
-    if let Err(err) = load_cached_manifest(paths, pubkey, allow_loopback) {
-        return (
-            StepStatus::Failed,
-            format!("cached manifest verification failed: {err}"),
-        );
+    match load_cached_manifest(paths, pubkey, allow_loopback) {
+        Ok(None) => {}
+        Ok(Some(manifest)) => match manifest.cached_channel_warning(paths) {
+            Ok(None) => {}
+            Ok(Some(detail)) => return (StepStatus::ActionRequired, detail),
+            Err(err) => return (StepStatus::Failed, err.to_string()),
+        },
+        Err(err) => {
+            return (
+                StepStatus::Failed,
+                format!("cached manifest verification failed: {err}"),
+            );
+        }
     }
 
     let store = ComponentStore::new(paths);
@@ -1173,6 +1185,50 @@ mod tests {
         out.extend_from_slice(&comp);
         out.extend_from_slice(b"payload");
         out
+    }
+
+    #[test]
+    fn components_require_a_matching_channel_on_resume() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let (paths, mut options) = make_isolated_setup_options(&dir);
+        let ctx = options.doctor_context.as_mut().ok_or("missing context")?;
+        ctx.manifest_pubkey = crate::manifest::tests::write_signed_cache(&paths)?;
+        stage_active_component(&paths, ComponentId::Xtool, "1.22.2");
+        stage_active_component(&paths, ComponentId::Swift, "6.4.0");
+        let mut config = ToolboxConfig {
+            channel: Some(crate::manifest::Channel::Stable),
+            ..ToolboxConfig::default()
+        };
+        config.save(&paths)?;
+        let initial = run_setup(&paths, &options, |_| {})?;
+        let step = SetupStep::Components;
+        assert_eq!(
+            initial.state.steps.get(&step).map(|record| record.status),
+            Some(StepStatus::Completed)
+        );
+        config.channel = Some(crate::manifest::Channel::Nightly);
+        config.save(&paths)?;
+        let resumed = run_setup(&paths, &options, |_| {})?;
+        let record = resumed.state.steps.get(&step).ok_or("missing step")?;
+        assert_eq!(record.status, StepStatus::ActionRequired);
+        assert!(record.detail.contains("stable"));
+        assert!(record.detail.contains("nightly"));
+        assert!(record.detail.contains("xtoolbox update --check"));
+        assert!(!resumed.ready);
+        Ok(())
+    }
+
+    #[test]
+    fn components_fail_on_tampered_or_incomplete_cache() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let (paths, mut options) = make_isolated_setup_options(&dir);
+        let ctx = options.doctor_context.as_mut().ok_or("missing context")?;
+        ctx.manifest_pubkey = crate::manifest::tests::write_signed_cache(&paths)?;
+        fs::write(paths.manifest_cache_path(), b"tampered")?;
+        assert_eq!(run_components_step(&paths, &options).0, StepStatus::Failed);
+        fs::remove_file(paths.manifest_sig_cache_path())?;
+        assert_eq!(run_components_step(&paths, &options).0, StepStatus::Failed);
+        Ok(())
     }
 
     #[test]
