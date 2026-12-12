@@ -610,7 +610,7 @@ fn check_xsim_runtime(ctx: &DoctorContext) -> DoctorCheck {
                 id: String::from("xsim_runtime"),
                 status: CheckStatus::Warn,
                 summary: String::from("native xcrun simctl requires an active Xcode.app"),
-                detail: String::from("run 'xtoolbox setup' to install or activate Xcode.app"),
+                detail: xcode_remediation(snapshot),
             };
         }
         return DoctorCheck {
@@ -730,6 +730,18 @@ fn check_rosetta_status(snapshot: Option<&MacHostSnapshot>) -> DoctorCheck {
     }
 }
 
+fn xcode_remediation(snapshot: &MacHostSnapshot) -> String {
+    if snapshot.installed_xcodes.is_empty() {
+        String::from(
+            "preview compatible versions with 'xtoolbox setup --dry-run', then install Xcode from the Mac App Store or Apple Developer Downloads",
+        )
+    } else {
+        String::from(
+            "check compatibility with 'xtoolbox setup --dry-run', then select Xcode with 'sudo xcode-select --switch /path/to/Xcode.app/Contents/Developer'",
+        )
+    }
+}
+
 fn check_xcode_installation(snapshot: Option<&MacHostSnapshot>) -> DoctorCheck {
     let Some(snap) = snapshot else {
         return DoctorCheck {
@@ -758,9 +770,7 @@ fn check_xcode_installation(snapshot: Option<&MacHostSnapshot>) -> DoctorCheck {
                 "{} Xcode bundle(s) found but none active via xcode-select -p",
                 snap.installed_xcodes.len()
             ),
-            detail: String::from(
-                "run 'sudo xcode-select -s <Xcode.app>/Contents/Developer' or 'xtoolbox setup'",
-            ),
+            detail: xcode_remediation(snap),
         };
     }
     DoctorCheck {
@@ -771,7 +781,7 @@ fn check_xcode_installation(snapshot: Option<&MacHostSnapshot>) -> DoctorCheck {
         } else {
             String::from("no Xcode.app installation detected")
         },
-        detail: String::from("run 'xtoolbox setup' to plan or install a compatible Xcode.app"),
+        detail: xcode_remediation(snap),
     }
 }
 
@@ -789,7 +799,7 @@ fn check_macos_sim_runtimes(snapshot: Option<&MacHostSnapshot>) -> DoctorCheck {
             id: String::from("macos_sim_runtimes"),
             status: CheckStatus::Warn,
             summary: String::from("Simulator runtimes uninspected without active Xcode.app"),
-            detail: String::from("activate or install Xcode.app before running CoreSimulator"),
+            detail: xcode_remediation(snap),
         };
     }
     let ready_versions: Vec<String> = snap
@@ -803,7 +813,9 @@ fn check_macos_sim_runtimes(snapshot: Option<&MacHostSnapshot>) -> DoctorCheck {
             id: String::from("macos_sim_runtimes"),
             status: CheckStatus::Warn,
             summary: String::from("no Ready iOS Simulator runtimes registered"),
-            detail: String::from("run 'xtoolbox setup' or 'xcodebuild -downloadPlatform iOS'"),
+            detail: String::from(
+                "preview the plan with 'xtoolbox setup --dry-run', then run 'xcodebuild -downloadPlatform iOS' to download the iOS Simulator runtime",
+            ),
         }
     } else {
         DoctorCheck {
@@ -1103,6 +1115,14 @@ mod tests {
             CheckStatus::Warn
         );
         assert_eq!(find_status(&clt_report, "xsim_runtime"), CheckStatus::Warn);
+        let missing = check_xcode_installation(ctx.macos_host.as_ref());
+        assert!(missing.detail.contains("xtoolbox setup --dry-run"));
+        assert!(missing.detail.contains("App Store"));
+        assert!(
+            check_xsim_runtime(&ctx)
+                .detail
+                .contains("xtoolbox setup --dry-run")
+        );
         let compat_rosetta = clt_report
             .checks
             .iter()
@@ -1182,5 +1202,14 @@ mod tests {
                 .status;
             assert_eq!(status, CheckStatus::Ok, "{id}");
         }
+        let snapshot = ctx.macos_host.as_mut().unwrap();
+        snapshot.installed_runtimes.clear();
+        let runtime = check_macos_sim_runtimes(Some(snapshot));
+        assert!(runtime.detail.contains("xtoolbox setup --dry-run"));
+        assert!(runtime.detail.contains("xcodebuild -downloadPlatform iOS"));
+        snapshot.installed_xcodes.first_mut().unwrap().active = false;
+        let inactive = check_xcode_installation(Some(snapshot));
+        assert!(inactive.detail.contains("xtoolbox setup --dry-run"));
+        assert!(inactive.detail.contains("xcode-select"));
     }
 }

@@ -196,7 +196,10 @@ fn should_emit_update_notice(subcommand: &str, tail: &[String]) -> bool {
     if matches!(subcommand, "implode" | "serve" | "rpc" | "mcp" | "hub") {
         return false;
     }
-    if tail.iter().any(|arg| arg == "--json") {
+    if tail
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "--json" | "--dry-run"))
+    {
         return false;
     }
     !(subcommand == "update" && tail.iter().any(|arg| arg == "--background"))
@@ -214,11 +217,7 @@ fn should_spawn_background_check(
     if !is_stderr_tty || is_update_check_suppressed(env_vars) {
         return false;
     }
-    if matches!(
-        subcommand,
-        "update" | "implode" | "serve" | "rpc" | "mcp" | "hub"
-    ) || tail.iter().any(|arg| arg == "--json")
-    {
+    if subcommand == "update" || !should_emit_update_notice(subcommand, tail) {
         return false;
     }
     is_check_due_for_channel(record, channel, now_unix)
@@ -327,6 +326,34 @@ fn help_text() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dry_run_suppresses_cached_notices_and_background_checks_on_a_tty() {
+        let env = UpdateCheckEnv::default();
+        let tail = [String::from("--xcode=26.3"), String::from("--dry-run")];
+        for command in ["setup", "sign"] {
+            assert!(should_emit_update_notice(command, &[]));
+            assert!(should_spawn_background_check(
+                command,
+                &[],
+                true,
+                &env,
+                None,
+                Channel::Stable,
+                100_010
+            ));
+            assert!(!should_emit_update_notice(command, &tail));
+            assert!(!should_spawn_background_check(
+                command,
+                &tail,
+                true,
+                &env,
+                None,
+                Channel::Stable,
+                100_010
+            ));
+        }
+    }
 
     #[test]
     fn background_spawn_predicate_checks_tty_subcommand_json_and_channel() {

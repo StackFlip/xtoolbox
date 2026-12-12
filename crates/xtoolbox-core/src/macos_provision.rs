@@ -641,7 +641,15 @@ mod tests {
     impl MockMacProvisionOps {
         fn write_bundle(&self, app: &Path) {
             let contents = app.join("Contents");
-            fs::create_dir_all(contents.join("Developer")).unwrap();
+            let sdk = contents.join(
+                "Developer/Platforms/iPhoneSimulator.platform/Developer/SDKs/iPhoneSimulator26.5.sdk",
+            );
+            fs::create_dir_all(&sdk).unwrap();
+            fs::write(
+                sdk.join("SDKSettings.plist"),
+                "<plist><dict><key>Version</key><string>26.5</string></dict></plist>",
+            )
+            .unwrap();
             let plist = format!(
                 "<plist><dict>\
                  <key>CFBundleIdentifier</key><string>{}</string>\

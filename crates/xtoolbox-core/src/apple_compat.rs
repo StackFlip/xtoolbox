@@ -408,7 +408,7 @@ pub struct MacProvisionPlan {
     pub physical_arch: String,
     /// Selected Xcode version.
     pub selected_xcode_version: String,
-    /// Selected Xcode build (or `"unverified"` for uncataloged `--allow-unverified`).
+    /// Selected Xcode build (or `"unverified"` for an uncataloged download).
     pub selected_xcode_build: String,
     /// Preferred archive variant (`apple_silicon` or `universal`).
     pub selected_xcode_variant: String,
@@ -790,14 +790,12 @@ pub fn resolve_macos_plan(
         &mut warnings,
     )?;
 
-    let chosen_rt = resolve_runtime_choice(matrix, host_ver, &arch, request, &mut warnings)?;
-    let chosen_xc = resolve_xcode_choice(
+    let (chosen_xc, chosen_rt) = resolve_pair(
         matrix,
         host_ver,
         &arch,
         installed_xcodes,
         request,
-        &chosen_rt,
         &mut warnings,
     )?;
 
@@ -820,16 +818,6 @@ pub fn resolve_macos_plan(
     );
     check_disk_budget(host.available_disk_bytes, peak_bytes, seq)?;
 
-    let xcode_action = if need_xcode_download {
-        ProvisionArtifactAction::DownloadAndInstall
-    } else {
-        ProvisionArtifactAction::ReuseInstalled
-    };
-    let runtime_action = if need_runtime_download {
-        ProvisionArtifactAction::DownloadAndInstall
-    } else {
-        ProvisionArtifactAction::ReuseInstalled
-    };
     let evidence = combine_evidence(chosen_xc.evidence, chosen_rt.evidence);
     Ok(MacProvisionPlan {
         matrix_sequence: seq,
@@ -839,16 +827,24 @@ pub fn resolve_macos_plan(
         selected_xcode_build: chosen_xc.build,
         selected_xcode_variant: chosen_xc.variant_id,
         reused_xcode_path: chosen_xc.reused_path,
-        xcode_action,
+        xcode_action: provision_action(need_xcode_download),
         need_apple_auth: need_xcode_download,
         selected_runtime_version: chosen_rt.version,
         selected_runtime_build: chosen_rt.build,
         selected_runtime_variant: chosen_rt.variant_arch,
-        runtime_action,
+        runtime_action: provision_action(need_runtime_download),
         estimated_peak_disk_bytes: peak_bytes,
         evidence,
         warnings,
     })
+}
+
+const fn provision_action(need_download: bool) -> ProvisionArtifactAction {
+    if need_download {
+        ProvisionArtifactAction::DownloadAndInstall
+    } else {
+        ProvisionArtifactAction::ReuseInstalled
+    }
 }
 
 /// Resolved internal Xcode candidate representation before final plan assembly.
@@ -863,12 +859,11 @@ struct ChosenXcode {
 }
 
 /// Resolved internal Simulator runtime candidate representation before final plan assembly.
-struct ChosenRuntime {
+struct ChosenRuntime<'a> {
     version: String,
     build: String,
     variant_arch: String,
-    xcode_min: Option<AppleVersion>,
-    xcode_max: Option<AppleVersion>,
+    row: Option<&'a SimRuntimeRow>,
     dl_bytes: u64,
     installed_bytes: u64,
     evidence: CompatEvidence,
@@ -966,18 +961,159 @@ fn check_unknown_macos_major(
     ))
 }
 
-/// Resolves the target Simulator runtime row and checks host `macOS` + architecture bounds.
-fn resolve_runtime_choice(
-    matrix: &CompatMatrix,
+/// Resolve host constraints before ranking runtimes so both selections use the same builds.
+fn resolve_pair<'a>(
+    matrix: &'a CompatMatrix,
+    host_ver: AppleVersion,
+    arch: &str,
+    installed: &[InstalledXcodeSummary],
+    request: &MacSetupRequest,
+    warnings: &mut Vec<CompatWarning>,
+) -> Result<(ChosenXcode, ChosenRuntime<'a>), CompatResolutionError> {
+    let requested = request.xcode_version.as_deref().map(str::trim);
+    let mut candidates = host_xcode_candidates(matrix, host_ver, arch, request)?;
+    let mut runtime =
+        resolve_runtime_choice(matrix, host_ver, arch, request, &candidates, warnings)?;
+    if let Some(version) = requested
+        && candidates.is_empty()
+    {
+        warnings.push(CompatWarning {
+            code: CompatWarningCode::UnverifiedSelection,
+            message: format!(
+                "Using unverified Xcode '{version}' absent from matrix seq {}",
+                matrix.sequence
+            ),
+        });
+        let xcode = build_unverified_xcode(version, arch, installed, host_ver, &runtime.version);
+        return Ok((xcode, runtime));
+    }
+
+    let fallback = candidates.first().copied();
+    candidates.retain(|xc| match runtime.row {
+        Some(row) => runtime_supports_xcode(matrix, row, xc),
+        None => runtime_meets_xcode_floor(&runtime.version, xc),
+    });
+    if candidates.is_empty()
+        && let (Some(version), Some(row)) = (requested, fallback)
+    {
+        if !request.allow_unverified {
+            return Err(res_err(
+                CompatErrorCode::NoVerifiedCombination,
+                matrix.sequence,
+                format!(
+                    "Xcode {version} is not verified to run iOS {} Simulator runtime.",
+                    runtime.version
+                ),
+                vec![format!(
+                    "Pass '--allow-unverified' to test Xcode {version} with iOS {} anyway.",
+                    runtime.version
+                )],
+            ));
+        }
+        warnings.push(CompatWarning {
+            code: CompatWarningCode::UnverifiedSelection,
+            message: format!(
+                "Using unverified Xcode {version} with iOS {} Simulator runtime (--allow-unverified)",
+                runtime.version
+            ),
+        });
+        runtime.evidence = CompatEvidence::Unverified;
+        candidates.push(row);
+    }
+    let xcode = choose_xcode(
+        &candidates,
+        installed,
+        host_ver,
+        arch,
+        &runtime,
+        matrix.sequence,
+    )?;
+    Ok((xcode, runtime))
+}
+
+/// An empty result for an explicit version means the user opted into an uncataloged Xcode.
+fn host_xcode_candidates<'a>(
+    matrix: &'a CompatMatrix,
     host_ver: AppleVersion,
     arch: &str,
     request: &MacSetupRequest,
+) -> Result<Vec<&'a XcodeReleaseRow>, CompatResolutionError> {
+    let requested = request.xcode_version.as_deref().map(str::trim);
+    let candidates: Vec<_> = matrix
+        .xcodes
+        .iter()
+        .filter(|xc| {
+            let matches = match requested {
+                Some(version) => xc.version == version,
+                None => xc.channel == CompatChannel::Release,
+            };
+            matches && xcode_fits_host(xc, host_ver, arch)
+        })
+        .collect();
+    let Some(version) = requested.filter(|_| candidates.is_empty()) else {
+        return Ok(candidates);
+    };
+    if let Some(row) = matrix.xcodes.iter().find(|xc| xc.version == version) {
+        return Err(res_err(
+            CompatErrorCode::XcodeIncompatibleWithHost,
+            matrix.sequence,
+            format!(
+                "Xcode {} ({}) requires macOS {} (max {:?}) on {:?}, incompatible with macOS {host_ver} ({arch}).",
+                row.version, row.build, row.macos_min, row.macos_max, row.archs
+            ),
+            vec![String::from(
+                "Omit '--xcode' to let xtoolbox pick a host-compatible Xcode automatically.",
+            )],
+        ));
+    }
+    if request.allow_unverified {
+        return Ok(candidates);
+    }
+    Err(res_err(
+        CompatErrorCode::UnknownXcode,
+        matrix.sequence,
+        format!(
+            "Xcode '{version}' is not in compatibility matrix seq {}.",
+            matrix.sequence
+        ),
+        vec![
+            String::from("Run 'xtoolbox update' to refresh supported Xcode releases."),
+            format!(
+                "Or pass '--xcode {version} --allow-unverified' to test outside curated bounds."
+            ),
+        ],
+    ))
+}
+
+/// Prefer a compatible pair, retaining an explicit unmatched runtime for precise diagnostics.
+fn resolve_runtime_choice<'a>(
+    matrix: &'a CompatMatrix,
+    host_ver: AppleVersion,
+    arch: &str,
+    request: &MacSetupRequest,
+    candidates: &[&XcodeReleaseRow],
     warnings: &mut Vec<CompatWarning>,
-) -> Result<ChosenRuntime, CompatResolutionError> {
-    if let Some(raw_req) = &request.ios_runtime {
-        let clean = strip_ios_family_prefix(raw_req);
-        if let Some(row) = find_runtime_match(&matrix.runtimes, clean) {
-            return validate_runtime_for_host(matrix, row, host_ver, arch);
+) -> Result<ChosenRuntime<'a>, CompatResolutionError> {
+    let query = request.ios_runtime.as_deref().map(strip_ios_family_prefix);
+    let unknown_xcode = request.xcode_version.is_some() && candidates.is_empty();
+    let mut matching = matrix
+        .runtimes
+        .iter()
+        .filter(|rt| runtime_matches(rt, query));
+    let mut on_host = matching
+        .clone()
+        .filter(|rt| runtime_fits_host(rt, host_ver, arch));
+    if let Some(row) = on_host.clone().find(|rt| {
+        unknown_xcode
+            || candidates
+                .iter()
+                .any(|xc| runtime_supports_xcode(matrix, rt, xc))
+    }) {
+        return build_chosen_runtime(row, arch);
+    }
+    if let Some(clean) = query {
+        if let Some(row) = on_host.next().or_else(|| matching.next()) {
+            return validate_runtime_for_host(matrix, row, host_ver, arch, candidates);
         }
         if request.allow_unverified {
             warnings.push(CompatWarning {
@@ -991,8 +1127,7 @@ fn resolve_runtime_choice(
                 version: clean.to_owned(),
                 build: String::from("unverified"),
                 variant_arch: String::from(arch),
-                xcode_min: None,
-                xcode_max: None,
+                row: None,
                 dl_bytes: 9_000_000_000,
                 installed_bytes: 10_500_000_000,
                 evidence: CompatEvidence::Unverified,
@@ -1000,45 +1135,36 @@ fn resolve_runtime_choice(
         }
         return Err(unknown_runtime_err(matrix, clean));
     }
-    let best = matrix
-        .runtimes
-        .iter()
-        .filter(|rt| rt.channel == CompatChannel::Release && runtime_fits_host(rt, host_ver, arch))
-        .find(|rt| {
-            matrix.xcodes.iter().any(|xc| {
-                xcode_fits_host(xc, host_ver, arch) && runtime_supports_xcode(matrix, rt, xc)
-            })
-        })
-        .ok_or_else(|| {
-            res_err(
-                CompatErrorCode::NoVerifiedCombination,
-                matrix.sequence,
-                format!("No verified iOS Simulator runtime fits macOS {host_ver} ({arch})."),
-                vec![String::from(
-                    "Run 'xtoolbox update' or specify '--xcode <ver> --allow-unverified'.",
-                )],
-            )
-        })?;
-    build_chosen_runtime(best, arch)
+    Err(res_err(
+        CompatErrorCode::NoVerifiedCombination,
+        matrix.sequence,
+        format!(
+            "No verified iOS Simulator runtime fits macOS {host_ver} ({arch}) and the requested Xcode."
+        ),
+        vec![String::from(
+            "Run 'xtoolbox update' or select another Xcode.",
+        )],
+    ))
 }
 
 /// Validates a matched [`SimRuntimeRow`] against host `macOS` and CPU architecture.
-fn validate_runtime_for_host(
+fn validate_runtime_for_host<'a>(
     matrix: &CompatMatrix,
-    row: &SimRuntimeRow,
+    row: &'a SimRuntimeRow,
     host_ver: AppleVersion,
     arch: &str,
-) -> Result<ChosenRuntime, CompatResolutionError> {
+    candidates: &[&XcodeReleaseRow],
+) -> Result<ChosenRuntime<'a>, CompatResolutionError> {
     let min_os = AppleVersion::parse(&row.macos_min).unwrap_or(host_ver);
     if host_ver.triple() < min_os.triple() {
-        let best_alt = best_runtime_for_host(matrix, host_ver, arch);
+        let best_alt = best_runtime_for_host(matrix, host_ver, arch, candidates);
         let mut remediation = vec![format!(
             "Upgrade host macOS to {} or later to run iOS {} ({}).",
             row.macos_min, row.version, row.build
         )];
         if let Some(alt) = best_alt {
             remediation.push(format!(
-                "Or keep macOS {host_ver} and run 'xtoolbox setup --ios-runtime {}' instead.",
+                "Or keep macOS {host_ver} and run 'xtoolbox setup --dry-run --ios-runtime {}' instead.",
                 alt.version
             ));
         }
@@ -1073,66 +1199,34 @@ fn validate_runtime_for_host(
     build_chosen_runtime(row, arch)
 }
 
-/// Resolves the target Xcode (reusing installed compatible Xcode whenever valid).
-fn resolve_xcode_choice(
-    matrix: &CompatMatrix,
+/// Prefer a usable active installation, then the newest usable installation in matrix order.
+fn choose_xcode(
+    candidates: &[&XcodeReleaseRow],
+    installed: &[InstalledXcodeSummary],
     host_ver: AppleVersion,
     arch: &str,
-    installed_xcodes: &[InstalledXcodeSummary],
-    request: &MacSetupRequest,
-    runtime: &ChosenRuntime,
-    warnings: &mut Vec<CompatWarning>,
+    runtime: &ChosenRuntime<'_>,
+    sequence: u64,
 ) -> Result<ChosenXcode, CompatResolutionError> {
-    if let Some(req_xc) = &request.xcode_version {
-        let clean = req_xc.trim();
-        if let Some(row) = matrix.xcodes.iter().find(|x| x.version == clean) {
-            return validate_explicit_xcode(
-                matrix,
-                row,
-                host_ver,
-                arch,
-                installed_xcodes,
-                runtime,
-                request,
-            );
+    let mut reused = None;
+    for row in candidates {
+        if let Some(local) = find_installed_xcode(
+            installed,
+            &row.version,
+            Some(&row.build),
+            host_ver,
+            &runtime.version,
+        ) {
+            if local.active {
+                return build_chosen_xcode(row, arch, Some(local.path.clone()));
+            }
+            if reused.is_none() {
+                reused = Some((*row, local));
+            }
         }
-        if request.allow_unverified {
-            warnings.push(CompatWarning {
-                code: CompatWarningCode::UnverifiedSelection,
-                message: format!(
-                    "Using unverified Xcode '{clean}' absent from matrix seq {}",
-                    matrix.sequence
-                ),
-            });
-            return Ok(build_unverified_xcode(clean, arch, installed_xcodes));
-        }
-        return Err(res_err(
-            CompatErrorCode::UnknownXcode,
-            matrix.sequence,
-            format!(
-                "Xcode '{clean}' is not in compatibility matrix seq {}.",
-                matrix.sequence
-            ),
-            vec![
-                String::from("Run 'xtoolbox update' to refresh supported Xcode releases."),
-                format!(
-                    "Or pass '--xcode {clean} --allow-unverified' to test outside curated bounds."
-                ),
-            ],
-        ));
     }
-
-    let candidates: Vec<&XcodeReleaseRow> = matrix
-        .xcodes
-        .iter()
-        .filter(|xc| {
-            xc.channel == CompatChannel::Release
-                && xcode_fits_host(xc, host_ver, arch)
-                && runtime_row_compatible_with_chosen(matrix, runtime, xc)
-        })
-        .collect();
-    if let Some(reused) = pick_reused_xcode(installed_xcodes, &candidates, host_ver, arch) {
-        return Ok(reused);
+    if let Some((row, local)) = reused {
+        return build_chosen_xcode(row, arch, Some(local.path.clone()));
     }
     let preferred = candidates
         .iter()
@@ -1142,7 +1236,7 @@ fn resolve_xcode_choice(
         .ok_or_else(|| {
             res_err(
                 CompatErrorCode::NoVerifiedCombination,
-                matrix.sequence,
+                sequence,
                 format!(
                     "No verified Xcode satisfies macOS {host_ver} ({arch}) for iOS {}.",
                     runtime.version
@@ -1155,100 +1249,49 @@ fn resolve_xcode_choice(
     build_chosen_xcode(preferred, arch, None)
 }
 
-/// Validates explicit `--xcode` against hard host constraints and target runtime bounds.
-fn validate_explicit_xcode(
-    matrix: &CompatMatrix,
-    row: &XcodeReleaseRow,
-    host_ver: AppleVersion,
-    arch: &str,
-    installed_xcodes: &[InstalledXcodeSummary],
-    runtime: &ChosenRuntime,
-    request: &MacSetupRequest,
-) -> Result<ChosenXcode, CompatResolutionError> {
-    if !xcode_fits_host(row, host_ver, arch) {
-        return Err(res_err(
-            CompatErrorCode::XcodeIncompatibleWithHost,
-            matrix.sequence,
-            format!(
-                "Xcode {} ({}) requires macOS {} (max {:?}) on {:?}, incompatible with macOS {host_ver} ({arch}).",
-                row.version, row.build, row.macos_min, row.macos_max, row.archs
-            ),
-            vec![String::from(
-                "Omit '--xcode' to let xtoolbox pick a host-compatible Xcode automatically.",
-            )],
-        ));
-    }
-    if !runtime_row_compatible_with_chosen(matrix, runtime, row) && !request.allow_unverified {
-        return Err(res_err(
-            CompatErrorCode::NoVerifiedCombination,
-            matrix.sequence,
-            format!(
-                "Xcode {} is not verified to run iOS {} Simulator runtime.",
-                row.version, runtime.version
-            ),
-            vec![format!(
-                "Pass '--allow-unverified' to test Xcode {} with iOS {} anyway.",
-                row.version, runtime.version
-            )],
-        ));
-    }
-    let reused = find_installed_matching_xcode(installed_xcodes, row);
-    build_chosen_xcode(row, arch, reused.map(|ix| ix.path.clone()))
-}
-
-/// Selects a compatible already-installed Xcode (preferring active) if one matches `candidates`.
-fn pick_reused_xcode(
-    installed: &[InstalledXcodeSummary],
-    candidates: &[&XcodeReleaseRow],
-    host_ver: AppleVersion,
-    arch: &str,
-) -> Option<ChosenXcode> {
-    let mut matches: Vec<(&InstalledXcodeSummary, &XcodeReleaseRow)> = Vec::new();
-    for ix in installed {
-        let local_ok =
-            AppleVersion::parse(&ix.min_macos).is_none_or(|m| m.triple() <= host_ver.triple());
-        if !local_ok {
-            continue;
-        }
-        if let Some(row) = candidates.iter().copied().find(|c| c.version == ix.version) {
-            matches.push((ix, row));
-        }
-    }
-    matches.sort_by(|a, b| {
-        b.0.active.cmp(&a.0.active).then_with(|| {
-            AppleVersion::parse(&b.1.version)
-                .map(AppleVersion::triple)
-                .cmp(&AppleVersion::parse(&a.1.version).map(AppleVersion::triple))
-        })
-    });
-    let (ix, row) = matches.first().copied()?;
-    build_chosen_xcode(row, arch, Some(ix.path.clone())).ok()
-}
-
-/// Checks whether a local `InstalledXcodeSummary` matches a curated [`XcodeReleaseRow`].
-fn find_installed_matching_xcode<'a>(
+/// Local bundle metadata must independently establish host and SDK compatibility.
+fn find_installed_xcode<'a>(
     installed: &'a [InstalledXcodeSummary],
-    row: &XcodeReleaseRow,
+    version: &str,
+    build: Option<&str>,
+    host_ver: AppleVersion,
+    runtime: &str,
 ) -> Option<&'a InstalledXcodeSummary> {
+    let target = AppleVersion::parse(runtime)?;
     installed
         .iter()
-        .filter(|ix| ix.version == row.version && (ix.build == row.build || ix.build.is_empty()))
-        .max_by_key(|ix| ix.active)
+        .filter(|xc| {
+            if xc.version != version {
+                return false;
+            }
+            let build_matches = match build {
+                Some(expected) => xc.build == expected,
+                None => {
+                    validate_version_str(&xc.build).is_ok()
+                        && !matches!(xc.build.as_str(), "unknown" | "unverified")
+                }
+            };
+            let host_ok = AppleVersion::parse(&xc.min_macos)
+                .is_some_and(|min| min.triple() <= host_ver.triple());
+            let sdk_ok = AppleVersion::parse(&xc.bundled_ios_sdk)
+                .is_some_and(|sdk| sdk.triple() >= target.triple());
+            build_matches && host_ok && sdk_ok
+        })
+        .max_by_key(|xc| xc.active)
 }
 
-/// Checks if an installed Xcode satisfies an unverified `--xcode` version request.
+/// Only an explicit uncataloged version can use the build ID from a local bundle.
 fn build_unverified_xcode(
     clean: &str,
     arch: &str,
     installed: &[InstalledXcodeSummary],
+    host_ver: AppleVersion,
+    runtime: &str,
 ) -> ChosenXcode {
-    let reused_path = installed
-        .iter()
-        .find(|ix| ix.version == clean)
-        .map(|ix| ix.path.clone());
+    let local = find_installed_xcode(installed, clean, None, host_ver, runtime);
     ChosenXcode {
         version: clean.to_owned(),
-        build: String::from("unverified"),
+        build: local.map_or_else(|| String::from("unverified"), |xc| xc.build.clone()),
         variant_id: String::from(if arch == "arm64" {
             "apple_silicon"
         } else {
@@ -1256,16 +1299,16 @@ fn build_unverified_xcode(
         }),
         dl_bytes: 4_500_000_000,
         expanded_bytes: 16_000_000_000,
-        reused_path,
+        reused_path: local.map(|xc| xc.path.clone()),
         evidence: CompatEvidence::Unverified,
     }
 }
 
 /// Constructs [`ChosenRuntime`] picking `arm64` variant before `universal` on Apple Silicon.
-fn build_chosen_runtime(
-    row: &SimRuntimeRow,
+fn build_chosen_runtime<'a>(
+    row: &'a SimRuntimeRow,
     arch: &str,
-) -> Result<ChosenRuntime, CompatResolutionError> {
+) -> Result<ChosenRuntime<'a>, CompatResolutionError> {
     let preferred = row
         .variants
         .iter()
@@ -1286,8 +1329,7 @@ fn build_chosen_runtime(
         version: row.version.clone(),
         build: row.build.clone(),
         variant_arch: preferred.arch.clone(),
-        xcode_min: AppleVersion::parse(&row.xcode_min),
-        xcode_max: row.xcode_max.as_deref().and_then(AppleVersion::parse),
+        row: Some(row),
         dl_bytes: preferred.approx_download_bytes,
         installed_bytes: preferred.approx_installed_bytes,
         evidence: row.evidence,
@@ -1355,7 +1397,7 @@ fn normalize_host_arch(raw: &str, seq: u64) -> Result<String, CompatResolutionEr
     }
 }
 
-/// Strips optional `iOS-` / `iOS ` prefix and `.x` family suffix cleanly.
+/// Strips an optional `iOS-` or `iOS ` prefix while retaining any family suffix.
 fn strip_ios_family_prefix(raw: &str) -> &str {
     let mut s = raw.trim();
     if s.get(..4)
@@ -1366,19 +1408,23 @@ fn strip_ios_family_prefix(raw: &str) -> &str {
     s
 }
 
-/// Finds exact version or highest family match (for example `"27.x"` -> highest `27.*` release).
-fn find_runtime_match<'a>(runtimes: &'a [SimRuntimeRow], query: &str) -> Option<&'a SimRuntimeRow> {
-    if let Some(major_raw) = query
+/// A default or family request selects releases only. An exact version can opt into a prerelease.
+fn runtime_matches(rt: &SimRuntimeRow, query: Option<&str>) -> bool {
+    if !rt.platform.eq_ignore_ascii_case("iOS") {
+        return false;
+    }
+    let Some(query) = query else {
+        return rt.channel == CompatChannel::Release;
+    };
+    if let Some(major) = query
         .strip_suffix(".x")
         .or_else(|| query.strip_suffix(".X"))
-        && let Some(major) = parse_ascii_u32(major_raw)
+        .and_then(parse_ascii_u32)
     {
-        return runtimes
-            .iter()
-            .filter(|rt| rt.channel == CompatChannel::Release)
-            .find(|rt| AppleVersion::parse(&rt.version).is_some_and(|v| v.major == major));
+        return rt.channel == CompatChannel::Release
+            && AppleVersion::parse(&rt.version).is_some_and(|v| v.major == major);
     }
-    runtimes.iter().find(|rt| rt.version == query)
+    rt.version == query
 }
 
 /// Checks whether a [`SimRuntimeRow`] meets host `macOS` version and arch limits.
@@ -1418,9 +1464,6 @@ fn runtime_supports_xcode(matrix: &CompatMatrix, rt: &SimRuntimeRow, xc: &XcodeR
     let Some(xc_ver) = AppleVersion::parse(&xc.version) else {
         return false;
     };
-    let Some(rt_ver) = AppleVersion::parse(&rt.version) else {
-        return false;
-    };
     let min_xc_ok =
         AppleVersion::parse(&rt.xcode_min).is_some_and(|m| xc_ver.triple() >= m.triple());
     let max_xc_ok = rt
@@ -1428,52 +1471,31 @@ fn runtime_supports_xcode(matrix: &CompatMatrix, rt: &SimRuntimeRow, xc: &XcodeR
         .as_deref()
         .and_then(AppleVersion::parse)
         .is_none_or(|m| xc_ver.triple() <= m.triple());
-    let floor_ok =
-        AppleVersion::parse(&xc.simulator_ios_min).is_some_and(|f| rt_ver.triple() >= f.triple());
-    min_xc_ok && max_xc_ok && floor_ok
+    min_xc_ok && max_xc_ok && runtime_meets_xcode_floor(&rt.version, xc)
 }
 
-/// Checks compatibility between an [`XcodeReleaseRow`] and an already selected [`ChosenRuntime`].
-fn runtime_row_compatible_with_chosen(
-    matrix: &CompatMatrix,
-    rt: &ChosenRuntime,
-    xc: &XcodeReleaseRow,
-) -> bool {
-    if let Some(ov) = matrix.support_overrides.iter().find(|o| {
-        o.xcode_version == xc.version
-            && o.xcode_build == xc.build
-            && o.runtime_version == rt.version
-            && o.runtime_build == rt.build
-    }) {
-        return ov.allowed;
-    }
-    let Some(xc_ver) = AppleVersion::parse(&xc.version) else {
+fn runtime_meets_xcode_floor(runtime: &str, xc: &XcodeReleaseRow) -> bool {
+    let Some(rt_ver) = AppleVersion::parse(runtime) else {
         return false;
     };
-    let Some(rt_ver) = AppleVersion::parse(&rt.version) else {
-        return false;
-    };
-    let min_ok = rt.xcode_min.is_none_or(|m| xc_ver.triple() >= m.triple());
-    let max_ok = rt.xcode_max.is_none_or(|m| xc_ver.triple() <= m.triple());
-    let floor_ok =
-        AppleVersion::parse(&xc.simulator_ios_min).is_some_and(|f| rt_ver.triple() >= f.triple());
-    min_ok && max_ok && floor_ok
+    AppleVersion::parse(&xc.simulator_ios_min).is_some_and(|f| rt_ver.triple() >= f.triple())
 }
 
-/// Returns the highest release Simulator runtime supported by `host_ver` and `arch`.
+/// Suggest only alternatives that work with the same host and Xcode constraints.
 fn best_runtime_for_host<'a>(
     matrix: &'a CompatMatrix,
     host_ver: AppleVersion,
     arch: &str,
+    candidates: &[&XcodeReleaseRow],
 ) -> Option<&'a SimRuntimeRow> {
     matrix
         .runtimes
         .iter()
-        .filter(|rt| rt.channel == CompatChannel::Release && runtime_fits_host(rt, host_ver, arch))
+        .filter(|rt| runtime_matches(rt, None) && runtime_fits_host(rt, host_ver, arch))
         .find(|rt| {
-            matrix.xcodes.iter().any(|xc| {
-                xcode_fits_host(xc, host_ver, arch) && runtime_supports_xcode(matrix, rt, xc)
-            })
+            candidates
+                .iter()
+                .any(|xc| runtime_supports_xcode(matrix, rt, xc))
         })
 }
 
@@ -1520,7 +1542,7 @@ fn check_disk_budget(
                 "Insufficient free disk space: {free} bytes available, {peak_bytes} bytes peak required."
             ),
             vec![format!(
-                "Free at least {} GiB before running 'xtoolbox setup'.",
+                "Ensure at least {} GiB is free, then rerun 'xtoolbox setup --dry-run'.",
                 peak_bytes / (1024 * 1024 * 1024) + 1
             )],
         ));
@@ -1680,6 +1702,146 @@ mod tests {
     }
 
     #[test]
+    fn explicit_xcode_constrains_default_and_family_runtime_selection() {
+        let matrix = bundled_compat_matrix().unwrap();
+        let host = scaleway_host("26.4");
+        for ios_runtime in [None, Some(String::from("26.x"))] {
+            for allow_unverified in [false, true] {
+                let request = MacSetupRequest {
+                    xcode_version: Some(String::from("26.3")),
+                    ios_runtime: ios_runtime.clone(),
+                    allow_unverified,
+                };
+                let plan = resolve_macos_plan(&matrix, &host, &[], &[], &request).unwrap();
+                assert_eq!(plan.selected_xcode_version, "26.3");
+                assert_eq!(plan.selected_runtime_version, "26.2");
+                assert_eq!(plan.evidence, CompatEvidence::Derived);
+                assert_eq!(plan.warnings, [] as [CompatWarning; 0]);
+            }
+        }
+    }
+
+    #[test]
+    fn newer_runtime_remediation_respects_the_requested_xcode() {
+        let matrix = bundled_compat_matrix().unwrap();
+        let request = MacSetupRequest {
+            xcode_version: Some(String::from("26.3")),
+            ios_runtime: Some(String::from("27.x")),
+            allow_unverified: true,
+        };
+        let err =
+            resolve_macos_plan(&matrix, &scaleway_host("26.4"), &[], &[], &request).unwrap_err();
+        assert_eq!(err.code, CompatErrorCode::RuntimeRequiresNewerMacos);
+        assert!(
+            err.remediation
+                .iter()
+                .any(|step| step.contains("--ios-runtime 26.2"))
+        );
+    }
+
+    #[test]
+    fn forced_incompatible_pair_is_unverified_and_warns() {
+        let matrix = bundled_compat_matrix().unwrap();
+        let host = scaleway_host("26.4");
+        let mut request = MacSetupRequest {
+            xcode_version: Some(String::from("26.3")),
+            ios_runtime: Some(String::from("26.5")),
+            allow_unverified: false,
+        };
+        let err = resolve_macos_plan(&matrix, &host, &[], &[], &request).unwrap_err();
+        assert_eq!(err.code, CompatErrorCode::NoVerifiedCombination);
+        request.allow_unverified = true;
+        let plan = resolve_macos_plan(&matrix, &host, &[], &[], &request).unwrap();
+        assert_eq!(plan.selected_xcode_version, "26.3");
+        assert_eq!(plan.selected_runtime_version, "26.5");
+        assert_eq!(plan.evidence, CompatEvidence::Unverified);
+        assert!(plan.warnings.iter().any(|warning| {
+            warning.code == CompatWarningCode::UnverifiedSelection
+                && warning.message.contains("26.3")
+                && warning.message.contains("26.5")
+        }));
+        let err =
+            resolve_macos_plan(&matrix, &scaleway_host("15.6"), &[], &[], &request).unwrap_err();
+        assert_eq!(err.code, CompatErrorCode::RuntimeRequiresNewerMacos);
+    }
+
+    fn local_xcode(
+        version: &str,
+        build: &str,
+        min_macos: &str,
+        sdk: &str,
+    ) -> InstalledXcodeSummary {
+        InstalledXcodeSummary {
+            path: PathBuf::from("/Applications/Xcode.app"),
+            version: version.to_owned(),
+            build: build.to_owned(),
+            min_macos: min_macos.to_owned(),
+            bundled_ios_sdk: sdk.to_owned(),
+            active: true,
+        }
+    }
+
+    #[test]
+    fn automatic_and_explicit_reuse_require_matching_build_host_and_sdk() {
+        let matrix = bundled_compat_matrix().unwrap();
+        let host = scaleway_host("26.4");
+        for xcode_version in [None, Some(String::from("26.6"))] {
+            let request = MacSetupRequest {
+                xcode_version,
+                ..MacSetupRequest::default()
+            };
+            for (build, min_macos, sdk) in [
+                ("17F112", "26.2", "26.5"),
+                ("", "26.2", "26.5"),
+                ("17F113", "26.4.1", "26.5"),
+                ("17F113", "unknown", "26.5"),
+                ("17F113", "26.2", "26.4"),
+                ("17F113", "26.2", "unknown"),
+            ] {
+                let installed = [local_xcode("26.6", build, min_macos, sdk)];
+                let plan = resolve_macos_plan(&matrix, &host, &installed, &[], &request).unwrap();
+                assert_eq!(plan.selected_xcode_build, "17F113");
+                assert_eq!(
+                    plan.xcode_action,
+                    ProvisionArtifactAction::DownloadAndInstall
+                );
+                assert!(plan.reused_xcode_path.is_none());
+                assert!(plan.need_apple_auth);
+            }
+            let installed = [local_xcode("26.6", "17F113", "26.4.0", "26.5.0")];
+            let plan = resolve_macos_plan(&matrix, &host, &installed, &[], &request).unwrap();
+            assert_eq!(plan.xcode_action, ProvisionArtifactAction::ReuseInstalled);
+            assert!(!plan.need_apple_auth);
+        }
+    }
+
+    #[test]
+    fn uncataloged_xcode_reuse_requires_local_evidence_and_reports_actual_build() {
+        let matrix = bundled_compat_matrix().unwrap();
+        let host = scaleway_host("26.4");
+        let request = MacSetupRequest {
+            xcode_version: Some(String::from("26.9")),
+            ios_runtime: Some(String::from("26.5")),
+            allow_unverified: true,
+        };
+        for local in [
+            local_xcode("26.9", "17X1", "26.5", "26.5"),
+            local_xcode("26.9", "17X1", "26.2", "26.2"),
+            local_xcode("26.9", "unknown", "26.2", "26.5"),
+            local_xcode("26.8", "17X1", "26.2", "26.5"),
+        ] {
+            let plan = resolve_macos_plan(&matrix, &host, &[local], &[], &request).unwrap();
+            assert!(plan.reused_xcode_path.is_none());
+            assert_eq!(plan.selected_xcode_build, "unverified");
+        }
+        let installed = [local_xcode("26.9", "17X1", "26.2", "26.5")];
+        let plan = resolve_macos_plan(&matrix, &host, &installed, &[], &request).unwrap();
+        assert_eq!(plan.xcode_action, ProvisionArtifactAction::ReuseInstalled);
+        assert_eq!(plan.selected_xcode_build, "17X1");
+        assert_eq!(plan.evidence, CompatEvidence::Unverified);
+    }
+
+    #[test]
     fn enforces_staleness_and_override_rules() {
         let matrix = bundled_compat_matrix().unwrap();
 
@@ -1725,33 +1887,16 @@ mod tests {
         .unwrap_err();
         assert_eq!(hard_err.code, CompatErrorCode::XcodeIncompatibleWithHost);
 
-        // Unknown --xcode 26.9 fails closed by default, passes with allow_unverified.
-        let unk_err = resolve_macos_plan(
-            &matrix,
-            &scaleway_host("26.4"),
-            &[],
-            &[],
-            &MacSetupRequest {
-                xcode_version: Some(String::from("26.9")),
-                ios_runtime: Some(String::from("26.5")),
-                allow_unverified: false,
-            },
-        )
-        .unwrap_err();
+        let host = scaleway_host("26.4");
+        let mut request = MacSetupRequest {
+            xcode_version: Some(String::from("26.9")),
+            ios_runtime: Some(String::from("26.5")),
+            allow_unverified: false,
+        };
+        let unk_err = resolve_macos_plan(&matrix, &host, &[], &[], &request).unwrap_err();
         assert_eq!(unk_err.code, CompatErrorCode::UnknownXcode);
-
-        let allowed = resolve_macos_plan(
-            &matrix,
-            &scaleway_host("26.4"),
-            &[],
-            &[],
-            &MacSetupRequest {
-                xcode_version: Some(String::from("26.9")),
-                ios_runtime: Some(String::from("26.5")),
-                allow_unverified: true,
-            },
-        )
-        .unwrap();
+        request.allow_unverified = true;
+        let allowed = resolve_macos_plan(&matrix, &host, &[], &[], &request).unwrap();
         assert_eq!(allowed.evidence, CompatEvidence::Unverified);
     }
 

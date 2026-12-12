@@ -36,7 +36,7 @@ use xtoolbox_core::mobile_asset::{
 use xtoolbox_core::paths::ToolboxPaths;
 use xtoolbox_core::setup::{
     SetupDryRunOptions, SetupDryRunReport, SetupEvent, SetupOptions, SetupReport, SetupStep,
-    plan_setup_dry_run, run_setup,
+    plan_setup_dry_run, reject_if_root, run_setup,
 };
 use xtoolbox_core::{PRODUCT_NAME, validate_version_str};
 
@@ -1116,6 +1116,9 @@ pub fn cmd_setup(
         Ok(parsed) => parsed,
         Err(msg) => return fail_msg(stderr, &msg),
     };
+    if let Err(err) = reject_if_root(None) {
+        return fail_msg(stderr, &err.to_string());
+    }
     if flags.mode == SetupRunMode::DryRun {
         return run_setup_dry_run_cli(&flags, paths, stdout, stderr);
     }
@@ -1240,6 +1243,9 @@ fn apply_setup_equals_flag(flags: &mut SetupFlags, arg: &str) -> Result<(), Stri
     Ok(())
 }
 
+/// Allow room for a version, platform prefix and surrounding whitespace at the prompt.
+const RUNTIME_CHOICE_BYTES_MAX: u64 = 128;
+
 /// Renders arch-aware iOS Simulator runtime choices on `stderr` and reads one selection.
 fn prompt_ios_runtime_choice(
     host_arch: &str,
@@ -1265,11 +1271,30 @@ fn prompt_ios_runtime_choice(
     }
     write_raw(stderr, format_args!("Choice [1]: "));
     if let Err(_err) = stderr.flush() {}
-    let mut line = String::new();
-    if input.read_line(&mut line).is_err() {
-        return None;
+    let mut line = Vec::new();
+    input
+        .take(RUNTIME_CHOICE_BYTES_MAX + 1)
+        .read_until(b'\n', &mut line)
+        .ok()?;
+    if line.len() as u64 <= RUNTIME_CHOICE_BYTES_MAX
+        && let Ok(text) = std::str::from_utf8(&line)
+        && let Some(choice) = parse_runtime_choice(host_arch, text.trim(), &choices)
+    {
+        return Some(choice);
     }
-    let picked = line.trim();
+    let default = recommended_ios_runtime_for_arch(host_arch).version;
+    write_line(
+        stderr,
+        format_args!("[setup] warning: unrecognized choice, using recommended iOS {default}"),
+    );
+    Some(default)
+}
+
+fn parse_runtime_choice(
+    host_arch: &str,
+    picked: &str,
+    choices: &[xtoolbox_core::xsim::IosRuntimeChoice],
+) -> Option<String> {
     if picked.is_empty() {
         return Some(recommended_ios_runtime_for_arch(host_arch).version);
     }
@@ -1283,7 +1308,7 @@ fn prompt_ios_runtime_choice(
     {
         return Some(normalized);
     }
-    Some(recommended_ios_runtime_for_arch(host_arch).version)
+    None
 }
 
 fn parse_ios_runtime_value(raw: &str) -> Result<String, String> {
@@ -2253,6 +2278,34 @@ esac
             prompt_ios_runtime_choice("x86_64", &mut explicit, &mut Vec::new()).as_deref(),
             Some("27.0")
         );
+    }
+
+    #[test]
+    fn runtime_prompt_warns_only_for_unrecognized_choices() {
+        for picked in ["garbage", "0", "3", "26.4"] {
+            let mut stderr = Vec::new();
+            let mut input = io::Cursor::new(format!("{picked}\n"));
+            let version = prompt_ios_runtime_choice("x86_64", &mut input, &mut stderr);
+            assert_eq!(version.as_deref(), Some("26.5"));
+            let rendered = String::from_utf8(stderr).unwrap();
+            let warning = rendered
+                .lines()
+                .find(|line| line.contains("warning"))
+                .unwrap();
+            assert!(warning.contains("26.5"));
+        }
+        for picked in ["", "\n", "2\n", "27.x\n"] {
+            let mut stderr = Vec::new();
+            let mut input = io::Cursor::new(picked);
+            let version = prompt_ios_runtime_choice("x86_64", &mut input, &mut stderr);
+            let expected = if picked.trim().is_empty() {
+                "26.5"
+            } else {
+                "27.0"
+            };
+            assert_eq!(version.as_deref(), Some(expected));
+            assert!(!String::from_utf8(stderr).unwrap().contains("warning"));
+        }
     }
 
     fn synthetic_xip(version: &str, body: &[u8]) -> Vec<u8> {
