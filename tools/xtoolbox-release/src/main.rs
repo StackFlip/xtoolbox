@@ -11,10 +11,11 @@ use std::process::ExitCode;
 use serde::Serialize;
 use xtoolbox_core::manifest::{Channel, PRODUCTION_MINISIGN_PUBKEY};
 use xtoolbox_release::{
-    BuildManifestOptions, BuildZsyncOptions, CompatCheckOptions, KeygenOptions,
-    PackageTarballOptions, PromoteReleaseOptions, PromoteVerifyOptions, ReleaseError,
-    SecretKeySource, VerifyReleaseOptions, run_build_manifest, run_build_zsync, run_compat_check,
-    run_keygen, run_package_tarball, run_promote_release, run_verify_release,
+    BuildManifestOptions, BuildZsyncOptions, CompatCheckOptions, CompatVerifyIndexOptions,
+    CompatVerifyIndexReport, KeygenOptions, PackageTarballOptions, PromoteReleaseOptions,
+    PromoteVerifyOptions, ReleaseError, SecretKeySource, VerifyReleaseOptions, run_build_manifest,
+    run_build_zsync, run_compat_check, run_compat_verify_index, run_keygen, run_package_tarball,
+    run_promote_release, run_verify_release,
 };
 
 const USAGE: &str = "\
@@ -35,6 +36,8 @@ Usage:
       [--published-at <RFC3339-UTC>] [--require-production-pubkey]
       [--verify-binary-format] [--require-static-linux] [--allow-loopback-http] [--json]
   xtoolbox-release compat-check --file <path> [--require-embedded-match] [--json]
+  xtoolbox-release compat-verify-index --file <compatibility.json>
+      --index <index2.dvtdownloadableindex> [--json]
 ";
 
 #[derive(Debug)]
@@ -62,6 +65,10 @@ enum ParsedCommand {
     },
     Promote {
         options: PromoteReleaseOptions,
+        json: bool,
+    },
+    CompatVerifyIndex {
+        options: CompatVerifyIndexOptions,
         json: bool,
     },
     CompatCheck {
@@ -158,6 +165,9 @@ fn execute_command(cmd: ParsedCommand, stdout: &mut impl Write) -> Result<(), Re
             execute_verify_release(&options, json, stdout)
         }
         ParsedCommand::Promote { options, json } => execute_promote(&options, json, stdout),
+        ParsedCommand::CompatVerifyIndex { options, json } => {
+            execute_compat_verify_index(&options, json, stdout)
+        }
         ParsedCommand::CompatCheck { options, json } => {
             execute_compat_check(&options, json, stdout)
         }
@@ -231,6 +241,77 @@ fn execute_compat_check(
     emit_output(stdout, json, &report, &text)
 }
 
+fn execute_compat_verify_index(
+    options: &CompatVerifyIndexOptions,
+    json: bool,
+    stdout: &mut impl Write,
+) -> Result<(), ReleaseError> {
+    let report = run_compat_verify_index(options)?;
+    if json {
+        write_json(stdout, &report)?;
+    } else {
+        write_index_report(stdout, &report)?;
+    }
+    if !report.ok {
+        return Err(ReleaseError::VerificationFailed(
+            "matrix minimum versions fall below simulator host requirements".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn write_index_report(
+    stdout: &mut impl Write,
+    report: &CompatVerifyIndexReport,
+) -> Result<(), ReleaseError> {
+    writeln_out(
+        stdout,
+        &format!(
+            "Matrix {} has {} matches, {} drifts, {} unmatched",
+            report.sequence,
+            report.matches.len(),
+            report.drifts.len(),
+            report.unmatched.len()
+        ),
+    )?;
+    for row in &report.matches {
+        writeln_out(
+            stdout,
+            &format!(
+                "match iOS {} ({})  downloadables={}  minHostVersion={}  minXcodeVersion={}  SDK builds=[{}]",
+                row.version,
+                row.build,
+                row.downloadables,
+                row.min_host_version.as_deref().unwrap_or("-"),
+                row.min_xcode_version.as_deref().unwrap_or("-"),
+                row.sdk_builds.join(", ")
+            ),
+        )?;
+    }
+    for drift in &report.drifts {
+        let severity = if drift.hard { "hard" } else { "advisory" };
+        writeln_out(
+            stdout,
+            &format!(
+                "{severity} drift iOS {} ({})  {}  matrix={}  index={}",
+                drift.version, drift.build, drift.field, drift.matrix, drift.index
+            ),
+        )?;
+    }
+    for row in &report.unmatched {
+        writeln_out(
+            stdout,
+            &format!(
+                "unmatched {}  iOS {} ({})",
+                row.source,
+                row.version.as_deref().unwrap_or("-"),
+                row.build.as_deref().unwrap_or("-")
+            ),
+        )?;
+    }
+    Ok(())
+}
+
 fn write_json(stdout: &mut impl Write, value: &impl Serialize) -> Result<(), ReleaseError> {
     let text = serde_json::to_string_pretty(value)
         .map_err(|err| ReleaseError::InvalidArgument(format!("encode JSON output: {err}")))?;
@@ -261,6 +342,7 @@ fn parse_command(args: &[String]) -> Result<ParsedCommand, ReleaseError> {
         "verify-release" => parse_verify_release(rest),
         "promote" => parse_promote(rest),
         "compat-check" => parse_compat_check(rest),
+        "compat-verify-index" => parse_compat_verify_index(rest),
         other => Err(ReleaseError::InvalidArgument(format!(
             "unknown subcommand '{other}'"
         ))),
@@ -658,6 +740,36 @@ fn parse_compat_check(args: &[String]) -> Result<ParsedCommand, ReleaseError> {
             file,
             require_embedded_match,
         },
+        json,
+    })
+}
+
+fn parse_compat_verify_index(args: &[String]) -> Result<ParsedCommand, ReleaseError> {
+    let mut file = None;
+    let mut index = None;
+    let mut json = false;
+    let mut idx = 0;
+    while let Some(arg) = args.get(idx).map(String::as_str) {
+        match arg {
+            "-h" | "--help" => return Ok(ParsedCommand::Help),
+            "--json" => json = true,
+            "--file" => file = Some(PathBuf::from(next_flag_value(args, &mut idx, arg)?)),
+            "--index" => index = Some(PathBuf::from(next_flag_value(args, &mut idx, arg)?)),
+            other => {
+                return Err(ReleaseError::InvalidArgument(format!(
+                    "unknown compat-verify-index flag '{other}'"
+                )));
+            }
+        }
+        idx += 1;
+    }
+    let (Some(file), Some(index)) = (file, index) else {
+        return Err(ReleaseError::InvalidArgument(
+            "compat-verify-index requires --file <compatibility.json> and --index <path>".into(),
+        ));
+    };
+    Ok(ParsedCommand::CompatVerifyIndex {
+        options: CompatVerifyIndexOptions { file, index },
         json,
     })
 }
@@ -1103,5 +1215,61 @@ mod tests {
         ]);
         assert_eq!(parsed["schema"], 1);
         assert_eq!(parsed["matches_embedded"], true);
+    }
+
+    #[test]
+    fn cli_compat_verify_index_checks_version_only_and_prints_drift_before_failing() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("index.plist");
+        let fixture = r#"<?xml version="1.0"?><plist version="1.0"><dict>
+            <key>downloadables</key><array><dict>
+            <key>platform</key><string>iOS</string>
+            <key>version</key><string>26.5</string>
+            <key>hostRequirements</key><dict>
+            <key>minHostVersion</key><string>26.2</string>
+            </dict></dict></array></dict></plist>"#;
+        fs::write(&path, fixture).unwrap();
+        let args = [
+            "compat-verify-index",
+            "--file",
+            "../../crates/xtoolbox-core/data/compatibility.json",
+            "--index",
+            path.to_str().unwrap(),
+            "--json",
+        ];
+        let report = run_json_ok(&args);
+        assert_eq!(report["ok"], true);
+        assert_eq!(report["matches"][0]["version"], "26.5");
+        assert_eq!(report["unmatched"][0]["source"], "matrix");
+
+        fs::write(&path, fixture.replace("26.2", "26.3")).unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run_args(&vec_args(&args), &mut out, &mut err),
+            ExitCode::FAILURE
+        );
+        let report: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(report["ok"], false);
+        assert_eq!(report["drifts"][0]["field"], "macos_min");
+        out.clear();
+        assert_eq!(
+            run_args(&vec_args(&args[..5]), &mut out, &mut err),
+            ExitCode::FAILURE
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("macos_min"));
+        assert!(text.contains("26.3"));
+        assert!(text.contains("23F77"));
+
+        fs::write(&path, b"corrupt").unwrap();
+        for input in [&args[..], &args[..3], &args[..4]] {
+            let mut out = Vec::new();
+            assert_eq!(
+                run_args(&vec_args(input), &mut out, &mut err),
+                ExitCode::FAILURE
+            );
+            assert_eq!(out, [] as [u8; 0]);
+        }
     }
 }

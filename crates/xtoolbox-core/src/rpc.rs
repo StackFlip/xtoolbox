@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::apple_compat::AppleVersion;
 use crate::apple_store::list_artifacts;
 use crate::atomic::ensure_dir;
 use crate::command_schema::{CommandCategory, SchemaFormat, export_schema_json};
@@ -179,6 +180,7 @@ fn dispatch_method(
         "status"
         | "doctor"
         | "runtimes.list"
+        | "setup.plan"
         | "engine.plan"
         | "policykit.plan"
         | "components.list"
@@ -215,6 +217,7 @@ fn dispatch_toolbox_method(
         "runtimes.list" => discover_ios_runtimes(paths)
             .and_then(to_json_value)
             .map_err(|err| internal_err(&err)),
+        "setup.plan" => handle_setup_plan(paths, params),
         "engine.plan" => {
             let plan = install_plan_for_distro(detect_host_distro());
             to_json_value(plan).map_err(|err| internal_err(&err))
@@ -286,6 +289,79 @@ fn handle_schema_list(
         None => SchemaFormat::All,
     };
     Ok(export_schema_json(format, category))
+}
+
+fn handle_setup_plan(
+    paths: &ToolboxPaths,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, (&'static str, String)> {
+    // Omitted RPC parameters deserialize as null. Explicit fields must follow the schema.
+    if !params.is_null() {
+        let fields = params.as_object().ok_or_else(|| {
+            (
+                "invalid_request",
+                String::from("setup.plan params must be an object"),
+            )
+        })?;
+        for (key, value) in fields {
+            let known = crate::command_schema::SETUP_PLAN_PARAMS
+                .iter()
+                .any(|prop| prop.name == key);
+            if !known || value.is_null() {
+                return Err((
+                    "invalid_request",
+                    String::from("unknown or null setup.plan parameter"),
+                ));
+            }
+        }
+    }
+    let engine = optional_str_param(params, "engine")?
+        .map(|raw| {
+            ContainerEngine::parse(raw).ok_or_else(|| {
+                (
+                    "invalid_request",
+                    String::from("engine must be podman or docker"),
+                )
+            })
+        })
+        .transpose()?;
+    let options = crate::setup::SetupDryRunOptions {
+        xcode_version: setup_version_param(params, "xcode_version")?,
+        ios_runtime: setup_version_param(params, "ios_runtime")?,
+        engine,
+        allow_unverified: optional_bool_param(params, "allow_unverified")?.unwrap_or(false),
+        ..Default::default()
+    };
+    crate::setup::plan_setup_dry_run(paths, &options)
+        .and_then(to_json_value)
+        .map_err(|err| internal_err(&err))
+}
+
+fn setup_version_param(
+    params: &serde_json::Value,
+    key: &str,
+) -> Result<Option<String>, (&'static str, String)> {
+    let Some(raw) = optional_str_param(params, key)? else {
+        return Ok(None);
+    };
+    let invalid = || ("invalid_request", format!("invalid version for '{key}'"));
+    let valid = if key == "ios_runtime" {
+        let normalized =
+            crate::xsim::normalize_ios_runtime_preference(raw).map_err(|_| invalid())?;
+        if let Some((major, "x" | "X")) = normalized.split_once('.') {
+            AppleVersion::parse(major).is_some_and(|version| version.major > 0)
+        } else {
+            AppleVersion::parse(&normalized).is_some_and(|version| version.major > 0)
+        }
+    } else {
+        crate::validate_version_str(raw).map_err(|_| invalid())?;
+        AppleVersion::parse(raw).is_some_and(|version| version.major > 0)
+    };
+    if !valid {
+        return Err(invalid());
+    }
+    // Keep family selectors intact so macOS resolves the latest matching release.
+    Ok(Some(raw.to_owned()))
 }
 
 fn handle_policykit_plan(
@@ -1414,6 +1490,72 @@ mod tests {
         assert!(logged.contains("simctl openurl U1 https://stackflip.dev"));
         assert!(logged.contains("simctl terminate U1 dev.stackflip.App"));
         assert!(logged.contains("simctl shutdown U1"));
+    }
+
+    #[test]
+    fn setup_plan_returns_dry_run_without_writing_to_home() {
+        let dir = TempDir::new().unwrap();
+        let paths = test_paths(&dir);
+        let requests = [
+            r#"{"id":1,"method":"setup.plan"}"#,
+            r#"{"id":2,"method":"setup.plan","params":{"engine":"docker","ios_runtime":"27.x","xcode_version":"27.0","allow_unverified":true}}"#,
+        ];
+        for request in requests {
+            let (response, stop) = dispatch_rpc_request(&paths, request);
+            assert!(!stop);
+            assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
+            if crate::setup::reject_if_root(None).is_err() {
+                assert!(response.error.unwrap().message.contains("root"));
+                continue;
+            }
+            assert!(response.ok, "{:?}", response.error);
+            let report: crate::setup::SetupDryRunReport =
+                serde_json::from_value(response.result.unwrap()).unwrap();
+            assert!(report.dry_run);
+            assert!(report.matrix_sequence > 0);
+            if report.os == "linux" && response.id == 2 {
+                assert!(report.ok);
+                assert!(
+                    report
+                        .planned_steps
+                        .iter()
+                        .any(|step| step.contains("docker"))
+                );
+                assert!(
+                    report
+                        .planned_steps
+                        .iter()
+                        .any(|step| step.contains("27.0"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn setup_plan_rejects_malformed_params_before_probing() {
+        let dir = TempDir::new().unwrap();
+        let paths = test_paths(&dir);
+        for params in [
+            "[]",
+            r#"{"engine":"other"}"#,
+            r#"{"engine":null}"#,
+            r#"{"engine":1}"#,
+            r#"{"xcode_version":"latest"}"#,
+            r#"{"xcode_version":"../27"}"#,
+            r#"{"ios_runtime":"26.5.x"}"#,
+            r#"{"ios_runtime":"2bogus","allow_unverified":true}"#,
+            r#"{"ios_runtime":"27..0"}"#,
+            r#"{"allow_unverified":"false"}"#,
+            r#"{"effective_uid":1000}"#,
+            r#"{"dry_run":false}"#,
+        ] {
+            let request = format!(r#"{{"id":3,"method":"setup.plan","params":{params}}}"#);
+            let (response, stop) = dispatch_rpc_request(&paths, &request);
+            assert!(!stop);
+            assert_eq!(response.error.unwrap().code, "invalid_request", "{params}");
+            assert!(response.result.is_none());
+        }
+        assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
     }
 
     #[test]

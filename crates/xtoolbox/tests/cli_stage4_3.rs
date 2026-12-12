@@ -115,14 +115,28 @@ mod stage4_3_cli_tests {
             String::from_utf8_lossy(&all.stderr)
         );
         let all_json: serde_json::Value = serde_json::from_slice(&all.stdout).unwrap();
-        assert_eq!(all_json["count"], 27);
-        assert_eq!(all_json["commands"].as_array().unwrap().len(), 27);
+        assert_eq!(all_json["count"], 28);
+        assert_eq!(all_json["commands"].as_array().unwrap().len(), 28);
 
         let mcp = run_cli(&home, &["schema", "--format", "mcp", "--json"]);
         assert!(mcp.status.success());
         let mcp_json: serde_json::Value = serde_json::from_slice(&mcp.stdout).unwrap();
         assert_eq!(mcp_json["format"], "mcp");
-        assert_eq!(mcp_json["tools"].as_array().unwrap().len(), 27);
+        assert_eq!(mcp_json["tools"].as_array().unwrap().len(), 28);
+
+        let plan = mcp_json["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "xtoolbox_setup_plan")
+            .unwrap();
+        assert_eq!(plan["annotations"]["readOnlyHint"], true);
+        assert_eq!(plan["annotations"]["destructiveHint"], false);
+        assert_eq!(
+            plan["inputSchema"]["properties"]["engine"]["enum"],
+            serde_json::json!(["podman", "docker"])
+        );
+        assert!(plan["inputSchema"].get("required").is_none());
 
         let cli = run_cli(&home, &["schema", "--format=cli", "--json"]);
         assert!(cli.status.success());
@@ -192,7 +206,7 @@ mod stage4_3_cli_tests {
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         assert_eq!(frames.len(), 5);
-        assert_eq!(frames[1]["result"]["tools"].as_array().unwrap().len(), 27);
+        assert_eq!(frames[1]["result"]["tools"].as_array().unwrap().len(), 28);
         assert_eq!(
             frames[2]["result"]["structuredContent"]["polkit_action"],
             "dev.stackflip.xsim.install-engine"
@@ -273,7 +287,7 @@ mod stage4_3_cli_tests {
                 "GET /api/schema?format=rpc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n"
             ),
         );
-        assert!(schema.contains("\"count\":27"));
+        assert!(schema.contains("\"count\":28"));
 
         let rpc_body =
             r#"{"id":1,"method":"sim.getenv","params":{"device":"U1","variable":"APP_ENV"}}"#;

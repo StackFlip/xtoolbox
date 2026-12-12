@@ -20,8 +20,13 @@ use minisign::{KeyPair, PublicKey, SecretKey, SecretKeyBox};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tar::{Archive, Builder, EntryType, Header};
+use xtoolbox_core::apple_catalog::{
+    CATALOG_RESPONSE_BYTES_MAX, SdkToSimulatorMapping, normalize_catalog_platform,
+    parse_sdk_to_simulator_mappings,
+};
 use xtoolbox_core::apple_compat::{
-    COMPAT_MATRIX_BYTES_MAX, bundled_compat_sha256, parse_and_validate_compat_json,
+    AppleVersion, COMPAT_MATRIX_BYTES_MAX, SimRuntimeRow, bundled_compat_sha256,
+    parse_and_validate_compat_json,
 };
 use xtoolbox_core::archive::extract_tar_gz_safe;
 use xtoolbox_core::atomic::{
@@ -463,16 +468,7 @@ pub struct CompatCheckReport {
 /// Returns [`ReleaseError`] on unsafe symlinks, size violations, schema/semantic validation
 /// errors, or an embedded digest mismatch when `options.require_embedded_match` is set.
 pub fn run_compat_check(options: &CompatCheckOptions) -> Result<CompatCheckReport, ReleaseError> {
-    let meta = fs::symlink_metadata(&options.file)
-        .map_err(|err| ReleaseError::io("stat compatibility matrix", &options.file, &err))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(ReleaseError::PathUnsafe {
-            path: options.file.clone(),
-            reason: String::from("compatibility matrix must be a regular non-symlink file"),
-        });
-    }
-    let max_bytes = u64::try_from(COMPAT_MATRIX_BYTES_MAX).unwrap_or(60_000);
-    let raw = read_bounded(&options.file, max_bytes)?;
+    let raw = read_compat_input(&options.file, COMPAT_MATRIX_BYTES_MAX as u64)?;
     let matrix = parse_and_validate_compat_json(&raw)?;
     let sha256 = format!("{:x}", Sha256::digest(&raw));
     let matches_embedded = sha256 == bundled_compat_sha256();
@@ -493,6 +489,346 @@ pub fn run_compat_check(options: &CompatCheckOptions) -> Result<CompatCheckRepor
         runtimes: matrix.runtimes.len(),
         matches_embedded,
     })
+}
+
+fn read_compat_input(path: &Path, limit_bytes: u64) -> Result<Vec<u8>, ReleaseError> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|err| ReleaseError::io("stat compatibility input", path, &err))?;
+    if !meta.is_file() {
+        return Err(ReleaseError::PathUnsafe {
+            path: path.to_owned(),
+            reason: String::from("compatibility input must be a regular non-symlink file"),
+        });
+    }
+    Ok(read_bounded(path, limit_bytes)?)
+}
+
+/// Local files checked by the offline simulator index verifier.
+#[derive(Debug)]
+pub struct CompatVerifyIndexOptions {
+    pub file: PathBuf,
+    pub index: PathBuf,
+}
+
+/// All evidence for one matrix runtime, including the strictest floors across variants.
+#[derive(Debug, Serialize)]
+pub struct RuntimeMatch {
+    pub version: String,
+    pub build: String,
+    pub downloadables: u32,
+    pub min_host_version: Option<String>,
+    pub min_xcode_version: Option<String>,
+    pub sdk_builds: Vec<String>,
+}
+
+/// A discrepancy between the matrix and the simulator index.
+#[derive(Debug, Serialize)]
+pub struct RuntimeDrift {
+    pub version: String,
+    pub build: String,
+    pub field: &'static str,
+    pub matrix: String,
+    pub index: String,
+    pub hard: bool,
+}
+
+/// A matrix row, downloadable, or SDK mapping with no corresponding entry.
+#[derive(Debug, Serialize)]
+pub struct UnmatchedRuntime {
+    pub source: &'static str,
+    pub version: Option<String>,
+    pub build: Option<String>,
+}
+
+/// A complete report remains available to the caller even when hard floors fail.
+#[derive(Debug, Serialize)]
+pub struct CompatVerifyIndexReport {
+    pub ok: bool,
+    pub sequence: u64,
+    pub matches: Vec<RuntimeMatch>,
+    pub drifts: Vec<RuntimeDrift>,
+    pub unmatched: Vec<UnmatchedRuntime>,
+}
+
+// Mirror the core catalog limit for offline operator inputs.
+const INDEX_DOWNLOADABLES_MAX: usize = 4096;
+
+#[derive(Deserialize)]
+struct SimulatorIndex {
+    downloadables: Vec<Downloadable>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Downloadable {
+    platform: Option<String>,
+    version: Option<String>,
+    #[serde(alias = "Build", alias = "buildUpdate")]
+    build: Option<String>,
+    #[serde(default)]
+    simulator_version: SimulatorVersion,
+    #[serde(default)]
+    user_info: SimulatorVersion,
+    #[serde(default)]
+    host_requirements: HostRequirements,
+}
+
+#[derive(Default, Deserialize)]
+struct SimulatorVersion {
+    #[serde(alias = "SimulatorVersion")]
+    version: Option<String>,
+    #[serde(rename = "buildUpdate", alias = "BuildUpdate")]
+    build: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct HostRequirements {
+    #[serde(
+        rename = "minHostVersion",
+        alias = "minMacOSVersion",
+        alias = "minOSVersion"
+    )]
+    macos: Option<String>,
+    #[serde(rename = "minXcodeVersion", alias = "minXCodeVersion")]
+    xcode: Option<String>,
+}
+
+/// Checks a validated compatibility matrix against local iOS downloadables and SDK mappings.
+///
+/// # Errors
+///
+/// Returns an error for unsafe, oversized, unreadable, or malformed inputs.
+/// Inspect [`CompatVerifyIndexReport::ok`] for release-blocking minimum version drift.
+pub fn run_compat_verify_index(
+    options: &CompatVerifyIndexOptions,
+) -> Result<CompatVerifyIndexReport, ReleaseError> {
+    let raw = read_compat_input(&options.file, COMPAT_MATRIX_BYTES_MAX as u64)?;
+    let matrix = parse_and_validate_compat_json(&raw)?;
+    let bytes = read_compat_input(&options.index, CATALOG_RESPONSE_BYTES_MAX)?;
+    // The core parser enforces binary object and SDK mapping limits before typed decoding.
+    let mappings = parse_sdk_to_simulator_mappings(&bytes)?;
+    let index: SimulatorIndex =
+        xtoolbox_core::command_schema::decode_plist(&bytes).map_err(|_| {
+            ReleaseError::VerificationFailed("invalid simulator index downloadables".into())
+        })?;
+    if index.downloadables.len() > INDEX_DOWNLOADABLES_MAX {
+        return Err(ReleaseError::VerificationFailed(
+            "too many simulator downloadables".into(),
+        ));
+    }
+    let mut report = CompatVerifyIndexReport {
+        ok: true,
+        sequence: matrix.sequence,
+        matches: Vec::new(),
+        drifts: Vec::new(),
+        unmatched: Vec::new(),
+    };
+    let mut rows = matrix
+        .runtimes
+        .iter()
+        .filter(|row| row.platform.eq_ignore_ascii_case("iOS"))
+        .map(RuntimeEvidence::new)
+        .collect::<Vec<_>>();
+    for entry in index.downloadables {
+        if entry
+            .platform
+            .as_deref()
+            .and_then(normalize_catalog_platform)
+            == Some("iOS")
+        {
+            check_downloadable(entry, &mut rows, &mut report)?;
+        }
+    }
+    for mapping in mappings {
+        check_sdk_mapping(mapping, &mut rows, &mut report)?;
+    }
+    for row in rows {
+        row.finish(&mut report)?;
+    }
+    report.ok = !report.drifts.iter().any(|drift| drift.hard);
+    Ok(report)
+}
+
+struct RuntimeEvidence<'a> {
+    row: &'a SimRuntimeRow,
+    downloadables: u32,
+    min_host: Option<AppleVersion>,
+    min_xcode: Option<AppleVersion>,
+    sdk_builds: Vec<String>,
+}
+
+impl<'a> RuntimeEvidence<'a> {
+    const fn new(row: &'a SimRuntimeRow) -> Self {
+        Self {
+            row,
+            downloadables: 0,
+            min_host: None,
+            min_xcode: None,
+            sdk_builds: Vec::new(),
+        }
+    }
+
+    fn finish(self, report: &mut CompatVerifyIndexReport) -> Result<(), ReleaseError> {
+        let row = self.row;
+        if self.downloadables == 0 {
+            report.unmatched.push(UnmatchedRuntime {
+                source: "matrix",
+                version: Some(row.version.clone()),
+                build: Some(row.build.clone()),
+            });
+            if self.sdk_builds.is_empty() {
+                return Ok(());
+            }
+        }
+        for (field, minimum, floor) in [
+            ("macos_min", &row.macos_min, self.min_host),
+            ("xcode_min", &row.xcode_min, self.min_xcode),
+        ] {
+            let Some(floor) = floor else { continue };
+            let declared = index_version(minimum, field)?.triple();
+            if declared != floor.triple() {
+                report.drifts.push(RuntimeDrift {
+                    version: row.version.clone(),
+                    build: row.build.clone(),
+                    field,
+                    matrix: minimum.clone(),
+                    index: floor.to_string(),
+                    hard: declared < floor.triple(),
+                });
+            }
+        }
+        report.matches.push(RuntimeMatch {
+            version: row.version.clone(),
+            build: row.build.clone(),
+            downloadables: self.downloadables,
+            min_host_version: self.min_host.map(|v| v.to_string()),
+            min_xcode_version: self.min_xcode.map(|v| v.to_string()),
+            sdk_builds: self.sdk_builds,
+        });
+        Ok(())
+    }
+}
+
+fn index_version(raw: &str, field: &str) -> Result<AppleVersion, ReleaseError> {
+    AppleVersion::parse(raw).ok_or_else(|| {
+        ReleaseError::VerificationFailed(format!("invalid numeric version in {field}"))
+    })
+}
+
+fn index_floor(raw: Option<&str>, field: &str) -> Result<Option<AppleVersion>, ReleaseError> {
+    raw.map(|version| index_version(version, field)).transpose()
+}
+
+fn check_downloadable(
+    entry: Downloadable,
+    rows: &mut [RuntimeEvidence<'_>],
+    report: &mut CompatVerifyIndexReport,
+) -> Result<(), ReleaseError> {
+    let build = entry
+        .simulator_version
+        .build
+        .or(entry.user_info.build)
+        .or(entry.build);
+    let build = build.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if let Some(id) = build {
+        validate_version_str(id)?;
+    }
+    let version = entry
+        .simulator_version
+        .version
+        .or(entry.user_info.version)
+        .or(entry.version);
+    let numeric = version.as_deref().and_then(AppleVersion::parse);
+    if build.is_none() && numeric.is_none() {
+        return Err(ReleaseError::VerificationFailed(
+            "iOS downloadable lacks build or version".into(),
+        ));
+    }
+    let host = index_floor(entry.host_requirements.macos.as_deref(), "minHostVersion")?;
+    let xcode = index_floor(entry.host_requirements.xcode.as_deref(), "minXcodeVersion")?;
+    let mut matched = false;
+    for evidence in rows {
+        let row = evidence.row;
+        let same_version = numeric.is_some_and(|v| {
+            AppleVersion::parse(&row.version)
+                .is_some_and(|candidate| candidate.triple() == v.triple())
+        });
+        // An explicit build takes precedence over a shared marketing version.
+        if !build.map_or(same_version, |id| id == row.build) {
+            continue;
+        }
+        if let Some(actual) = numeric
+            && !same_version
+        {
+            report.drifts.push(RuntimeDrift {
+                version: row.version.clone(),
+                build: row.build.clone(),
+                field: "version",
+                matrix: row.version.clone(),
+                index: actual.to_string(),
+                hard: false,
+            });
+        }
+        matched = true;
+        evidence.downloadables = evidence.downloadables.saturating_add(1);
+        evidence.min_host = evidence.min_host.max(host);
+        evidence.min_xcode = evidence.min_xcode.max(xcode);
+    }
+    if !matched {
+        report.unmatched.push(UnmatchedRuntime {
+            source: "downloadable",
+            version: numeric.map(|v| v.to_string()),
+            build: build.map(str::to_owned),
+        });
+    }
+    Ok(())
+}
+
+fn check_sdk_mapping(
+    mapping: SdkToSimulatorMapping,
+    rows: &mut [RuntimeEvidence<'_>],
+    report: &mut CompatVerifyIndexReport,
+) -> Result<(), ReleaseError> {
+    if mapping
+        .sdk_identifier
+        .as_deref()
+        .and_then(normalize_catalog_platform)
+        .is_some_and(|platform| platform != "iOS")
+    {
+        return Ok(());
+    }
+    let build = mapping.simulator_build_update;
+    validate_version_str(&build)?;
+    validate_version_str(&mapping.sdk_build_update)?;
+    let mut matched = false;
+    for evidence in rows {
+        let row = evidence.row;
+        if row.build == build {
+            evidence.sdk_builds.push(mapping.sdk_build_update.clone());
+            matched = true;
+        } else if mapping
+            .simulator_identifier
+            .as_deref()
+            .is_some_and(|id| row.variants.iter().any(|v| v.identifier == id))
+        {
+            report.drifts.push(RuntimeDrift {
+                version: row.version.clone(),
+                build: row.build.clone(),
+                field: "simulatorBuildUpdate",
+                matrix: row.build.clone(),
+                index: build.clone(),
+                hard: false,
+            });
+        }
+    }
+    if !matched {
+        report.unmatched.push(UnmatchedRuntime {
+            source: "sdkToSimulatorMappings",
+            version: None,
+            build: Some(build),
+        });
+    }
+    Ok(())
 }
 
 struct RedactedSecretKey(SecretKey);
@@ -3942,5 +4278,153 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    const INDEX_FIXTURE: &str = r#"<?xml version="1.0"?>
+<plist version="1.0"><dict>
+<key>downloadables</key><array>
+<dict>
+  <key>platform</key><string>com.apple.platform.iphonesimulator</string>
+  <key>simulatorVersion</key><dict>
+    <key>version</key><string>26.5.0</string>
+    <key>buildUpdate</key><string>23F77</string>
+  </dict>
+  <key>hostRequirements</key><dict>
+    <key>minHostVersion</key><string>26.2.0</string>
+    <key>minXcodeVersion</key><string>26.5.0</string>
+  </dict>
+</dict>
+<dict>
+  <key>platform</key><string>tvOS</string>
+  <key>version</key><string>26.5</string>
+  <key>hostRequirements</key><dict><key>minHostVersion</key><string>99</string></dict>
+</dict>
+</array>
+<key>sdkToSimulatorMappings</key><array><dict>
+  <key>sdkBuildUpdate</key><string>23F76</string>
+  <key>simulatorBuildUpdate</key><string>23F77</string>
+  <key>simulatorIdentifier</key><string>com.apple.dmg.iPhoneSimulatorSDK26_5</string>
+</dict></array>
+</dict></plist>"#;
+
+    fn index_options(dir: &TempDir) -> CompatVerifyIndexOptions {
+        CompatVerifyIndexOptions {
+            file: PathBuf::from("../../crates/xtoolbox-core/data/compatibility.json"),
+            index: dir.path().join("index2.dvtdownloadableindex"),
+        }
+    }
+
+    #[test]
+    fn compat_verify_index_matches_ios_build_and_sdk_and_reports_missing_rows() {
+        let dir = TempDir::new().unwrap();
+        let options = index_options(&dir);
+        fs::write(&options.index, INDEX_FIXTURE).unwrap();
+        let report = run_compat_verify_index(&options).unwrap();
+        assert!(report.ok);
+        assert!(report.drifts.is_empty());
+        assert_eq!(report.matches.len(), 1);
+        assert_eq!(report.matches[0].build, "23F77");
+        assert_eq!(report.matches[0].sdk_builds, ["23F76"]);
+        assert!(
+            report
+                .unmatched
+                .iter()
+                .any(|row| row.build.as_deref() == Some("24C40"))
+        );
+    }
+
+    #[test]
+    fn compat_verify_index_checks_each_floor_numerically_and_detects_mapping_drift() {
+        let dir = TempDir::new().unwrap();
+        let options = index_options(&dir);
+        for (before, after, field) in [
+            ("26.2.0", "26.10", "macos_min"),
+            (
+                "<key>minXcodeVersion</key><string>26.5.0",
+                "<key>minXcodeVersion</key><string>26.6",
+                "xcode_min",
+            ),
+        ] {
+            fs::write(&options.index, INDEX_FIXTURE.replace(before, after)).unwrap();
+            let report = run_compat_verify_index(&options).unwrap();
+            assert!(!report.ok);
+            assert_eq!(report.drifts.len(), 1);
+            assert_eq!(report.drifts[0].field, field);
+            assert!(report.drifts[0].hard);
+        }
+        let mismatch = INDEX_FIXTURE.replace(
+            "simulatorBuildUpdate</key><string>23F77",
+            "simulatorBuildUpdate</key><string>23F78",
+        );
+        fs::write(&options.index, mismatch).unwrap();
+        let report = run_compat_verify_index(&options).unwrap();
+        assert!(report.ok);
+        assert_eq!(report.drifts[0].field, "simulatorBuildUpdate");
+        assert!(!report.drifts[0].hard);
+        assert_eq!(report.matches[0].sdk_builds, Vec::<String>::new());
+    }
+
+    #[test]
+    fn compat_verify_index_uses_strictest_matching_build_across_variants() {
+        let dir = TempDir::new().unwrap();
+        let options = index_options(&dir);
+        let variant = r"<dict>
+            <key>platform</key><string>iOS</string>
+            <key>userInfo</key><dict>
+                <key>BuildUpdate</key><string>23F77</string>
+                <key>SimulatorVersion</key><string>26.5</string>
+            </dict>
+            <key>hostRequirements</key><dict>
+                <key>minHostVersion</key><string>26.3</string>
+            </dict>
+        </dict>";
+        let fixture = INDEX_FIXTURE.replacen("<array>", &format!("<array>{variant}"), 1);
+        fs::write(&options.index, &fixture).unwrap();
+        let report = run_compat_verify_index(&options).unwrap();
+        assert!(!report.ok);
+        assert_eq!(report.matches[0].downloadables, 2);
+        assert_eq!(report.drifts[0].index, "26.3");
+
+        let other_build = fixture
+            .replacen("23F77", "23F78", 1)
+            .replace("26.2.0", "15.6");
+        fs::write(&options.index, other_build).unwrap();
+        let report = run_compat_verify_index(&options).unwrap();
+        assert!(report.ok);
+        assert_eq!(report.matches[0].downloadables, 1);
+        assert!(
+            report
+                .unmatched
+                .iter()
+                .any(|row| row.build.as_deref() == Some("23F78"))
+        );
+        assert_eq!(report.drifts[0].index, "15.6");
+        assert!(!report.drifts[0].hard);
+    }
+
+    #[test]
+    fn compat_verify_index_rejects_corrupt_or_oversized_metadata() {
+        let dir = TempDir::new().unwrap();
+        let mut options = index_options(&dir);
+        for invalid in [
+            String::from("corrupt"),
+            INDEX_FIXTURE.replace("26.2.0", "unknown"),
+            INDEX_FIXTURE.replace("downloadables", "missing"),
+        ] {
+            fs::write(&options.index, invalid).unwrap();
+            assert!(run_compat_verify_index(&options).is_err());
+        }
+        File::create(&options.index)
+            .unwrap()
+            .set_len(8 * 1024 * 1024 + 1)
+            .unwrap();
+        assert!(matches!(
+            run_compat_verify_index(&options),
+            Err(ReleaseError::Core(CoreError::FileTooLarge { .. }))
+        ));
+        options.file = dir.path().join("broken.json");
+        fs::write(&options.file, b"{}").unwrap();
+        fs::write(&options.index, INDEX_FIXTURE).unwrap();
+        assert!(run_compat_verify_index(&options).is_err());
     }
 }

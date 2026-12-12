@@ -7,6 +7,9 @@
 
 use serde::{Deserialize, Serialize, Serializer};
 
+/// Decode typed offline command inputs with the same XML and binary plist codec as the catalog.
+pub use plist::from_bytes as decode_plist;
+
 /// Version number of the exported unified command schema payload.
 pub const COMMAND_SCHEMA_VERSION: u32 = 1;
 
@@ -403,6 +406,85 @@ const SCHEMA_LIST_PARAMS: &[SchemaProperty] = &[
         FORMAT_VALUES,
     ),
 ];
+pub(crate) const SETUP_PLAN_PARAMS: &[SchemaProperty] = &[
+    opt_str("xcode_version", "Dotted numeric Xcode version."),
+    opt_str(
+        "ios_runtime",
+        "iOS Simulator version or release family such as 27.x.",
+    ),
+    opt_enum(
+        "engine",
+        "Container engine to plan for without saving it.",
+        ENGINE_VALUES,
+    ),
+    opt_bool(
+        "allow_unverified",
+        "Allow unknown versions while enforcing hard host constraints.",
+    ),
+];
+
+const fn result_field(
+    name: &'static str,
+    field_type: SchemaFieldType,
+    description: &'static str,
+    required: bool,
+) -> SchemaProperty {
+    SchemaProperty {
+        name,
+        field_type,
+        description,
+        required,
+        enum_values: &[],
+    }
+}
+
+const SETUP_PLAN_FIELDS: &[SchemaProperty] = &[
+    result_field(
+        "ok",
+        SchemaFieldType::Boolean,
+        "Whether planning succeeded.",
+        true,
+    ),
+    result_field(
+        "dry_run",
+        SchemaFieldType::Boolean,
+        "Always true for a setup plan.",
+        true,
+    ),
+    req_str("os", "Host operating system."),
+    req_str("arch", "Host CPU architecture."),
+    result_field(
+        "matrix_sequence",
+        SchemaFieldType::Integer,
+        "Compatibility matrix sequence.",
+        true,
+    ),
+    result_field(
+        "planned_steps",
+        SchemaFieldType::Array,
+        "Ordered setup actions as strings.",
+        true,
+    ),
+    result_field(
+        "macos_host",
+        SchemaFieldType::Object,
+        "Read-only macOS host snapshot.",
+        false,
+    ),
+    result_field(
+        "macos_plan",
+        SchemaFieldType::Object,
+        "Resolved macOS provisioning plan.",
+        false,
+    ),
+    result_field(
+        "macos_error",
+        SchemaFieldType::Object,
+        "Compatibility error and remediation.",
+        false,
+    ),
+];
+
 const ENGINE_SET_PARAMS: &[SchemaProperty] = &[req_enum(
     "engine",
     "Container engine to persist in CONFIG/config.toml.",
@@ -641,6 +723,18 @@ pub const COMMAND_TABLE: &[CommandDescriptor] = &[
             description: "Prepared iOS simulator runtime records.",
             item_description: "PreparedRuntimeInfo record.",
         },
+    },
+    CommandDescriptor {
+        id: "setup.plan",
+        cli_command: "xtoolbox setup --dry-run --json",
+        rpc_method: "setup.plan",
+        mcp_tool: "xtoolbox_setup_plan",
+        category: CommandCategory::Onboarding,
+        summary: "Plan setup offline without installing components or changing configuration.",
+        read_only: true,
+        destructive: false,
+        params_schema: strict_params("Optional setup constraints.", SETUP_PLAN_PARAMS),
+        returns_schema: open_return("Read-only setup plan.", SETUP_PLAN_FIELDS),
     },
     CommandDescriptor {
         id: "engine.plan",
@@ -1232,12 +1326,13 @@ mod tests {
 
     use super::*;
 
-    const REQUIRED_IDS: [&str; 27] = [
+    const REQUIRED_IDS: [&str; 28] = [
         "ping",
         "schema.list",
         "status",
         "doctor",
         "runtimes.list",
+        "setup.plan",
         "engine.plan",
         "engine.set",
         "policykit.plan",
