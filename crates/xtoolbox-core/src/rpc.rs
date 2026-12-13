@@ -196,9 +196,11 @@ fn dispatch_method(
         | "components.rollback_plan"
         | "apple.list" => dispatch_toolbox_method(paths, method, params),
         "engine.set" => handle_engine_set(paths, params),
-        "sim.devices" | "sim.runtimes" | "sim.boot" | "sim.shutdown" | "sim.terminate"
-        | "sim.openurl" | "sim.clone" | "sim.pair" | "sim.unpair" | "sim.listapps"
-        | "sim.getenv" | "sim.keychain" => dispatch_sim_method(paths, method, params),
+        "sim.devices" | "sim.runtimes" | "sim.boot" | "sim.standby" | "sim.prewarm"
+        | "sim.shutdown" | "sim.terminate" | "sim.openurl" | "sim.clone" | "sim.pair"
+        | "sim.unpair" | "sim.listapps" | "sim.getenv" | "sim.keychain" => {
+            dispatch_sim_method(paths, method, params)
+        }
         "sim.pool.status" | "sim.pool.lease" | "sim.pool.release" => {
             dispatch_sim_pool_method(paths, method, params)
         }
@@ -250,6 +252,8 @@ fn dispatch_sim_method(
         "sim.devices" => handle_sim_devices(paths, params),
         "sim.runtimes" => run_simctl_json(paths, &["list", "runtimes", "--json"]),
         "sim.boot" => handle_sim_boot(paths, params),
+        "sim.standby" => handle_sim_standby(paths, params),
+        "sim.prewarm" => handle_sim_prewarm(paths, params),
         "sim.shutdown" => handle_sim_shutdown(paths, params),
         "sim.terminate" => handle_sim_terminate(paths, params),
         "sim.openurl" => handle_sim_openurl(paths, params),
@@ -494,6 +498,24 @@ fn handle_sim_boot(
     }
     let _ = run_simctl_checked(paths, &argv)?;
     Ok(serde_json::json!({ "device": device, "fresh": fresh, "booted": true }))
+}
+
+fn handle_sim_standby(
+    paths: &ToolboxPaths,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, (&'static str, String)> {
+    let device = require_safe_arg(params, "device")?;
+    let _ = run_simctl_checked(paths, &["standby", device])?;
+    Ok(serde_json::json!({ "device": device, "standby": true }))
+}
+
+fn handle_sim_prewarm(
+    paths: &ToolboxPaths,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, (&'static str, String)> {
+    let device = require_safe_arg(params, "device")?;
+    let _ = run_simctl_checked(paths, &["prewarm", device])?;
+    Ok(serde_json::json!({ "device": device, "prewarmed": true }))
 }
 
 fn handle_sim_shutdown(
@@ -1767,6 +1789,49 @@ mod tests {
             )
             .unwrap()
         })
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn warm_standby_methods_forward_devices_and_confirm_success() {
+        let dir = TempDir::new().unwrap();
+        let paths = test_paths(&dir);
+        let log = dir.path().join("sim.log");
+        seed_mock_xsim_script(&paths, &log);
+        for (method, flag) in [("sim.standby", "standby"), ("sim.prewarm", "prewarmed")] {
+            let request = serde_json::json!({
+                "id": 1, "method": method, "params": {"device": "U1"}
+            });
+            let (response, stop) = dispatch_rpc_request(&paths, &request.to_string());
+            assert!(!stop);
+            assert!(response.ok, "{:?}", response.error);
+            assert_eq!(
+                response.result.unwrap(),
+                serde_json::json!({"device": "U1", (flag): true})
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "simctl standby U1\nsimctl prewarm U1\n"
+        );
+    }
+
+    #[test]
+    fn warm_standby_methods_reject_missing_and_flag_like_devices() {
+        let dir = TempDir::new().unwrap();
+        let paths = test_paths(&dir);
+        for method in ["sim.standby", "sim.prewarm"] {
+            for params in [
+                serde_json::json!({}),
+                serde_json::json!({"device": "--fresh"}),
+            ] {
+                let request = serde_json::json!({"id": 1, "method": method, "params": params});
+                let (response, stop) = dispatch_rpc_request(&paths, &request.to_string());
+                assert!(!stop);
+                assert!(!response.ok);
+                assert_eq!(response.error.unwrap().code, "invalid_request");
+            }
+        }
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]

@@ -341,6 +341,13 @@ const fn opt_bool(name: &'static str, description: &'static str) -> SchemaProper
     }
 }
 
+const fn req_bool(name: &'static str, description: &'static str) -> SchemaProperty {
+    SchemaProperty {
+        required: true,
+        ..opt_bool(name, description)
+    }
+}
+
 const fn opt_int(name: &'static str, description: &'static str) -> SchemaProperty {
     SchemaProperty {
         name,
@@ -507,6 +514,8 @@ const SIM_BOOT_PARAMS: &[SchemaProperty] = &[
     req_str("device", "Simulator device UDID or name."),
     opt_bool("fresh", "Force a cold boot bypassing standby snapshots."),
 ];
+const SIM_STANDBY_PARAMS: &[SchemaProperty] =
+    &[req_str("device", "Simulator device UDID or name.")];
 const SIM_SHUTDOWN_PARAMS: &[SchemaProperty] = &[
     req_str("device", "Simulator device UDID, name, or 'booted'."),
     opt_bool("standby", "Capture standby snapshot while shutting down."),
@@ -950,6 +959,42 @@ pub const COMMAND_TABLE: &[CommandDescriptor] = &[
         ),
     },
     CommandDescriptor {
+        id: "sim.standby",
+        cli_command: "xtoolbox simctl standby <device>",
+        rpc_method: "sim.standby",
+        mcp_tool: "xtoolbox_sim_standby",
+        category: CommandCategory::Simulator,
+        summary: "Freeze a booted simulator into warm standby.",
+        read_only: false,
+        destructive: false,
+        params_schema: strict_params("Simulator device selector.", SIM_STANDBY_PARAMS),
+        returns_schema: open_return(
+            "Standby confirmation object.",
+            &[
+                req_str("device", "Target simulator device."),
+                req_bool("standby", "True when the device entered warm standby."),
+            ],
+        ),
+    },
+    CommandDescriptor {
+        id: "sim.prewarm",
+        cli_command: "xtoolbox simctl prewarm <device>",
+        rpc_method: "sim.prewarm",
+        mcp_tool: "xtoolbox_sim_prewarm",
+        category: CommandCategory::Simulator,
+        summary: "Boot and freeze a simulator directly into warm standby.",
+        read_only: false,
+        destructive: false,
+        params_schema: strict_params("Simulator device selector.", SIM_STANDBY_PARAMS),
+        returns_schema: open_return(
+            "Prewarm confirmation object.",
+            &[
+                req_str("device", "Target simulator device."),
+                req_bool("prewarmed", "True when prewarming succeeded."),
+            ],
+        ),
+    },
+    CommandDescriptor {
         id: "sim.shutdown",
         cli_command: "xtoolbox simctl shutdown <device>",
         rpc_method: "sim.shutdown",
@@ -1326,7 +1371,7 @@ mod tests {
 
     use super::*;
 
-    const REQUIRED_IDS: [&str; 28] = [
+    const REQUIRED_IDS: [&str; 30] = [
         "ping",
         "schema.list",
         "status",
@@ -1342,6 +1387,8 @@ mod tests {
         "sim.devices",
         "sim.runtimes",
         "sim.boot",
+        "sim.standby",
+        "sim.prewarm",
         "sim.shutdown",
         "sim.terminate",
         "sim.openurl",
@@ -1395,6 +1442,26 @@ mod tests {
 
         for required in REQUIRED_IDS {
             assert!(find_by_id(required).is_some(), "missing command {required}");
+        }
+    }
+
+    #[test]
+    fn warm_standby_commands_require_a_device_and_confirm_the_operation() {
+        for (verb, flag) in [("standby", "standby"), ("prewarm", "prewarmed")] {
+            let id = format!("sim.{verb}");
+            let desc = find_by_id(&id).unwrap();
+            assert_eq!(desc.category, CommandCategory::Simulator);
+            assert_eq!(desc.rpc_method, id);
+            assert_eq!(desc.cli_command, format!("xtoolbox simctl {verb} <device>"));
+            assert_eq!(desc.mcp_tool, format!("xtoolbox_sim_{verb}"));
+            assert!(!desc.read_only);
+            assert!(!desc.destructive);
+            let params = desc.params_schema.to_json_value();
+            assert_eq!(params["required"], serde_json::json!(["device"]));
+            assert_eq!(params["properties"]["device"]["type"], "string");
+            let result = desc.returns_schema.to_json_value();
+            assert_eq!(result["required"], serde_json::json!(["device", flag]));
+            assert_eq!(result["properties"][flag]["type"], "boolean");
         }
     }
 

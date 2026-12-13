@@ -233,6 +233,52 @@ mod stage4_cli_tests {
 
     #[cfg(not(target_os = "macos"))]
     #[test]
+    fn cli_stage4_dry_run_prefers_standby_and_only_lists_devices() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("tb");
+        let paths = resolve_home_paths(&home);
+        let log = dir.path().join("calls.log");
+        let devices = serde_json::json!({"devices": {"iOS-26-5": [
+            {"udid": "U-COLD", "name": "Phone", "state": "Shutdown", "isAvailable": true},
+            {"udid": "U-WARM", "name": "Phone", "state": "Standby", "isAvailable": true}
+        ]}});
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nprintf '%s\\n' '{devices}'\n",
+            log.display()
+        );
+        seed_tool_script(
+            &paths,
+            ComponentId::Xsim,
+            "0.1.0-dev",
+            "bin/xsim",
+            &script,
+            true,
+        );
+        let app = write_sample_app(dir.path(), "dev.stackflip.Sample");
+        let dry = run_cli_in(
+            &home,
+            dir.path(),
+            &["run", "--app", app.to_str().unwrap(), "--dry-run", "--json"],
+        );
+        assert!(
+            dry.status.success(),
+            "{}",
+            String::from_utf8_lossy(&dry.stderr)
+        );
+        let plan: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+        assert_eq!(plan["dry_run"], true);
+        assert_eq!(plan["device"]["udid"], "U-WARM");
+        assert_eq!(plan["device"]["state"], "Standby");
+        assert_eq!(plan["steps"][0]["step"], "boot");
+        assert_eq!(plan["steps"][1]["step"], "bootstatus");
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "simctl list devices --json\n"
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
     fn cli_stage4_run_retries_transient_cold_boot_fbs_launch_error() {
         let dir = TempDir::new().unwrap();
         let home = dir.path().join("tb");
@@ -468,6 +514,53 @@ mod stage4_cli_tests {
         }
         assert!(sock.exists());
         (home, calls_log, child)
+    }
+
+    #[cfg(unix)]
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn cli_stage4_rpc_sends_warm_standby_commands_over_default_socket() {
+        let dir = TempDir::new().unwrap();
+        let (home, log, child) = setup_rpc_mock_server(dir.path(), "2");
+        let call = |method: &str, params: &str| {
+            run_cli_in(
+                &home,
+                dir.path(),
+                &["rpc", method, "--json", "--params", params],
+            )
+        };
+        let standby = call("sim.standby", r#"{"device":"U1"}"#);
+        let prewarm = call("sim.prewarm", r#"{"device":"U2"}"#);
+        let server = child.wait_with_output().unwrap();
+        assert!(
+            server.status.success(),
+            "{}",
+            String::from_utf8_lossy(&server.stderr)
+        );
+        assert!(
+            standby.status.success(),
+            "{}",
+            String::from_utf8_lossy(&standby.stderr)
+        );
+        assert!(
+            prewarm.status.success(),
+            "{}",
+            String::from_utf8_lossy(&prewarm.stderr)
+        );
+        let frozen: serde_json::Value = serde_json::from_slice(&standby.stdout).unwrap();
+        let warmed: serde_json::Value = serde_json::from_slice(&prewarm.stdout).unwrap();
+        assert_eq!(
+            frozen["result"],
+            serde_json::json!({"device": "U1", "standby": true})
+        );
+        assert_eq!(
+            warmed["result"],
+            serde_json::json!({"device": "U2", "prewarmed": true})
+        );
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "simctl standby U1\nsimctl prewarm U2\n"
+        );
     }
 
     #[cfg(unix)]

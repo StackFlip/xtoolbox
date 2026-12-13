@@ -17,7 +17,7 @@ pub struct SimDeviceSummary {
     pub udid: String,
     /// Human-readable device name.
     pub name: String,
-    /// Current state (`Booted`, `Shutdown`, etc.).
+    /// Current state (`Booted`, `Standby`, `Shutdown`, etc.).
     pub state: String,
     /// Owning `CoreSimulator` runtime identifier key.
     pub runtime_id: String,
@@ -137,9 +137,9 @@ fn parse_device_entry(runtime_id: &str, item: &serde_json::Value) -> Option<SimD
 
 /// Selects the target simulator device from `devices`.
 ///
-/// When `selector` is `None`, prefers the first booted available device, falling
-/// back to the first available device. When `selector` is `"booted"`, requires
-/// a booted available device. Otherwise matches exact `udid` or `name` (preferring booted).
+/// With no selector or multiple name matches, prefers a booted device, then a
+/// standby device, then the first available match. An exact UDID takes precedence
+/// over a name match. The `"booted"` selector requires a booted device.
 ///
 /// # Errors
 ///
@@ -148,8 +148,8 @@ pub fn select_target_device(
     devices: &[SimDeviceSummary],
     selector: Option<&str>,
 ) -> Result<SimDeviceSummary, CoreError> {
-    let available: Vec<&SimDeviceSummary> = devices.iter().filter(|dev| dev.available).collect();
-    if available.is_empty() {
+    let mut available = devices.iter().filter(|dev| dev.available).peekable();
+    if available.peek().is_none() {
         return Err(CoreError::ConfigInvalid {
             message: String::from(
                 "no available simulator devices found; create one via 'xtoolbox simctl create ...'",
@@ -157,38 +157,31 @@ pub fn select_target_device(
         });
     }
 
+    let priority = |dev: &&SimDeviceSummary| match dev.state.as_str() {
+        "Booted" => 0,
+        "Standby" => 1,
+        _ => 2,
+    };
     match selector.map(str::trim).filter(|s| !s.is_empty()) {
         None => available
-            .iter()
-            .copied()
-            .find(|dev| dev.state == "Booted")
-            .or_else(|| available.first().copied())
+            .min_by_key(priority)
             .cloned()
             .ok_or_else(|| CoreError::ConfigInvalid {
                 message: String::from("no available simulator devices found"),
             }),
         Some("booted") => available
-            .iter()
-            .copied()
             .find(|dev| dev.state == "Booted")
             .cloned()
             .ok_or_else(|| CoreError::ConfigInvalid {
                 message: String::from("no booted simulator device is currently running"),
             }),
         Some(target) => {
-            if let Some(by_udid) = available.iter().copied().find(|dev| dev.udid == target) {
+            if let Some(by_udid) = available.clone().find(|dev| dev.udid == target) {
                 return Ok(by_udid.clone());
             }
-            let by_name: Vec<&SimDeviceSummary> = available
-                .iter()
-                .copied()
+            available
                 .filter(|dev| dev.name == target)
-                .collect();
-            by_name
-                .iter()
-                .copied()
-                .find(|dev| dev.state == "Booted")
-                .or_else(|| by_name.first().copied())
+                .min_by_key(priority)
                 .cloned()
                 .ok_or_else(|| CoreError::ConfigInvalid {
                     message: format!("no available simulator device matched '{target}'"),
@@ -343,6 +336,81 @@ mod tests {
 
     use super::*;
 
+    fn phone(udid: &str, state: &str) -> SimDeviceSummary {
+        SimDeviceSummary {
+            udid: udid.to_owned(),
+            name: String::from("Phone"),
+            state: state.to_owned(),
+            runtime_id: String::from("iOS-26-5"),
+            available: true,
+        }
+    }
+
+    #[test]
+    fn default_selection_prefers_first_available_standby_over_shutdown() {
+        let devices = [
+            phone("cold", "Shutdown"),
+            SimDeviceSummary {
+                available: false,
+                ..phone("unavailable", "Standby")
+            },
+            phone("warm", "Standby"),
+            phone("spare", "Standby"),
+        ];
+        assert_eq!(select_target_device(&devices, None).unwrap().udid, "warm");
+        assert_eq!(
+            select_target_device(&devices, Some("cold")).unwrap().udid,
+            "cold"
+        );
+    }
+
+    #[test]
+    fn default_and_named_selection_prefer_booted_over_standby() {
+        let devices = [phone("warm", "Standby"), phone("running", "Booted")];
+        for selector in [None, Some("Phone")] {
+            assert_eq!(
+                select_target_device(&devices, selector).unwrap().udid,
+                "running"
+            );
+        }
+    }
+
+    #[test]
+    fn named_selection_prefers_standby_over_shutdown_among_matches() {
+        let devices = [
+            phone("cold", "Shutdown"),
+            SimDeviceSummary {
+                name: String::from("Tablet"),
+                ..phone("running", "Booted")
+            },
+            phone("warm", "Standby"),
+        ];
+        assert_eq!(
+            select_target_device(&devices, Some("Phone")).unwrap().udid,
+            "warm"
+        );
+    }
+
+    #[test]
+    fn booted_selector_rejects_standby_only() {
+        let devices = [phone("warm", "Standby")];
+        assert!(select_target_device(&devices, Some("booted")).is_err());
+    }
+
+    #[test]
+    fn standby_plan_resumes_and_waits_before_install_and_launch() {
+        let device = phone("warm", "Standby");
+        let steps = build_run_steps(Path::new("App.app"), "dev.stackflip.App", &device, &[]);
+        assert_eq!(steps.len(), 4);
+        assert_eq!(steps[0].argv, ["simctl", "boot", "warm"]);
+        assert_eq!(steps[1].argv, ["simctl", "bootstatus", "warm"]);
+        assert_eq!(steps[2].argv, ["simctl", "install", "warm", "App.app"]);
+        assert_eq!(
+            steps[3].argv,
+            ["simctl", "launch", "warm", "dev.stackflip.App"]
+        );
+    }
+
     #[test]
     fn parses_simctl_devices_and_selects_booted_then_shutdown_or_named() {
         let json = br#"{
@@ -403,13 +471,7 @@ mod tests {
 
     #[test]
     fn plans_steps_for_shutdown_vs_booted_and_parses_launch_pid() {
-        let shutdown = SimDeviceSummary {
-            udid: String::from("U1"),
-            name: String::from("Phone"),
-            state: String::from("Shutdown"),
-            runtime_id: String::from("iOS-26-5"),
-            available: true,
-        };
+        let shutdown = phone("U1", "Shutdown");
         let s_steps = build_run_steps(
             Path::new("/tmp/App.app"),
             "dev.stackflip.App",
