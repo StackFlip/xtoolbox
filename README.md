@@ -94,14 +94,18 @@ a test IPA. The main CLI does not yet provide `xtoolbox upload`.
 - The 30-command schema includes read-only `setup.plan` for RPC, MCP and the
   Browser Hub. The Hub checks browser origins and JSON content types and
   requires a Bearer token for non-loopback binds. The desktop client runs RPC
-  calls and PolicyKit installs off the UI thread.
+  calls and PolicyKit installs off the UI thread and exposes state-aware
+  simulator controls (`Standby`, `Prewarm`, `Resume`, `Boot`, `Shutdown`).
 - `xtoolbox sign` verifies the profile signature against its embedded signer
   and stages app changes privately before replacing the bundle. Release checks
   compare each packaged archive with the length and SHA-1 in its advertised
   `.zsync` file. `xtoolbox-release` also signs and verifies `SHA256SUMS.minisig`,
   published alongside `SHA256SUMS` so `install.sh` authenticates checksums
-  when `minisign` is present or `XTOOLBOX_REQUIRE_SIGNATURE=1` is set.
-  See the [roadmap](docs/roadmap.md) for verification limits.
+  when `minisign` is present or `XTOOLBOX_REQUIRE_SIGNATURE=1` is set. CI
+  mirrors `compat-check` and `probe.sh` syntax checks, and tests plus
+  `build-release.sh --dry-run-matrix` enforce `install.sh` parity with
+  `PRODUCTION_MINISIGN_PUBKEY`. See the [roadmap](docs/roadmap.md) for
+  verification limits.
 
 ## Hard Boundary with `xsim`
 
@@ -174,9 +178,9 @@ See [docs/roadmap.md](docs/roadmap.md) for per-substage details, operator checkl
 just check
 ```
 
-The local Linux run passed **376 offline and loopback tests** across the
-workspace (293), release tool (39), upload spike (27), headless desktop
-client (7) and setup action (10). See the
+The local Linux run passed **389 offline and loopback tests** across the
+workspace (304), release tool (39), upload spike (27), headless desktop
+client (9) and setup action (10). See the
 [verification baseline](docs/roadmap.md#current-verification-baseline)
 for the scope of each suite.
 

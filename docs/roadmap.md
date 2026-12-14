@@ -176,14 +176,14 @@ All formerly deferred `Post-v1` tracks are promoted into the `v1.0` baseline (ze
 
 ## Current Verification Baseline
 
-On Linux, `just check` passed **386 offline and loopback tests** across the
+On Linux, `just check` passed **389 offline and loopback tests** across the
 five suites below. The release matrix dry run, script checks and earlier live
 rehearsals are excluded from that count.
 
 | Suite | Command Scope | Passing Tests | Caveats |
 | --- | --- | --- | --- |
-| Root workspace (`just rust-check`) | `fmt`, `check --workspace --all-targets --offline`, `clippy --offline -D warnings`, `doc --offline -D warnings`, `test --workspace --offline` | **303** (`235` core, `11` CLI binary, `57` across 8 CLI integration suites) | Offline/loopback/mocked tests; live Apple IDMSA/SRP, real OS keyrings, live CDN MobileAsset/`.zsync` downloads, real Apple Dev codesign certs, and live iOS 27 Tailnet/LLDB sessions remain unverified |
-| `apps/xtoolbox-desktop` (`just desktop-check`) | `fmt`, `check --all-targets --offline`, `clippy --offline -D warnings`, `doc --offline -D warnings`, `cargo test --offline` | **7** (`6` lib, `1` bin) | Headless unit/CLI/0600-socket tests only; never opens live GPUI windows or touches GPU |
+| Root workspace (`just rust-check`) | `fmt`, `check --workspace --all-targets --offline`, `clippy --offline -D warnings`, `doc --offline -D warnings`, `test --workspace --offline` | **304** (`235` core, `11` CLI binary, `58` across 8 CLI integration suites) | Offline/loopback/mocked tests; live Apple IDMSA/SRP, real OS keyrings, live CDN MobileAsset/`.zsync` downloads, real Apple Dev codesign certs, and live iOS 27 Tailnet/LLDB sessions remain unverified |
+| `apps/xtoolbox-desktop` (`just desktop-check`) | `fmt`, `check --all-targets --offline`, `clippy --offline -D warnings`, `doc --offline -D warnings`, `cargo test --offline` | **9** (`8` lib, `1` bin) | Headless unit/CLI/0600-socket tests only; never opens live GPUI windows or touches GPU |
 | `actions/setup-xsim` (`just actions-check`) | `node --test actions/setup-xsim/scripts/setup-xsim.test.mjs` | **10** | Three supported plans, Linux arm64 rejection, DMG mount fixtures and hosted cache exclusion. Hosted execution awaits Stage 4.5 |
 | `tools/xtoolbox-release` (`just tools-check`) | `fmt`, `check --all-targets --offline`, `clippy --offline -D warnings`, `doc --offline -D warnings`, `cargo test --offline` | **39** (`29` lib, `10` bin) | Offline `compat-check`, `SHA256SUMS.minisig` signing/verification, synthetic ELF/Mach-O fixtures, loopback `install.sh`, `promote`, `build-zsync`, `xdev` template validation, & `TempDir`; hosted GitHub Actions CI & 4-target release builds have not yet executed on hosted runners |
 | `spikes/asc-upload-spike` (`just spike-check`) | `fmt`, `check --all-targets --offline`, `clippy --offline -D warnings`, `doc --offline -D warnings`, `cargo test --offline` | **27** (`23` lib, `4` bin) | Offline & loopback HTTP fixtures; awaiting live `.ipa` + Apple Dev account |
