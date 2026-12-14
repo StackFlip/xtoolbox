@@ -312,8 +312,19 @@ mod stage1_3_tests {
             format!("{}:/bin", xt_home.join("data/bin").display())
         );
 
+        let refresh_default = run_cli(&xt_home, &["env", "setup", "--refresh", "--json"]);
+        assert!(refresh_default.status.success());
+        assert!(xt_home.join("data/bin/xtoolbox").is_symlink());
+        assert!(xt_home.join("data/bin/xdev").is_symlink());
+        assert!(xt_home.join("data/bin/xsim").is_symlink());
+        assert!(!xt_home.join("data/bin/xtool").exists());
+        assert!(!xt_home.join("data/bin/swift").exists());
+        assert!(!xt_home.join("data/bin/simctl").exists());
+
         let on = run_cli(&xt_home, &["env", "on", "--json"]);
         assert!(on.status.success());
+        assert!(xt_home.join("data/bin/xdev").is_symlink());
+        assert!(xt_home.join("data/bin/xsim").is_symlink());
         assert!(xt_home.join("data/bin/xtool").is_symlink());
         assert!(xt_home.join("data/bin/swift").is_symlink());
         assert!(xt_home.join("data/bin/simctl").is_symlink());
@@ -327,7 +338,16 @@ mod stage1_3_tests {
         let off = run_cli(&xt_home, &["env", "off", "--json"]);
         assert!(off.status.success());
         assert!(xt_home.join("data/bin/xtoolbox").is_symlink());
+        assert!(xt_home.join("data/bin/xdev").is_symlink());
+        assert!(xt_home.join("data/bin/xsim").is_symlink());
         assert!(!xt_home.join("data/bin/xtool").exists());
+        assert!(!xt_home.join("data/bin/swift").exists());
+        assert!(!xt_home.join("data/bin/simctl").exists());
+        assert!(
+            String::from_utf8(off.stdout)
+                .unwrap()
+                .contains("\"bare_shims\": false")
+        );
     }
 
     #[test]
@@ -793,6 +813,16 @@ exec /bin/mv "$@"
     }
 
     #[cfg(unix)]
+    fn assert_default_install_shims(data_bin: &Path, extra_bin: &Path) {
+        for name in ["xtoolbox", "xdev", "xsim"] {
+            assert!(data_bin.join(name).is_symlink(), "{name} in data/bin");
+            assert!(extra_bin.join(name).is_symlink(), "{name} in extra_bin");
+        }
+        assert!(!data_bin.join("xtool").exists());
+        assert!(!extra_bin.join("xtool").exists());
+    }
+
+    #[cfg(unix)]
     #[test]
     fn install_sh_verifies_sha256_swaps_atomically_and_hands_off_setup() -> std::io::Result<()> {
         let install_sh = repo_root().join("install.sh");
@@ -833,7 +863,7 @@ exec /bin/mv "$@"
                 .join("data/versions/1.2.3/.install-complete.json")
                 .is_file()
         );
-        assert!(extra_bin.join("xtoolbox").is_symlink());
+        assert_default_install_shims(&dir.path().join("data/bin"), &extra_bin);
         assert_eq!(fs::read_dir(&tmp)?.count(), 0);
 
         let second = run_install_sh(

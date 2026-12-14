@@ -7,8 +7,8 @@ pub const ENV_XTOOLBOX_BYPASS: &str = "XTOOLBOX_BYPASS";
 
 /// Maximum comma-separated entries accepted in `XTOOLBOX_BYPASS`.
 ///
-/// Only three Shims exist (`xtool`, `swift`, `simctl`), plus `all`; a cap of 32
-/// easily covers duplicates or future shims while bounding parsing strictly.
+/// Five Shims exist (`xtool`, `swift`, `simctl`, `xdev`, `xsim`), plus `all`; a
+/// cap of 32 easily covers duplicates or future shims while bounding parsing.
 pub const BYPASS_ENTRIES_MAX: u32 = 32;
 
 /// Managed tool invoked through a `DATA/bin` symlink Shim.
@@ -20,6 +20,10 @@ pub enum ShimTool {
     Swift,
     /// Apple `simctl` interface Shim (macOS passthrough; Linux `xsim` in Stage 3).
     Simctl,
+    /// `xdev` sibling CLI Shim in `DATA/bin`.
+    Xdev,
+    /// `xsim` simulator CLI Shim in `DATA/bin`.
+    Xsim,
 }
 
 impl ShimTool {
@@ -30,6 +34,8 @@ impl ShimTool {
             Self::Xtool => "xtool",
             Self::Swift => "swift",
             Self::Simctl => "simctl",
+            Self::Xdev => "xdev",
+            Self::Xsim => "xsim",
         }
     }
 
@@ -45,6 +51,8 @@ impl ShimTool {
             "xtool" => Some(Self::Xtool),
             "swift" => Some(Self::Swift),
             "simctl" => Some(Self::Simctl),
+            "xdev" => Some(Self::Xdev),
+            "xsim" => Some(Self::Xsim),
             _ => None,
         };
         if let Some(tool) = parsed {
@@ -104,14 +112,15 @@ impl PrefixedTool {
         }
     }
 
-    /// Converts to a [`ShimTool`] when this prefixed command corresponds to a Shim.
+    /// Converts this prefixed command into its corresponding [`ShimTool`].
     #[must_use]
-    pub const fn as_shim_tool(self) -> Option<ShimTool> {
+    pub const fn as_shim_tool(self) -> ShimTool {
         match self {
-            Self::Xtool => Some(ShimTool::Xtool),
-            Self::Swift => Some(ShimTool::Swift),
-            Self::Simctl => Some(ShimTool::Simctl),
-            Self::Xsim | Self::Xdev => None,
+            Self::Xtool => ShimTool::Xtool,
+            Self::Swift => ShimTool::Swift,
+            Self::Simctl => ShimTool::Simctl,
+            Self::Xsim => ShimTool::Xsim,
+            Self::Xdev => ShimTool::Xdev,
         }
     }
 }
@@ -132,13 +141,15 @@ pub fn resolve_prefixed_subcommand(subcommand: Option<&str>) -> Option<PrefixedT
 /// Maps explicit `xtoolbox <subcommand>` dispatch when it shares a Shim path.
 #[must_use]
 pub fn resolve_toolbox_subcommand(subcommand: Option<&str>) -> Option<ShimTool> {
-    resolve_prefixed_subcommand(subcommand).and_then(PrefixedTool::as_shim_tool)
+    resolve_prefixed_subcommand(subcommand).map(PrefixedTool::as_shim_tool)
 }
 
 const BYPASS_BIT_ALL: u8 = 1 << 0;
 const BYPASS_BIT_XTOOL: u8 = 1 << 1;
 const BYPASS_BIT_SWIFT: u8 = 1 << 2;
 const BYPASS_BIT_SIMCTL: u8 = 1 << 3;
+const BYPASS_BIT_XDEV: u8 = 1 << 4;
+const BYPASS_BIT_XSIM: u8 = 1 << 5;
 
 /// Parsed `XTOOLBOX_BYPASS` policy stored as a compact bitmask with zero heap allocation.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -149,8 +160,8 @@ pub struct BypassPolicy {
 impl BypassPolicy {
     /// Parses a comma-separated `XTOOLBOX_BYPASS` value.
     ///
-    /// Recognized tokens: `all`, `1`, `xtool`, `swift`, `simctl`. Unknown tokens
-    /// are ignored so forward-compatible shims do not break older binaries.
+    /// Recognized tokens: `all`, `1`, `xtool`, `swift`, `simctl`, `xdev`, `xsim`.
+    /// Unknown tokens are ignored so forward-compatible shims do not break older binaries.
     ///
     /// # Errors
     ///
@@ -196,6 +207,8 @@ impl BypassPolicy {
             ShimTool::Xtool => BYPASS_BIT_XTOOL,
             ShimTool::Swift => BYPASS_BIT_SWIFT,
             ShimTool::Simctl => BYPASS_BIT_SIMCTL,
+            ShimTool::Xdev => BYPASS_BIT_XDEV,
+            ShimTool::Xsim => BYPASS_BIT_XSIM,
         };
         (self.mask & bit) != 0
     }
@@ -210,6 +223,8 @@ impl BypassPolicy {
                 ShimTool::Xtool => BYPASS_BIT_XTOOL,
                 ShimTool::Swift => BYPASS_BIT_SWIFT,
                 ShimTool::Simctl => BYPASS_BIT_SIMCTL,
+                ShimTool::Xdev => BYPASS_BIT_XDEV,
+                ShimTool::Xsim => BYPASS_BIT_XSIM,
             };
             self.mask |= bit;
         }
@@ -257,8 +272,22 @@ mod tests {
             resolve_invocation(Some("simctl.exe")),
             InvocationMode::Shim(ShimTool::Simctl)
         );
-        // xsim is intentionally NOT a default Stage 0 shim; simctl is the locked CLI spec.
-        assert_eq!(resolve_invocation(Some("xsim")), InvocationMode::Toolbox);
+        assert_eq!(
+            resolve_invocation(Some("xdev")),
+            InvocationMode::Shim(ShimTool::Xdev)
+        );
+        assert_eq!(
+            resolve_invocation(Some("xdev.exe")),
+            InvocationMode::Shim(ShimTool::Xdev)
+        );
+        assert_eq!(
+            resolve_invocation(Some("/usr/local/bin/xsim")),
+            InvocationMode::Shim(ShimTool::Xsim)
+        );
+        assert_eq!(
+            resolve_invocation(Some("xsim")),
+            InvocationMode::Shim(ShimTool::Xsim)
+        );
     }
 
     #[test]
@@ -298,8 +327,15 @@ mod tests {
             resolve_toolbox_subcommand(Some("swift")),
             Some(ShimTool::Swift)
         );
-        assert_eq!(resolve_toolbox_subcommand(Some("xsim")), None);
-        assert_eq!(resolve_toolbox_subcommand(Some("xdev")), None);
+        assert_eq!(
+            resolve_toolbox_subcommand(Some("xsim")),
+            Some(ShimTool::Xsim)
+        );
+        assert_eq!(
+            resolve_toolbox_subcommand(Some("xdev")),
+            Some(ShimTool::Xdev)
+        );
+        assert_eq!(resolve_toolbox_subcommand(Some("status")), None);
         assert_eq!(resolve_toolbox_subcommand(None), None);
     }
 
@@ -308,19 +344,31 @@ mod tests {
         let empty = BypassPolicy::parse(None).unwrap();
         assert!(!empty.is_bypassed(ShimTool::Xtool));
         assert!(!empty.is_bypassed(ShimTool::Simctl));
+        assert!(!empty.is_bypassed(ShimTool::Xdev));
+        assert!(!empty.is_bypassed(ShimTool::Xsim));
 
-        let selective = BypassPolicy::parse(Some(" xtool , simctl , unknown ")).unwrap();
+        let selective = BypassPolicy::parse(Some(" xtool , simctl , xdev , unknown ")).unwrap();
         assert!(selective.is_bypassed(ShimTool::Xtool));
         assert!(!selective.is_bypassed(ShimTool::Swift));
         assert!(selective.is_bypassed(ShimTool::Simctl));
+        assert!(selective.is_bypassed(ShimTool::Xdev));
+        assert!(!selective.is_bypassed(ShimTool::Xsim));
+
+        let xsim_only = BypassPolicy::parse(Some("xsim")).unwrap();
+        assert!(xsim_only.is_bypassed(ShimTool::Xsim));
+        assert!(!xsim_only.is_bypassed(ShimTool::Xdev));
 
         let all = BypassPolicy::parse(Some("all")).unwrap();
         assert!(all.is_bypassed(ShimTool::Xtool));
         assert!(all.is_bypassed(ShimTool::Swift));
         assert!(all.is_bypassed(ShimTool::Simctl));
+        assert!(all.is_bypassed(ShimTool::Xdev));
+        assert!(all.is_bypassed(ShimTool::Xsim));
 
         let numeric_all = BypassPolicy::parse(Some("1")).unwrap();
         assert!(numeric_all.is_bypassed(ShimTool::Swift));
+        assert!(numeric_all.is_bypassed(ShimTool::Xdev));
+        assert!(numeric_all.is_bypassed(ShimTool::Xsim));
 
         let oversized = vec!["xtool"; (BYPASS_ENTRIES_MAX as usize) + 1].join(",");
         assert_eq!(

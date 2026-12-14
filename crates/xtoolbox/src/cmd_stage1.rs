@@ -281,7 +281,7 @@ fn emit_env_toggle(
         write_line(
             stdout,
             format_args!(
-                "Disabled bare shims in {} (xtoolbox remains active).",
+                "Disabled bare shims in {} (xtoolbox, xdev, and xsim remain active).",
                 outcome.bin_dir.display()
             ),
         );

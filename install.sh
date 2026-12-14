@@ -403,9 +403,13 @@ EOF
 
     swap_symlink "versions/${version}" "${data_dir}/current"
     swap_symlink "../current/bin/xtoolbox" "${data_dir}/bin/xtoolbox"
+    swap_symlink "../current/bin/xtoolbox" "${data_dir}/bin/xdev"
+    swap_symlink "../current/bin/xtoolbox" "${data_dir}/bin/xsim"
 
     if [ -n "${XTOOLBOX_INSTALL_BIN_DIR:-}" ]; then
         swap_symlink "${data_dir}/bin/xtoolbox" "${XTOOLBOX_INSTALL_BIN_DIR%/}/xtoolbox"
+        swap_symlink "${data_dir}/bin/xdev" "${XTOOLBOX_INSTALL_BIN_DIR%/}/xdev"
+        swap_symlink "${data_dir}/bin/xsim" "${XTOOLBOX_INSTALL_BIN_DIR%/}/xsim"
     fi
 
     printf 'Installed xtoolbox %s to %s/bin/xtoolbox\n' "${version}" "${data_dir}" >&2

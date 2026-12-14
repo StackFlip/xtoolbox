@@ -890,6 +890,8 @@ mod tests {
         let on = set_bare_shims(&paths, true).unwrap();
         assert!(on.bare_shims);
         assert!(paths.shim_path("xtoolbox").is_symlink());
+        assert!(paths.shim_path("xdev").is_symlink());
+        assert!(paths.shim_path("xsim").is_symlink());
         assert!(paths.shim_path("xtool").is_symlink());
         assert!(paths.shim_path("swift").is_symlink());
         assert!(paths.shim_path("simctl").is_symlink());
@@ -908,6 +910,8 @@ mod tests {
         let off = set_bare_shims(&paths, false).unwrap();
         assert!(!off.bare_shims);
         assert!(paths.shim_path("xtoolbox").is_symlink());
+        assert!(paths.shim_path("xdev").is_symlink());
+        assert!(paths.shim_path("xsim").is_symlink());
         assert!(!paths.shim_path("xtool").exists());
         assert!(!paths.shim_path("swift").exists());
         assert!(!paths.shim_path("simctl").exists());

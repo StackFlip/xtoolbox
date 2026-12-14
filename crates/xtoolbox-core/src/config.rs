@@ -43,7 +43,7 @@ pub struct ToolboxConfig {
     #[serde(default = "default_keep_versions")]
     pub keep_versions: u32,
     /// Whether optional bare `PATH` symlinks (`xtool`, `swift`, `simctl`) are managed
-    /// alongside `xtoolbox` in `DATA/bin`. Defaults to `false` per ADR-001.
+    /// alongside `xtoolbox`, `xdev`, and `xsim` in `DATA/bin`. Defaults to `false` per ADR-001.
     #[serde(default)]
     pub bare_shims: bool,
     /// Per-component version pins set via `xtoolbox pin <component> <version>`.

@@ -73,6 +73,8 @@ pub fn run_shim(
         ShimTool::Xtool => PrefixedTool::Xtool,
         ShimTool::Swift => PrefixedTool::Swift,
         ShimTool::Simctl => PrefixedTool::Simctl,
+        ShimTool::Xdev => PrefixedTool::Xdev,
+        ShimTool::Xsim => PrefixedTool::Xsim,
     };
     run_prefixed(prefixed, args, paths, cwd, stderr)
 }

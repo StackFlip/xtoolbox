@@ -718,4 +718,157 @@ mod stage4_cli_tests {
         }
         assert!(stdout.contains("\"tool\": \"xtool\""));
     }
+
+    #[cfg(unix)]
+    fn stage_real_xtoolbox(paths: &ToolboxPaths, version: &str) {
+        let store = ComponentStore::new(paths);
+        let lock = store.acquire_lock(ComponentId::Xtoolbox).unwrap();
+        let staging = paths
+            .component_dir(ComponentId::Xtoolbox)
+            .join(format!(".stage-{version}"));
+        let exe = staging.join("bin/xtoolbox");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::copy(bin_path(), &exe).unwrap();
+        let sentinel = InstallSentinel {
+            version: version.to_owned(),
+            sha256: "b".repeat(64),
+            bytes: fs::metadata(&exe).unwrap().len(),
+            source_url: format!("https://example.invalid/xtoolbox-{version}"),
+            installed_at_unix: 1_700_000_000,
+        };
+        store
+            .commit_staged_dir(&lock, ComponentId::Xtoolbox, &staging, &sentinel)
+            .unwrap();
+        store
+            .activate(&lock, ComponentId::Xtoolbox, version, 4, false)
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_stage4_default_bare_xdev_and_xsim_shims_dispatch_and_respect_bypass() {
+        let dir = TempDir::new().unwrap();
+        let fake_home = dir.path().join("home");
+        fs::create_dir_all(&fake_home).unwrap();
+        let home = dir.path().join("xtoolbox_home");
+        let paths = resolve_home_paths(&home);
+
+        stage_real_xtoolbox(&paths, "0.1.0-dev");
+        seed_tool_script(
+            &paths,
+            ComponentId::Xdev,
+            "0.1.0-dev",
+            "bin/xdev",
+            "#!/bin/sh\nprintf 'XDEV_ARGS=%s\\nXTOOLBOX_DATA_DIR=%s\\nXTOOLBOX_CACHE_DIR=%s\\n' \"$*\" \"$XTOOLBOX_DATA_DIR\" \"$XTOOLBOX_CACHE_DIR\"\n",
+            true,
+        );
+        seed_tool_script(
+            &paths,
+            ComponentId::Xsim,
+            "0.1.0-dev",
+            "bin/xsim",
+            "#!/bin/sh\nprintf 'XSIM_ARGS=%s\\nXSIM_APPLE_STORE=%s\\nXSIM_RUNTIMES_DIR=%s\\nXSIM_STATE_DIR=%s\\n' \"$*\" \"$XSIM_APPLE_STORE\" \"$XSIM_RUNTIMES_DIR\" \"$XSIM_STATE_DIR\"\n",
+            true,
+        );
+
+        assert!(paths.shim_path("xtoolbox").is_symlink());
+        assert!(paths.shim_path("xdev").is_symlink());
+        assert!(paths.shim_path("xsim").is_symlink());
+        assert!(!paths.shim_path("xtool").exists());
+        assert!(!paths.shim_path("swift").exists());
+        assert!(!paths.shim_path("simctl").exists());
+
+        assert_bare_xdev_and_xsim_dispatch(&home, &fake_home, &paths);
+        assert_bare_shim_bypass(dir.path(), &home, &fake_home, &paths);
+    }
+
+    #[cfg(unix)]
+    fn assert_bare_xdev_and_xsim_dispatch(home: &Path, fake_home: &Path, paths: &ToolboxPaths) {
+        let xdev_out = Command::new(paths.shim_path("xdev"))
+            .env("HOME", fake_home)
+            .env("XTOOLBOX_HOME", home)
+            .env_remove("CI")
+            .env_remove("XTOOLBOX_NO_UPDATE_CHECK")
+            .args(["doctor", "--json"])
+            .output()
+            .unwrap();
+        assert!(xdev_out.status.success());
+        let xdev_stdout = String::from_utf8(xdev_out.stdout).unwrap();
+        assert!(xdev_stdout.contains("XDEV_ARGS=doctor --json"));
+        assert!(xdev_stdout.contains(&format!("XTOOLBOX_DATA_DIR={}", paths.data_dir().display())));
+        assert!(xdev_stdout.contains(&format!(
+            "XTOOLBOX_CACHE_DIR={}",
+            paths.cache_dir().display()
+        )));
+
+        let xsim_out = Command::new(paths.shim_path("xsim"))
+            .env("HOME", fake_home)
+            .env("XTOOLBOX_HOME", home)
+            .env_remove("XSIM_APPLE_STORE")
+            .env_remove("XSIM_RUNTIMES_DIR")
+            .env_remove("XSIM_STATE_DIR")
+            .env_remove("CI")
+            .env_remove("XTOOLBOX_NO_UPDATE_CHECK")
+            .args(["version", "--json"])
+            .output()
+            .unwrap();
+        assert!(xsim_out.status.success());
+        let xsim_stdout = String::from_utf8(xsim_out.stdout).unwrap();
+        assert!(xsim_stdout.contains("XSIM_ARGS=version --json"));
+        let xsim_contract = paths.xsim_env_contract();
+        assert!(xsim_stdout.contains(&format!(
+            "XSIM_APPLE_STORE={}",
+            xsim_contract.apple_store_dir().display()
+        )));
+        assert!(xsim_stdout.contains(&format!(
+            "XSIM_RUNTIMES_DIR={}",
+            xsim_contract.runtimes_dir().display()
+        )));
+        assert!(xsim_stdout.contains(&format!(
+            "XSIM_STATE_DIR={}",
+            xsim_contract.state_dir().display()
+        )));
+    }
+
+    #[cfg(unix)]
+    fn assert_bare_shim_bypass(root: &Path, home: &Path, fake_home: &Path, paths: &ToolboxPaths) {
+        let missing_bypass = Command::new(paths.shim_path("xdev"))
+            .env("HOME", fake_home)
+            .env("XTOOLBOX_HOME", home)
+            .env("XTOOLBOX_BYPASS", "xdev")
+            .env("PATH", paths.bin_dir())
+            .arg("doctor")
+            .output()
+            .unwrap();
+        assert_eq!(missing_bypass.status.code(), Some(2));
+        assert_eq!(missing_bypass.stdout, [] as [u8; 0]);
+        assert!(
+            String::from_utf8_lossy(&missing_bypass.stderr)
+                .contains("bypassed via XTOOLBOX_BYPASS")
+        );
+
+        let fallback_dir = root.join("fallback-bin");
+        fs::create_dir_all(&fallback_dir).unwrap();
+        for tool in ["xdev", "xsim"] {
+            let bin = fallback_dir.join(tool);
+            fs::write(&bin, format!("#!/bin/sh\necho \"fallback-{tool}:$*\"\n")).unwrap();
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let joined_path = format!("{}:{}", paths.bin_dir().display(), fallback_dir.display());
+        for tool in ["xdev", "xsim"] {
+            let bypassed = Command::new(paths.shim_path(tool))
+                .env("HOME", fake_home)
+                .env("XTOOLBOX_HOME", home)
+                .env("XTOOLBOX_BYPASS", tool)
+                .env("PATH", &joined_path)
+                .arg("check-arg")
+                .output()
+                .unwrap();
+            assert!(bypassed.status.success());
+            assert_eq!(
+                String::from_utf8(bypassed.stdout).unwrap().trim(),
+                format!("fallback-{tool}:check-arg")
+            );
+        }
+    }
 }

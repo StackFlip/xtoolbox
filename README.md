@@ -71,13 +71,14 @@ a test IPA. The main CLI does not yet provide `xtoolbox upload`.
   and app, check an IPA, upload it and monitor TestFlight processing from
   `xtoolbox upload`. The standalone spike covers the upload protocol with
   loopback fixtures.
-- **Prefixed CLI first with Apple `simctl` parity:** default `PATH` installs only
-  `xtoolbox` (`xtoolbox xtool ...`, `xtoolbox swift ...`, `xtoolbox simctl ...`,
-  `xtoolbox xsim ...`), while `xtoolbox-core` retains `argv[0]` symlink dispatch
-  for optional bare shims. `simctl` matches Apple's `xcrun simctl` inputs
-  and Apple's real `xcrun simctl` on macOS while dispatching to managed `xsim`
-  on Linux with `XSIM_APPLE_STORE`, `XSIM_RUNTIMES_DIR`, `XSIM_STATE_DIR`,
-  `XSIM_CONFIG_DIR`, and `XSIM_ENGINE` exported.
+- **Unified `PATH` shims for StackFlip tools & Apple `simctl` parity:** default
+  `DATA/bin` exposes `xtoolbox`, `xdev`, and `xsim` (with `argv[0]` symlink
+  dispatch and `XTOOLBOX_BYPASS`), while `xtool`, `swift`, and `simctl` remain
+  prefixed under `xtoolbox <tool>` unless opted in via `xtoolbox env on`.
+  `simctl` matches Apple's `xcrun simctl` inputs and delegates to real
+  `xcrun simctl` on macOS while dispatching to managed `xsim` on Linux with
+  `XSIM_APPLE_STORE`, `XSIM_RUNTIMES_DIR`, `XSIM_STATE_DIR`, `XSIM_CONFIG_DIR`,
+  and `XSIM_ENGINE` exported.
 - **CLI first, unified interfaces second:** the declarative `COMMAND_TABLE`
   drives `--json` CLI output, `0600 STATE/rpc.sock` JSON RPC, stdio MCP
   (`xtoolbox mcp`), loopback Browser Hub + Streamable HTTP MCP (`xtoolbox hub`),
@@ -178,8 +179,8 @@ See [docs/roadmap.md](docs/roadmap.md) for per-substage details, operator checkl
 just check
 ```
 
-The local Linux run passed **389 offline and loopback tests** across the
-workspace (304), release tool (39), upload spike (27), headless desktop
+The local Linux run passed **390 offline and loopback tests** across the
+workspace (305), release tool (39), upload spike (27), headless desktop
 client (9) and setup action (10), plus the live Wave F joint E2E rehearsal
 across `xtoolbox`, `xtoolbox-desktop --dry-run --json`, `xdev`, and `xsim`
 on Podman iOS 26.5 (`10.4 ms` standby resume, `0/0/0` strict audit). See the

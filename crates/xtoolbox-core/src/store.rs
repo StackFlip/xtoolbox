@@ -346,7 +346,10 @@ impl<'a> ComponentStore<'a> {
             _ => self.previous_version(component)?,
         };
 
-        if component == ComponentId::Xtoolbox {
+        if matches!(
+            component,
+            ComponentId::Xtoolbox | ComponentId::Xdev | ComponentId::Xsim
+        ) {
             self.sync_shims(bare_shims)?;
         }
 
@@ -398,9 +401,10 @@ impl<'a> ComponentStore<'a> {
 
     /// Synchronizes `DATA/bin` symlinks according to `bare_shims` (ADR-001).
     ///
-    /// Always creates `DATA/bin/xtoolbox -> ../current/bin/xtoolbox`. When
-    /// `bare_shims` is `true`, also creates `xtool`, `swift`, and `simctl`;
-    /// when `false`, removes any stale optional symlinks pointing to `xtoolbox`.
+    /// Always creates `xtoolbox`, `xdev`, and `xsim` in `DATA/bin` pointing to
+    /// `../current/bin/xtoolbox`. When `bare_shims` is `true`, also creates
+    /// `xtool`, `swift`, and `simctl`; when `false`, removes any stale optional
+    /// symlinks pointing to `xtoolbox`.
     ///
     /// # Errors
     ///
@@ -410,7 +414,9 @@ impl<'a> ComponentStore<'a> {
         let bin_dir = self.paths.bin_dir();
         ensure_dir(&bin_dir)?;
         let target = Path::new(SHIM_RELATIVE_TARGET);
-        swap_symlink_atomic(&self.paths.shim_path("xtoolbox"), target)?;
+        for name in ["xtoolbox", "xdev", "xsim"] {
+            swap_symlink_atomic(&self.paths.shim_path(name), target)?;
+        }
 
         for name in ["xtool", "swift", "simctl"] {
             let link = self.paths.shim_path(name);
@@ -779,17 +785,23 @@ mod tests {
             Path::new("versions/1.0.0")
         );
         assert!(paths.shim_path("xtoolbox").is_symlink());
+        assert!(paths.shim_path("xdev").is_symlink());
+        assert!(paths.shim_path("xsim").is_symlink());
         assert!(!paths.shim_path("xtool").exists());
         assert!(!paths.shim_path("simctl").exists());
 
         // Enabling bare shims adds optional symlinks; disabling cleans them back up.
         store.sync_shims(true).unwrap();
+        assert!(paths.shim_path("xdev").is_symlink());
+        assert!(paths.shim_path("xsim").is_symlink());
         assert!(paths.shim_path("xtool").is_symlink());
         assert!(paths.shim_path("swift").is_symlink());
         assert!(paths.shim_path("simctl").is_symlink());
 
         store.sync_shims(false).unwrap();
         assert!(paths.shim_path("xtoolbox").is_symlink());
+        assert!(paths.shim_path("xdev").is_symlink());
+        assert!(paths.shim_path("xsim").is_symlink());
         assert!(!paths.shim_path("xtool").exists());
         assert!(!paths.shim_path("swift").exists());
         assert!(!paths.shim_path("simctl").exists());
