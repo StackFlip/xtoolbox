@@ -11,6 +11,7 @@ use gpui::{
     WindowOptions, div, prelude::*, px, rgb, size,
 };
 use xtoolbox_core::CoreError;
+use xtoolbox_core::runner::SimDeviceSummary;
 
 use crate::client::{ComponentEntryPayload, RpcDaemonClient};
 use crate::state::{AppleArtifactRow, DesktopState, DesktopTab, ToastLevel, ToastMessage};
@@ -24,6 +25,37 @@ const COLOR_TEXT: u32 = 0x00df_e1e5;
 const COLOR_MUTED: u32 = 0x009d_a0a8;
 const COLOR_OK: u32 = 0x0057_a64a;
 const COLOR_ERR: u32 = 0x00e0_535a;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SimulatorAction {
+    Boot,
+    Resume,
+    Standby,
+    Prewarm,
+    Shutdown,
+}
+
+impl SimulatorAction {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Boot => "Boot",
+            Self::Resume => "Resume",
+            Self::Standby => "Standby",
+            Self::Prewarm => "Prewarm",
+            Self::Shutdown => "Shutdown",
+        }
+    }
+}
+
+fn simulator_actions(state: &str) -> &'static [SimulatorAction] {
+    use SimulatorAction::{Boot, Prewarm, Resume, Shutdown, Standby};
+
+    match state {
+        "Booted" => &[Boot, Standby, Shutdown],
+        "Standby" => &[Resume, Shutdown],
+        _ => &[Boot, Prewarm, Shutdown],
+    }
+}
 
 /// Static window geometry metadata for [`ToolboxWindow`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -207,6 +239,42 @@ impl ToolboxWindow {
             |this, device, cx| {
                 this.state
                     .push_toast(ToastLevel::Success, format!("Booted simulator {device}"));
+                this.refresh_from_daemon(cx);
+            },
+        );
+    }
+
+    fn standby_device(&mut self, udid: &str, cx: &mut Context<'_, Self>) {
+        let udid = udid.to_owned();
+        self.run_rpc(
+            cx,
+            "sim.standby",
+            move |client| {
+                client.sim_standby(&udid)?;
+                Ok(udid)
+            },
+            |this, device, cx| {
+                this.state.push_toast(
+                    ToastLevel::Success,
+                    format!("Simulator {device} is in standby"),
+                );
+                this.refresh_from_daemon(cx);
+            },
+        );
+    }
+
+    fn prewarm_device(&mut self, udid: &str, cx: &mut Context<'_, Self>) {
+        let udid = udid.to_owned();
+        self.run_rpc(
+            cx,
+            "sim.prewarm",
+            move |client| {
+                client.sim_prewarm(&udid)?;
+                Ok(udid)
+            },
+            |this, device, cx| {
+                this.state
+                    .push_toast(ToastLevel::Success, format!("Prewarmed simulator {device}"));
                 this.refresh_from_daemon(cx);
             },
         );
@@ -479,8 +547,6 @@ impl ToolboxWindow {
             },
         );
         let devices = self.state.sim_devices.iter().enumerate().map(|(idx, dev)| {
-            let udid_boot = dev.udid.clone();
-            let udid_shut = dev.udid.clone();
             div()
                 .flex()
                 .items_center()
@@ -494,25 +560,7 @@ impl ToolboxWindow {
                         .text_color(rgb(COLOR_TEXT))
                         .child(format!("{} ({}) · {}", dev.name, dev.udid, dev.state)),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(action_button(("boot", idx), "Boot").on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                this.boot_device(&udid_boot, cx);
-                                cx.notify();
-                            },
-                        )))
-                        .child(
-                            action_button(("shut", idx), "Shutdown").on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.shutdown_device(&udid_shut, cx);
-                                    cx.notify();
-                                },
-                            )),
-                        ),
-                )
+                .child(Self::render_simulator_buttons(idx, dev, cx))
         });
 
         div()
@@ -533,6 +581,27 @@ impl ToolboxWindow {
                     ))),
             )
             .child(section_card("Simulator Devices").children(devices))
+    }
+
+    fn render_simulator_buttons(
+        idx: usize,
+        device: &SimDeviceSummary,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let buttons = simulator_actions(&device.state).iter().map(|&action| {
+            let udid = device.udid.clone();
+            let label = action.label();
+            action_button((label, idx), label).on_click(cx.listener(move |this, _, _, cx| {
+                match action {
+                    SimulatorAction::Boot | SimulatorAction::Resume => this.boot_device(&udid, cx),
+                    SimulatorAction::Standby => this.standby_device(&udid, cx),
+                    SimulatorAction::Prewarm => this.prewarm_device(&udid, cx),
+                    SimulatorAction::Shutdown => this.shutdown_device(&udid, cx),
+                }
+                cx.notify();
+            }))
+        });
+        div().flex().flex_none().gap_2().children(buttons)
     }
 
     fn render_toasts(&self, cx: &mut Context<'_, Self>) -> Div {
@@ -741,6 +810,29 @@ mod tests {
     use super::*;
 
     fn assert_render<T: Render>() {}
+
+    #[test]
+    fn simulator_buttons_follow_device_state() {
+        use SimulatorAction::{Boot, Prewarm, Resume, Shutdown, Standby};
+
+        let booted = simulator_actions("Booted");
+        assert_eq!(booted, &[Boot, Standby, Shutdown]);
+        let standby = simulator_actions("Standby");
+        assert_eq!(standby, &[Resume, Shutdown]);
+        let shutdown = simulator_actions("Shutdown");
+        assert_eq!(shutdown, &[Boot, Prewarm, Shutdown]);
+        assert_eq!(simulator_actions("Unknown"), shutdown);
+
+        for (action, label) in [
+            (Boot, "Boot"),
+            (Resume, "Resume"),
+            (Standby, "Standby"),
+            (Prewarm, "Prewarm"),
+            (Shutdown, "Shutdown"),
+        ] {
+            assert_eq!(action.label(), label);
+        }
+    }
 
     #[test]
     fn onboarding_reports_success_failure_and_spawn_errors_without_elevation() {

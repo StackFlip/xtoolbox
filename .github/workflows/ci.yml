@@ -55,6 +55,7 @@ jobs:
           cargo check --all-targets --locked
           CLIPPY_CONF_DIR=../.. cargo clippy --all-targets --locked -- -D warnings
           cargo test --locked
+          cargo run --locked -- compat-check --file ../../crates/xtoolbox-core/data/compatibility.json --require-embedded-match --json >/dev/null
           RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items --locked
 
       - name: Install Linux desktop dev libraries
@@ -87,6 +88,7 @@ jobs:
         run: |
           sh -n install.sh
           sh -n scripts/build-release.sh
+          sh -n spikes/macos-setup-spike/probe.sh
           ! grep -rn '#\[allow(' crates/ apps/xtoolbox-desktop/src/ spikes/asc-upload-spike/src/ tools/xtoolbox-release/src/
 
   musl-static:

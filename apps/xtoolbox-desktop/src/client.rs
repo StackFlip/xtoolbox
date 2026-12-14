@@ -464,6 +464,24 @@ impl RpcDaemonClient {
         )
     }
 
+    /// Places a booted simulator in standby via `sim.standby`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates socket transport or RPC errors.
+    pub fn sim_standby(&self, device: &str) -> Result<serde_json::Value, CoreError> {
+        self.call_json("sim.standby", serde_json::json!({ "device": device }))
+    }
+
+    /// Prewarms simulator `device` via `sim.prewarm`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates socket transport or RPC errors.
+    pub fn sim_prewarm(&self, device: &str) -> Result<serde_json::Value, CoreError> {
+        self.call_json("sim.prewarm", serde_json::json!({ "device": device }))
+    }
+
     /// Shuts down simulator `device` via `sim.shutdown`.
     ///
     /// # Errors
@@ -583,7 +601,7 @@ mod tests {
 
     use tempfile::TempDir;
     use xtoolbox_core::paths::{EnvSnapshot, ToolboxPaths};
-    use xtoolbox_core::rpc::{ServeOptions, serve_unix_socket};
+    use xtoolbox_core::rpc::{ServeOptions, ServeReport, serve_unix_socket};
 
     use super::*;
 
@@ -595,31 +613,42 @@ mod tests {
         .unwrap()
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn rpc_daemon_client_reads_live_0600_unix_socket_snapshot() {
-        let dir = TempDir::new().unwrap();
-        let paths = test_paths(&dir);
+    fn start_daemon(
+        paths: ToolboxPaths,
+        max_requests: u64,
+    ) -> (RpcDaemonClient, thread::JoinHandle<ServeReport>) {
+        // Allow up to two seconds for the daemon to bind and set the private socket mode.
+        const READY_ATTEMPTS: usize = 200;
         let sock = paths.rpc_socket_path();
-
         let handle = thread::spawn(move || {
             serve_unix_socket(
                 &paths,
                 &ServeOptions {
                     socket_path: None,
-                    max_requests: Some(11),
+                    max_requests: Some(max_requests),
                 },
             )
             .unwrap()
         });
 
-        while !sock.exists() {
+        for _ in 0..READY_ATTEMPTS {
+            if fs::symlink_metadata(&sock)
+                .is_ok_and(|meta| meta.permissions().mode() & 0o777 == 0o600)
+            {
+                break;
+            }
             thread::sleep(Duration::from_millis(10));
         }
         let mode = fs::symlink_metadata(&sock).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+        (RpcDaemonClient::new(sock), handle)
+    }
 
-        let client = RpcDaemonClient::new(sock.clone());
+    #[cfg(unix)]
+    #[test]
+    fn rpc_daemon_client_reads_live_0600_unix_socket_snapshot() {
+        let dir = TempDir::new().unwrap();
+        let (client, handle) = start_daemon(test_paths(&dir), 11);
         let snapshot = client.fetch_snapshot().unwrap();
         assert_eq!(snapshot.components.components.len(), 5);
         assert_eq!(
@@ -641,7 +670,73 @@ mod tests {
         let report = handle.join().unwrap();
         assert_eq!(report.requests_served, 11);
         assert!(report.shutdown_requested);
-        assert!(!sock.exists());
+        assert!(!client.socket_path().exists());
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn install_mock_xsim(paths: &ToolboxPaths) -> PathBuf {
+        use xtoolbox_core::manifest::ComponentId;
+        use xtoolbox_core::store::{ComponentStore, InstallSentinel};
+
+        assert_eq!(
+            xtoolbox_core::xsim::resolve_xsim_bin_override().unwrap(),
+            None
+        );
+        let store = ComponentStore::new(paths);
+        let lock = store.acquire_lock(ComponentId::Xsim).unwrap();
+        let staging = paths.component_dir(ComponentId::Xsim).join(".stage-dev");
+        let bin = staging.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("xsim");
+        let script = r#"#!/bin/sh
+[ "$#" -eq 3 ] || exit 1
+printf '%s\n' "$*" >> "$0.calls"
+"#;
+        fs::write(&exe, script).unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+        let sentinel = InstallSentinel {
+            version: String::from("0.1.0-dev"),
+            sha256: "a".repeat(64),
+            bytes: script.len() as u64,
+            source_url: String::from("https://example.invalid/xsim"),
+            installed_at_unix: 1_700_000_000,
+        };
+        let installed = store
+            .commit_staged_dir(&lock, ComponentId::Xsim, &staging, &sentinel)
+            .unwrap();
+        store
+            .activate(&lock, ComponentId::Xsim, &sentinel.version, 2, false)
+            .unwrap();
+        installed.join("bin/xsim.calls")
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn standby_and_prewarm_forward_only_valid_devices_over_private_socket() {
+        let dir = TempDir::new().unwrap();
+        let paths = test_paths(&dir);
+        let calls = install_mock_xsim(&paths);
+        let (client, handle) = start_daemon(paths, 5);
+
+        assert_eq!(
+            client.sim_standby("U1").unwrap(),
+            serde_json::json!({"device": "U1", "standby": true})
+        );
+        assert_eq!(
+            client.sim_prewarm("U2").unwrap(),
+            serde_json::json!({"device": "U2", "prewarmed": true})
+        );
+        for result in [client.sim_standby("--fresh"), client.sim_prewarm("")] {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("invalid_request"));
+        }
+        client.shutdown().unwrap();
+        assert_eq!(handle.join().unwrap().requests_served, 5);
+        assert_eq!(
+            fs::read_to_string(calls).unwrap(),
+            "simctl standby U1\nsimctl prewarm U2\n"
+        );
+        assert!(!client.socket_path().exists());
     }
 
     #[test]
