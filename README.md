@@ -168,7 +168,7 @@ See [docs/roadmap.md](docs/roadmap.md) for per-substage details, operator checkl
 | **Stage 3 (3.1–3.2)** | **Done** | Signed `xsim` OCI release contract ([ADR-004](docs/adr/0004-xsim-oci-release-contract-and-linux-simctl.md)), `Podman`/`Docker` + arch-aware runtime onboarding (`setup --engine` / `--ios-runtime`), `doctor` checks, Linux `simctl`/`xsim` dispatch, `apple stage-runtime` | Passed offline checks + live Joint v1.0 iOS 26.5 rehearsal |
 | **Stage 4.1** | **Done** | `xdev` sibling integration (`install xdev`, `xtoolbox xdev`, optional `doctor`, `usbmuxd`-only setup), `.xtool-version` pins, `xtoolbox run`, `serve`/`rpc`, `promote`, [ADR-005](docs/adr/0005-project-pins-run-and-rpc-daemon.md) | Locally rehearsed |
 | **Stage 4.2** | **Done (offline/loopback)** | Unauthenticated MobileAsset/Pallas resolver with fail-closed SHA-256 + `--arch`, Linux Swift/LLDB shadow (`lldb-setup`), pure-Rust `.ips` symbolication (`symbolicate`), USB/iOS 27 Tailnet (`device`), multi-distro onboarding (`distro`), experimental `no-xcode` mode | Live Apple CDN / LLDB / iOS 27 device runs |
-| **Stage 4.3** | **Done (offline/loopback)** | Unified 30-command `COMMAND_TABLE` (`schema`), `rpc.rs` Stage G/I parity (including `sim.standby` / `sim.prewarm`), stdio `mcp`, loopback HTTP `hub`, standalone excluded GPUI `0.2.2` desktop client (`apps/xtoolbox-desktop/`) | Live GPUI window & `xsim` Stage 4.5 sync |
+| **Stage 4.3** | **Done (live RPC + offline/loopback)** | Unified 30-command `COMMAND_TABLE` (`schema`), `rpc.rs` Stage G/I parity (`sim.boot`, `sim.standby`, `sim.prewarm`), stdio `mcp`, loopback HTTP `hub`, standalone excluded GPUI `0.2.2` desktop client (`apps/xtoolbox-desktop/`, live headless `--dry-run --json` over `0600 STATE/rpc.sock`) | Interactive GPUI window & tagged `xsim`/`xdev` release sync |
 | **Stage 4.4** | **Done (offline/loopback)** | Pure-Rust `.zsync` rolling delta upgrades (`zsync.rs`, `xtoolbox-release build-zsync`) + clean-room App Store distribution codesign (`codesign.rs`, `xtoolbox sign`) | Live CDN `.zsync` & real Apple Dev cert |
 | **Stage 4.5** | **Local prep done · Release gate** | `actions/setup-xsim` composite action + 4-target `--emit-zsync` release prep (`scripts/build-release.sh`, `.github/workflows/release.yml`) | `xsim`/`xdev` re-sync, `PRODUCTION_MINISIGN_PUBKEY`, live hosted CI / `setup-xsim` / 4-target releases, Stage 2.2/2.3 `upload` |
 
@@ -180,7 +180,9 @@ just check
 
 The local Linux run passed **389 offline and loopback tests** across the
 workspace (304), release tool (39), upload spike (27), headless desktop
-client (9) and setup action (10). See the
+client (9) and setup action (10), plus the live Wave F joint E2E rehearsal
+across `xtoolbox`, `xtoolbox-desktop --dry-run --json`, `xdev`, and `xsim`
+on Podman iOS 26.5 (`10.4 ms` standby resume, `0/0/0` strict audit). See the
 [verification baseline](docs/roadmap.md#current-verification-baseline)
 for the scope of each suite.
 
