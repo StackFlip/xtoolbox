@@ -210,19 +210,22 @@ mod tests {
 
         let paths = ToolboxPaths::resolve(&snap).unwrap();
         let sock = paths.rpc_socket_path();
+        assert!(!sock.exists());
+        assert_eq!(offline_err, b"");
         let handle = thread::spawn(move || {
             serve_unix_socket(
                 &paths,
                 &ServeOptions {
                     socket_path: None,
-                    max_requests: Some(8),
+                    max_requests: Some(10),
                 },
             )
             .unwrap()
         });
-        while !sock.exists() {
-            thread::sleep(Duration::from_millis(10));
-        }
+        assert!(xtoolbox_desktop::client::wait_for_socket_ready(
+            &sock,
+            Duration::from_secs(2)
+        ));
 
         let mut live_out = Vec::new();
         let mut live_err = Vec::new();
@@ -244,6 +247,6 @@ mod tests {
         assert!(live_json["pkexec_preview"].is_string());
 
         let report = handle.join().unwrap();
-        assert_eq!(report.requests_served, 8);
+        assert_eq!(report.requests_served, 10);
     }
 }

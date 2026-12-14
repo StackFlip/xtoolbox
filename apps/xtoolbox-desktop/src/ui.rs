@@ -5,29 +5,39 @@
 use std::fmt;
 use std::process::Command;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, Application, Bounds, Div, FocusHandle, Stateful, Window, WindowBounds,
-    WindowOptions, div, prelude::*, px, rgb, size,
+    App, Application, Bounds, Div, FocusHandle, Stateful, Window, WindowBounds, WindowOptions, div,
+    prelude::*, px, rgb, size,
 };
 use xtoolbox_core::CoreError;
 use xtoolbox_core::runner::SimDeviceSummary;
 
-use crate::client::{ComponentEntryPayload, RpcDaemonClient};
-use crate::state::{AppleArtifactRow, DesktopState, DesktopTab, ToastLevel, ToastMessage};
+use crate::client::{
+    ComponentEntryPayload, RpcDaemonClient, spawn_local_serve_daemon, wait_for_socket_ready,
+};
+use crate::state::{
+    AppleArtifactRow, ConfirmAction, DesktopState, DesktopTab, ToastLevel, ToastMessage,
+    format_bytes_human,
+};
 
 const COLOR_BG: u32 = 0x001e_1f22;
 const COLOR_TAB_BAR: u32 = 0x0025_272a;
 const COLOR_PANEL: u32 = 0x002b_2d30;
 const COLOR_BORDER: u32 = 0x0039_3b40;
-const COLOR_ACCENT: u32 = 0x0035_74f0;
+const COLOR_SELECTED: u32 = 0x0027_5dc0;
+const COLOR_ACCENT: u32 = 0x0080_b0ff;
 const COLOR_TEXT: u32 = 0x00df_e1e5;
 const COLOR_MUTED: u32 = 0x009d_a0a8;
-const COLOR_OK: u32 = 0x0057_a64a;
-const COLOR_ERR: u32 = 0x00e0_535a;
+const COLOR_OK: u32 = 0x007d_cf88;
+const COLOR_ERR: u32 = 0x00ff_8188;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SimulatorAction {
+    Viewer,
+    Erase,
+    Delete,
     Boot,
     Resume,
     Standby,
@@ -38,6 +48,9 @@ enum SimulatorAction {
 impl SimulatorAction {
     const fn label(self) -> &'static str {
         match self {
+            Self::Viewer => "Open Viewer",
+            Self::Erase => "Erase",
+            Self::Delete => "Delete",
             Self::Boot => "Boot",
             Self::Resume => "Resume",
             Self::Standby => "Standby",
@@ -48,12 +61,56 @@ impl SimulatorAction {
 }
 
 fn simulator_actions(state: &str) -> &'static [SimulatorAction] {
-    use SimulatorAction::{Boot, Prewarm, Resume, Shutdown, Standby};
+    use SimulatorAction::{Boot, Delete, Erase, Prewarm, Resume, Shutdown, Standby, Viewer};
 
     match state {
-        "Booted" => &[Boot, Standby, Shutdown],
+        "Booted" => &[Viewer, Standby, Shutdown],
         "Standby" => &[Resume, Shutdown],
-        _ => &[Boot, Prewarm, Shutdown],
+        _ => &[Boot, Prewarm, Erase, Delete],
+    }
+}
+
+fn simulator_color(state: &str) -> u32 {
+    match state {
+        "Booted" => COLOR_OK,
+        "Standby" => COLOR_ACCENT,
+        _ => COLOR_MUTED,
+    }
+}
+
+fn update_summary(plan: &serde_json::Value) -> Option<String> {
+    let mut available = 0_usize;
+    let mut pinned = 0_usize;
+    for entry in plan.as_array()? {
+        if entry.get("update_available")?.as_bool()? {
+            available += 1;
+        }
+        if entry
+            .get("skipped_due_to_pin")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        {
+            pinned += 1;
+        }
+    }
+    Some(format!("{available} available · {pinned} pinned"))
+}
+
+fn check_updates(client: &RpcDaemonClient) -> Result<String, CoreError> {
+    match client.components_update(None, true) {
+        Ok(plan) => {
+            plan.get("entries")
+                .and_then(update_summary)
+                .ok_or_else(|| CoreError::ConfigInvalid {
+                    message: String::from("Daemon returned an invalid update plan"),
+                })
+        }
+        Err(err) => client
+            .components_update_check()
+            .ok()
+            .and_then(|plan| plan.get("updates").and_then(update_summary))
+            .map(|summary| format!("Live check failed · Cached: {summary}"))
+            .ok_or(err),
     }
 }
 
@@ -109,7 +166,11 @@ impl ToolboxWindow {
             install_pending: false,
             focus_handle: cx.focus_handle(),
         };
-        window.refresh_from_daemon(cx);
+        if window.client.socket_path().exists() {
+            window.refresh_from_daemon(cx);
+        } else {
+            window.start_daemon(cx);
+        }
         window
     }
 
@@ -128,6 +189,8 @@ impl ToolboxWindow {
             );
             return;
         }
+        self.state.cancel_confirm();
+        self.state.set_active_operation(Some(action.to_owned()));
         self.rpc_pending = true;
         let client = Arc::clone(&self.client);
         let task = cx.background_spawn(async move { call(&client) });
@@ -136,6 +199,7 @@ impl ToolboxWindow {
             // A closed window no longer needs the result.
             drop(view.update(cx, |this, cx| {
                 this.rpc_pending = false;
+                this.state.set_active_operation(None);
                 match result {
                     Ok(value) => apply(this, value, cx),
                     Err(err) => this.state.record_rpc_error(action, &err),
@@ -146,20 +210,87 @@ impl ToolboxWindow {
         .detach();
     }
 
-    /// Refreshes all four tabs without waiting for the daemon on the UI thread.
+    fn start_daemon(&mut self, cx: &mut Context<'_, Self>) {
+        self.run_rpc(
+            cx,
+            "Starting xtoolbox serve",
+            |client| {
+                let socket = client.socket_path();
+                spawn_local_serve_daemon(socket)?;
+                if !wait_for_socket_ready(socket, Duration::from_secs(2)) {
+                    return Err(CoreError::ConfigInvalid {
+                        message: String::from(
+                            "No private socket after 2 seconds. Check the socket directory permissions.",
+                        ),
+                    });
+                }
+                client.fetch_snapshot()
+            },
+            |this, snapshot, _| this.state.ingest_snapshot(&snapshot),
+        );
+    }
+
+    /// Refreshes all four tabs off the UI thread.
     pub fn refresh_from_daemon(&mut self, cx: &mut Context<'_, Self>) {
         self.run_rpc(
             cx,
-            "daemon sync",
+            "Refreshing",
             RpcDaemonClient::fetch_snapshot,
-            |this, snapshot, _| {
-                this.state.ingest_snapshot(&snapshot);
-                this.state.push_toast(
-                    ToastLevel::Success,
-                    format!("Synced state from {}", this.client.socket_path().display()),
-                );
-            },
+            |this, snapshot, _| this.state.ingest_snapshot(&snapshot),
         );
+    }
+
+    fn mutate(
+        &mut self,
+        cx: &mut Context<'_, Self>,
+        label: &'static str,
+        call: impl FnOnce(&RpcDaemonClient) -> Result<String, CoreError> + Send + 'static,
+    ) {
+        self.run_rpc(cx, label, call, |this, message, cx| {
+            this.state.push_toast(ToastLevel::Success, message);
+            this.refresh_from_daemon(cx);
+        });
+    }
+
+    fn confirm(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(action) = self.state.take_confirm() else {
+            return;
+        };
+        match action {
+            ConfirmAction::DeleteSimulator { udid, name } => {
+                self.mutate(cx, "Deleting simulator", move |client| {
+                    client.sim_delete(&udid)?;
+                    Ok(format!("Deleted {name}"))
+                });
+            }
+            ConfirmAction::EraseSimulator { udid, name } => {
+                self.mutate(cx, "Erasing simulator", move |client| {
+                    client.sim_erase(&udid)?;
+                    Ok(format!("Erased {name}"))
+                });
+            }
+            ConfirmAction::RemoveAppleArtifact { sha256, label } => {
+                self.mutate(cx, "Removing artifact", move |client| {
+                    client.apple_remove(&sha256)?;
+                    Ok(format!("Removed {label}"))
+                });
+            }
+            ConfirmAction::RollbackComponent { component, target } => {
+                self.state.update_summary = None;
+                self.mutate(cx, "Rolling back", move |client| {
+                    let plan = client.rollback_plan(&component)?;
+                    if !plan.can_rollback || plan.previous.as_ref() != Some(&target) {
+                        return Err(CoreError::ConfigInvalid {
+                            message: String::from(
+                                "Rollback target changed. Refresh and try again.",
+                            ),
+                        });
+                    }
+                    let result = client.components_rollback(&component)?;
+                    Ok(format!("Restored {component} {}", result.restored_version))
+                });
+            }
+        }
     }
 
     fn set_container_engine(&mut self, engine: &'static str, cx: &mut Context<'_, Self>) {
@@ -227,97 +358,70 @@ impl ToolboxWindow {
         );
     }
 
-    fn boot_device(&mut self, udid: &str, cx: &mut Context<'_, Self>) {
-        let udid = udid.to_owned();
-        self.run_rpc(
-            cx,
-            "sim.boot",
-            move |client| {
-                client.sim_boot(&udid, false)?;
-                Ok(udid)
-            },
-            |this, device, cx| {
-                this.state
-                    .push_toast(ToastLevel::Success, format!("Booted simulator {device}"));
-                this.refresh_from_daemon(cx);
-            },
-        );
-    }
-
-    fn standby_device(&mut self, udid: &str, cx: &mut Context<'_, Self>) {
-        let udid = udid.to_owned();
-        self.run_rpc(
-            cx,
-            "sim.standby",
-            move |client| {
+    fn simulator_action(
+        &mut self,
+        action: SimulatorAction,
+        udid: String,
+        name: String,
+        cx: &mut Context<'_, Self>,
+    ) {
+        match action {
+            SimulatorAction::Delete => self
+                .state
+                .request_confirm(ConfirmAction::DeleteSimulator { udid, name }),
+            SimulatorAction::Erase => self
+                .state
+                .request_confirm(ConfirmAction::EraseSimulator { udid, name }),
+            SimulatorAction::Viewer => self.run_rpc(
+                cx,
+                "Opening viewer",
+                move |client| client.sim_viewer(&udid),
+                move |this, _, _| {
+                    this.state
+                        .push_toast(ToastLevel::Success, format!("Opened viewer for {name}"));
+                },
+            ),
+            SimulatorAction::Boot | SimulatorAction::Resume => {
+                self.mutate(cx, action.label(), move |client| {
+                    client.sim_boot(&udid, false)?;
+                    Ok(format!("{name} booted"))
+                });
+            }
+            SimulatorAction::Standby => self.mutate(cx, "Standby", move |client| {
                 client.sim_standby(&udid)?;
-                Ok(udid)
-            },
-            |this, device, cx| {
-                this.state.push_toast(
-                    ToastLevel::Success,
-                    format!("Simulator {device} is in standby"),
-                );
-                this.refresh_from_daemon(cx);
-            },
-        );
-    }
-
-    fn prewarm_device(&mut self, udid: &str, cx: &mut Context<'_, Self>) {
-        let udid = udid.to_owned();
-        self.run_rpc(
-            cx,
-            "sim.prewarm",
-            move |client| {
+                Ok(format!("{name} is in standby"))
+            }),
+            SimulatorAction::Prewarm => self.mutate(cx, "Prewarming", move |client| {
                 client.sim_prewarm(&udid)?;
-                Ok(udid)
-            },
-            |this, device, cx| {
-                this.state
-                    .push_toast(ToastLevel::Success, format!("Prewarmed simulator {device}"));
-                this.refresh_from_daemon(cx);
-            },
-        );
-    }
-
-    fn shutdown_device(&mut self, udid: &str, cx: &mut Context<'_, Self>) {
-        let udid = udid.to_owned();
-        self.run_rpc(
-            cx,
-            "sim.shutdown",
-            move |client| {
+                Ok(format!("Prewarmed {name}"))
+            }),
+            SimulatorAction::Shutdown => self.mutate(cx, "Shutting down", move |client| {
                 client.sim_shutdown(&udid)?;
-                Ok(udid)
-            },
-            |this, device, cx| {
-                this.state
-                    .push_toast(ToastLevel::Info, format!("Shut down simulator {device}"));
-                this.refresh_from_daemon(cx);
-            },
-        );
+                Ok(format!("Shut down {name}"))
+            }),
+        }
     }
 
     fn render_header(&self, cx: &mut Context<'_, Self>) -> Div {
-        let status_label = if self.rpc_pending {
-            String::from("Contacting daemon...")
+        let (status, color) = if self.rpc_pending {
+            (
+                self.state.active_operation.clone().unwrap_or_default(),
+                COLOR_MUTED,
+            )
         } else if self.state.connected {
-            format!(
-                "Connected · {}",
-                self.state.toolbox_version.as_deref().unwrap_or("0.1.0-dev")
+            (
+                format!(
+                    "Connected · {}",
+                    self.state.toolbox_version.as_deref().unwrap_or_default()
+                ),
+                COLOR_OK,
             )
         } else {
-            String::from("Daemon Offline")
+            (String::from("Daemon Offline"), COLOR_ERR)
         };
-        let status_color = if self.rpc_pending {
-            rgb(COLOR_MUTED)
-        } else if self.state.connected {
-            rgb(COLOR_OK)
-        } else {
-            rgb(COLOR_ERR)
-        };
-
         div()
             .flex()
+            .flex_none()
             .items_center()
             .justify_between()
             .px_4()
@@ -325,44 +429,68 @@ impl ToolboxWindow {
             .bg(rgb(COLOR_PANEL))
             .border_b_1()
             .border_color(rgb(COLOR_BORDER))
+            .child(button_row().child("xtoolbox").child(badge(status, color)))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
+                button_row()
+                    .when(!self.state.connected && !self.rpc_pending, |row| {
+                        row.child(action_button("start", "Start Daemon").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.start_daemon(cx);
+                                cx.notify();
+                            },
+                        )))
+                    })
                     .child(
-                        div()
-                            .text_base()
-                            .text_color(rgb(COLOR_TEXT))
-                            .child("xtoolbox"),
-                    )
-                    .child(
-                        div()
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(status_color)
-                            .text_xs()
-                            .text_color(status_color)
-                            .child(status_label),
+                        action_button("refresh-btn", "Refresh").on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.refresh_from_daemon(cx);
+                                cx.notify();
+                            },
+                        )),
                     ),
             )
+    }
+
+    fn confirmation_banner(action: &ConfirmAction, cx: &mut Context<'_, Self>) -> Div {
+        div()
+            .flex()
+            .flex_none()
+            .gap_3()
+            .items_center()
+            .justify_between()
+            .px_4()
+            .py_2()
+            .bg(rgb(COLOR_PANEL))
+            .border_b_1()
+            .border_color(rgb(COLOR_ERR))
+            .child(div().flex_1().text_sm().child(action.summary()))
             .child(
-                action_button("refresh-btn", "Refresh").on_click(cx.listener(|this, _, _, cx| {
-                    this.refresh_from_daemon(cx);
-                    cx.notify();
-                })),
+                button_row()
+                    .child(action_button("cancel", "Cancel").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.state.cancel_confirm();
+                            cx.notify();
+                        },
+                    )))
+                    .child(
+                        action_button("confirm", "Confirm")
+                            .border_color(rgb(COLOR_ERR))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirm(cx);
+                                cx.notify();
+                            })),
+                    ),
             )
     }
 
     fn render_tab_bar(&self, cx: &mut Context<'_, Self>) -> Div {
         let tabs = DesktopTab::ALL.into_iter().map(|tab| {
             let active = self.state.active_tab == tab;
-            let bg = if active { COLOR_ACCENT } else { COLOR_PANEL };
+            let bg = if active { COLOR_SELECTED } else { COLOR_PANEL };
             let border = if active { COLOR_ACCENT } else { COLOR_BORDER };
             div()
                 .id(("tab", tab as usize))
+                .cursor_pointer()
                 .px_3()
                 .py_1()
                 .rounded_md()
@@ -390,37 +518,70 @@ impl ToolboxWindow {
             .children(tabs)
     }
 
-    fn render_active_body(&self, cx: &mut Context<'_, Self>) -> Div {
+    fn render_active_body(&self, cx: &mut Context<'_, Self>) -> Stateful<Div> {
         let content = match self.state.active_tab {
             DesktopTab::Tools => self.render_tools_tab(cx),
             DesktopTab::Onboarding => self.render_onboarding_tab(cx),
-            DesktopTab::AppleStore => self.render_apple_store_tab(),
+            DesktopTab::AppleStore => self.render_apple_store_tab(cx),
             DesktopTab::Simulators => self.render_simulators_tab(cx),
         };
         div()
+            .id(("tab-body", self.state.active_tab as usize))
             .flex_1()
-            .flex()
-            .flex_col()
-            .gap_3()
+            .min_h_0()
+            .overflow_y_scroll()
             .p_4()
             .child(content)
     }
 
     fn render_tools_tab(&self, cx: &mut Context<'_, Self>) -> Div {
-        let rows = self
-            .state
-            .components
-            .iter()
-            .enumerate()
-            .map(|(idx, entry)| Self::render_component_row(idx, entry, cx));
+        let toolbar = button_row()
+            .child(
+                action_button("check", "Check Updates").on_click(cx.listener(|this, _, _, cx| {
+                    this.state.update_summary = None;
+                    this.run_rpc(cx, "Checking updates", check_updates, |this, summary, _| {
+                        this.state.update_summary = Some(summary);
+                    });
+                    cx.notify();
+                })),
+            )
+            .child(
+                action_button("update-all", "Update All").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.state.update_summary = None;
+                        this.mutate(cx, "Updating components", |client| {
+                            let result = client.components_update(None, false)?;
+                            let count = result
+                                .get("applied")
+                                .and_then(serde_json::Value::as_array)
+                                .map(Vec::len);
+                            Ok(count.map_or_else(
+                                || String::from("Update complete"),
+                                |n| format!("Updated {n} components"),
+                            ))
+                        });
+                        cx.notify();
+                    },
+                )),
+            )
+            .when_some(self.state.update_summary.clone(), |row, summary| {
+                row.child(note(summary))
+            });
 
         section_card("Managed Components & Rollback")
-            .child(div().text_xs().text_color(rgb(COLOR_MUTED)).child(format!(
+            .child(note(format!(
                 "Channel: {} · Engine: {}",
                 self.state.channel.as_deref().unwrap_or("unknown"),
                 self.state.container_engine.as_deref().unwrap_or("unset")
             )))
-            .children(rows)
+            .child(toolbar)
+            .children(
+                self.state
+                    .components
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, entry)| Self::render_component_row(idx, entry, cx)),
+            )
     }
 
     fn render_component_row(
@@ -429,37 +590,90 @@ impl ToolboxWindow {
         cx: &mut Context<'_, Self>,
     ) -> Div {
         let name = entry.component.clone();
-        let active = entry.active.as_deref().unwrap_or("not installed");
-        let previous = entry.previous.as_deref().unwrap_or("none");
-        let detail = format!("active: {active} · previous: {previous}");
-
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .py_2()
-            .border_b_1()
-            .border_color(rgb(COLOR_BORDER))
+        let installed = entry.active.is_some();
+        let label = if installed { "Update" } else { "Install" };
+        let versions = button_row()
+            .child(badge(
+                format!("Active · {}", entry.active.as_deref().unwrap_or("none")),
+                if installed { COLOR_OK } else { COLOR_MUTED },
+            ))
+            .child(badge(
+                format!("Previous · {}", entry.previous.as_deref().unwrap_or("none")),
+                COLOR_MUTED,
+            ))
+            .when_some(entry.pinned.as_ref(), |row, pin| {
+                row.child(badge(format!("Pinned · {pin}"), COLOR_ACCENT))
+            });
+        let mut buttons = button_row()
+            .child(action_button(("install", idx), label).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    let component = name.clone();
+                    this.state.update_summary = None;
+                    this.mutate(cx, label, move |client| {
+                        if installed {
+                            client.components_update(Some(&component), false)?;
+                            Ok(format!("Update complete for {component}"))
+                        } else {
+                            client.components_install(&component, None)?;
+                            Ok(format!("Installed {component}"))
+                        }
+                    });
+                    cx.notify();
+                },
+            )))
+            .child(Self::rollback_button(idx, entry, cx));
+        if entry.pinned.is_some() {
+            let component = entry.component.clone();
+            buttons = buttons.child(action_button(("unpin", idx), "Unpin").on_click(cx.listener(
+                move |this, _, _, cx| {
+                    let component = component.clone();
+                    this.state.update_summary = None;
+                    this.mutate(cx, "Removing pin", move |client| {
+                        client.components_unpin(&component)?;
+                        Ok(format!("Unpinned {component}"))
+                    });
+                    cx.notify();
+                },
+            )));
+        }
+        inventory_row()
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(COLOR_TEXT))
-                            .child(entry.component.clone()),
-                    )
-                    .child(div().text_xs().text_color(rgb(COLOR_MUTED)).child(detail)),
+                    .gap_1()
+                    .child(entry.component.clone())
+                    .child(versions),
             )
-            .child(
-                action_button(("rb", idx), "Check Rollback").on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.trigger_rollback_plan(&name, cx);
+            .child(buttons)
+    }
+
+    fn rollback_button(
+        idx: usize,
+        entry: &ComponentEntryPayload,
+        cx: &mut Context<'_, Self>,
+    ) -> Stateful<Div> {
+        let component = entry.component.clone();
+        if entry.rollback_available
+            && let Some(target) = entry.previous.clone()
+        {
+            return action_button(("rb", idx), "Rollback").on_click(cx.listener(
+                move |this, _, _, cx| {
+                    if !this.rpc_pending {
+                        this.state
+                            .request_confirm(ConfirmAction::RollbackComponent {
+                                component: component.clone(),
+                                target: target.clone(),
+                            });
                         cx.notify();
-                    },
-                )),
-            )
+                    }
+                },
+            ));
+        }
+        action_button(("rb", idx), "Check Rollback").on_click(cx.listener(move |this, _, _, cx| {
+            this.trigger_rollback_plan(&component, cx);
+            cx.notify();
+        }))
     }
 
     fn render_onboarding_tab(&self, cx: &mut Context<'_, Self>) -> Div {
@@ -513,95 +727,168 @@ impl ToolboxWindow {
                             )),
                     ),
             )
+            .child(self.usb_card())
+            .child(
+                section_card("AI Agent / MCP Integration")
+                    .child(note(
+                        "Show client configuration · xtoolbox mcp --print-config",
+                    ))
+                    .child(note("Start the stdio server · xtoolbox mcp")),
+            )
             .child(section_card("Host Diagnostics").children(checks))
     }
 
-    fn render_apple_store_tab(&self) -> Div {
+    fn usb_card(&self) -> Div {
+        let card = section_card("USB Device Readiness");
+        let Some(usb) = &self.state.usb_readiness else {
+            return card.child(note("USB status unavailable. Try xtoolbox device usb."));
+        };
+        let (label, color) = if usb.usbmuxd_ready {
+            ("usbmuxd detected", COLOR_OK)
+        } else {
+            ("usbmuxd missing", COLOR_ERR)
+        };
+        let socket = usb.usbmuxd_socket.as_ref().map_or_else(
+            || String::from("No active socket"),
+            |path| path.display().to_string(),
+        );
+        card.child(button_row().child(badge(label, color)).child(note(socket)))
+            .children(usb.notes.iter().cloned().map(note))
+    }
+
+    fn render_apple_store_tab(&self, cx: &mut Context<'_, Self>) -> Div {
         let summary = format!(
-            "Artifacts: {} · Protected: {} · Total Size: {} bytes",
+            "{} artifacts · {} protected · {} total",
             self.state.apple_artifacts.len(),
             self.state.apple_protected_count,
-            self.state.apple_total_bytes
+            format_bytes_human(self.state.apple_total_bytes)
         );
-        let rows = self
-            .state
-            .apple_artifacts
-            .iter()
-            .map(render_apple_artifact_row);
-
-        section_card("Content-Addressed Apple Artifact Store")
-            .child(div().text_xs().text_color(rgb(COLOR_MUTED)).child(summary))
-            .children(rows)
+        let mut status = section_card("Apple Account & Keyring Status");
+        if let Some(info) = &self.state.apple_status {
+            let backend = if info.macos_keychain {
+                "macOS Keychain"
+            } else if info.dbus_secret_service {
+                "D-Bus Secret Service"
+            } else {
+                "No backend detected"
+            };
+            let (label, color) = if info.keyring_available {
+                ("Keyring available", COLOR_OK)
+            } else {
+                ("Keyring unavailable", COLOR_ERR)
+            };
+            status = status.child(button_row().child(badge(label, color)).child(note(backend)));
+        } else {
+            status = status.child(note("Keyring status unavailable"));
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(status.child(note(
+                "xtoolbox apple login  ·  xtoolbox apple import <file>  ·  xtoolbox upload <ipa>",
+            )))
+            .child(
+                section_card("Apple Artifact Store")
+                    .child(note(summary))
+                    .children(
+                        self.state
+                            .apple_artifacts
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, row)| render_apple_artifact_row(idx, row, cx)),
+                    ),
+            )
     }
 
     fn render_simulators_tab(&self, cx: &mut Context<'_, Self>) -> Div {
-        let pool_summary = self.state.pool_status.as_ref().map_or_else(
-            || String::from("Pool status unavailable (requires Stage G xsim)"),
+        let pool = self.state.pool_status.as_ref().map_or_else(
+            || String::from("Pool status unavailable"),
             |pool| {
                 format!(
-                    "Pool: {} · Available: {} · Leased: {}",
-                    pool.pool.as_deref().unwrap_or("default"),
+                    "{} · {} available · {} leased",
+                    pool.pool.as_deref().unwrap_or("Default pool"),
                     pool.available,
                     pool.leased
                 )
             },
         );
-        let devices = self.state.sim_devices.iter().enumerate().map(|(idx, dev)| {
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .py_2()
-                .border_b_1()
-                .border_color(rgb(COLOR_BORDER))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(COLOR_TEXT))
-                        .child(format!("{} ({}) · {}", dev.name, dev.udid, dev.state)),
-                )
-                .child(Self::render_simulator_buttons(idx, dev, cx))
-        });
-
+        let create =
+            action_button("create", "New iPhone 17e").on_click(cx.listener(|this, _, _, cx| {
+                let runtime = this.state.default_create_runtime();
+                this.mutate(cx, "Creating simulator", move |client| {
+                    let created = client.sim_create(
+                        "iPhone 17e",
+                        "com.apple.CoreSimulator.SimDeviceType.iPhone-17e",
+                        runtime.as_deref(),
+                    )?;
+                    Ok(format!("Created {} ({})", created.name, created.udid))
+                });
+                cx.notify();
+            }));
+        let devices = self
+            .state
+            .sim_devices
+            .iter()
+            .enumerate()
+            .map(|(idx, device)| Self::render_simulator_row(idx, device, cx));
+        let runtimes = &self.state.prepared_runtimes;
         div()
             .flex()
             .flex_col()
             .gap_3()
             .child(
                 section_card("Standby Pool & Runtimes")
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(COLOR_MUTED))
-                            .child(pool_summary),
-                    )
-                    .child(div().text_xs().text_color(rgb(COLOR_MUTED)).child(format!(
-                        "Prepared runtimes: {}",
-                        self.state.prepared_runtimes.len()
-                    ))),
+                    .child(note(pool))
+                    .child(note(format!(
+                        "Prepared runtimes: {} · Default: {}",
+                        runtimes.len(),
+                        self.state
+                            .default_create_runtime()
+                            .as_deref()
+                            .unwrap_or("automatic")
+                    )))
+                    .when_some(self.state.sim_notice.clone(), |card, notice| {
+                        card.child(note(notice))
+                    }),
             )
-            .child(section_card("Simulator Devices").children(devices))
+            .child(
+                section_card("Simulator Devices")
+                    .child(button_row().child(create))
+                    .children(devices),
+            )
     }
 
-    fn render_simulator_buttons(
+    fn render_simulator_row(
         idx: usize,
         device: &SimDeviceSummary,
         cx: &mut Context<'_, Self>,
     ) -> Div {
         let buttons = simulator_actions(&device.state).iter().map(|&action| {
             let udid = device.udid.clone();
+            let name = device.name.clone();
             let label = action.label();
             action_button((label, idx), label).on_click(cx.listener(move |this, _, _, cx| {
-                match action {
-                    SimulatorAction::Boot | SimulatorAction::Resume => this.boot_device(&udid, cx),
-                    SimulatorAction::Standby => this.standby_device(&udid, cx),
-                    SimulatorAction::Prewarm => this.prewarm_device(&udid, cx),
-                    SimulatorAction::Shutdown => this.shutdown_device(&udid, cx),
+                if !this.rpc_pending {
+                    this.simulator_action(action, udid.clone(), name.clone(), cx);
+                    cx.notify();
                 }
-                cx.notify();
             }))
         });
-        div().flex().flex_none().gap_2().children(buttons)
+        inventory_row()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        button_row()
+                            .child(device.name.clone())
+                            .child(badge(device.state.clone(), simulator_color(&device.state))),
+                    )
+                    .child(note(format!("{} · {}", device.runtime_id, device.udid))),
+            )
+            .child(button_row().children(buttons))
     }
 
     fn render_toasts(&self, cx: &mut Context<'_, Self>) -> Div {
@@ -610,6 +897,8 @@ impl ToolboxWindow {
             .toasts
             .iter()
             .enumerate()
+            .rev()
+            .take(2)
             .map(|(idx, toast)| render_toast_row(idx, toast, cx));
         div()
             .flex()
@@ -636,8 +925,13 @@ impl Render for ToolboxWindow {
             .text_color(rgb(COLOR_TEXT))
             .child(self.render_header(cx))
             .child(self.render_tab_bar(cx))
+            .when_some(self.state.pending_confirm.as_ref(), |root, action| {
+                root.child(Self::confirmation_banner(action, cx))
+            })
             .child(self.render_active_body(cx))
-            .child(self.render_toasts(cx))
+            .when(!self.state.toasts.is_empty(), |root| {
+                root.child(self.render_toasts(cx))
+            })
     }
 }
 
@@ -704,6 +998,8 @@ fn section_card(title: &str) -> Div {
 fn action_button(id: impl Into<gpui::ElementId>, label: &str) -> Stateful<Div> {
     div()
         .id(id)
+        .cursor_pointer()
+        .hover(|style| style.border_color(rgb(COLOR_ACCENT)))
         .px_3()
         .py_1()
         .rounded_md()
@@ -715,31 +1011,78 @@ fn action_button(id: impl Into<gpui::ElementId>, label: &str) -> Stateful<Div> {
         .child(label.to_owned())
 }
 
-fn render_apple_artifact_row(row: &AppleArtifactRow) -> AnyElement {
-    let refs = if row.references.is_empty() {
-        String::from("unreferenced")
-    } else {
-        row.references.join(", ")
-    };
+fn note(text: impl Into<String>) -> Div {
     div()
-        .flex()
+        .text_xs()
+        .text_color(rgb(COLOR_MUTED))
+        .child(text.into())
+}
+
+fn button_row() -> Div {
+    div().flex().items_center().flex_wrap().gap_2()
+}
+
+fn inventory_row() -> Div {
+    button_row()
         .justify_between()
-        .py_1()
+        .py_2()
+        .text_sm()
         .border_b_1()
         .border_color(rgb(COLOR_BORDER))
+}
+
+fn badge(label: impl Into<String>, color: u32) -> Div {
+    div()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(color))
+        .text_xs()
+        .text_color(rgb(color))
+        .child(label.into())
+}
+
+fn render_apple_artifact_row(
+    idx: usize,
+    row: &AppleArtifactRow,
+    cx: &mut Context<'_, ToolboxWindow>,
+) -> Div {
+    let label = format!("{} ({})", row.original_filename, row.short_hash);
+    let details = format!(
+        "{} · {} · {}",
+        row.kind,
+        row.version.as_deref().unwrap_or("Unknown version"),
+        format_bytes_human(row.bytes)
+    );
+    let mut remove = action_button(("remove", idx), "Remove");
+    if row.protected {
+        remove = remove.opacity(0.45).cursor_default();
+    } else {
+        let action = ConfirmAction::RemoveAppleArtifact {
+            sha256: row.sha256.clone(),
+            label: label.clone(),
+        };
+        remove = remove.on_click(cx.listener(move |this, _, _, cx| {
+            if !this.rpc_pending {
+                this.state.request_confirm(action.clone());
+                cx.notify();
+            }
+        }));
+    }
+    inventory_row()
         .child(
             div()
-                .text_xs()
-                .text_color(rgb(COLOR_TEXT))
-                .child(format!("{} ({})", row.original_filename, row.short_hash)),
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(label)
+                .child(note(details))
+                .when(row.protected, |info| {
+                    info.child(note(format!("In use by {}", row.references.join(", "))))
+                }),
         )
-        .child(
-            div()
-                .text_xs()
-                .text_color(rgb(COLOR_MUTED))
-                .child(format!("{} B · {refs}", row.bytes)),
-        )
-        .into_any_element()
+        .child(remove)
 }
 
 fn render_toast_row(idx: usize, toast: &ToastMessage, cx: &mut Context<'_, ToolboxWindow>) -> Div {
@@ -813,18 +1156,21 @@ mod tests {
 
     #[test]
     fn simulator_buttons_follow_device_state() {
-        use SimulatorAction::{Boot, Prewarm, Resume, Shutdown, Standby};
+        use SimulatorAction::{Boot, Delete, Erase, Prewarm, Resume, Shutdown, Standby, Viewer};
 
         let booted = simulator_actions("Booted");
-        assert_eq!(booted, &[Boot, Standby, Shutdown]);
+        assert_eq!(booted, &[Viewer, Standby, Shutdown]);
         let standby = simulator_actions("Standby");
         assert_eq!(standby, &[Resume, Shutdown]);
         let shutdown = simulator_actions("Shutdown");
-        assert_eq!(shutdown, &[Boot, Prewarm, Shutdown]);
+        assert_eq!(shutdown, &[Boot, Prewarm, Erase, Delete]);
         assert_eq!(simulator_actions("Unknown"), shutdown);
 
         for (action, label) in [
             (Boot, "Boot"),
+            (Viewer, "Open Viewer"),
+            (Erase, "Erase"),
+            (Delete, "Delete"),
             (Resume, "Resume"),
             (Standby, "Standby"),
             (Prewarm, "Prewarm"),
@@ -855,5 +1201,21 @@ mod tests {
         }
         // Compile-time verification that ToolboxWindow implements gpui::Render without launching GPU/windows.
         assert_render::<ToolboxWindow>();
+    }
+
+    #[test]
+    fn status_colors_and_update_counts_dont_expose_raw_payloads() {
+        assert_eq!(simulator_color("Booted"), COLOR_OK);
+        assert_eq!(simulator_color("Standby"), COLOR_ACCENT);
+        assert_eq!(simulator_color("other"), COLOR_MUTED);
+        let plan = serde_json::json!([
+            {"update_available":true, "extra":"hidden"},
+            {"update_available":false, "skipped_due_to_pin":true}
+        ]);
+        assert_eq!(
+            update_summary(&plan).as_deref(),
+            Some("1 available · 1 pinned")
+        );
+        assert_eq!(update_summary(&serde_json::Value::Null), None);
     }
 }

@@ -206,6 +206,68 @@ jobs:
           path: dist/xtoolbox-${{ matrix.asset_key }}.tar.gz*
           if-no-files-found: error
 
+  build-desktop:
+    name: Build desktop (${{ matrix.target }})
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            asset_key: linux-x86_64
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            asset_key: linux-aarch64
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+            asset_key: macos-x86_64
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            asset_key: macos-aarch64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Linux GPUI build libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libvulkan-dev \
+            libxcb1-dev libfontconfig1-dev libfreetype-dev pkg-config
+
+      - name: Install Rust toolchain and target
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          targets: ${{ matrix.target }}
+
+      - name: Build and package desktop tarball
+        env:
+          TARGET: ${{ matrix.target }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          ENFORCE_VERSION: ${{ needs.prepare.outputs.enforce_version }}
+        run: |
+          set -eu
+          set -- --target "$TARGET" --out-dir dist-desktop
+          if [ "$ENFORCE_VERSION" = "true" ]; then
+            set -- "$@" --expected-version "$RELEASE_VERSION"
+          fi
+          ./scripts/build-desktop-release.sh "$@"
+
+      - name: Upload separate desktop archive and checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-tarball-${{ matrix.asset_key }}
+          path: |
+            dist-desktop/xtoolbox-desktop-${{ matrix.asset_key }}.tar.gz
+            dist-desktop/SHA256SUMS
+          if-no-files-found: error
+
   sign-and-verify:
     name: Sign Manifest & Verify Release
     needs: [prepare, build]

@@ -7,13 +7,14 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use xtoolbox_core::CoreError;
 use xtoolbox_core::apple_store::AppleArtifactRecord;
+use xtoolbox_core::dev_onboarding::DeviceWorkflowReport;
 use xtoolbox_core::doctor::DoctorCheck;
 use xtoolbox_core::runner::SimDeviceSummary;
 use xtoolbox_core::xsim::PreparedRuntimeInfo;
 
 use crate::client::{
-    ComponentEntryPayload, DaemonSnapshot, PolicyKitPlanPayload, PoolStatusPayload,
-    ValidatedPkexecCommand, build_pkexec_command,
+    AppleStatusPayload, ComponentEntryPayload, DaemonSnapshot, PolicyKitPlanPayload,
+    PoolStatusPayload, ValidatedPkexecCommand, build_pkexec_command,
 };
 
 /// Maximum toast messages kept in [`DesktopState::toasts`].
@@ -142,6 +143,49 @@ pub struct DesktopProbeReport {
     pub toasts: Vec<ToastMessage>,
 }
 
+/// A destructive action awaiting a decision. Keep the exact target alongside the label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfirmAction {
+    DeleteSimulator { udid: String, name: String },
+    EraseSimulator { udid: String, name: String },
+    RemoveAppleArtifact { sha256: String, label: String },
+    RollbackComponent { component: String, target: String },
+}
+
+impl ConfirmAction {
+    /// Identifies the affected resource before the user commits the change.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        match self {
+            Self::DeleteSimulator { udid, name } => {
+                format!("Delete {name} ({udid}) and all its data?")
+            }
+            Self::EraseSimulator { udid, name } => {
+                format!("Erase all content and settings on {name} ({udid})?")
+            }
+            Self::RemoveAppleArtifact { label, .. } => {
+                format!("Remove {label} from the Apple Artifact Store?")
+            }
+            Self::RollbackComponent { component, target } => {
+                format!("Roll back {component} to {target}?")
+            }
+        }
+    }
+}
+
+/// Display binary units rounded to the nearest tenth, including at the u64 limit.
+#[must_use]
+pub fn format_bytes_human(bytes: u64) -> String {
+    let (unit, suffix) = match bytes {
+        0..1024 => return format!("{bytes} B"),
+        1024..1_048_576 => (1_u128 << 10, "KiB"),
+        1_048_576..1_073_741_824 => (1_u128 << 20, "MiB"),
+        _ => (1_u128 << 30, "GiB"),
+    };
+    let tenths = (u128::from(bytes) * 10 + unit / 2) / unit;
+    format!("{}.{} {suffix}", tenths / 10, tenths % 10)
+}
+
 /// Headless view-model holding state for all 4 `xtoolbox-desktop` tabs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesktopState {
@@ -169,6 +213,16 @@ pub struct DesktopState {
     pub validated_pkexec: Option<ValidatedPkexecCommand>,
     /// Validation or platform error explaining why 1-click `pkexec` is unavailable.
     pub pkexec_error: Option<String>,
+    /// Keyring capability flags without account details.
+    pub apple_status: Option<AppleStatusPayload>,
+    /// USB setup checks and next steps.
+    pub usb_readiness: Option<DeviceWorkflowReport>,
+    /// Last component update check.
+    pub update_summary: Option<String>,
+    /// Uncommitted decision for this tab.
+    pub pending_confirm: Option<ConfirmAction>,
+    /// Label for the in-flight daemon request.
+    pub active_operation: Option<String>,
     /// Apple Artifact Store summary rows for the `AppleStore` tab.
     pub apple_artifacts: Vec<AppleArtifactRow>,
     /// Checked sum of bytes across all Apple Artifacts.
@@ -204,6 +258,11 @@ impl DesktopState {
             policykit_plan: None,
             validated_pkexec: None,
             pkexec_error: None,
+            apple_status: None,
+            usb_readiness: None,
+            update_summary: None,
+            pending_confirm: None,
+            active_operation: None,
             apple_artifacts: Vec::new(),
             apple_total_bytes: 0,
             apple_protected_count: 0,
@@ -216,13 +275,45 @@ impl DesktopState {
     }
 
     /// Switches the active tab.
-    pub const fn select_tab(&mut self, tab: DesktopTab) {
+    pub fn select_tab(&mut self, tab: DesktopTab) {
+        self.cancel_confirm();
         self.active_tab = tab;
+    }
+
+    /// Stage a decision without submitting an RPC.
+    pub fn request_confirm(&mut self, action: ConfirmAction) {
+        self.pending_confirm = Some(action);
+    }
+
+    /// Discard the staged action.
+    pub fn cancel_confirm(&mut self) {
+        self.pending_confirm = None;
+    }
+
+    /// Consume a decision once, even on repeated clicks.
+    pub fn take_confirm(&mut self) -> Option<ConfirmAction> {
+        self.pending_confirm.take()
+    }
+
+    /// Set or clear the status pill.
+    pub fn set_active_operation(&mut self, operation: Option<String>) {
+        self.active_operation = operation;
+    }
+
+    /// Let the daemon pick a runtime if none is prepared locally.
+    #[must_use]
+    pub fn default_create_runtime(&self) -> Option<String> {
+        self.prepared_runtimes
+            .first()
+            .map(|runtime| runtime.id.clone())
     }
 
     /// Ingests a full [`DaemonSnapshot`] fetched over `STATE/rpc.sock`.
     pub fn ingest_snapshot(&mut self, snapshot: &DaemonSnapshot) {
+        self.cancel_confirm();
         self.connected = true;
+        self.apple_status.clone_from(&snapshot.apple_status);
+        self.usb_readiness.clone_from(&snapshot.usb_readiness);
         self.toolbox_version = Some(snapshot.status.version.clone());
         self.channel = Some(snapshot.status.channel.clone());
         self.container_engine
@@ -447,6 +538,8 @@ mod tests {
                 references: vec![String::from("xsim-runtime-26.5")],
             }],
             prepared_runtimes: Vec::new(),
+            apple_status: None,
+            usb_readiness: None,
             sim_devices: vec![SimDeviceSummary {
                 udid: String::from("U1"),
                 name: String::from("iPhone 17e"),
@@ -521,5 +614,93 @@ mod tests {
         assert_eq!(state.toasts.len(), before - 1);
         state.dismiss_toast(999);
         assert_eq!(state.toasts.len(), before - 1);
+    }
+
+    #[test]
+    fn confirm_actions_are_explicit_cancelable_and_consumed_once() {
+        let mut state = DesktopState::new(PathBuf::new());
+        assert_eq!(state.take_confirm(), None);
+        for action in [
+            ConfirmAction::DeleteSimulator {
+                udid: "U1".into(),
+                name: "Test".into(),
+            },
+            ConfirmAction::EraseSimulator {
+                udid: "U1".into(),
+                name: "Test".into(),
+            },
+            ConfirmAction::RemoveAppleArtifact {
+                sha256: "a".repeat(64),
+                label: "Test".into(),
+            },
+            ConfirmAction::RollbackComponent {
+                component: "Test".into(),
+                target: "1.2.3".into(),
+            },
+        ] {
+            assert!(action.summary().contains("Test"));
+            state.request_confirm(action.clone());
+            state.cancel_confirm();
+            assert!(state.take_confirm().is_none());
+            state.request_confirm(action.clone());
+            assert_eq!(state.take_confirm(), Some(action));
+            assert!(state.take_confirm().is_none());
+        }
+        state.set_active_operation(Some("Checking updates".into()));
+        assert_eq!(state.active_operation.as_deref(), Some("Checking updates"));
+        state.set_active_operation(None);
+        assert!(state.active_operation.is_none());
+    }
+
+    #[test]
+    fn refresh_replaces_readiness_and_selects_first_runtime() {
+        let mut state = DesktopState::new(PathBuf::new());
+        assert_eq!(state.default_create_runtime(), None);
+        let mut snapshot = sample_snapshot(POLKIT_INSTALL_ENGINE_ACTION);
+        snapshot.apple_status = Some(AppleStatusPayload {
+            keyring_available: true,
+            macos_keychain: false,
+            dbus_secret_service: true,
+            account_supplied: false,
+        });
+        snapshot.usb_readiness = Some(
+            serde_json::from_value(serde_json::json!({
+                "transport":"usb", "ready":false, "usbmuxd_ready":false,
+                "ios26_wireless_limitation":"", "steps":[], "notes":["Install usbmuxd"]
+            }))
+            .unwrap(),
+        );
+        for id in ["ios-26.5", "ios-27"] {
+            snapshot.prepared_runtimes.push(PreparedRuntimeInfo {
+                id: id.into(),
+                version: "26.5".into(),
+                build_version: "build".into(),
+                path: PathBuf::new(),
+                prefix_dir: PathBuf::new(),
+            });
+        }
+        state.ingest_snapshot(&snapshot);
+        assert_eq!(state.default_create_runtime().as_deref(), Some("ios-26.5"));
+        assert_eq!(state.apple_status, snapshot.apple_status);
+        assert_eq!(state.usb_readiness, snapshot.usb_readiness);
+        state.ingest_snapshot(&sample_snapshot(POLKIT_INSTALL_ENGINE_ACTION));
+        assert_eq!(state.apple_status, None);
+        assert_eq!(state.usb_readiness, None);
+        assert_eq!(state.default_create_runtime(), None);
+    }
+
+    #[test]
+    fn human_sizes_cover_binary_boundaries_and_large_values() {
+        for (bytes, label) in [
+            (0, "0 B"),
+            (1023, "1023 B"),
+            (1024, "1.0 KiB"),
+            (1536, "1.5 KiB"),
+            (1 << 20, "1.0 MiB"),
+            (1 << 30, "1.0 GiB"),
+            (u64::MAX, "17179869184.0 GiB"),
+        ] {
+            assert_eq!(format_bytes_human(bytes), label);
+        }
     }
 }
