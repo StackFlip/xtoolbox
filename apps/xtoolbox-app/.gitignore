@@ -1,0 +1,11 @@
+/target
+
+# Commercial font files dropped locally are never committed.
+# Bundled SIL OFL 1.1 open-source fonts live under assets/fonts/bundled/.
+/assets/fonts/*
+!/assets/fonts/README.md
+!/assets/fonts/bundled/
+!/assets/fonts/bundled/**
+
+# Local Apple SF Symbols SVGs dropped for dev/test are never committed.
+/assets/icons/sf-symbols/

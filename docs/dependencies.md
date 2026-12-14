@@ -68,3 +68,18 @@ Communicates exclusively with `xtoolbox serve` over `0600 STATE/rpc.sock`.
 | `serde_json` `=1.0.154` | `xtoolbox-desktop` | JSON payload encoding/decoding over `STATE/rpc.sock`. |
 | `xtoolbox-core` (workspace path) | `xtoolbox-desktop` | Reuses typed RPC transport (`send_rpc_request`), `PolicyKit` constants, and `ToolboxPaths`. |
 | `tempfile` `=3.27.0` (dev-only) | `xtoolbox-desktop` | Isolated temporary `XTOOLBOX_HOME` and `0600` UNIX socket tests. |
+
+## `apps/xtoolbox-app` (excluded clean-slate GPUI desktop app)
+
+Excluded from root workspace `members` so the shipped `xtoolbox` CLI binary
+remains static-musl clean with zero GUI, X11, Wayland, or Vulkan linkage.
+Communicates exclusively with `xtoolbox serve` over `0600 STATE/rpc.sock`.
+
+| Crate | Pulled in by | Why |
+| --- | --- | --- |
+| `gpui-kit` `=1.0.0` | `xtoolbox-app` | Hardware-accelerated GPUI runtime and component kit (`Root`, `Theme`, `Switch`, `Sheet`, `Notification`, `Icon`) isolated from core CLI musl builds. |
+| `serde` `=1.0.229` (`derive`) | `xtoolbox-app` | Typed serialization for `<CONFIG>/desktop.toml` preferences and RPC payloads. |
+| `serde_json` `=1.0.154` | `xtoolbox-app` | JSON encoding/decoding for `STATE/rpc.sock` RPC calls and `--dry-run --json` output. |
+| `toml` `=1.1.2` | `xtoolbox-app` | Reading and atomically writing `<CONFIG>/desktop.toml` preferences. |
+| `xtoolbox-core` (workspace path) | `xtoolbox-app` | Shared RPC transport (`send_rpc_request`), `ToolboxPaths`, shim installation, and `config.toml` persistence. |
+| `tempfile` `=3.27.0` (dev-only) | `xtoolbox-app` | Isolated temporary `XTOOLBOX_HOME` and `0600` UNIX socket tests. |

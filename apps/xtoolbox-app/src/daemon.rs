@@ -1,0 +1,573 @@
+//! Typed local daemon client communicating exclusively with `xtoolbox serve`
+//! over `0600 STATE/rpc.sock`, plus detached daemon auto-start and `--dry-run`.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use xtoolbox_core::CoreError;
+use xtoolbox_core::apple_store::AppleArtifactRecord;
+use xtoolbox_core::doctor::DoctorReport;
+use xtoolbox_core::paths::ToolboxPaths;
+use xtoolbox_core::rpc::{RPC_PROTOCOL_VERSION, RpcRequest, RpcResponse, send_rpc_request};
+use xtoolbox_core::xsim::PreparedRuntimeInfo;
+
+/// Default wait timeout when auto-starting `xtoolbox serve` for the GUI shell.
+pub const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Status payload returned by `xtoolbox serve`'s `status` RPC method.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonStatusPayload {
+    /// Active `xtoolbox` CLI version string.
+    pub version: String,
+    /// Effective release channel (`stable` or `nightly`).
+    pub channel: String,
+    /// Whether bare `PATH` shims are enabled.
+    pub bare_shims: bool,
+    /// Configured container engine (`podman` or `docker`), if set.
+    #[serde(default)]
+    pub container_engine: Option<String>,
+    /// Resolved `DATA` directory path.
+    pub data_dir: PathBuf,
+    /// Resolved `STATE` directory path.
+    pub state_dir: PathBuf,
+}
+
+/// Component record returned inside `components.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComponentEntrySummary {
+    /// Managed component identifier (`xtoolbox`, `xtool`, `swift`, `xsim`, `xdev`).
+    pub component: String,
+    /// Active version, if any.
+    #[serde(default)]
+    pub active: Option<String>,
+    /// Previous version available for rollback, if any.
+    #[serde(default)]
+    pub previous: Option<String>,
+    /// Valid installed versions on disk.
+    #[serde(default)]
+    pub installed: Vec<String>,
+    /// Pinned version from `CONFIG/config.toml`, if any.
+    #[serde(default)]
+    pub pinned: Option<String>,
+    /// Whether offline rollback is currently staged and ready.
+    #[serde(default)]
+    pub rollback_available: bool,
+}
+
+/// Inventory payload returned by `components.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComponentsSummaryPayload {
+    /// Effective release channel.
+    pub channel: String,
+    /// Per-component inventory records.
+    pub components: Vec<ComponentEntrySummary>,
+}
+
+/// Aggregated shell snapshot fetched asynchronously from `xtoolbox serve`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaemonShellSnapshot {
+    /// Toolbox status payload.
+    pub status: DaemonStatusPayload,
+    /// Managed component inventory.
+    pub components: ComponentsSummaryPayload,
+    /// Non-mutating host diagnostic report.
+    pub doctor: DoctorReport,
+    /// Stored Apple Artifacts in `DATA/apple`.
+    pub apple_artifacts: Vec<AppleArtifactRecord>,
+    /// Discovered prepared iOS runtimes under `DATA/runtimes`.
+    pub prepared_runtimes: Vec<PreparedRuntimeInfo>,
+}
+
+/// Concise summary parsed from `components.update_check`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateCheckSummary {
+    /// Release channel checked.
+    pub channel: String,
+    /// Number of components with newer manifest versions available.
+    pub updates_available: usize,
+    /// Short human-readable summary suitable for a status toast.
+    pub message: String,
+}
+
+/// Machine-readable probe report emitted by `xtoolbox-app --dry-run --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DryRunProbeReport {
+    /// Whether `STATE/rpc.sock` answered cleanly.
+    pub connected: bool,
+    /// Target UNIX socket path probed.
+    pub socket_path: PathBuf,
+    /// Resolved `DATA` directory path.
+    pub data_dir: PathBuf,
+    /// Resolved `CONFIG` directory path.
+    pub config_dir: PathBuf,
+    /// Daemon CLI version when connected.
+    pub version: Option<String>,
+    /// Effective update track reported by daemon when connected.
+    pub channel: Option<String>,
+    /// Bare `PATH` shim toggle reported by daemon when connected.
+    pub bare_shims: Option<bool>,
+    /// Number of managed components reported by `components.list`.
+    pub component_count: usize,
+    /// Number of Apple Artifacts stored locally.
+    pub artifact_count: usize,
+    /// Number of prepared iOS runtimes discovered.
+    pub runtime_count: usize,
+    /// Non-fatal connection/probe error when offline.
+    pub error: Option<String>,
+}
+
+/// Live connection state displayed across the desktop chrome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DaemonConnectionState {
+    /// Initial or manual RPC fetch is in flight.
+    Connecting,
+    /// Connected to a live `0600` daemon socket.
+    Connected(Box<DaemonShellSnapshot>),
+    /// Daemon socket unreachable or refused connection (local settings remain usable).
+    Offline(String),
+}
+
+/// Resolves the `xtoolbox` CLI executable, preferring a non-symlink sibling next to `current_exe`.
+#[must_use]
+pub fn resolve_xtoolbox_binary(current_exe: Option<&Path>) -> PathBuf {
+    current_exe
+        .and_then(Path::parent)
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(|parent| parent.join("xtoolbox"))
+        .filter(|path| path.symlink_metadata().is_ok_and(|meta| meta.is_file()))
+        .unwrap_or_else(|| PathBuf::from("xtoolbox"))
+}
+
+fn build_serve_command(binary: &Path, socket: &Path, home_override: Option<&Path>) -> Command {
+    let mut command = Command::new(binary);
+    command
+        .args(["serve", "--socket"])
+        .arg(socket)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(home) = home_override {
+        command.env("XTOOLBOX_HOME", home);
+    }
+    for secret_var in [
+        "ASC_KEY_ID",
+        "ASC_ISSUER_ID",
+        "ASC_PRIVATE_KEY_PATH",
+        "ASC_MYACINFO",
+        "ASC_ITCTX",
+    ] {
+        command.env_remove(secret_var);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+    command
+}
+
+/// Starts `xtoolbox serve --socket <socket_path>` in a detached process group
+/// with credential variables stripped and `XTOOLBOX_HOME` forwarded when isolated.
+///
+/// # Errors
+///
+/// Returns [`CoreError`] if spawning the reaper thread or `xtoolbox` fails.
+pub fn spawn_local_serve_daemon(
+    socket_path: &Path,
+    sandbox_home: Option<&Path>,
+    current_exe: Option<&Path>,
+) -> Result<u32, CoreError> {
+    let binary = resolve_xtoolbox_binary(current_exe);
+    let mut command = build_serve_command(&binary, socket_path, sandbox_home);
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .spawn(move || {
+            let mut child = command.spawn();
+            let pid = child
+                .as_mut()
+                .map(|process| process.id())
+                .map_err(|err| CoreError::io("start xtoolbox serve", &binary, err));
+            drop(sender.send(pid));
+            if let Ok(mut process) = child {
+                drop(process.wait());
+            }
+        })
+        .map_err(|err| CoreError::io("start daemon reaper", socket_path, &err))?;
+
+    receiver.recv().map_err(|_| CoreError::ConfigInvalid {
+        message: String::from("could not confirm xtoolbox serve startup"),
+    })?
+}
+
+/// Waits up to `timeout` for a `0600` UNIX socket to appear at `socket_path`.
+#[must_use]
+pub fn wait_for_socket_ready(socket_path: &Path, timeout: Duration) -> bool {
+    const POLL: Duration = Duration::from_millis(40);
+    let start = Instant::now();
+    for _ in 0..=timeout.as_nanos().div_ceil(POLL.as_nanos()) {
+        if is_private_unix_socket(socket_path) {
+            return true;
+        }
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        std::thread::sleep(POLL.min(remaining));
+    }
+    false
+}
+
+fn is_private_unix_socket(socket_path: &Path) -> bool {
+    socket_path.symlink_metadata().is_ok_and(|meta| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
+            meta.file_type().is_socket() && meta.permissions().mode() & 0o7777 == 0o600
+        }
+        #[cfg(not(unix))]
+        {
+            !meta.is_symlink()
+        }
+    })
+}
+
+/// Connects to `socket_path` if alive, or starts a detached local daemon when absent
+/// and fetches a full [`DaemonShellSnapshot`].
+pub fn connect_or_start_daemon(
+    client: &DaemonClient,
+    sandbox_home: Option<&Path>,
+    current_exe: Option<&Path>,
+) -> DaemonConnectionState {
+    if is_private_unix_socket(client.socket_path())
+        && let Ok(snapshot) = client.fetch_shell_snapshot()
+    {
+        return DaemonConnectionState::Connected(Box::new(snapshot));
+    }
+    match spawn_local_serve_daemon(client.socket_path(), sandbox_home, current_exe) {
+        Ok(_pid) => {
+            if !wait_for_socket_ready(client.socket_path(), DAEMON_START_TIMEOUT) {
+                return DaemonConnectionState::Offline(format!(
+                    "Timed out waiting for {}",
+                    client.socket_path().display()
+                ));
+            }
+            match client.fetch_shell_snapshot() {
+                Ok(snapshot) => DaemonConnectionState::Connected(Box::new(snapshot)),
+                Err(err) => DaemonConnectionState::Offline(err.to_string()),
+            }
+        }
+        Err(err) => DaemonConnectionState::Offline(err.to_string()),
+    }
+}
+
+/// Typed client communicating exclusively with `xtoolbox serve` over `STATE/rpc.sock`.
+#[derive(Debug)]
+pub struct DaemonClient {
+    socket_path: PathBuf,
+    next_id: AtomicU64,
+}
+
+impl Clone for DaemonClient {
+    fn clone(&self) -> Self {
+        Self {
+            socket_path: self.socket_path.clone(),
+            next_id: AtomicU64::new(self.next_id.load(Ordering::Relaxed)),
+        }
+    }
+}
+
+impl DaemonClient {
+    /// Creates a client bound to `socket_path`.
+    #[must_use]
+    pub const fn new(socket_path: PathBuf) -> Self {
+        Self {
+            socket_path,
+            next_id: AtomicU64::new(1),
+        }
+    }
+
+    /// Target UNIX socket path.
+    #[must_use]
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    /// Calls `ping`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates transport or RPC errors.
+    pub fn ping(&self) -> Result<serde_json::Value, CoreError> {
+        self.call_json("ping", json!({}))
+    }
+
+    /// Calls `shutdown` to request clean daemon exit.
+    ///
+    /// # Errors
+    ///
+    /// Propagates transport or RPC errors.
+    pub fn shutdown(&self) -> Result<serde_json::Value, CoreError> {
+        self.call_json("shutdown", json!({}))
+    }
+
+    /// Calls `status`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates transport, RPC, or decoding errors.
+    pub fn status(&self) -> Result<DaemonStatusPayload, CoreError> {
+        self.call_typed("status", json!({}))
+    }
+
+    /// Calls `components.list`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates transport, RPC, or decoding errors.
+    pub fn components_list(&self) -> Result<ComponentsSummaryPayload, CoreError> {
+        self.call_typed("components.list", json!({}))
+    }
+
+    /// Calls `doctor`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates transport, RPC, or decoding errors.
+    pub fn doctor(&self) -> Result<DoctorReport, CoreError> {
+        self.call_typed("doctor", json!({}))
+    }
+
+    /// Calls `apple.list`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates transport, RPC, or decoding errors.
+    pub fn apple_list(&self) -> Result<Vec<AppleArtifactRecord>, CoreError> {
+        self.call_typed("apple.list", json!({}))
+    }
+
+    /// Calls `runtimes.list`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates transport, RPC, or decoding errors.
+    pub fn runtimes_list(&self) -> Result<Vec<PreparedRuntimeInfo>, CoreError> {
+        self.call_typed("runtimes.list", json!({}))
+    }
+
+    /// Calls `components.update_check` and condenses the response.
+    ///
+    /// # Errors
+    ///
+    /// Propagates transport or RPC errors.
+    pub fn components_update_check(&self) -> Result<UpdateCheckSummary, CoreError> {
+        let raw = self.call_json("components.update_check", json!({}))?;
+        Ok(summarize_update_check(&raw))
+    }
+
+    /// Fetches the combined Milestone 1 shell snapshot (`status`, `components.list`,
+    /// `doctor`, `apple.list`, `runtimes.list`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates socket or RPC errors for core state endpoints.
+    pub fn fetch_shell_snapshot(&self) -> Result<DaemonShellSnapshot, CoreError> {
+        let status = self.status()?;
+        let components = self.components_list()?;
+        let doctor = self.doctor()?;
+        let apple_artifacts = self.apple_list().unwrap_or_default();
+        let prepared_runtimes = self.runtimes_list().unwrap_or_default();
+        Ok(DaemonShellSnapshot {
+            status,
+            components,
+            doctor,
+            apple_artifacts,
+            prepared_runtimes,
+        })
+    }
+
+    /// Executes a non-mutating `--dry-run` probe without spawning a daemon.
+    #[must_use]
+    pub fn probe_dry_run(&self, paths: &ToolboxPaths) -> DryRunProbeReport {
+        if !self.socket_path.exists() {
+            return offline_probe_report(self.socket_path.clone(), paths, None);
+        }
+        match self.fetch_shell_snapshot() {
+            Ok(snap) => DryRunProbeReport {
+                connected: true,
+                socket_path: self.socket_path.clone(),
+                data_dir: paths.data_dir().to_path_buf(),
+                config_dir: paths.config_dir().to_path_buf(),
+                version: Some(snap.status.version),
+                channel: Some(snap.status.channel),
+                bare_shims: Some(snap.status.bare_shims),
+                component_count: snap.components.components.len(),
+                artifact_count: snap.apple_artifacts.len(),
+                runtime_count: snap.prepared_runtimes.len(),
+                error: None,
+            },
+            Err(err) => {
+                offline_probe_report(self.socket_path.clone(), paths, Some(err.to_string()))
+            }
+        }
+    }
+
+    fn call_typed<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<T, CoreError> {
+        let value = self.call_json(method, params)?;
+        serde_json::from_value(value).map_err(|err| CoreError::Json {
+            context: "decode RPC result",
+            message: err.to_string(),
+        })
+    }
+
+    fn call_json(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, CoreError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let req = RpcRequest {
+            protocol: Some(RPC_PROTOCOL_VERSION),
+            id: serde_json::Value::from(id),
+            method: method.to_owned(),
+            params,
+        };
+        let response: RpcResponse = send_rpc_request(&self.socket_path, &req)?;
+        if !response.ok {
+            let detail = response
+                .error
+                .map_or_else(|| String::from("RPC call failed"), |err| err.message);
+            return Err(CoreError::ConfigInvalid { message: detail });
+        }
+        Ok(response.result.unwrap_or(serde_json::Value::Null))
+    }
+}
+
+fn offline_probe_report(
+    socket_path: PathBuf,
+    paths: &ToolboxPaths,
+    error: Option<String>,
+) -> DryRunProbeReport {
+    DryRunProbeReport {
+        connected: false,
+        socket_path,
+        data_dir: paths.data_dir().to_path_buf(),
+        config_dir: paths.config_dir().to_path_buf(),
+        version: None,
+        channel: None,
+        bare_shims: None,
+        component_count: 0,
+        artifact_count: 0,
+        runtime_count: 0,
+        error,
+    }
+}
+
+fn summarize_update_check(raw: &serde_json::Value) -> UpdateCheckSummary {
+    let channel = raw
+        .get("channel")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("stable")
+        .to_owned();
+    let updates_available = raw
+        .get("components")
+        .and_then(serde_json::Value::as_array)
+        .map_or(0, |entries| {
+            entries
+                .iter()
+                .filter(|item| {
+                    item.get("update_available")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false)
+                })
+                .count()
+        });
+    let message = if updates_available == 0 {
+        format!("Up to date on the {channel} track.")
+    } else {
+        format!("{updates_available} component update(s) available on {channel}.")
+    };
+    UpdateCheckSummary {
+        channel,
+        updates_available,
+        message,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::thread;
+
+    use tempfile::TempDir;
+    use xtoolbox_core::paths::EnvSnapshot;
+    use xtoolbox_core::rpc::{ServeOptions, serve_unix_socket};
+
+    use super::*;
+
+    #[test]
+    fn resolve_xtoolbox_binary_prefers_non_symlink_sibling() {
+        let dir = TempDir::new().unwrap();
+        let gui_exe = dir.path().join("xtoolbox-app");
+        let sibling_cli = dir.path().join("xtoolbox");
+        fs::write(&gui_exe, b"gui").unwrap();
+        fs::write(&sibling_cli, b"cli").unwrap();
+        assert_eq!(resolve_xtoolbox_binary(Some(&gui_exe)), sibling_cli);
+
+        assert_eq!(
+            resolve_xtoolbox_binary(Some(Path::new("/nonexistent/xtoolbox-app"))),
+            PathBuf::from("xtoolbox")
+        );
+    }
+
+    #[test]
+    fn client_fetches_snapshot_and_probes_live_0600_socket() {
+        let dir = TempDir::new().unwrap();
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(dir.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        let sock = paths.rpc_socket_path();
+
+        let client = DaemonClient::new(sock.clone());
+        let offline = client.probe_dry_run(&paths);
+        assert!(!offline.connected);
+        assert_eq!(offline.component_count, 0);
+
+        let serve_paths = paths.clone();
+        let handle = thread::spawn(move || {
+            serve_unix_socket(
+                &serve_paths,
+                &ServeOptions {
+                    socket_path: None,
+                    max_requests: Some(12),
+                },
+            )
+            .unwrap()
+        });
+
+        assert!(wait_for_socket_ready(&sock, Duration::from_secs(3)));
+        let live = client.probe_dry_run(&paths);
+        assert!(live.connected);
+        assert_eq!(live.component_count, 5);
+        assert!(live.version.is_some());
+
+        let ping = client.ping().unwrap();
+        assert_eq!(ping["pong"], true);
+
+        let shutdown = client.shutdown().unwrap();
+        assert!(shutdown.is_object() || shutdown.is_null() || shutdown.is_boolean());
+        let report = handle.join().unwrap();
+        assert!(report.shutdown_requested);
+    }
+}
