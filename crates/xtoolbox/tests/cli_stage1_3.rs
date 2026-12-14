@@ -628,6 +628,23 @@ set -eu
         Ok(out)
     }
 
+    #[test]
+    fn install_sh_default_minisign_pubkey_matches_production() {
+        let mut assignments = include_str!("../../../install.sh")
+            .lines()
+            .map(str::trim_start)
+            .filter(|line| line.starts_with("pubkey="));
+        let default = assignments
+            .next()
+            .and_then(|line| line.strip_prefix(r#"pubkey="${XTOOLBOX_MINISIGN_PUBKEY:-"#))
+            .and_then(|value| value.strip_suffix(r#"}""#));
+        assert_eq!(
+            default,
+            Some(xtoolbox_core::manifest::PRODUCTION_MINISIGN_PUBKEY)
+        );
+        assert_eq!(assignments.next(), None);
+    }
+
     #[cfg(unix)]
     #[test]
     fn install_sh_checks_signature_before_downloading_archive() -> std::io::Result<()> {

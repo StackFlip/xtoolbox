@@ -27,9 +27,15 @@ Every release MUST uphold these non-negotiable invariants (enforced by
    reject any asset with `bytes <= 1` or a SHA-256 starting with 48 or more
    leading zeros so placeholder digests can never ship accidentally.
 4. **Minisign trust chain & CI secret isolation (ADR-002):**
-   - `install.sh` is a minimal POSIX bootstrap: it verifies the downloaded
-     `xtoolbox-<os>-<arch>.tar.gz` against `SHA256SUMS`, atomically swaps
-     `DATA/current`, and hands off to `xtoolbox setup --from-installer`.
+   - When `minisign` is on `PATH`, `install.sh` verifies `SHA256SUMS` against
+     `SHA256SUMS.minisig` before downloading the tarball. It uses the embedded
+     public key unless you override it with `XTOOLBOX_MINISIGN_PUBKEY`. A missing
+     or invalid signature stops the install. Without `minisign`, the installer
+     warns and falls back to TLS and SHA-256. Set `XTOOLBOX_REQUIRE_SIGNATURE=1`
+     to stop before downloading anything if `minisign` is unavailable.
+   - `install.sh` always checks `xtoolbox-<os>-<arch>.tar.gz` against
+     `SHA256SUMS`, atomically swaps `DATA/current`, and hands off to
+     `xtoolbox setup --from-installer`.
    - `xtoolbox` compiles in `PRODUCTION_MINISIGN_PUBKEY` and refuses any
      `manifest.json` whose detached `manifest.json.minisig` signature fails
      Ed25519 verification.
@@ -73,15 +79,18 @@ This writes `release.pub` and `release.pubkey.txt` before atomically committing
 1. Store the full contents of `release.key` in GitHub repository secrets as
    `XTOOLBOX_MINISIGN_SECRET_KEY` (Settings -> Secrets and variables -> Actions).
 2. Store a backup copy of `release.key` in StackFlip's offline password vault.
-3. Update `PRODUCTION_MINISIGN_PUBKEY` in `crates/xtoolbox-core/src/manifest.rs`
-   with the exact base64 string from `release.pubkey.txt`, run
-   `cargo test --workspace`, and commit the public key update before cutting a
-   release.
+3. Copy the exact base64 string from `release.pubkey.txt` into both
+   `PRODUCTION_MINISIGN_PUBKEY` in `crates/xtoolbox-core/src/manifest.rs` and
+   the default for `XTOOLBOX_MINISIGN_PUBKEY` in `install.sh`. Run
+   `cargo test --workspace` and `./scripts/build-release.sh --dry-run-matrix`,
+   then commit both changes together before cutting a release.
 4. Securely delete `/tmp/xtoolbox-keys/release.key` from the operator machine.
 
-To rotate keys in an emergency, re-run `keygen --out-dir <dir> --force`, update
-`PRODUCTION_MINISIGN_PUBKEY`, ship a bootstrap release so users pull the new
-public key, and update `XTOOLBOX_MINISIGN_SECRET_KEY`.
+For key rotation, re-run `keygen --out-dir <dir> --force` and repeat steps 1
+through 4 with the new keypair. Update both `PRODUCTION_MINISIGN_PUBKEY` in
+`manifest.rs` and the `XTOOLBOX_MINISIGN_PUBKEY` default in `install.sh`.
+Publish the updated installer with the bootstrap release so existing users
+can re-run it to obtain a Toolbox that trusts the new key.
 
 ---
 
@@ -215,19 +224,24 @@ cargo run --manifest-path tools/xtoolbox-release/Cargo.toml --locked -- \
     --allow-loopback-http \
     --json
 
-# 5. Arrange HTTP layout (<channel>/latest and <version>/{SHA256SUMS,*.tar.gz})
+# 5. Serve the signed checksums alongside the versioned tarballs.
 mkdir -p "${DRY}/www/nightly" "${DRY}/www/0.1.0-dryrun.1"
 cp "${DRY}/out/nightly/latest" "${DRY}/www/nightly/latest"
-cp "${DRY}/out/SHA256SUMS" "${DRY}/out/xtoolbox-"*.tar.gz "${DRY}/www/0.1.0-dryrun.1/"
+cp "${DRY}/out/SHA256SUMS" "${DRY}/out/SHA256SUMS.minisig" \
+  "${DRY}/out/xtoolbox-"*.tar.gz "${DRY}/www/0.1.0-dryrun.1/"
 
 # 6. Serve locally and test install.sh into an isolated XTOOLBOX_HOME
 python3 -m http.server 8787 --bind 127.0.0.1 --directory "${DRY}/www" &
 SRV_PID=$!
 trap 'kill "${SRV_PID}" 2>/dev/null || true' EXIT
 
+# Wait for the server to accept connections before starting the installer.
+curl -fs --retry 5 --retry-connrefused --retry-delay 1 --max-time 2 \
+  -o /dev/null http://127.0.0.1:8787/nightly/latest &&
 XTOOLBOX_HOME="${DRY}/home" \
 XTOOLBOX_CHANNEL="nightly" \
 XTOOLBOX_RELEASE_BASE_URL="http://127.0.0.1:8787" \
+XTOOLBOX_MINISIGN_PUBKEY="${PUBKEY}" \
 XTOOLBOX_SKIP_SETUP=1 \
   sh install.sh
 
@@ -259,9 +273,10 @@ XTOOLBOX_SKIP_SETUP=1 \
      `release-bundle` artifact.
    - `publish` (`contents: write`, `refs/tags/v*` only): downloads the verified
      bundle and creates the GitHub Release (marked `--prerelease` for `nightly`).
-3. Publish `manifest.json` + `manifest.json.minisig` to
-   `https://xtoolbox.dev/manifests/nightly/` and `nightly/latest` +
-   `<version>/{SHA256SUMS,xtoolbox-*.tar.gz}` to `https://xtoolbox.dev/releases/`.
+3. Publish `manifest.json` and `manifest.json.minisig` to
+   `https://xtoolbox.dev/manifests/nightly/`. Under `https://xtoolbox.dev/releases/`,
+   publish `SHA256SUMS`, `SHA256SUMS.minisig`, the tarballs and their `.zsync`
+   sidecars in `<version>/` before updating `nightly/latest`.
 4. Smoke-test on clean Linux (`x86_64` and `aarch64`) and macOS machines with
    `XTOOLBOX_CHANNEL=nightly sh install.sh` and `xtoolbox doctor --json`.
 
@@ -271,36 +286,41 @@ Promote only commits and component pins that have soaked on `nightly`.
 
 ### Automated Promotion (`xtoolbox-release promote` & `.github/workflows/promote.yml`)
 
-1. Download or stage the verified `nightly` release directory (containing
-   `manifest.json`, `manifest.json.minisig`, `SHA256SUMS`, `SHA256SUMS.sig`,
-   `xtoolbox-*` tarballs, `nightly/latest`, and `0.1.0-dev/...` assets).
-2. Run `xtoolbox-release promote` (or trigger `.github/workflows/promote.yml` via
-   `workflow_dispatch`, which downloads a verified `nightly` workflow run's
-   `release-bundle` artifact):
+1. Trigger `.github/workflows/promote.yml` via `workflow_dispatch` with the
+   `nightly_tag` to promote. The workflow downloads the tagged GitHub Release
+   with `gh release download "${NIGHTLY_TAG}" --dir nightly-in`. It moves
+   `latest` to `nightly/latest` or creates that pointer from the tag if absent.
+2. To run the same promotion locally, stage `manifest.json`,
+   `manifest.json.minisig`, `SHA256SUMS`, `SHA256SUMS.minisig`, the tarballs,
+   their `.zsync` sidecars and `nightly/latest` in `nightly-in/`. With the
+   signing secret available in the environment, run
    ```sh
    xtoolbox-release promote \
-     --from-dir <nightly-dir> \
-     --out-dir <stable-dir> \
+     --from-dir nightly-in \
+     --out-dir stable-out \
      --use-production-pubkey \
+     --secret-key-env XTOOLBOX_MINISIGN_SECRET_KEY \
+     --require-production-pubkey \
      --verify-binary-format \
      --require-static-linux \
      --json
    ```
-   `promote` verifies the source `nightly` manifest signature, `SHA256SUMS`,
-   tarball digests, and ELF/Mach-O formats before copying the exact verified
-   tarballs (never rebuilding binaries), preserves `xtoolbox` / `components`
-   (including `xsim` + `oci`) / `compat`, stamps `"channel": "stable"` and a
-   fresh `"published_at"` UTC timestamp, writes `stable/latest` + updated
-   `SHA256SUMS`, signs with `XTOOLBOX_MINISIGN_SECRET_KEY`, and runs full
-   `verify-release` on `<stable-dir>` with `--channel stable`.
+
+`xtoolbox-release promote` verifies both nightly signatures, tarball digests
+and `.zsync` sidecars. The flags above also check ELF and Mach-O formats.
+Promotion copies the verified tarballs and sidecars unchanged and preserves
+`xtoolbox`, `components` (including `xsim.oci`) and `compat`. It sets the Channel
+to `stable`, refreshes `published_at` and writes `stable/latest`. It re-signs
+`manifest.json` and `SHA256SUMS`, writing new `manifest.json.minisig` and
+`SHA256SUMS.minisig` files, then verifies the complete `stable-out/` directory.
 
 ### Direct Stable Tagging (`release.yml`)
 
 Alternatively, to cut a `stable` release directly from a git tag:
 
 1. Ensure `release/components.template.json` has verified production hashes,
-   immutable URLs, and exact byte lengths for every `xtool`, `swift`, and
-   `xsim` asset (no placeholder `0000...` digests or `bytes: 1` entries, which
+   immutable URLs, and exact byte lengths for every `xtool`, `swift`, `xsim`,
+   and `xdev` asset (no placeholder `0000...` digests or `bytes: 1` entries, which
    `build-manifest` rejects).
 2. Confirm CI (`.github/workflows/ci.yml`) is green on `main`, including the
    `musl-static` job.

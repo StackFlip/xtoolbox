@@ -272,8 +272,23 @@ parse_args() {
 }
 
 run_dry_run_matrix() {
-    grep -q 'PRODUCTION_MINISIGN_PUBKEY' "${REPO_ROOT}/crates/xtoolbox-core/src/manifest.rs" \
-        || die "missing PRODUCTION_MINISIGN_PUBKEY guardrail in manifest.rs"
+    # Rustfmt may put the string literal on the following line.
+    production_key=$(LC_ALL=C awk -F '"' '
+        sub(/^pub const PRODUCTION_MINISIGN_PUBKEY: &str =[[:space:]]*/, "") {
+            if ($0 == "" && (getline) != 1) exit 1
+            if ($0 !~ /^[[:space:]]*"[A-Za-z0-9+\/]+";$/) exit 1
+            print $2
+            count++
+        }
+        END { if (count != 1) exit 1 }
+    ' "${REPO_ROOT}/crates/xtoolbox-core/src/manifest.rs") \
+        || die "expected one PRODUCTION_MINISIGN_PUBKEY literal in manifest.rs"
+
+    installer_assignment=$(sed -n 's/^[[:space:]]*pubkey=/pubkey=/p' "${REPO_ROOT}/install.sh") \
+        || die "cannot read install.sh"
+    expected_assignment='pubkey="${XTOOLBOX_MINISIGN_PUBKEY:-'"${production_key}"'}"'
+    [ "${installer_assignment}" = "${expected_assignment}" ] \
+        || die "install.sh default XTOOLBOX_MINISIGN_PUBKEY must match PRODUCTION_MINISIGN_PUBKEY"
 
     if [ -d "${OUT_DIR}" ]; then
         if find "${OUT_DIR}" -type f \( -iname '*.xip' -o -iname '*.dmg' \) | grep -q .; then
