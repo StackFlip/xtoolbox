@@ -17,16 +17,17 @@ Rust TLS and crypto over OpenSSL/C toolchains).
 | `minisign-verify` `=0.3.0` | `xtoolbox-core` | Zero-dependency pure-Rust Ed25519 minisign signature verification for signed manifests. |
 | `ureq` `=3.4.0` (`rustls`, `gzip`, no default features) | `xtoolbox-core` | Synchronous, `#![forbid(unsafe_code)]` HTTP/HTTPS client using `rustls` + `ring` + `webpki-roots` for manifests and resumable HTTP Range downloads without an async runtime. |
 | `flate2` `=1.1.11` (`rust_backend`, no default features) | `xtoolbox-core` | Pure-Rust gzip decompression (`miniz_oxide`) for `.tar.gz` component archives and zlib XIP TOC inspection. |
-| `plist` `=1.10.5` (`serde`, no default features) | `xtoolbox-core` | XML/binary `dvtdownloadableindex` parsing for Apple simulator catalogs. |
+| `plist` `=1.10.5` (`serde`, no default features) | `xtoolbox-core` | XML/binary `dvtdownloadableindex` parsing for Apple simulator catalogs and `Info.plist` parsing for IPA preflight. |
 | `tar` `=0.4.46` (no default features) | `xtoolbox-core` | Pure-Rust tar extraction with bounded path-traversal and symlink-escape validation. |
 | `rustix` `=1.1.6` (`fs`, `process`, `std`, no default features) | `xtoolbox-core` | Safe `statvfs` filesystem capacity inspection, `geteuid()` root guard for `xtoolbox setup`, and nonblocking pipe configuration for bounded OS keyring subprocesses (already locked via `tempfile`). |
-| `zeroize` `=1.9.2` (`alloc`, no default features) | `xtoolbox-core` | Securely wiping Apple Account passwords, 2FA codes, session cookies (`myacinfo`, `itctx`, `ADCDownloadAuth`), and distribution signing keys in memory on drop (already locked via `ring`/`scrypt`). |
-| `p256` `=0.13.2` (`ecdsa`, `pkcs8`, `pem`, no default features) | `xtoolbox-core` | Pure-Rust ECDSA P-256 signing and verification for native App Store distribution code signatures (`LC_CODE_SIGNATURE` CMS `SignedData`). |
+| `zeroize` `=1.9.2` (`alloc`, no default features) | `xtoolbox-core` | Securely wiping Apple Account passwords, 2FA codes, session cookies (`myacinfo`, `itctx`, `ADCDownloadAuth`), ASC Key PEMs, JWTs, and distribution signing keys in memory on drop (already locked via `ring`/`scrypt`). |
+| `p256` `=0.13.2` (`ecdsa`, `pkcs8`, `pem`, no default features) | `xtoolbox-core` | Pure-Rust ECDSA P-256 signing and verification for native App Store distribution code signatures (`LC_CODE_SIGNATURE` CMS `SignedData`) and ES256 JWTs for Team and Individual API Keys. |
 | `der` `=0.7.10` (`alloc`, `oid`, `pem`, no default features) | `xtoolbox-core` | Pure-Rust ASN.1 DER parsing and encoding for `.mobileprovision` CMS envelopes, X.509 certificates, CMS `SignedData`, and DER entitlements. |
 | `spki` `=0.7.3` (`alloc`, no default features) | `xtoolbox-core` | Extracting and encoding X.509 `SubjectPublicKeyInfo` structures when verifying distribution signing certificates. |
 | `pem-rfc7468` `=0.7.0` (`alloc`, no default features) | `xtoolbox-core` | Pure-Rust RFC 7468 PEM decoding and encoding for X.509 distribution certificates. |
-| `base64` `=0.23.1` | `xtoolbox-core` | Base64 encoding and decoding for code-signing metadata and certificate payloads (already locked via `ureq`/`plist`). |
-| `zip` `=8.6.0` (`deflate`, no default features) | `xtoolbox-core` | Pure-Rust bounded `.ipa` (`Payload/<App>.app`) ZIP assembly after distribution code signing. |
+| `base64` `=0.23.1` | `xtoolbox-core` | Base64 for code-signing metadata and certificate payloads, plus unpadded base64url for App Store Connect JWTs. |
+| `zip` `=8.6.0` (`deflate`, no default features) | `xtoolbox-core` | Pure-Rust bounded `.ipa` (`Payload/<App>.app`) ZIP assembly after distribution code signing and archive inspection before upload. |
+| `md-5` `=0.10.6` | `xtoolbox-core` | Streaming MD5 for the `sourceFileChecksums` field required by App Store Connect `ASSET` upload commits when using `--checksum-algo md5`. SHA-256 remains the default. |
 | `sha1` `=0.10.6` | `xtoolbox-core` | Pure-Rust SHA-1 digest for `.zsync` control file `SHA-1` verification and v1 `CodeResources` manifest entries. |
 
 File locks (`STATE/locks/<component>.lock`) and Unix `exec` use Rust's standard
@@ -40,16 +41,11 @@ zero external crates and zero `unsafe`.
 | `tempfile` `=3.27.0` | `xtoolbox-core`, `xtoolbox` | Isolated temporary `XTOOLBOX_HOME` directories for offline unit and integration tests. |
 | `minisign` `=0.10.0` | `xtoolbox-core`, `xtoolbox` (dev-only) | Generating real Ed25519 minisign keypairs and signed manifest fixtures in offline tests. **Never linked into the shipped `xtoolbox` binary** (which only verifies signatures via `minisign-verify`); used as a runtime dependency only inside the standalone operator/CI tool `tools/xtoolbox-release`. |
 
-## Planned candidates (not yet added)
+## Standalone crates
 
-These are expected in Stage 2.3 and will be evaluated and pinned individually before adding to the workspace:
-
-- **Stage 2.3 (`xtoolbox upload`):** ZIP inspection (`zip`), ECDSA P-256 JWT signing (`p256`, `pkcs8`, `base64`), and MD5 (`md-5` if required by Apple's `sourceFileChecksums`).
-
-> **Note (`spikes/asc-upload-spike/`):** The Stage 2.2 `ASSET`-only upload spike
-> is excluded from root workspace `members` and pins its own pure-Rust evaluation
-> dependencies (`zip`, `plist`, `p256`, `base64`, `md-5`, `ureq`, `sha2`, `zeroize`)
-> inside [spikes/asc-upload-spike/Cargo.toml](../spikes/asc-upload-spike/Cargo.toml).
+Stage 2.3 promotes the upload client into `xtoolbox-core` for `xtoolbox upload`.
+The original Stage 2.2 `ASSET`-only reference crate remains outside the workspace
+with its own [dependency pins](../spikes/asc-upload-spike/Cargo.toml) and tests.
 
 > **Note (`tools/xtoolbox-release/`):** The standalone Stage 1.4 release &
 > minisign signing CLI (`xtoolbox-release`) is excluded from root workspace

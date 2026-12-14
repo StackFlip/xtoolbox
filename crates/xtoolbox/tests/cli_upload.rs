@@ -1,0 +1,421 @@
+#![forbid(unsafe_code)]
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::process::{Command, Output};
+    use std::thread;
+
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+
+    const COOKIE: &str = "synthetic_session_secret";
+    const CONTEXT: &str = "synthetic_context_secret";
+    const KEY_ARGS: [&str; 4] = ["--key-id", "TEST123456", "--private-key", "key.p8"];
+
+    // The PKCS#8 prefix and suffix enclose a synthetic 32-byte scalar of 0x42.
+    fn synthetic_pem() -> String {
+        let group = "QkJC";
+        format!(
+            "-----BEGIN PRIVATE KEY-----\n\
+             ME0CAQAwEwYHKoZIzj0CAQYIKoZIzj0DAQcEMzAxAgEBBCBC{}\n\
+             {}QqAKBggqhkjOPQMBBw==\n\
+             -----END PRIVATE KEY-----\n",
+            group.repeat(4),
+            group.repeat(6)
+        )
+    }
+
+    // Store tiny uncompressed entries so the CLI tests need no external ZIP tool.
+    fn fixture_zip(signed: bool) -> Vec<u8> {
+        let plist = r#"<plist version="1.0"><dict>
+            <key>CFBundleIdentifier</key><string>dev.stackflip.Fixture</string>
+            <key>CFBundleShortVersionString</key><string>2.0.0</string>
+            <key>CFBundleVersion</key><string>7</string>
+            <key>DTPlatformName</key><string>iphoneos</string>
+        </dict></plist>"#;
+        let mut entries = vec![("Info.plist", plist)];
+        if signed {
+            entries.push(("_CodeSignature/CodeResources", "signature"));
+            entries.push(("embedded.mobileprovision", "profile"));
+        }
+        let count = u16::try_from(entries.len()).unwrap().to_le_bytes();
+        let mut zip = Vec::new();
+        let mut directory = Vec::new();
+        for (name, body) in entries {
+            let name = format!("Payload/Fixture.app/{name}");
+            let offset = u32::try_from(zip.len()).unwrap();
+            let size = u32::try_from(body.len()).unwrap().to_le_bytes();
+            let mut crc = flate2::Crc::new();
+            crc.update(body.as_bytes());
+            let mut fields = vec![20, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            fields.extend(crc.sum().to_le_bytes());
+            fields.extend(size);
+            fields.extend(size);
+            fields.extend(u16::try_from(name.len()).unwrap().to_le_bytes());
+            fields.extend([0; 2]);
+            zip.extend(b"PK\x03\x04");
+            zip.extend(&fields);
+            zip.extend(name.as_bytes());
+            zip.extend(body.as_bytes());
+            directory.extend(b"PK\x01\x02\x14\0");
+            directory.extend(fields);
+            directory.extend([0; 10]);
+            directory.extend(offset.to_le_bytes());
+            directory.extend(name.as_bytes());
+        }
+        let start = u32::try_from(zip.len()).unwrap();
+        let size = u32::try_from(directory.len()).unwrap();
+        zip.extend(directory);
+        zip.extend(b"PK\x05\x06\0\0\0\0");
+        zip.extend(count);
+        zip.extend(count);
+        zip.extend(size.to_le_bytes());
+        zip.extend(start.to_le_bytes());
+        zip.extend([0; 2]);
+        zip
+    }
+
+    fn fixture() -> TempDir {
+        let home = TempDir::new().unwrap();
+        fs::write(home.path().join("App.ipa"), fixture_zip(true)).unwrap();
+        fs::write(home.path().join("key.p8"), synthetic_pem()).unwrap();
+        fs::write(home.path().join("cookie"), COOKIE).unwrap();
+        home
+    }
+
+    fn cli(home: &TempDir) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_xtoolbox"));
+        cmd.env_clear()
+            .env("HOME", home.path())
+            .env("XTOOLBOX_HOME", home.path())
+            .env("XTOOLBOX_NO_UPDATE_CHECK", "1")
+            .current_dir(home.path());
+        cmd
+    }
+
+    fn checked_output(cmd: &mut Command, success: bool) -> Output {
+        let output = cmd.output().unwrap();
+        for stream in [&output.stdout, &output.stderr] {
+            let text = String::from_utf8_lossy(stream);
+            for secret in [
+                "PRIVATE KEY",
+                "ME0CAQ",
+                "QkJCQk",
+                "eyJ",
+                COOKIE,
+                CONTEXT,
+                "signed-url-token",
+                "upload-token",
+            ] {
+                assert!(!text.contains(secret), "sensitive data in command output");
+            }
+        }
+        assert_eq!(
+            output.status.success(),
+            success,
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    }
+
+    fn dry_run(cmd: &mut Command) -> Value {
+        let output = checked_output(cmd.args(["--dry-run", "--json"]), true);
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["dry_run"], true);
+        assert!(report["planned_requests"].is_array());
+        report
+    }
+
+    #[test]
+    fn help_documents_upload_and_all_authentication_modes() {
+        let home = fixture();
+        for args in [vec!["--help"], vec!["upload", "--help"]] {
+            let output = checked_output(cli(&home).args(args), true);
+            let help = String::from_utf8(output.stdout).unwrap();
+            for term in ["upload", "Team API Key", "Individual API Key", "iris"] {
+                assert!(help.contains(term), "missing {term}");
+            }
+        }
+        let output = checked_output(cli(&home).args(["upload", "--help", "--json"]), true);
+        assert!(serde_json::from_slice::<Value>(&output.stdout).is_ok());
+    }
+
+    #[test]
+    fn team_key_with_flag_path_and_explicit_or_inherited_issuer() {
+        let home = fixture();
+        for explicit in [true, false] {
+            let mut cmd = cli(&home);
+            cmd.args(["upload", "--ipa", "App.ipa", "--mode", "v1"])
+                .args(KEY_ARGS);
+            if explicit {
+                cmd.args(["--issuer-id", "team-id"]);
+            } else {
+                cmd.env("ASC_ISSUER_ID", "team-id")
+                    .env("ASC_MYACINFO", COOKIE);
+            }
+            let report = dry_run(&mut cmd);
+            assert_eq!(report["mode"], "v1");
+            assert_eq!(report["auth"]["key_kind"], "team");
+            assert_eq!(report["auth"]["issuer_id"], "team-id");
+        }
+    }
+
+    #[test]
+    fn individual_key_with_positional_path_and_inherited_team_override() {
+        let home = fixture();
+        for args in [
+            vec![],
+            vec!["--individual"],
+            vec!["--key-type", "individual"],
+        ] {
+            let mut cmd = cli(&home);
+            cmd.args(["upload", "App.ipa"])
+                .env("ASC_KEY_ID", "TEST123456")
+                .env("ASC_PRIVATE_KEY_PATH", "key.p8")
+                .env("ASC_MYACINFO", COOKIE);
+            if !args.is_empty() {
+                cmd.env("ASC_ISSUER_ID", "ignored-team").args(args);
+            }
+            let report = dry_run(&mut cmd);
+            assert_eq!(report["auth"]["key_kind"], "individual");
+            assert_eq!(report["auth"].get("issuer_id"), Some(&Value::Null));
+        }
+    }
+
+    #[test]
+    fn iris_cookie_from_file_or_environment_with_auto_detection() {
+        let home = fixture();
+        for args in [
+            vec!["--mode", "iris", "--myacinfo-file", "cookie"],
+            vec!["--myacinfo-file", "cookie"],
+            vec![],
+        ] {
+            let mut cmd = cli(&home);
+            cmd.args(["upload", "App.ipa", "--checksum-algo", "md5"])
+                .env("ASC_ITCTX", CONTEXT);
+            if args.is_empty() {
+                cmd.env("ASC_MYACINFO", COOKIE);
+            } else {
+                cmd.args(args);
+            }
+            let report = dry_run(&mut cmd);
+            assert_eq!(report["mode"], "iris");
+            assert_eq!(
+                report["base_url"],
+                "https://appstoreconnect.apple.com/iris/v1"
+            );
+            assert_eq!(report["auth"].get("key_kind"), Some(&Value::Null));
+            assert_eq!(report["checksum_algo"], "MD5");
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_flags_ambiguous_paths_and_missing_credentials() {
+        let home = fixture();
+        for (args, hint) in [
+            (vec!["--key-type", "team"], "--issuer-id"),
+            (vec!["--individual", "--issuer-id", "team"], "sub"),
+            (vec!["--ipa", "App.ipa"], "--ipa"),
+            (vec!["App.ipa"], "--ipa"),
+            (vec!["--concurrency", "99"], "1..=8"),
+            (vec!["--poll-max", "0"], "--poll-max"),
+            (vec!["--key-type", "invalid"], "--key-type"),
+            (vec![], "Individual API Key"),
+        ] {
+            let output = checked_output(
+                cli(&home)
+                    .args(["upload", "App.ipa", "--dry-run", "--json"])
+                    .args(args),
+                false,
+            );
+            let error = String::from_utf8(output.stderr).unwrap();
+            assert!(error.contains("xtoolbox upload:"));
+            assert!(error.contains(hint), "{error}");
+            if !output.stdout.is_empty() {
+                assert!(serde_json::from_slice::<Value>(&output.stdout).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn unsigned_ipa_requires_explicit_override() {
+        let home = fixture();
+        fs::write(home.path().join("App.ipa"), fixture_zip(false)).unwrap();
+        let mut cmd = cli(&home);
+        cmd.args(["upload", "App.ipa", "--dry-run"]).args(KEY_ARGS);
+        let out = checked_output(&mut cmd, false);
+        assert!(
+            String::from_utf8(out.stderr)
+                .unwrap()
+                .contains("--allow-unsigned")
+        );
+        assert_eq!(
+            dry_run(cmd.arg("--allow-unsigned"))["ipa"]["has_code_signature"],
+            false
+        );
+    }
+
+    fn read_request(stream: &TcpStream, put: bool) -> (String, Vec<u8>) {
+        let mut reader = BufReader::new(stream);
+        let mut request = String::new();
+        reader.read_line(&mut request).unwrap();
+        let mut length = 0;
+        let mut bearer = false;
+        let mut token = false;
+        for _ in 0..64 {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line.trim().is_empty() {
+                break;
+            }
+            let (name, value) = line.trim().split_once(':').unwrap();
+            match name.to_ascii_lowercase().as_str() {
+                "content-length" => length = value.trim().parse().unwrap(),
+                "authorization" => bearer = value.trim().starts_with("Bearer eyJ"),
+                "x-upload" => token = value.trim() == "upload-token",
+                "cookie" => panic!("unexpected cookie"),
+                _ => {}
+            }
+        }
+        assert_eq!(bearer, !put);
+        assert_eq!(token, put);
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+        (request, body)
+    }
+
+    fn upload_with_status(state: &'static str, json_output: bool) -> Output {
+        let home = fixture();
+        let ipa = fixture_zip(true);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let errors = if state == "FAILED" {
+            json!([{"code":"BAD_SIG","description":"invalid signature"}])
+        } else {
+            json!([])
+        };
+        let server = thread::spawn(move || {
+            for (prefix, response) in [
+                (
+                    "GET /v1/apps?",
+                    json!({"data":[{"id":"42","attributes":{"bundleId":"dev.stackflip.Fixture"}}]}),
+                ),
+                ("POST /v1/buildUploads ", json!({"data":{"id":"build"}})),
+                (
+                    "POST /v1/buildUploadFiles ",
+                    json!({"data":{"id":"file","attributes":{"uploadOperations":[{
+                        "method":"PUT","url":format!("http://{addr}/put?sig=signed-url-token"),
+                        "offset":0,"length":ipa.len(),"requestHeaders":[{"name":"X-Upload","value":"upload-token"}]
+                    }]}}}),
+                ),
+                ("PUT /put?", json!({})),
+                (
+                    "PATCH /v1/buildUploadFiles/file ",
+                    json!({"data":{"id":"file"}}),
+                ),
+                (
+                    "GET /v1/buildUploads/build ",
+                    json!({"data":{"attributes":{"state":state,"errors":errors}}}),
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let put = prefix.starts_with("PUT");
+                let (request, body) = read_request(&stream, put);
+                assert!(request.starts_with(prefix));
+                if put {
+                    assert_eq!(body, ipa);
+                }
+                let data = response.to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",
+                    data.len()
+                )
+                .unwrap();
+            }
+        });
+        let mut cmd = cli(&home);
+        cmd.args([
+            "upload",
+            "App.ipa",
+            "--base-url",
+            &format!("http://{addr}/v1"),
+        ])
+        .args(KEY_ARGS)
+        .args(["--wait", "--poll-max", "1", "--poll-interval-secs", "0"]);
+        if json_output {
+            cmd.arg("--json");
+        }
+        let result = checked_output(&mut cmd, state == "COMPLETE");
+        assert_ne!(result.stdout, [] as [u8; 0]);
+        server.join().unwrap();
+        result
+    }
+
+    #[test]
+    fn individual_upload_commits_and_polls_over_loopback() {
+        let output = upload_with_status("COMPLETE", true);
+        assert_eq!(output.status.code(), Some(0));
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["auth"]["key_kind"], "individual");
+        assert_eq!(report["auth"].get("issuer_id"), Some(&Value::Null));
+        assert_eq!(report["final_status"]["state"], "COMPLETE");
+        assert_eq!(report["chunks_uploaded"], 1);
+    }
+
+    #[test]
+    fn failed_build_preserves_json_and_text_diagnostics() {
+        let output = upload_with_status("FAILED", true);
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["final_status"]["state"], "FAILED");
+        assert!(String::from_utf8(output.stderr).unwrap().contains("FAILED"));
+        let text = upload_with_status("FAILED", false);
+        assert!(
+            String::from_utf8(text.stdout)
+                .unwrap()
+                .contains("Final status: FAILED")
+        );
+        assert!(String::from_utf8(text.stderr).unwrap().contains("BAD_SIG"));
+    }
+
+    #[test]
+    fn awaiting_upload_after_wait_fails() {
+        let output = upload_with_status("AWAITING_UPLOAD", true);
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["final_status"]["state"], "AWAITING_UPLOAD");
+    }
+
+    #[test]
+    fn malformed_credentials_and_partial_key_configuration_fail_without_leaks() {
+        let home = fixture();
+        fs::write(
+            home.path().join("key.p8"),
+            format!("invalid {}", synthetic_pem()),
+        )
+        .unwrap();
+        for args in [
+            KEY_ARGS.as_slice(),
+            &["--key-id", "TEST123456"],
+            &["--private-key", "key.p8"],
+            &["--mode", "iris"],
+        ] {
+            let output = checked_output(
+                cli(&home)
+                    .args(["upload", "App.ipa", "--dry-run", "--json"])
+                    .args(args)
+                    .env("ASC_MYACINFO", format!("{COOKIE}; injected=1"))
+                    .env("ASC_ITCTX", CONTEXT),
+                false,
+            );
+            let error: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert!(error["error"].is_string());
+            if args.len() == 2 && args[0] != "--mode" {
+                assert!(error["error"].as_str().unwrap().contains("v1 requires"));
+            }
+        }
+    }
+}

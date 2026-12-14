@@ -5,7 +5,7 @@ built in Rust by [StackFlip](https://stackflip.dev) (`xtoolbox.dev`).
 
 **Local status**
 
-Stages 1, 2.1, 3 and 4.1 through 4.4 have offline or loopback coverage.
+Stages 1, 2.1 through 2.3, 3 and 4.1 through 4.4 have offline or loopback coverage.
 Stage 4.5 release preparation includes four Toolbox build targets.
 The `setup-xsim` action supports Linux x86_64 and macOS passthrough
 on Intel and Apple silicon. It rejects Linux arm64 because the release
@@ -23,8 +23,8 @@ isolated bundles and simulated host operations. Live provisioning awaits the
 
 The joint release still needs the final `xsim` and `xdev` sync, a production
 signing key, hosted CI, live action runs and signed builds.
-The standalone App Store Connect spike awaits an Apple Developer account and
-a test IPA. The main CLI does not yet provide `xtoolbox upload`.
+The main CLI now includes `xtoolbox upload`. Offline and loopback tests pass.
+An authenticated upload of a signed test IPA to Apple remains unverified.
 
 ## Goal
 
@@ -67,10 +67,17 @@ a test IPA. The main CLI does not yet provide `xtoolbox upload`.
   Apple files. During Linux `xtoolbox setup` (`--ios-runtime`), it recommends the
   native iOS Simulator runtime for the host architecture (`iOS 26.5` on `x86_64`,
   `iOS 27.x` on `arm64`) while letting the user pick explicitly.
-- **Planned App Store Connect upload** will let users sign in, select a team
-  and app, check an IPA, upload it and monitor TestFlight processing from
-  `xtoolbox upload`. The standalone spike covers the upload protocol with
-  loopback fixtures.
+- **App Store Connect Build Upload** checks an IPA, looks up the app by
+  bundle ID, streams the upload in chunks and optionally polls processing
+  with `--wait`. Run `xtoolbox upload App.ipa --dry-run --json` to check
+  local credentials and inspect the request plan without contacting Apple.
+  The equivalent flag form is `xtoolbox upload --ipa App.ipa --dry-run --json`.
+  - For a Team API Key, set `ASC_KEY_ID`, `ASC_PRIVATE_KEY_PATH` and
+    `ASC_ISSUER_ID`. For an Individual API Key, omit the issuer or use
+    `--individual` to ignore an inherited issuer and sign with `sub: "user"`.
+  - For an `iris` session, use `--mode iris --myacinfo-file <path>` or set
+    `ASC_MYACINFO` and optionally `ASC_ITCTX`. Cookie credentials select
+    `iris` automatically when the key ID and key path are both absent.
 - **Unified `PATH` shims for StackFlip tools & Apple `simctl` parity:** default
   `DATA/bin` exposes `xtoolbox`, `xdev`, and `xsim` (with `argv[0]` symlink
   dispatch and `XTOOLBOX_BYPASS`), while `xtool`, `swift`, and `simctl` remain
@@ -165,13 +172,13 @@ See [docs/roadmap.md](docs/roadmap.md) for per-substage details, operator checkl
 | **Stage 1 (1.1–1.4)** | **Done (locally validated)** | Static core, XDG/`XTOOLBOX_HOME` layout, atomic swaps/rollback, signed manifests, `xtool` + isolated `swiftly`, `tools/xtoolbox-release`, CI/release workflows | Production signing key and hosted CI before the first tag |
 | **Stage 2.1** | **Done (fixture-tested)** | Apple Artifact Store, OS keyring, shared IDMSA auth, parallel downloader, catalogs/SDK install, non-`xsim` `doctor`/`setup` | Live Apple IDMSA/SRP, real OS keyrings & `mobileAsset` runtimes await live Apple Account verification |
 | **Stage 2.2** | **Spike ready** | Standalone ASC `ASSET`-only upload spike (`spikes/asc-upload-spike/`) | Apple Developer account + throwaway `.ipa` |
-| **Stage 2.3** | **Pending** | Native `xtoolbox upload` (`Transporter.app` UX, IPA preflight, 3-tier auth, chunked upload, TestFlight polling) | Gated on Stage 2.2 empirical findings |
+| **Stage 2.3** | **CLI available (offline/loopback)** | Native `xtoolbox upload` with IPA preflight, Team and Individual API Keys, `iris` cookies, chunked upload and polling | Authenticated live IPA upload to Apple |
 | **Stage 3 (3.1–3.2)** | **Done** | Signed `xsim` OCI release contract ([ADR-004](docs/adr/0004-xsim-oci-release-contract-and-linux-simctl.md)), `Podman`/`Docker` + arch-aware runtime onboarding (`setup --engine` / `--ios-runtime`), `doctor` checks, Linux `simctl`/`xsim` dispatch, `apple stage-runtime` | Passed offline checks + live Joint v1.0 iOS 26.5 rehearsal |
 | **Stage 4.1** | **Done** | `xdev` sibling integration (`install xdev`, `xtoolbox xdev`, optional `doctor`, `usbmuxd`-only setup), `.xtool-version` pins, `xtoolbox run`, `serve`/`rpc`, `promote`, [ADR-005](docs/adr/0005-project-pins-run-and-rpc-daemon.md) | Locally rehearsed |
 | **Stage 4.2** | **Done (offline/loopback)** | Unauthenticated MobileAsset/Pallas resolver with fail-closed SHA-256 + `--arch`, Linux Swift/LLDB shadow (`lldb-setup`), pure-Rust `.ips` symbolication (`symbolicate`), USB/iOS 27 Tailnet (`device`), multi-distro onboarding (`distro`), experimental `no-xcode` mode | Live Apple CDN / LLDB / iOS 27 device runs |
 | **Stage 4.3** | **Done (live RPC + offline/loopback)** | Unified 30-command `COMMAND_TABLE` (`schema`), `rpc.rs` Stage G/I parity (`sim.boot`, `sim.standby`, `sim.prewarm`), stdio `mcp`, loopback HTTP `hub`, standalone excluded GPUI `0.2.2` desktop client (`apps/xtoolbox-desktop/`, live headless `--dry-run --json` over `0600 STATE/rpc.sock`) | Interactive GPUI window & tagged `xsim`/`xdev` release sync |
 | **Stage 4.4** | **Done (offline/loopback)** | Pure-Rust `.zsync` rolling delta upgrades (`zsync.rs`, `xtoolbox-release build-zsync`) + clean-room App Store distribution codesign (`codesign.rs`, `xtoolbox sign`) | Live CDN `.zsync` & real Apple Dev cert |
-| **Stage 4.5** | **Local prep done · Release gate** | `actions/setup-xsim` composite action + 4-target `--emit-zsync` release prep (`scripts/build-release.sh`, `.github/workflows/release.yml`) | `xsim`/`xdev` re-sync, `PRODUCTION_MINISIGN_PUBKEY`, live hosted CI / `setup-xsim` / 4-target releases, Stage 2.2/2.3 `upload` |
+| **Stage 4.5** | **Local prep done · Release gate** | `actions/setup-xsim` composite action + 4-target `--emit-zsync` release prep (`scripts/build-release.sh`, `.github/workflows/release.yml`) | `xsim`/`xdev` re-sync, `PRODUCTION_MINISIGN_PUBKEY`, live hosted CI / `setup-xsim` / 4-target releases, live App Store Connect upload |
 
 ## Development
 
@@ -179,8 +186,8 @@ See [docs/roadmap.md](docs/roadmap.md) for per-substage details, operator checkl
 just check
 ```
 
-The local Linux run passed **390 offline and loopback tests** across the
-workspace (305), release tool (39), upload spike (27), headless desktop
+The local Linux run passed **437 offline and loopback tests** across the
+workspace (352), release tool (39), upload spike (27), headless desktop
 client (9) and setup action (10), plus the live Wave F joint E2E rehearsal
 across `xtoolbox`, `xtoolbox-desktop --dry-run --json`, `xdev`, and `xsim`
 on Podman iOS 26.5 (`10.4 ms` standby resume, `0/0/0` strict audit). See the

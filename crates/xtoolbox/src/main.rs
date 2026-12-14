@@ -12,6 +12,7 @@ mod cmd_stage2;
 mod cmd_stage4;
 mod cmd_stage4_2;
 mod cmd_stage4_4;
+mod cmd_upload;
 mod commands;
 mod dispatch;
 
@@ -172,6 +173,7 @@ fn run_toolbox(
         "schema" => cmd_stage4::cmd_schema(tail, stdout, stderr),
         "mcp" => cmd_stage4::cmd_mcp(tail, paths, stdout, stderr),
         "hub" => cmd_stage4::cmd_hub(tail, paths, stdout, stderr),
+        "upload" => cmd_upload::cmd_upload(tail, stdout, stderr),
         "sign" => cmd_stage4_4::cmd_sign(tail, stdout, stderr),
         other => {
             write_line(
@@ -315,6 +317,8 @@ fn help_text() -> String {
          \x20   schema [--format cli|rpc|mcp|all] [--json]                  Print unified command schemas\n\
          \x20   mcp [--max-requests <N>]                                    Run stdio JSON-RPC 2.0 MCP server\n\
          \x20   hub [--bind 127.0.0.1:<port>] [--token-env <VAR>] [--json]  Run loopback Browser Hub & HTTP MCP\n\
+         \x20   upload <PATH> [--wait] [--dry-run] [--json]  Submit an IPA to App Store Connect\n\
+         \x20       Use a Team API Key, Individual API Key or iris web cookies (upload --help)\n\
          \x20   sign --app <path.app> --profile <file> --cert <pem> --key <pem> [--output-ipa <ipa>] [--verify-only] [--dry-run] [--json]  Sign/verify App Store .app/.ipa\n\
          \n\
          GLOBAL FLAGS:\n\
@@ -331,7 +335,7 @@ mod tests {
     fn dry_run_suppresses_cached_notices_and_background_checks_on_a_tty() {
         let env = UpdateCheckEnv::default();
         let tail = [String::from("--xcode=26.3"), String::from("--dry-run")];
-        for command in ["setup", "sign"] {
+        for command in ["setup", "sign", "upload"] {
             assert!(should_emit_update_notice(command, &[]));
             assert!(should_spawn_background_check(
                 command,
