@@ -316,6 +316,7 @@ fn help_text() -> String {
          \x20   distro [--os-release <path>] [--json]                       Show Linux distro onboarding and package guidance\n\
          \x20   schema [--format cli|rpc|mcp|all] [--json]                  Print unified command schemas\n\
          \x20   mcp [--max-requests <N>]                                    Run stdio JSON-RPC 2.0 MCP server\n\
+         \x20   mcp --print-config                                          Print MCP client configuration as JSON\n\
          \x20   hub [--bind 127.0.0.1:<port>] [--token-env <VAR>] [--json]  Run loopback Browser Hub & HTTP MCP\n\
          \x20   upload <PATH> [--wait] [--dry-run] [--json]  Submit an IPA to App Store Connect\n\
          \x20       Use a Team API Key, Individual API Key or iris web cookies (upload --help)\n\

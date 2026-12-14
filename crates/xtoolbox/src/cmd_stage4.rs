@@ -586,6 +586,7 @@ struct SchemaFlags {
 
 #[derive(Debug, Default)]
 struct McpFlags {
+    print_config: bool,
     max_requests: Option<u64>,
     help: bool,
 }
@@ -639,7 +640,7 @@ pub fn cmd_schema(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Writ
     ExitCode::SUCCESS
 }
 
-/// Executes `xtoolbox mcp [--max-requests <N>]` over bounded NDJSON stdin/stdout.
+/// Executes `xtoolbox mcp [--print-config | --max-requests <N>]` over bounded NDJSON stdin/stdout.
 pub fn cmd_mcp(
     args: &[String],
     paths: &ToolboxPaths,
@@ -653,9 +654,20 @@ pub fn cmd_mcp(
     if flags.help {
         write_line(
             stderr,
-            format_args!("Usage: {PRODUCT_NAME} mcp [--max-requests <N>]"),
+            format_args!(
+                "Usage: {PRODUCT_NAME} mcp [--print-config | --max-requests <N>]\n  --print-config  Print MCP client configuration as JSON and exit."
+            ),
         );
         return ExitCode::SUCCESS;
+    }
+    if flags.print_config {
+        return emit_json(
+            &serde_json::json!({
+                "mcpServers": {"xtoolbox": {"command": PRODUCT_NAME, "args": ["mcp"]}}
+            }),
+            stdout,
+            stderr,
+        );
     }
     let stdin = io::stdin();
     let mut reader = stdin.lock();
@@ -785,6 +797,7 @@ fn parse_mcp_args(args: &[String]) -> Result<McpFlags, String> {
                 flags.help = true;
                 return Ok(flags);
             }
+            "--print-config" => flags.print_config = true,
             "--max-requests" => {
                 idx = idx.saturating_add(1);
                 let val = args

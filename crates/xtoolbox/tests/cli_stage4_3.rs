@@ -2,7 +2,6 @@
 
 #[cfg(test)]
 mod stage4_3_cli_tests {
-    #[cfg(all(unix, not(target_os = "macos")))]
     use std::fs;
     #[cfg(all(unix, not(target_os = "macos")))]
     use std::io::{BufRead, BufReader, Read, Write as _};
@@ -66,7 +65,9 @@ mod stage4_3_cli_tests {
                exit 2\n\
              fi\n\
              printf '%s\\n' \"$*\" >> '{}'\n\
-             if [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"clone\" ]; then\n\
+             if [ \"$1\" = simctl ] && [ \"$2\" = list ]; then\n\
+               printf '{{\"devices\":{{\"iOS\":[{{\"udid\":\"U1\",\"name\":\"Phone\",\"state\":\"Booted\",\"isAvailable\":true}}]}}}}\\n'\n\
+             elif [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"clone\" ]; then\n\
                printf 'U-CLONE-99\\n'\n\
              elif [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"getenv\" ]; then\n\
                printf 'staging\\n'\n\
@@ -112,6 +113,27 @@ mod stage4_3_cli_tests {
     }
 
     #[test]
+    fn mcp_print_config_is_pure_json_and_documented() {
+        let dir = TempDir::new().unwrap();
+        let out = run_cli(dir.path(), &["mcp", "--print-config"]);
+        assert!(out.status.success());
+        assert_eq!(out.stderr, [] as [u8; 0]);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
+            serde_json::json!({"mcpServers":{"xtoolbox":{"command":"xtoolbox","args":["mcp"]}}})
+        );
+        for args in [&["mcp", "--help"][..], &["--help"]] {
+            let help = run_cli(dir.path(), args);
+            assert!(help.status.success());
+            assert!(
+                [help.stdout, help.stderr]
+                    .iter()
+                    .any(|s| String::from_utf8_lossy(s).contains("--print-config"))
+            );
+        }
+    }
+
+    #[test]
     fn cli_stage4_3_schema_exports_formats_and_rejects_unknown_format() {
         let dir = TempDir::new().unwrap();
         let home = dir.path().join("tb");
@@ -123,14 +145,14 @@ mod stage4_3_cli_tests {
             String::from_utf8_lossy(&all.stderr)
         );
         let all_json: serde_json::Value = serde_json::from_slice(&all.stdout).unwrap();
-        assert_eq!(all_json["count"], 30);
-        assert_eq!(all_json["commands"].as_array().unwrap().len(), 30);
+        assert_eq!(all_json["count"], 48);
+        assert_eq!(all_json["commands"].as_array().unwrap().len(), 48);
 
         let mcp = run_cli(&home, &["schema", "--format", "mcp", "--json"]);
         assert!(mcp.status.success());
         let mcp_json: serde_json::Value = serde_json::from_slice(&mcp.stdout).unwrap();
         assert_eq!(mcp_json["format"], "mcp");
-        assert_eq!(mcp_json["tools"].as_array().unwrap().len(), 30);
+        assert_eq!(mcp_json["tools"].as_array().unwrap().len(), 48);
 
         let plan = mcp_json["tools"]
             .as_array()
@@ -192,7 +214,7 @@ mod stage4_3_cli_tests {
             ),
             (
                 "sim.openurl",
-                r#"{"device":"U-PRIVATE","url":"https://example.invalid/?token=secret"}"#,
+                r#"{"device":"U-PRIVATE","url":"https://example.invalid/?q=secret"}"#,
                 "xsim simctl openurl exited with 9: cannot open",
             ),
         ];
@@ -271,7 +293,18 @@ mod stage4_3_cli_tests {
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         assert_eq!(frames.len(), 5);
-        assert_eq!(frames[1]["result"]["tools"].as_array().unwrap().len(), 30);
+        let tools = frames[1]["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 48);
+        for tool in tools {
+            for hint in [
+                "readOnlyHint",
+                "destructiveHint",
+                "idempotentHint",
+                "openWorldHint",
+            ] {
+                assert!(tool["annotations"][hint].is_boolean());
+            }
+        }
         assert_eq!(
             frames[2]["result"]["structuredContent"]["polkit_action"],
             "dev.stackflip.xsim.install-engine"
@@ -352,7 +385,7 @@ mod stage4_3_cli_tests {
                 "GET /api/schema?format=rpc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n"
             ),
         );
-        assert!(schema.contains("\"count\":30"));
+        assert!(schema.contains("\"count\":48"));
 
         let rpc_body =
             r#"{"id":1,"method":"sim.getenv","params":{"device":"U1","variable":"APP_ENV"}}"#;
@@ -410,5 +443,159 @@ mod stage4_3_cli_tests {
         );
         assert!(!missing_env.status.success());
         assert_eq!(missing_env.stdout, [] as [u8; 0]);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn mcp_sim_run_uses_isolated_toolbox_and_forwards_dry_run_options() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("tb");
+        let app = dir.path().join("Demo.app");
+        fs::create_dir(&app).unwrap();
+        fs::write(
+            app.join("Info.plist"),
+            "<plist><dict><key>CFBundleIdentifier</key><string>dev.demo</string></dict></plist>",
+        )
+        .unwrap();
+        let log = dir.path().join("sim.log");
+        seed_mock_xsim(&resolve_home_paths(&home), &log);
+        let mut child = Command::new(bin_path())
+            .env_clear()
+            .env("HOME", dir.path())
+            .env("XTOOLBOX_HOME", home)
+            .env("XTOOLBOX_NO_UPDATE_CHECK", "1")
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let request = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"xtoolbox_sim_run","arguments":{"app_path":app,"device":"U1",
+                "open_url":"demo://start","screenshot_path":"sample.png","terminate_existing":true,"dry_run":true}}});
+        writeln!(child.stdin.take().unwrap(), "{request}").unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        let frame: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let result = &frame["result"]["structuredContent"];
+        assert_eq!(result["dry_run"], true, "{frame}");
+        assert_eq!(result["opened_url"], "demo://start");
+        assert_eq!(result["screenshot_path"], "sample.png");
+        assert!(
+            result["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["step"] == "terminate")
+        );
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "simctl list devices --json\n"
+        );
+    }
+    // Store tiny uncompressed entries so the CLI tests need no external ZIP tool.
+    fn unsigned_ipa() -> Vec<u8> {
+        let plist = r#"<plist version="1.0"><dict>
+            <key>CFBundleIdentifier</key><string>dev.stackflip.Fixture</string>
+            <key>CFBundleShortVersionString</key><string>2.0.0</string>
+            <key>CFBundleVersion</key><string>7</string>
+            <key>DTPlatformName</key><string>iphoneos</string>
+        </dict></plist>"#;
+        let entries = [("Info.plist", plist)];
+        let count = 1_u16.to_le_bytes();
+        let mut zip = Vec::new();
+        let mut directory = Vec::new();
+        for (name, body) in entries {
+            let name = format!("Payload/Fixture.app/{name}");
+            let offset = u32::try_from(zip.len()).unwrap();
+            let size = u32::try_from(body.len()).unwrap().to_le_bytes();
+            let mut crc = flate2::Crc::new();
+            crc.update(body.as_bytes());
+            let mut fields = vec![20, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            fields.extend(crc.sum().to_le_bytes());
+            fields.extend(size);
+            fields.extend(size);
+            fields.extend(u16::try_from(name.len()).unwrap().to_le_bytes());
+            fields.extend([0; 2]);
+            zip.extend(b"PK\x03\x04");
+            zip.extend(&fields);
+            zip.extend(name.as_bytes());
+            zip.extend(body.as_bytes());
+            directory.extend(b"PK\x01\x02\x14\0");
+            directory.extend(fields);
+            directory.extend([0; 10]);
+            directory.extend(offset.to_le_bytes());
+            directory.extend(name.as_bytes());
+        }
+        let start = u32::try_from(zip.len()).unwrap();
+        let size = u32::try_from(directory.len()).unwrap();
+        zip.extend(directory);
+        zip.extend(b"PK\x05\x06\0\0\0\0");
+        zip.extend(count);
+        zip.extend(count);
+        zip.extend(size.to_le_bytes());
+        zip.extend(start.to_le_bytes());
+        zip.extend([0; 2]);
+        zip
+    }
+
+    #[test]
+    fn mcp_upload_preflight_reports_presence_only_and_requires_unsigned_opt_in() {
+        use serde_json::{Value, json};
+        use std::io::Write as _;
+        use std::process::Stdio;
+        let dir = TempDir::new().unwrap();
+        let ipa = dir.path().join("Demo.ipa");
+        fs::write(&ipa, unsigned_ipa()).unwrap();
+        let mut child = Command::new(bin_path())
+            .env_clear()
+            .env("HOME", dir.path())
+            .env("XTOOLBOX_HOME", dir.path())
+            .env("ASC_KEY_ID", "private-id")
+            .env("ASC_ISSUER_ID", "private-issuer")
+            .env("ASC_PRIVATE_KEY_PATH", "private-path.p8")
+            .env("ASC_MYACINFO", "private-session")
+            .env("ASC_ITCTX", "private-context")
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        for (id, args) in [
+            (1, json!({"ipa_path":ipa})),
+            (2, json!({"ipa_path":ipa,"allow_unsigned":true})),
+        ] {
+            let req = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+                "name":"xtoolbox_upload_preflight","arguments":args}});
+            writeln!(input, "{req}").unwrap();
+        }
+        drop(input);
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        for stream in [&out.stdout, &out.stderr] {
+            assert!(!String::from_utf8_lossy(stream).contains("private-"));
+        }
+        let frames: Vec<Value> = String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(frames[0]["result"]["isError"], true);
+        let result = &frames[1]["result"]["structuredContent"];
+        assert_eq!(result["ipa"]["has_code_signature"], false);
+        for key in [
+            "v1_team_ready",
+            "v1_individual_ready",
+            "iris_ready",
+            "key_id_present",
+            "issuer_id_present",
+            "private_key_path_present",
+            "myacinfo_present",
+            "itctx_present",
+        ] {
+            assert_eq!(result["auth"][key], true, "{key}");
+        }
+        assert_eq!(result["auth"].as_object().unwrap().len(), 8);
     }
 }

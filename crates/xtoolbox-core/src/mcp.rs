@@ -74,6 +74,16 @@ pub fn handle_mcp_message(paths: &ToolboxPaths, raw: &str) -> McpOutcome {
     };
 
     let id = obj.get("id").cloned();
+    if id.as_ref().is_some_and(|id| !crate::rpc_ext::safe_id(id)) {
+        return McpOutcome {
+            response: Some(mcp_error(
+                &serde_json::Value::Null,
+                JSONRPC_INVALID_REQUEST,
+                "invalid request id",
+            )),
+            should_shutdown: false,
+        };
+    }
     if obj.get("jsonrpc").and_then(serde_json::Value::as_str) != Some("2.0") {
         return McpOutcome {
             response: Some(mcp_error(
@@ -137,11 +147,11 @@ fn dispatch_mcp_method(
             should_shutdown: false,
         },
         "tools/call" => handle_tools_call(paths, &req_id, params),
-        other => McpOutcome {
+        _ => McpOutcome {
             response: Some(mcp_error(
                 &req_id,
                 JSONRPC_METHOD_NOT_FOUND,
-                &format!("unknown MCP method '{other}'"),
+                "unknown MCP method",
             )),
             should_shutdown: false,
         },
@@ -205,7 +215,7 @@ fn handle_tools_call(
             response: Some(mcp_error(
                 req_id,
                 JSONRPC_INVALID_PARAMS,
-                &format!("unknown MCP tool '{tool_name}'"),
+                "unknown MCP tool",
             )),
             should_shutdown: false,
         };
@@ -524,5 +534,48 @@ mod tests {
         assert_eq!(report.messages_processed, 1);
         let parsed: serde_json::Value = serde_json::from_slice(&output).unwrap();
         assert_eq!(parsed["error"]["code"], JSONRPC_INVALID_REQUEST);
+    }
+
+    #[test]
+    fn tools_reject_credentials_without_reflecting_or_persisting_them() {
+        use serde_json::json;
+        let dir = TempDir::new().unwrap();
+        let paths = test_paths(&dir);
+        for (name, args) in [
+            ("apple_status", json!({"password":"private"})),
+            (
+                "components_pin",
+                json!({"component":"swift","version":"eyJhbGciOi.private.signature"}),
+            ),
+            ("sim_viewer", json!({"device":"Bearer private"})),
+            (
+                "sim_openurl",
+                json!({"device":"U1","url":"https://example.invalid/?token=private"}),
+            ),
+            (
+                "sign_verify",
+                json!({"path":"a","pem":"-----BEGIN PRIVATE KEY-----private"}),
+            ),
+            (
+                "upload_preflight",
+                json!({"ipa_path":"a","myacinfo":"private"}),
+            ),
+            ("sim_getenv", json!({"device":"U1","variable":"ASC_ITCTX"})),
+        ] {
+            let req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":format!("xtoolbox_{name}"),"arguments":args}});
+            let frame = handle_mcp_message(&paths, &req.to_string())
+                .response
+                .unwrap();
+            assert_eq!(frame["result"]["isError"], true, "{name}");
+            assert!(
+                frame["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("invalid_request")
+            );
+            assert!(!frame.to_string().contains("private"));
+        }
+        assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
     }
 }

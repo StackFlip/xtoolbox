@@ -30,6 +30,7 @@ pub mod mobile_asset;
 pub mod paths;
 pub mod project;
 pub mod rpc;
+mod rpc_ext;
 pub mod runner;
 pub mod setup;
 pub mod shim;

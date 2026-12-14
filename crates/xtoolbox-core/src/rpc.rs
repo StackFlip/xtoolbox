@@ -42,7 +42,7 @@ pub const RPC_REQUEST_BYTES_MAX: usize = 65_536;
 /// Maximum accepted single-line JSON RPC response size (1 MiB).
 pub const RPC_RESPONSE_BYTES_MAX: usize = 1_048_576;
 
-const RPC_COMMAND_TIMEOUT: Duration = Duration::from_secs(110);
+pub(crate) const RPC_COMMAND_TIMEOUT: Duration = Duration::from_secs(110);
 // A cold prewarm can spend 120 seconds settling before xsim returns.
 const RPC_PREWARM_COMMAND_TIMEOUT: Duration = Duration::from_secs(150);
 // Leave the daemon time to report a prewarm timeout to the client.
@@ -53,6 +53,7 @@ const RPC_CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Incoming JSON RPC request frame.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RpcRequest {
     /// Protocol version (optional; defaults to [`RPC_PROTOCOL_VERSION`]).
     #[serde(default)]
@@ -129,17 +130,27 @@ struct RpcStatusResult {
 pub fn dispatch_rpc_request(paths: &ToolboxPaths, raw_line: &str) -> (RpcResponse, bool) {
     let req: RpcRequest = match serde_json::from_str(raw_line) {
         Ok(parsed) => parsed,
-        Err(err) => {
+        Err(_) => {
             return (
                 err_response(
                     serde_json::Value::Null,
                     "invalid_request",
-                    format!("malformed JSON request: {err}"),
+                    String::from("malformed JSON request"),
                 ),
                 false,
             );
         }
     };
+    if !crate::rpc_ext::safe_id(&req.id) {
+        return (
+            err_response(
+                serde_json::Value::Null,
+                "invalid_request",
+                "invalid request id".into(),
+            ),
+            false,
+        );
+    }
     if let Some(proto) = req.protocol
         && proto != RPC_PROTOCOL_VERSION
     {
@@ -175,6 +186,16 @@ fn dispatch_method(
     method: &str,
     params: &serde_json::Value,
 ) -> (RpcResponse, bool) {
+    if crate::rpc_ext::contains_credentials(params) {
+        return (
+            err_response(
+                id,
+                "invalid_request",
+                "credential parameters are forbidden".into(),
+            ),
+            false,
+        );
+    }
     if method == "shutdown" {
         return (
             ok_response(id, serde_json::json!({ "shutting_down": true })),
@@ -207,9 +228,13 @@ fn dispatch_method(
         "sim.pool.status" | "sim.pool.lease" | "sim.pool.release" => {
             dispatch_sim_pool_method(paths, method, params)
         }
-        other => Err(("method_not_found", format!("unknown RPC method '{other}'"))),
+        _ => crate::rpc_ext::dispatch(paths, method, params),
     };
     match result {
+        Ok(val) if crate::rpc_ext::contains_credentials(&val) => (
+            err_response(id, "internal_error", "sensitive result withheld".into()),
+            false,
+        ),
         Ok(val) => (ok_response(id, val), false),
         Err((code, msg)) => (err_response(id, code, msg), false),
     }
@@ -237,7 +262,9 @@ fn dispatch_toolbox_method(
             to_json_value(plan).map_err(|err| internal_err(&err))
         }
         "policykit.plan" => handle_policykit_plan(params),
-        "components.list" => handle_components_list(paths).map_err(|err| internal_err(&err)),
+        "components.list" => ToolboxConfig::load(paths)
+            .and_then(|config| components_summary(paths, &config))
+            .map_err(|err| internal_err(&err)),
         "components.rollback_plan" => handle_rollback_plan(paths, params),
         "apple.list" => list_artifacts(paths)
             .and_then(to_json_value)
@@ -407,8 +434,10 @@ fn handle_policykit_plan(
     }))
 }
 
-fn handle_components_list(paths: &ToolboxPaths) -> Result<serde_json::Value, CoreError> {
-    let config = ToolboxConfig::load(paths)?;
+pub(crate) fn components_summary(
+    paths: &ToolboxPaths,
+    config: &ToolboxConfig,
+) -> Result<serde_json::Value, CoreError> {
     let store = ComponentStore::new(paths);
     let mut components = Vec::with_capacity(5);
     for id in [
@@ -639,7 +668,10 @@ fn handle_sim_getenv(
 ) -> Result<serde_json::Value, (&'static str, String)> {
     let device = require_safe_arg(params, "device")?;
     let variable = require_safe_arg(params, "variable")?;
-    if variable.contains('=') || variable.chars().any(char::is_whitespace) {
+    if crate::rpc_ext::credential_name(variable)
+        || variable.contains('=')
+        || variable.chars().any(char::is_whitespace)
+    {
         return Err((
             "invalid_request",
             String::from("param 'variable' must be a valid environment variable name"),
@@ -786,7 +818,7 @@ fn handle_engine_set(
     Ok(serde_json::json!({ "container_engine": engine.as_str() }))
 }
 
-fn require_str_param<'a>(
+pub(crate) fn require_str_param<'a>(
     params: &'a serde_json::Value,
     key: &str,
 ) -> Result<&'a str, (&'static str, String)> {
@@ -919,7 +951,7 @@ fn run_simctl_json(
     })
 }
 
-fn run_simctl_checked(
+pub(crate) fn run_simctl_checked(
     paths: &ToolboxPaths,
     args: &[&str],
 ) -> Result<Vec<u8>, (&'static str, String)> {
@@ -980,6 +1012,7 @@ fn run_xsim_checked_with_timeout(
         };
         ("internal_error", msg)
     })?;
+    crate::rpc_ext::strip_upload_credentials(&mut cmd);
     cmd.args(args);
     let output = rpc_command_output(&mut cmd, timeout)
         .map_err(|err| ("internal_error", format!("execute xsim failed: {err}")))?;
@@ -997,7 +1030,7 @@ fn run_xsim_checked_with_timeout(
 
 // Keep raw bytes for binary property lists. The text probe helper decodes lossy UTF-8.
 #[cfg(unix)]
-fn rpc_command_output(cmd: &mut Command, timeout: Duration) -> io::Result<Output> {
+pub(crate) fn rpc_command_output(cmd: &mut Command, timeout: Duration) -> io::Result<Output> {
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1013,7 +1046,7 @@ fn rpc_command_output(cmd: &mut Command, timeout: Duration) -> io::Result<Output
 }
 
 #[cfg(not(unix))]
-fn rpc_command_output(_cmd: &mut Command, _timeout: Duration) -> io::Result<Output> {
+pub(crate) fn rpc_command_output(_cmd: &mut Command, _timeout: Duration) -> io::Result<Output> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "RPC commands require Unix",
@@ -1190,6 +1223,11 @@ fn ok_response(id: serde_json::Value, result: serde_json::Value) -> RpcResponse 
 }
 
 fn err_response(id: serde_json::Value, code: &str, message: String) -> RpcResponse {
+    let message = if crate::rpc_ext::credential_text(&message) {
+        String::from("sensitive diagnostic withheld")
+    } else {
+        message
+    };
     RpcResponse {
         protocol: RPC_PROTOCOL_VERSION,
         id,
@@ -1787,6 +1825,8 @@ mod tests {
                printf '{{\"devices\":{{\"iOS-26-5\":[{{\"udid\":\"U1\",\"name\":\"Phone\",\"state\":\"Shutdown\",\"isAvailable\":true}}]}}}}\\n'\n\
              elif [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"list\" ] && [ \"$3\" = \"runtimes\" ]; then\n\
                printf '{{\"runtimes\":[{{\"version\":\"26.5\",\"name\":\"iOS 26.5\"}}]}}\\n'\n\
+             elif [ \"$1\" = simctl ] && [ \"$2\" = create ]; then\n\
+               printf 'creating\\n U-CREATED \\n\\n'\n\
              elif [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"clone\" ]; then\n\
                printf 'U-CLONE-1\\n'\n\
              elif [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"pair\" ]; then\n\
@@ -2204,5 +2244,284 @@ mod tests {
         assert!(logged.contains("pool status --pool default --json"));
         assert!(logged.contains("pool lease --owner ci-1 --ttl-secs 300 --json"));
         assert!(logged.contains("pool release L-101 --json"));
+    }
+
+    fn call(paths: &ToolboxPaths, method: &str, params: &serde_json::Value) -> RpcResponse {
+        let req = serde_json::json!({"id":1, "method":method, "params":params});
+        let (response, stop) = dispatch_rpc_request(paths, &req.to_string());
+        assert!(!stop);
+        response
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn simulator_extensions_forward_exact_argv_and_launch_viewer() {
+        use serde_json::json;
+        let dir = TempDir::new().unwrap();
+        let paths = test_paths(&dir);
+        let log = dir.path().join("xsim.log");
+        seed_mock_xsim_script(&paths, &log);
+        let create = json!({"name":"My Phone","device_type":"iPhone","runtime":"iOS-26"});
+        let response = call(&paths, "sim.create", &create).result.unwrap();
+        assert_eq!(response["udid"], "U-CREATED");
+        assert_eq!(response["runtime"], "iOS-26");
+        let device = json!({"device":"U1"});
+        for (method, flag) in [("sim.erase", "erased"), ("sim.delete", "deleted")] {
+            assert_eq!(call(&paths, method, &device).result.unwrap()[flag], true);
+        }
+        let shot = json!({"device":"U2","output_path":"out.png"});
+        assert_eq!(
+            call(&paths, "sim.screenshot", &shot).result.unwrap()["output_path"],
+            "out.png"
+        );
+        let viewer = call(&paths, "sim.viewer", &device).result.unwrap();
+        assert_eq!(viewer["launched"], true);
+        assert!(viewer["pid"].as_u64().unwrap() > 0);
+        for _ in 0..100 {
+            if fs::read_to_string(&log).unwrap().contains("viewer U1") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            "simctl create My Phone iPhone iOS-26\nsimctl erase U1\nsimctl delete U1\nsimctl io U2 screenshot out.png\nviewer U1\n"
+        );
+    }
+
+    fn seed_xdev_versions(paths: &ToolboxPaths) {
+        let store = ComponentStore::new(paths);
+        let id = ComponentId::Xdev;
+        let lock = store.acquire_lock(id).unwrap();
+        for version in ["1.0", "2.0"] {
+            let staging = paths.component_dir(id).join(".stage");
+            fs::create_dir_all(staging.join("bin")).unwrap();
+            fs::write(staging.join("bin/xdev"), "test").unwrap();
+            store
+                .commit_staged_dir(
+                    &lock,
+                    id,
+                    &staging,
+                    &crate::store::InstallSentinel {
+                        version: version.into(),
+                        sha256: "a".repeat(64),
+                        bytes: 4,
+                        source_url: "https://example.invalid/asset".into(),
+                        installed_at_unix: 100,
+                    },
+                )
+                .unwrap();
+            store.activate(&lock, id, version, 2, false).unwrap();
+        }
+    }
+
+    #[test]
+    fn component_pin_rollback_and_cached_check_share_store_state() {
+        use crate::update_check::{UpdateCheckRecord, save_update_check_record};
+        use serde_json::json;
+        let dir = TempDir::new().unwrap();
+        let paths = test_paths(&dir);
+        let id = ComponentId::Xdev;
+        let store = ComponentStore::new(&paths);
+        let target = json!({"component":"xdev"});
+        assert!(!call(&paths, "components.rollback", &target).ok);
+        seed_xdev_versions(&paths);
+        let rollback = call(&paths, "components.rollback", &target).result.unwrap();
+        assert_eq!(rollback["rolled_back"], true);
+        assert_eq!(store.active_version(id).unwrap().as_deref(), Some("1.0"));
+        let pin = json!({"component":"xdev","version":"1.0"});
+        assert_eq!(
+            call(&paths, "components.pin", &pin).result.unwrap()["pinned"],
+            "1.0"
+        );
+        let config = ToolboxConfig::load(&paths).unwrap();
+        assert_eq!(config.pinned_version(id), Some("1.0"));
+        save_update_check_record(
+            &paths,
+            &UpdateCheckRecord {
+                checked_at_unix: 42,
+                latest_version: "1.2.3".into(),
+                channel: config.effective_channel(TOOLBOX_VERSION),
+                prompted_at_unix: None,
+            },
+        )
+        .unwrap();
+        let summary = call(&paths, "components.update_check", &json!({}))
+            .result
+            .unwrap();
+        assert_eq!(summary["cached_update_check"]["checked_at_unix"], 42);
+        assert!(
+            summary["components"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["component"] == "xdev" && c["pinned"] == "1.0")
+        );
+        let clear = json!({"component":"xdev","unset":true});
+        assert_eq!(
+            call(&paths, "components.pin", &clear).result.unwrap()["pinned"],
+            json!(null)
+        );
+        assert!(
+            ToolboxConfig::load(&paths)
+                .unwrap()
+                .pinned_version(id)
+                .is_none()
+        );
+        fs::write(paths.manifest_cache_path(), "{}").unwrap();
+        assert!(!call(&paths, "components.update_check", &json!({})).ok);
+    }
+
+    #[test]
+    fn apple_import_checks_metadata_and_remove_respects_references() {
+        use crate::apple_store::{add_reference, blob_path_for, remove_reference};
+        use serde_json::json;
+        let dir = TempDir::new().unwrap();
+        let paths = test_paths(&dir);
+        let source = dir.path().join("iOS_26.5.dmg");
+        let mut dmg = [0u8; 512];
+        dmg[..12].copy_from_slice(b"koly\0\0\0\x04\0\0\x02\0");
+        fs::write(&source, dmg).unwrap();
+        for params in [
+            json!({"path":source,"kind":"xcode_xip","move_source":true}),
+            json!({"path":source,"version":"17.0"}),
+        ] {
+            assert!(!call(&paths, "apple.import", &params).ok);
+            assert!(source.exists());
+            assert!(!paths.apple_index_path().exists());
+        }
+        let params = json!({"path":source,"version":"26.5","kind":"simulator_runtime_dmg"});
+        let imported = call(&paths, "apple.import", &params).result.unwrap();
+        assert!(source.exists());
+        let hash = imported["record"]["sha256"].as_str().unwrap();
+        let blob = blob_path_for(&paths, hash);
+        add_reference(&paths, hash, "runtime:26.5").unwrap();
+        let remove = json!({"sha256":hash});
+        assert!(!call(&paths, "apple.remove", &remove).ok);
+        assert!(blob.exists());
+        remove_reference(&paths, hash, "runtime:26.5").unwrap();
+        assert_eq!(
+            call(&paths, "apple.remove", &remove).result.unwrap()["sha256"],
+            hash
+        );
+        assert!(!blob.exists());
+        assert!(
+            call(
+                &paths,
+                "apple.import",
+                &json!({"path":source,"move_source":true})
+            )
+            .ok
+        );
+        assert!(!source.exists());
+    }
+
+    #[test]
+    fn read_only_diagnostics_never_sign_or_store_an_account() {
+        use serde_json::json;
+        let dir = TempDir::new().unwrap();
+        let paths = test_paths(&dir);
+        let status = call(
+            &paths,
+            "apple.status",
+            &json!({"account":"demo@example.invalid"}),
+        )
+        .result
+        .unwrap();
+        assert!(status["keyring_available"].is_boolean());
+        assert!(!status.to_string().contains("demo@"));
+        assert_eq!(
+            call(&paths, "device.usb", &json!({})).result.unwrap()["transport"],
+            "usb"
+        );
+        assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
+        let report = dir.path().join("demo.ips");
+        fs::write(&report, "{\"app_name\":\"Demo\"}\n{\"threads\":[]}").unwrap();
+        let symbols = call(
+            &paths,
+            "symbolicate",
+            &json!({"report_path":report,"binaries":[]}),
+        )
+        .result
+        .unwrap();
+        assert_eq!(symbols["app_name"], "Demo");
+        let app = dir.path().join("Unsigned.app");
+        fs::create_dir(&app).unwrap();
+        fs::write(app.join("Info.plist"), "<plist><dict/></plist>").unwrap();
+        assert_eq!(
+            call(&paths, "sign.verify", &json!({"path":app}))
+                .error
+                .unwrap()
+                .code,
+            "internal_error"
+        );
+        assert_eq!(fs::read_dir(app).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn extensions_reject_unsafe_unknown_and_wrongly_typed_parameters_before_io() {
+        use serde_json::json;
+        let dir = TempDir::new().unwrap();
+        let paths = test_paths(&dir);
+        for (method, params) in [
+            ("components.pin", json!({"component":"swift"})),
+            (
+                "components.pin",
+                json!({"component":"swift","version":"6","unset":true}),
+            ),
+            (
+                "components.pin",
+                json!({"component":"swift","version":"../6"}),
+            ),
+            ("components.rollback", json!({"component":"SWIFT"})),
+            ("components.install", json!({"component":"--help"})),
+            (
+                "components.install",
+                json!({"component":"xtool","version":"--json"}),
+            ),
+            ("components.update", json!({"check":"true"})),
+            ("components.update", json!({"component":null})),
+            ("components.update_check", json!([])),
+            ("sim.create", json!({"name":"-n","device_type":"Phone"})),
+            ("sim.delete", json!({"device":" --all"})),
+            ("sim.erase", json!({"device":"U1\t"})),
+            (
+                "sim.run",
+                json!({"app_path":"app","open_url":"https://example.invalid/?token=private"}),
+            ),
+            ("sim.screenshot", json!({"device":"U1","output_path":"-"})),
+            ("sim.viewer", json!({"device":"\0"})),
+            ("apple.status", json!({"account":""})),
+            ("apple.import", json!({"path":"file","kind":"other"})),
+            ("apple.remove", json!({"sha256":"a".repeat(63)})),
+            ("apple.remove", json!({"sha256":"g".repeat(64)})),
+            ("device.usb", json!({"password":"private"})),
+            (
+                "symbolicate",
+                json!({"report_path":"a","binaries":["a",null]}),
+            ),
+            (
+                "symbolicate",
+                json!({"report_path":"a","binaries":["--bad"]}),
+            ),
+            ("sign.verify", json!({"path":"a".repeat(4097)})),
+            (
+                "upload.preflight",
+                json!({"ipa_path":"-","allow_unsigned":1}),
+            ),
+        ] {
+            let response = call(&paths, method, &params);
+            assert_eq!(
+                response.error.as_ref().unwrap().code,
+                "invalid_request",
+                "{method}"
+            );
+            assert!(
+                !serde_json::to_string(&response)
+                    .unwrap()
+                    .contains("private")
+            );
+        }
+        assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
     }
 }

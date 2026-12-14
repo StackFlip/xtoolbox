@@ -73,6 +73,8 @@ pub enum SchemaFieldType {
     Object,
     /// JSON array.
     Array,
+    /// JSON array restricted to UTF-8 strings.
+    StringArray,
 }
 
 impl SchemaFieldType {
@@ -84,7 +86,7 @@ impl SchemaFieldType {
             Self::Boolean => "boolean",
             Self::Integer => "integer",
             Self::Object => "object",
-            Self::Array => "array",
+            Self::Array | Self::StringArray => "array",
         }
     }
 }
@@ -131,6 +133,9 @@ impl SchemaObject {
                 String::from("description"),
                 serde_json::Value::String(prop.description.to_owned()),
             );
+            if prop.field_type == SchemaFieldType::StringArray {
+                field_obj.insert(String::from("items"), serde_json::json!({"type":"string"}));
+            }
             if !prop.enum_values.is_empty() {
                 let enums = prop
                     .enum_values
@@ -501,11 +506,13 @@ const POLICYKIT_PLAN_PARAMS: &[SchemaProperty] = &[opt_str(
     "polkit_action",
     "Optional PolicyKit action ID (must equal dev.stackflip.xsim.install-engine).",
 )];
-const ROLLBACK_PLAN_PARAMS: &[SchemaProperty] = &[req_enum(
+const COMPONENT: SchemaProperty = req_enum(
     "component",
-    "Managed component identifier to inspect for offline rollback.",
+    "Managed component identifier.",
     COMPONENT_VALUES,
-)];
+);
+const DEVICE: SchemaProperty = req_str("device", "Target simulator device.");
+const VERSION: SchemaProperty = opt_str("version", "Requested component version.");
 const SIM_DEVICES_PARAMS: &[SchemaProperty] = &[opt_bool(
     "available_only",
     "Restrict returned simulator devices to available entries.",
@@ -858,7 +865,7 @@ pub const COMMAND_TABLE: &[CommandDescriptor] = &[
         summary: "Inspect whether an offline rollback target in previous.json is staged and ready.",
         read_only: true,
         destructive: false,
-        params_schema: strict_params("Target component to inspect.", ROLLBACK_PLAN_PARAMS),
+        params_schema: strict_params("Target component to inspect.", &[COMPONENT]),
         returns_schema: open_return(
             "Non-mutating component rollback readiness plan.",
             &[
@@ -1253,6 +1260,392 @@ pub const COMMAND_TABLE: &[CommandDescriptor] = &[
         returns_schema: open_return("Lease release confirmation.", &[]),
     },
     CommandDescriptor {
+        id: "components.rollback",
+        cli_command: "xtoolbox rollback <component> --json",
+        rpc_method: "components.rollback",
+        mcp_tool: "xtoolbox_components_rollback",
+        category: CommandCategory::Components,
+        summary: "Restore the previous installed version offline.",
+        read_only: false,
+        destructive: false,
+        params_schema: strict_params(
+            "Restore the previous installed version offline.",
+            &[COMPONENT],
+        ),
+        returns_schema: open_return(
+            "components.rollback result.",
+            &[
+                COMPONENT,
+                req_bool("rolled_back", "Whether rollback succeeded."),
+                req_str("restored_version", "Restored active version."),
+            ],
+        ),
+    },
+    CommandDescriptor {
+        id: "components.pin",
+        cli_command: "xtoolbox pin <component> <version|--unset> --json",
+        rpc_method: "components.pin",
+        mcp_tool: "xtoolbox_components_pin",
+        category: CommandCategory::Components,
+        summary: "Pin a version or clear the pin with unset.",
+        read_only: false,
+        destructive: false,
+        params_schema: strict_params(
+            "Pin a version or clear the pin with unset.",
+            &[
+                COMPONENT,
+                VERSION,
+                opt_bool(
+                    "unset",
+                    "Clear the existing pin instead of specifying a version.",
+                ),
+            ],
+        ),
+        returns_schema: open_return("components.pin result.", &[COMPONENT]),
+    },
+    CommandDescriptor {
+        id: "components.update_check",
+        cli_command: "xtoolbox update --check --json",
+        rpc_method: "components.update_check",
+        mcp_tool: "xtoolbox_components_update_check",
+        category: CommandCategory::Components,
+        summary: "Inspect installed versions and cached updates without network access.",
+        read_only: true,
+        destructive: false,
+        params_schema: empty_params("No input parameters required."),
+        returns_schema: open_return(
+            "components.update_check result.",
+            &[
+                req_str("channel", "Effective release channel."),
+                result_field(
+                    "components",
+                    SchemaFieldType::Array,
+                    "Installed versions and pins.",
+                    true,
+                ),
+            ],
+        ),
+    },
+    CommandDescriptor {
+        id: "components.install",
+        cli_command: "xtoolbox install <component> [version] --json",
+        rpc_method: "components.install",
+        mcp_tool: "xtoolbox_components_install",
+        category: CommandCategory::Components,
+        summary: "Download, verify and activate a component.",
+        read_only: false,
+        destructive: false,
+        params_schema: strict_params(
+            "Download, verify and activate a component.",
+            &[COMPONENT, VERSION],
+        ),
+        returns_schema: open_return(
+            "components.install result.",
+            &[COMPONENT, req_str("version", "Installed version.")],
+        ),
+    },
+    CommandDescriptor {
+        id: "components.update",
+        cli_command: "xtoolbox update [component] [--check] --json",
+        rpc_method: "components.update",
+        mcp_tool: "xtoolbox_components_update",
+        category: CommandCategory::Components,
+        summary: "Check or apply signed manifest updates.",
+        read_only: false,
+        destructive: false,
+        params_schema: strict_params(
+            "Check or apply signed manifest updates.",
+            &[
+                opt_enum(
+                    "component",
+                    "Limit updates to one component.",
+                    COMPONENT_VALUES,
+                ),
+                opt_bool("check", "Check without applying updates."),
+            ],
+        ),
+        returns_schema: open_return("components.update result.", &[]),
+    },
+    CommandDescriptor {
+        id: "sim.create",
+        cli_command: "xtoolbox simctl create <name> <device_type> [runtime]",
+        rpc_method: "sim.create",
+        mcp_tool: "xtoolbox_sim_create",
+        category: CommandCategory::Simulator,
+        summary: "Create a simulator device.",
+        read_only: false,
+        destructive: false,
+        params_schema: strict_params(
+            "Create a simulator device.",
+            &[
+                req_str("name", "Device name."),
+                req_str("device_type", "Simulator device type."),
+                opt_str("runtime", "Simulator runtime."),
+            ],
+        ),
+        returns_schema: open_return(
+            "sim.create result.",
+            &[req_str("udid", "New simulator identifier.")],
+        ),
+    },
+    CommandDescriptor {
+        id: "sim.delete",
+        cli_command: "xtoolbox simctl delete <device>",
+        rpc_method: "sim.delete",
+        mcp_tool: "xtoolbox_sim_delete",
+        category: CommandCategory::Simulator,
+        summary: "Delete a simulator device and its data.",
+        read_only: false,
+        destructive: true,
+        params_schema: strict_params("Delete a simulator device and its data.", &[DEVICE]),
+        returns_schema: open_return(
+            "sim.delete result.",
+            &[DEVICE, req_bool("deleted", "Whether deletion succeeded.")],
+        ),
+    },
+    CommandDescriptor {
+        id: "sim.erase",
+        cli_command: "xtoolbox simctl erase <device>",
+        rpc_method: "sim.erase",
+        mcp_tool: "xtoolbox_sim_erase",
+        category: CommandCategory::Simulator,
+        summary: "Erase all contents and settings on a simulator device.",
+        read_only: false,
+        destructive: true,
+        params_schema: strict_params(
+            "Erase all contents and settings on a simulator device.",
+            &[DEVICE],
+        ),
+        returns_schema: open_return(
+            "sim.erase result.",
+            &[DEVICE, req_bool("erased", "Whether erasure succeeded.")],
+        ),
+    },
+    CommandDescriptor {
+        id: "sim.run",
+        cli_command: "xtoolbox run --app <app_path> [--device <sel>] --json",
+        rpc_method: "sim.run",
+        mcp_tool: "xtoolbox_sim_run",
+        category: CommandCategory::Simulator,
+        summary: "Install and launch an app on a simulator or preview the steps.",
+        read_only: false,
+        destructive: false,
+        params_schema: strict_params(
+            "Install and launch an app on a simulator or preview the steps.",
+            &[
+                req_str("app_path", "Local app bundle."),
+                opt_str("device", "Target simulator selector."),
+                opt_bool("terminate_existing", "Terminate a running instance first."),
+                opt_str("open_url", "Public URL to open after launch."),
+                opt_str("screenshot_path", "Screenshot destination."),
+                opt_bool("dry_run", "Plan without launching the app."),
+            ],
+        ),
+        returns_schema: open_return(
+            "sim.run result.",
+            &[req_bool("dry_run", "Whether this was only a plan.")],
+        ),
+    },
+    CommandDescriptor {
+        id: "sim.screenshot",
+        cli_command: "xtoolbox simctl io <device> screenshot <output_path>",
+        rpc_method: "sim.screenshot",
+        mcp_tool: "xtoolbox_sim_screenshot",
+        category: CommandCategory::Simulator,
+        summary: "Save a simulator screenshot to a local file.",
+        read_only: false,
+        destructive: false,
+        params_schema: strict_params(
+            "Save a simulator screenshot to a local file.",
+            &[DEVICE, req_str("output_path", "Screenshot destination.")],
+        ),
+        returns_schema: open_return(
+            "sim.screenshot result.",
+            &[DEVICE, req_str("output_path", "Screenshot destination.")],
+        ),
+    },
+    CommandDescriptor {
+        id: "sim.viewer",
+        cli_command: "xtoolbox xsim viewer <device>",
+        rpc_method: "sim.viewer",
+        mcp_tool: "xtoolbox_sim_viewer",
+        category: CommandCategory::Simulator,
+        summary: "Launch the simulator viewer in the background.",
+        read_only: false,
+        destructive: false,
+        params_schema: strict_params("Launch the simulator viewer in the background.", &[DEVICE]),
+        returns_schema: open_return(
+            "sim.viewer result.",
+            &[
+                DEVICE,
+                req_bool("launched", "Whether the viewer started."),
+                result_field(
+                    "pid",
+                    SchemaFieldType::Integer,
+                    "Viewer process identifier.",
+                    true,
+                ),
+            ],
+        ),
+    },
+    CommandDescriptor {
+        id: "apple.status",
+        cli_command: "xtoolbox apple status --json",
+        rpc_method: "apple.status",
+        mcp_tool: "xtoolbox_apple_status",
+        category: CommandCategory::Apple,
+        summary: "Probe keyring availability without loading Apple sessions.",
+        read_only: true,
+        destructive: false,
+        params_schema: strict_params(
+            "Probe keyring availability without loading Apple sessions.",
+            &[opt_str("account", "Optional Apple Account identifier.")],
+        ),
+        returns_schema: open_return(
+            "apple.status result.",
+            &[req_bool(
+                "keyring_available",
+                "Whether the host supports keyring storage.",
+            )],
+        ),
+    },
+    CommandDescriptor {
+        id: "apple.import",
+        cli_command: "xtoolbox apple import <path> --json",
+        rpc_method: "apple.import",
+        mcp_tool: "xtoolbox_apple_import",
+        category: CommandCategory::Apple,
+        summary: "Import a local Apple Artifact by copy or explicit move.",
+        read_only: false,
+        destructive: false,
+        params_schema: strict_params(
+            "Import a local Apple Artifact by copy or explicit move.",
+            &[
+                req_str("path", "Local Apple Artifact."),
+                opt_enum(
+                    "kind",
+                    "Expected archive kind.",
+                    &["xcode_xip", "simulator_runtime_dmg"],
+                ),
+                opt_str("version", "Expected detected version."),
+                opt_bool("move_source", "Move the source instead of copying it."),
+            ],
+        ),
+        returns_schema: open_return(
+            "apple.import result.",
+            &[result_field(
+                "record",
+                SchemaFieldType::Object,
+                "Stored artifact metadata.",
+                true,
+            )],
+        ),
+    },
+    CommandDescriptor {
+        id: "apple.remove",
+        cli_command: "xtoolbox apple remove <sha256> --json",
+        rpc_method: "apple.remove",
+        mcp_tool: "xtoolbox_apple_remove",
+        category: CommandCategory::Apple,
+        summary: "Remove an unreferenced Apple Artifact by full SHA-256.",
+        read_only: false,
+        destructive: true,
+        params_schema: strict_params(
+            "Remove an unreferenced Apple Artifact by full SHA-256.",
+            &[req_str("sha256", "Full hexadecimal SHA-256 digest.")],
+        ),
+        returns_schema: open_return(
+            "apple.remove result.",
+            &[req_str("sha256", "Removed artifact digest.")],
+        ),
+    },
+    CommandDescriptor {
+        id: "device.usb",
+        cli_command: "xtoolbox device usb --json",
+        rpc_method: "device.usb",
+        mcp_tool: "xtoolbox_device_usb",
+        category: CommandCategory::Onboarding,
+        summary: "Inspect local USB device readiness.",
+        read_only: true,
+        destructive: false,
+        params_schema: empty_params("No input parameters required."),
+        returns_schema: open_return(
+            "device.usb result.",
+            &[req_bool("ready", "Whether prerequisites are available.")],
+        ),
+    },
+    CommandDescriptor {
+        id: "symbolicate",
+        cli_command: "xtoolbox symbolicate <report_path> [--binary <path>]... --json",
+        rpc_method: "symbolicate",
+        mcp_tool: "xtoolbox_symbolicate",
+        category: CommandCategory::Toolbox,
+        summary: "Symbolicate an iOS crash report with optional local binaries.",
+        read_only: true,
+        destructive: false,
+        params_schema: strict_params(
+            "Symbolicate an iOS crash report with optional local binaries.",
+            &[
+                req_str("report_path", "Local .ips crash report."),
+                SchemaProperty {
+                    field_type: SchemaFieldType::StringArray,
+                    ..opt_str("binaries", "Paths to Mach-O binaries.")
+                },
+            ],
+        ),
+        returns_schema: open_return(
+            "symbolicate result.",
+            &[req_str("app_name", "Application name.")],
+        ),
+    },
+    CommandDescriptor {
+        id: "sign.verify",
+        cli_command: "xtoolbox sign --app <path> --verify-only --json",
+        rpc_method: "sign.verify",
+        mcp_tool: "xtoolbox_sign_verify",
+        category: CommandCategory::Toolbox,
+        summary: "Verify an app distribution signature or inspect IPA signature files.",
+        read_only: true,
+        destructive: false,
+        params_schema: strict_params(
+            "Verify an app distribution signature or inspect IPA signature files.",
+            &[req_str("path", "Local app bundle or IPA archive.")],
+        ),
+        returns_schema: open_return("sign.verify result.", &[]),
+    },
+    CommandDescriptor {
+        id: "upload.preflight",
+        cli_command: "xtoolbox upload <ipa_path> --dry-run --json",
+        rpc_method: "upload.preflight",
+        mcp_tool: "xtoolbox_upload_preflight",
+        category: CommandCategory::Toolbox,
+        summary: "Inspect an IPA and report credential presence without uploading.",
+        read_only: true,
+        destructive: false,
+        params_schema: strict_params(
+            "Inspect an IPA and report credential presence without uploading.",
+            &[
+                req_str("ipa_path", "Local IPA archive."),
+                opt_bool(
+                    "allow_unsigned",
+                    "Allow missing signature files for inspection.",
+                ),
+            ],
+        ),
+        returns_schema: open_return(
+            "upload.preflight result.",
+            &[
+                result_field("ipa", SchemaFieldType::Object, "IPA metadata.", true),
+                result_field(
+                    "auth",
+                    SchemaFieldType::Object,
+                    "Credential presence flags.",
+                    true,
+                ),
+            ],
+        ),
+    },
+    CommandDescriptor {
         id: "shutdown",
         cli_command: "xtoolbox rpc shutdown --json",
         rpc_method: "shutdown",
@@ -1305,9 +1698,10 @@ pub fn descriptor_to_mcp_tool_json(desc: &CommandDescriptor) -> serde_json::Valu
         "description": desc.summary,
         "inputSchema": desc.params_schema.to_json_value(),
         "annotations": {
-            "title": desc.id,
             "readOnlyHint": desc.read_only,
             "destructiveHint": desc.destructive,
+            "idempotentHint": desc.read_only,
+            "openWorldHint": matches!(desc.id, "components.install" | "components.update"),
         }
     })
 }
@@ -1371,7 +1765,7 @@ mod tests {
 
     use super::*;
 
-    const REQUIRED_IDS: [&str; 30] = [
+    const REQUIRED_IDS: [&str; 48] = [
         "ping",
         "schema.list",
         "status",
@@ -1401,6 +1795,24 @@ mod tests {
         "sim.pool.status",
         "sim.pool.lease",
         "sim.pool.release",
+        "components.rollback",
+        "components.pin",
+        "components.update_check",
+        "components.install",
+        "components.update",
+        "sim.create",
+        "sim.delete",
+        "sim.erase",
+        "sim.run",
+        "sim.screenshot",
+        "sim.viewer",
+        "apple.status",
+        "apple.import",
+        "apple.remove",
+        "device.usb",
+        "symbolicate",
+        "sign.verify",
+        "upload.preflight",
         "shutdown",
     ];
 
@@ -1481,6 +1893,11 @@ mod tests {
             assert_eq!(mcp["inputSchema"]["type"], "object");
             assert_eq!(mcp["annotations"]["readOnlyHint"], desc.read_only);
             assert_eq!(mcp["annotations"]["destructiveHint"], desc.destructive);
+            assert_eq!(mcp["annotations"]["idempotentHint"], desc.read_only);
+            assert_eq!(
+                mcp["annotations"]["openWorldHint"],
+                matches!(desc.id, "components.install" | "components.update")
+            );
         }
 
         let boot = find_by_id("sim.boot").unwrap();

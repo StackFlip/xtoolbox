@@ -7148,6 +7148,7 @@ dependencies = [
  "base64 0.23.1",
  "der",
  "flate2",
+ "md-5",
  "minisign-verify",
  "p256",
  "pem-rfc7468",
