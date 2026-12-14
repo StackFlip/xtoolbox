@@ -57,6 +57,14 @@ mod stage4_3_cli_tests {
         fs::create_dir_all(exe.parent().unwrap()).unwrap();
         let script = format!(
             "#!/bin/sh\n\
+             if [ \"$1\" = simctl ] && [ \"$2\" = openurl ]; then\n\
+               printf 'cannot open %s on %s\\n' \"$4\" \"$3\" >&2\n\
+               exit 9\n\
+             fi\n\
+             if [ \"$1\" = simctl ] && [ \"$2\" = prewarm ]; then\n\
+               printf 'backend unavailable\\n'\n\
+               exit 2\n\
+             fi\n\
              printf '%s\\n' \"$*\" >> '{}'\n\
              if [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"clone\" ]; then\n\
                printf 'U-CLONE-99\\n'\n\
@@ -153,6 +161,63 @@ mod stage4_3_cli_tests {
         let bad = run_cli(&home, &["schema", "--format", "xml", "--json"]);
         assert!(!bad.status.success());
         assert_eq!(bad.stdout, [] as [u8; 0]);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn cli_stage4_3_rpc_errors_keep_verbs_and_hide_devices_and_urls() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("tb");
+        let paths = resolve_home_paths(&home);
+        seed_mock_xsim(&paths, &dir.path().join("rpc.log"));
+        let child = Command::new(bin_path())
+            .env("XTOOLBOX_HOME", &home)
+            .args(["serve", "--max-requests", "2", "--json"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        for _ in 0..100 {
+            if paths.rpc_socket_path().exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(paths.rpc_socket_path().exists());
+        let cases = [
+            (
+                "sim.prewarm",
+                r#"{"device":"U-PRIVATE"}"#,
+                "xsim simctl prewarm exited with 2: backend unavailable",
+            ),
+            (
+                "sim.openurl",
+                r#"{"device":"U-PRIVATE","url":"https://example.invalid/?token=secret"}"#,
+                "xsim simctl openurl exited with 9: cannot open",
+            ),
+        ];
+        let responses = cases.map(|(method, params, expected)| {
+            let output = run_cli(&home, &["rpc", method, "--json", "--params", params]);
+            (output, expected)
+        });
+        assert!(child.wait_with_output().unwrap().status.success());
+        for (out, expected) in responses {
+            assert!(!out.status.success());
+            let frame: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(frame["error"]["code"], "internal_error");
+            assert!(
+                frame["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(expected)
+            );
+            for stream in [&out.stdout, &out.stderr] {
+                let text = String::from_utf8_lossy(stream);
+                assert!(!text.contains("U-PRIVATE"));
+                assert!(!text.contains("example.invalid"));
+                assert!(!text.contains("secret"));
+            }
+        }
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]

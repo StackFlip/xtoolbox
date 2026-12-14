@@ -1,6 +1,7 @@
 //! One-command `xtoolbox run` device planning, `Info.plist` inspection, and launch helpers.
 
 use std::path::{Path, PathBuf};
+use std::process::Output;
 
 use serde::{Deserialize, Serialize};
 
@@ -302,16 +303,139 @@ fn push_step<const N: usize>(steps: &mut Vec<RunStepAction>, step: &str, argv: [
     });
 }
 
+/// Only known verbs belong in diagnostics. Subsequent operands can include credentials.
+#[must_use]
+pub fn simctl_command_prefix(argv: &[&str]) -> &'static str {
+    match argv {
+        ["simctl", "list", ..] => "simctl list",
+        ["simctl", "boot", ..] => "simctl boot",
+        ["simctl", "bootstatus", ..] => "simctl bootstatus",
+        ["simctl", "standby", ..] => "simctl standby",
+        ["simctl", "prewarm", ..] => "simctl prewarm",
+        ["simctl", "shutdown", ..] => "simctl shutdown",
+        ["simctl", "terminate", ..] => "simctl terminate",
+        ["simctl", "install", ..] => "simctl install",
+        ["simctl", "launch", ..] => "simctl launch",
+        ["simctl", "openurl", ..] => "simctl openurl",
+        ["simctl", "io", ..] => "simctl io",
+        ["simctl", "clone", ..] => "simctl clone",
+        ["simctl", "pair", ..] => "simctl pair",
+        ["simctl", "unpair", ..] => "simctl unpair",
+        ["simctl", "listapps", ..] => "simctl listapps",
+        ["simctl", "getenv", ..] => "simctl getenv",
+        ["simctl", "keychain", ..] => "simctl keychain",
+        _ => "simctl",
+    }
+}
+
+/// Prefer stderr and redact operands echoed by the backend, including launch arguments.
+#[must_use]
+pub fn simulator_failure_detail(output: &Output, argv: &[&str]) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut detail = if stderr.trim().is_empty() {
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    } else {
+        stderr.trim().to_owned()
+    };
+    // Redact longer operands first so a shared prefix cannot expose the rest of a URL.
+    let mut operands = argv.get(2..).unwrap_or_default().to_vec();
+    operands.sort_unstable_by_key(|arg| std::cmp::Reverse(arg.len()));
+    for arg in operands {
+        if !arg.is_empty() && detail.contains(arg) {
+            detail = redact_echoed_operand(&detail, arg);
+        }
+    }
+    detail
+}
+
+fn redact_echoed_operand(detail: &str, arg: &str) -> String {
+    assert_ne!(arg, "");
+    if !arg.chars().all(char::is_alphanumeric) {
+        return detail.replace(arg, "…");
+    }
+    // A short operand like "4" or "a" must not corrupt Code=4 or ApplicationNotFound.
+    let numeric = arg.bytes().all(|byte| byte.is_ascii_digit());
+    let mut result = String::with_capacity(detail.len());
+    let mut remaining = detail;
+    while let Some((before, after)) = remaining.split_once(arg) {
+        result.push_str(before);
+        let code = numeric
+            && result
+                .get(result.len().saturating_sub("code=".len())..)
+                .is_some_and(|tail| tail.eq_ignore_ascii_case("code="));
+        if code
+            || result.ends_with(char::is_alphanumeric)
+            || after.starts_with(char::is_alphanumeric)
+        {
+            result.push_str(arg);
+        } else {
+            result.push('…');
+        }
+        remaining = after;
+    }
+    result.push_str(remaining);
+    result
+}
+
 /// Backoff delays (in seconds) between transient `FBSOpenApplicationService` cold-boot launch retries.
 pub const LAUNCH_RETRY_DELAYS_SECS: [u64; 5] = [2, 5, 8, 10, 10];
 
 /// Returns `true` when `detail` indicates a transient cold-boot launch race in `SpringBoard` / `FrontBoard`.
 #[must_use]
 pub fn is_transient_launch_error(detail: &str) -> bool {
-    detail.contains("FBSOpenApplicationService")
-        || detail.contains("FBSSystemService")
-        || detail.contains("Service not available")
-        || detail.to_ascii_lowercase().contains("timeout")
+    let detail = detail.to_ascii_lowercase();
+    let permanent = [
+        "notfound",
+        "not found",
+        "invalidrequest",
+        "badpath",
+        "security",
+        "not installed",
+        "invalid device",
+        "invalid bundle",
+        "no such file",
+        "usage:",
+        "unknown flag",
+        "processexited",
+    ];
+    if permanent.iter().any(|marker| detail.contains(marker)) {
+        return false;
+    }
+    // Match complete codes so Code=30 does not look like a readiness race.
+    let mut transient_code = false;
+    for field in detail.split("code=").skip(1) {
+        match field.split(|c: char| !c.is_ascii_alphanumeric()).next() {
+            Some("4") => return false,
+            Some("1" | "3" | "5") => transient_code = true,
+            _ => {}
+        }
+    }
+    let detail = detail.replace("--timeout", "--option");
+    let readiness = [
+        "service not available",
+        "not yet ready",
+        "not ready",
+        "timed out",
+        "err=timeout",
+        "request timeout",
+        "timeout waiting",
+    ];
+    if readiness.iter().any(|marker| detail.contains(marker)) {
+        return true;
+    }
+    if !detail.contains("fbsopenapplicationservice") && !detail.contains("fbssystemservice") {
+        return false;
+    }
+    let service_signals = [
+        "timeout",
+        "connection",
+        "interrupted",
+        "invalidated",
+        "unavailable",
+        "bootstrap",
+        "springboard",
+    ];
+    transient_code || service_signals.iter().any(|marker| detail.contains(marker))
 }
 
 /// Parses a launched process ID (`<bundle_id>: <pid>`) from `simctl launch` stdout.
@@ -335,6 +459,69 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn launch_retries_require_a_readiness_signal() {
+        for detail in [
+            "Service NOT AVAILABLE",
+            "device not yet ready",
+            "not ready",
+            "FBSOpenApplicationServiceErrorDomain Code=1",
+            "fbssystemservice CODE=5",
+            "FBSSystemService: timeout",
+            "FBSOpenApplicationService connection refused",
+            "FBSSystemService interrupted",
+            "FBSSystemService invalidated",
+            "FBSSystemService unavailable",
+            "FBSSystemService bootstrap",
+            "FBSSystemService SpringBoard",
+            "launch timed out",
+            "err=Timeout",
+            "request timeout",
+            "Timeout waiting for simulator",
+        ] {
+            assert!(is_transient_launch_error(detail), "{detail}");
+        }
+        for detail in [
+            "FBSOpenApplicationServiceErrorDomain",
+            "FBSSystemService failed",
+            "FBSSystemService Code=10",
+            "FBSOpenApplicationService Code=30",
+            "FBSSystemService Code=50",
+            "timeout",
+            "--timeout=5",
+            "FBSSystemService --timeout=1",
+            "FBSOpenApplicationService '--timeout' waiting",
+            "--timeout waiting",
+            "connection interrupted",
+            "SpringBoard",
+            "Code=3",
+        ] {
+            assert!(!is_transient_launch_error(detail), "{detail}");
+        }
+    }
+
+    #[test]
+    fn permanent_launch_errors_override_readiness_signals() {
+        for detail in [
+            "FBSOpenApplicationServiceErrorDomain Code=4 ApplicationNotFound",
+            "FBSSystemService Code=3 ProcessExited",
+            "FBSSystemService Code=3 NotFound",
+            "FBSSystemService Code=3 BadPath",
+            "FBSOpenApplicationService Code=1 InvalidRequest",
+            "FBSSystemService Code=5 Security",
+            "FBSSystemService Code=4 SpringBoard",
+            "ApplicationNotFound: service not available",
+            "NOT INSTALLED: request timeout",
+            "Invalid device: not ready",
+            "Invalid bundle: timed out",
+            "No such file: err=timeout",
+            "Usage: launch (timeout waiting)",
+            "unknown flag: service not available",
+        ] {
+            assert!(!is_transient_launch_error(detail), "{detail}");
+        }
+    }
 
     fn phone(udid: &str, state: &str) -> SimDeviceSummary {
         SimDeviceSummary {

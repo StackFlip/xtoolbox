@@ -18,7 +18,7 @@ use xtoolbox_core::rpc::{RPC_PROTOCOL_VERSION, RpcRequest, ServeOptions, serve_u
 use xtoolbox_core::runner::{
     LAUNCH_RETRY_DELAYS_SECS, RunOutcome, RunStepOptions, build_run_steps_with_options,
     is_transient_launch_error, parse_launch_pid, parse_simctl_devices_json, read_app_bundle_id,
-    select_target_device,
+    select_target_device, simctl_command_prefix, simulator_failure_detail,
 };
 use xtoolbox_core::xsim::build_xsim_command;
 use xtoolbox_core::{CoreError, PRODUCT_NAME};
@@ -252,7 +252,10 @@ fn execute_run_flow(
                     pid = parse_launch_pid(&text, bundle_id);
                 }
                 "screenshot" => {
-                    thread::sleep(Duration::from_secs(5));
+                    let delay = screenshot_settle_delay();
+                    if !delay.is_zero() {
+                        thread::sleep(delay);
+                    }
                     let _ = run_simctl_captured(paths, cwd, &argv_strs)?;
                 }
                 _ => {
@@ -275,52 +278,81 @@ fn execute_run_flow(
     })
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Read the screenshot delay at the CLI boundary only when capturing a screenshot."
+)]
+fn screenshot_settle_delay() -> Duration {
+    let value = std::env::var("XTOOLBOX_SCREENSHOT_DELAY_MS").ok();
+    parse_screenshot_delay(value.as_deref())
+}
+
+fn parse_screenshot_delay(value: Option<&str>) -> Duration {
+    // Allow slower apps to settle without delaying a run by more than ten seconds.
+    const DELAY_MS_MAX: u64 = 10_000;
+    let millis = value
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .unwrap_or(1500);
+    Duration::from_millis(millis.min(DELAY_MS_MAX))
+}
+
+enum SimctlFailure {
+    Command(String),
+    Exited {
+        prefix: &'static str,
+        code: i32,
+        detail: String,
+    },
+}
+
+impl From<SimctlFailure> for String {
+    fn from(failure: SimctlFailure) -> Self {
+        match failure {
+            SimctlFailure::Command(message) => message,
+            SimctlFailure::Exited {
+                prefix,
+                code,
+                detail,
+            } => {
+                format!("{prefix} exited with {code}: {detail}")
+            }
+        }
+    }
+}
+
 fn execute_launch_with_retry(
     paths: &ToolboxPaths,
     cwd: Option<&Path>,
     argv: &[&str],
 ) -> Result<Vec<u8>, String> {
-    let mut attempt = 0usize;
-    loop {
+    for delay_secs in LAUNCH_RETRY_DELAYS_SECS {
         match run_simctl_captured(paths, cwd, argv) {
             Ok(stdout) => return Ok(stdout),
-            Err(err) => {
-                let Some(delay_secs) = LAUNCH_RETRY_DELAYS_SECS.get(attempt).copied() else {
-                    return Err(err);
-                };
-                if !is_transient_launch_error(&err) {
-                    return Err(err);
-                }
-                attempt = attempt.saturating_add(1);
+            Err(SimctlFailure::Exited { detail, .. }) if is_transient_launch_error(&detail) => {
                 thread::sleep(Duration::from_secs(delay_secs));
             }
+            Err(err) => return Err(err.into()),
         }
     }
+    run_simctl_captured(paths, cwd, argv).map_err(String::from)
 }
 
 fn run_simctl_captured(
     paths: &ToolboxPaths,
     cwd: Option<&Path>,
     argv: &[&str],
-) -> Result<Vec<u8>, String> {
-    let mut cmd = build_simctl_command(paths, cwd)?;
+) -> Result<Vec<u8>, SimctlFailure> {
+    let mut cmd = build_simctl_command(paths, cwd).map_err(SimctlFailure::Command)?;
     cmd.args(argv);
-    let output = cmd
-        .output()
-        .map_err(|err| format!("failed to execute simulator backend: {err}"))?;
+    let output = cmd.output().map_err(|err| {
+        SimctlFailure::Command(format!("failed to execute simulator backend: {err}"))
+    })?;
     if !output.status.success() {
-        let stderr_text = String::from_utf8_lossy(&output.stderr);
-        let stdout_text = String::from_utf8_lossy(&output.stdout);
-        let detail = if stderr_text.trim().is_empty() {
-            stdout_text.trim().to_owned()
-        } else {
-            stderr_text.trim().to_owned()
-        };
-        return Err(format!(
-            "'{}' exited with {}: {detail}",
-            argv.join(" "),
-            output.status.code().unwrap_or(1)
-        ));
+        return Err(SimctlFailure::Exited {
+            prefix: simctl_command_prefix(argv),
+            code: output.status.code().unwrap_or(1),
+            detail: simulator_failure_detail(&output, argv),
+        });
     }
     Ok(output.stdout)
 }
@@ -831,4 +863,25 @@ fn parse_hub_eq_flag(arg: &str, flags: &mut HubFlags) -> Result<(), String> {
 fn fail_msg(stderr: &mut dyn Write, msg: &str) -> ExitCode {
     write_line(stderr, format_args!("{PRODUCT_NAME}: {msg}"));
     ExitCode::from(EXIT_UNAVAILABLE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screenshot_delay_defaults_clamps_and_accepts_zero() {
+        for value in [None, Some(""), Some("invalid"), Some("-1")] {
+            assert_eq!(parse_screenshot_delay(value), Duration::from_millis(1500));
+        }
+        assert_eq!(parse_screenshot_delay(Some("0")), Duration::ZERO);
+        assert_eq!(
+            parse_screenshot_delay(Some("42")),
+            Duration::from_millis(42)
+        );
+        assert_eq!(
+            parse_screenshot_delay(Some("10001")),
+            Duration::from_secs(10)
+        );
+    }
 }

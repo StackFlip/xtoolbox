@@ -25,6 +25,7 @@ use crate::config::ToolboxConfig;
 use crate::doctor::{DoctorContext, run_doctor};
 use crate::manifest::{Channel, ComponentId};
 use crate::paths::ToolboxPaths;
+use crate::runner::{simctl_command_prefix, simulator_failure_detail};
 use crate::store::{ComponentStore, ComponentStoreReport};
 use crate::xsim::{
     ContainerEngine, POLKIT_INSTALL_ENGINE_ACTION, build_xsim_command, detect_host_distro,
@@ -41,11 +42,13 @@ pub const RPC_REQUEST_BYTES_MAX: usize = 65_536;
 /// Maximum accepted single-line JSON RPC response size (1 MiB).
 pub const RPC_RESPONSE_BYTES_MAX: usize = 1_048_576;
 
-// Keep time for the daemon to reply before the client gives up, even on cold boots.
 const RPC_COMMAND_TIMEOUT: Duration = Duration::from_secs(110);
+// A cold prewarm can spend 120 seconds settling before xsim returns.
+const RPC_PREWARM_COMMAND_TIMEOUT: Duration = Duration::from_secs(150);
+// Leave the daemon time to report a prewarm timeout to the client.
+const RPC_CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(160);
 // A local peer needs only a short window to transfer a single bounded frame.
 const RPC_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
-const RPC_CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(120);
 const RPC_CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Incoming JSON RPC request frame.
@@ -514,7 +517,8 @@ fn handle_sim_prewarm(
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, (&'static str, String)> {
     let device = require_safe_arg(params, "device")?;
-    let _ = run_simctl_checked(paths, &["prewarm", device])?;
+    let _ =
+        run_simctl_checked_with_timeout(paths, &["prewarm", device], RPC_PREWARM_COMMAND_TIMEOUT)?;
     Ok(serde_json::json!({ "device": device, "prewarmed": true }))
 }
 
@@ -919,10 +923,18 @@ fn run_simctl_checked(
     paths: &ToolboxPaths,
     args: &[&str],
 ) -> Result<Vec<u8>, (&'static str, String)> {
+    run_simctl_checked_with_timeout(paths, args, RPC_COMMAND_TIMEOUT)
+}
+
+fn run_simctl_checked_with_timeout(
+    paths: &ToolboxPaths,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<Vec<u8>, (&'static str, String)> {
     let mut full = Vec::with_capacity(args.len().saturating_add(1));
     full.push("simctl");
     full.extend_from_slice(args);
-    run_xsim_checked(paths, &full)
+    run_xsim_checked_with_timeout(paths, &full, timeout)
 }
 
 fn run_xsim_json_checked(
@@ -942,6 +954,23 @@ fn run_xsim_checked(
     paths: &ToolboxPaths,
     args: &[&str],
 ) -> Result<Vec<u8>, (&'static str, String)> {
+    run_xsim_checked_with_timeout(paths, args, RPC_COMMAND_TIMEOUT)
+}
+
+fn xsim_command_prefix(args: &[&str]) -> String {
+    match args {
+        ["simctl", ..] => format!("xsim {}", simctl_command_prefix(args)),
+        ["pool", verb @ ("status" | "lease" | "release"), ..] => format!("xsim pool {verb}"),
+        ["pool", ..] => String::from("xsim pool"),
+        _ => String::from("xsim"),
+    }
+}
+
+fn run_xsim_checked_with_timeout(
+    paths: &ToolboxPaths,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<Vec<u8>, (&'static str, String)> {
     let mut cmd = build_xsim_command(paths, None).map_err(|err| {
         let msg = match err {
             CoreError::NoActiveVersion {
@@ -952,23 +981,15 @@ fn run_xsim_checked(
         ("internal_error", msg)
     })?;
     cmd.args(args);
-    let output = rpc_command_output(&mut cmd, RPC_COMMAND_TIMEOUT)
+    let output = rpc_command_output(&mut cmd, timeout)
         .map_err(|err| ("internal_error", format!("execute xsim failed: {err}")))?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let detail = if stderr.trim().is_empty() {
-            stdout.trim().to_owned()
-        } else {
-            stderr.trim().to_owned()
-        };
+        let prefix = xsim_command_prefix(args);
+        let detail = simulator_failure_detail(&output, args);
+        let code = output.status.code().unwrap_or(1);
         return Err((
             "internal_error",
-            format!(
-                "xsim {} exited with {}: {detail}",
-                args.join(" "),
-                output.status.code().unwrap_or(1)
-            ),
+            format!("{prefix} exited with {code}: {detail}"),
         ));
     }
     Ok(output.stdout)
@@ -1466,6 +1487,35 @@ mod tests {
     use crate::paths::EnvSnapshot;
 
     use super::*;
+
+    #[test]
+    fn prewarm_has_time_to_settle_before_the_client_times_out() {
+        assert!(RPC_PREWARM_COMMAND_TIMEOUT > RPC_COMMAND_TIMEOUT);
+        assert!(RPC_PREWARM_COMMAND_TIMEOUT > Duration::from_secs(120));
+        assert!(RPC_CLIENT_READ_TIMEOUT > RPC_PREWARM_COMMAND_TIMEOUT);
+    }
+
+    #[test]
+    fn xsim_errors_name_only_known_commands() {
+        assert_eq!(
+            xsim_command_prefix(&["simctl", "launch", "U1", "--token=private"]),
+            "xsim simctl launch"
+        );
+        assert_eq!(
+            xsim_command_prefix(&["pool", "release", "lease-id"]),
+            "xsim pool release"
+        );
+        for arg in [
+            "--flag",
+            "/private/path",
+            "secret",
+            "https://example.invalid",
+        ] {
+            assert_eq!(xsim_command_prefix(&["simctl", arg]), "xsim simctl");
+            assert_eq!(xsim_command_prefix(&["pool", arg]), "xsim pool");
+            assert_eq!(xsim_command_prefix(&[arg]), "xsim");
+        }
+    }
 
     fn test_paths(dir: &TempDir) -> ToolboxPaths {
         ToolboxPaths::resolve(&EnvSnapshot {

@@ -66,6 +66,7 @@ mod stage4_cli_tests {
         Command::new(bin_path())
             .current_dir(cwd)
             .env("XTOOLBOX_HOME", home)
+            .env("XTOOLBOX_SCREENSHOT_DELAY_MS", "0")
             .env_remove("CI")
             .env_remove("XTOOLBOX_NO_UPDATE_CHECK")
             .args(args)
@@ -279,6 +280,65 @@ mod stage4_cli_tests {
 
     #[cfg(not(target_os = "macos"))]
     #[test]
+    fn cli_stage4_run_does_not_retry_permanent_errors_or_echo_launch_arguments() {
+        for detail in [
+            "FBSOpenApplicationServiceErrorDomain Code=4 ApplicationNotFound",
+            "FBSSystemService Code=4 SpringBoard",
+            "launch failed",
+        ] {
+            let dir = TempDir::new().unwrap();
+            let home = dir.path().join("tb");
+            let attempts = dir.path().join("attempts");
+            let script = format!(
+                "#!/bin/sh\n\
+                 if [ \"$2\" = list ]; then\n\
+                   echo '{{\"devices\":{{\"iOS\":[{{\"udid\":\"U-FAIL\",\"name\":\"Phone\",\"state\":\"Booted\",\"isAvailable\":true}}]}}}}'\n\
+                 elif [ \"$2\" = launch ]; then\n\
+                   echo launch >> '{0}'\n\
+                   if [ \"$(wc -l < '{0}')\" -eq 1 ]; then\n\
+                     printf '%s: %s %s\\n' '{detail}' \"$5\" \"$6\" >&2\n\
+                     exit 7\n\
+                   fi\n\
+                 fi\n",
+                attempts.display()
+            );
+            seed_tool_script(
+                &resolve_home_paths(&home),
+                ComponentId::Xsim,
+                "0.1.0-dev",
+                "bin/xsim",
+                &script,
+                true,
+            );
+            let app = write_sample_app(dir.path(), "dev.stackflip.FailApp");
+            let out = run_cli_in(
+                &home,
+                dir.path(),
+                &[
+                    "run",
+                    "--app",
+                    app.to_str().unwrap(),
+                    "--json",
+                    "--",
+                    "--token=super-secret-value",
+                    "--timeout=1",
+                    "4",
+                    "a",
+                ],
+            );
+            assert_eq!(fs::read_to_string(attempts).unwrap(), "launch\n");
+            assert!(!out.status.success());
+            assert_eq!(out.stdout, [] as [u8; 0]);
+            let error = String::from_utf8(out.stderr).unwrap();
+            assert!(error.contains(&format!("simctl launch exited with 7: {detail}")));
+            assert!(!error.contains("super-secret-value"));
+            assert!(!error.contains("--timeout"));
+            assert!(!error.contains("U-FAIL"));
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
     fn cli_stage4_run_retries_transient_cold_boot_fbs_launch_error() {
         let dir = TempDir::new().unwrap();
         let home = dir.path().join("tb");
@@ -436,6 +496,7 @@ mod stage4_cli_tests {
         let shot = dir.path().join("out/shot.png");
         fs::create_dir_all(shot.parent().unwrap()).unwrap();
 
+        let start = std::time::Instant::now();
         let out = run_cli_in(
             &home,
             dir.path(),
@@ -451,6 +512,7 @@ mod stage4_cli_tests {
                 "--json",
             ],
         );
+        assert!(start.elapsed() < Duration::from_millis(1500));
         assert!(
             out.status.success(),
             "{}",
