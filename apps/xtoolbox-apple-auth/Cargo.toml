@@ -116,7 +116,7 @@ gio = "=0.15.12"
 glib = "=0.15.12"
 gtk = "=0.15.5"
 soup2 = "=0.2.0"
-webkit2gtk = { version = "=0.18.2", features = ["v2_20"] }
+webkit2gtk = { version = "=0.18.2", features = ["v2_30"] }
 
 [profile.dev]
 panic = "abort"

@@ -1,12 +1,18 @@
 #![forbid(unsafe_code)]
 //! Isolated native Apple Account `WebView` sign-in helper for `xtoolbox`.
 //!
-//! Runs out-of-process with an ephemeral native browser context (`WebKitGTK` on
-//! Linux, Safari `WKWebView` on macOS), captures official `myacinfo`, `itctx`,
-//! and `ADCDownloadAuth` cookies into the OS keyring via [`OsKeyring`], and prints
-//! only non-secret status JSON on stdout.
+//! Runs out-of-process with an isolated native browser session (`WebKitGTK` on
+//! Linux with a private `0700` `tmpfs` profile wiped on exit, Safari `WKWebView`
+//! on macOS), captures official `myacinfo`, `itctx`, and `ADCDownloadAuth`
+//! cookies into the OS keyring via [`OsKeyring`], and prints only non-secret
+//! status JSON on stdout.
 
 use std::collections::BTreeMap;
+#[cfg(unix)]
+use std::os::unix::fs::DirBuilderExt as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use xtoolbox_core::apple_auth::{
@@ -34,6 +40,108 @@ pub const COOKIE_PROBE_URLS: [&str; 3] = [
 ];
 
 const MAX_ACCOUNT_LABEL_BYTES: usize = 256;
+static TEMP_PROFILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Private `0700` temporary directory tree holding transient `WebKit` session
+/// storage for the duration of one sign-in window, removed on drop.
+#[derive(Debug)]
+pub struct TempWebKitProfile {
+    root: PathBuf,
+    data_dir: PathBuf,
+    cache_dir: PathBuf,
+    cookies_file: PathBuf,
+}
+
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(false);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(path)
+}
+
+impl TempWebKitProfile {
+    /// Creates an isolated `0700` temporary `WebKit` profile under `base_dir`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a redacted non-secret error if the directory cannot be created safely.
+    pub fn create_in(base_dir: &Path) -> Result<Self, String> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let seq = TEMP_PROFILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let root = base_dir.join(format!("xtoolbox-apple-auth-{pid}-{nanos}-{seq}"));
+        create_private_dir(&root)
+            .map_err(|err| format!("Failed to create temporary WebKit profile directory: {err}"))?;
+        let data_dir = root.join("data");
+        let cache_dir = root.join("cache");
+        if let Err(err) =
+            create_private_dir(&data_dir).and_then(|()| create_private_dir(&cache_dir))
+        {
+            drop(std::fs::remove_dir_all(&root));
+            return Err(format!(
+                "Failed to prepare temporary WebKit storage directory: {err}"
+            ));
+        }
+        let cookies_file = data_dir.join("cookies.sqlite");
+        Ok(Self {
+            root,
+            data_dir,
+            cache_dir,
+            cookies_file,
+        })
+    }
+
+    /// Creates an isolated `0700` temporary `WebKit` profile under
+    /// `XDG_RUNTIME_DIR` (RAM-backed `tmpfs` when available) or the OS temp dir.
+    ///
+    /// # Errors
+    ///
+    /// Returns a non-secret error if the temporary profile cannot be created.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "process-boundary runtime/temp directory lookup for temporary WebKit profile"
+    )]
+    pub fn create_for_process() -> Result<Self, String> {
+        let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|path| path.is_dir());
+        let base_dir = runtime_dir.unwrap_or_else(std::env::temp_dir);
+        Self::create_in(&base_dir)
+    }
+
+    /// Returns the root temporary profile directory deleted on drop.
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Returns the `WebKit` persistent data directory path.
+    #[must_use]
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    /// Returns the `WebKit` cache directory path.
+    #[must_use]
+    pub fn cache_dir(&self) -> &Path {
+        &self.cache_dir
+    }
+
+    /// Returns the transient `SQLite` cookie jar file path inside [`Self::data_dir`].
+    #[must_use]
+    pub fn cookies_file(&self) -> &Path {
+        &self.cookies_file
+    }
+}
+
+impl Drop for TempWebKitProfile {
+    fn drop(&mut self) {
+        drop(std::fs::remove_dir_all(&self.root));
+    }
+}
 
 /// Parsed CLI execution mode for `xtoolbox-apple-auth`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,7 +294,13 @@ fn extract_https_host(url: &str) -> Option<String> {
 }
 
 fn is_apple_owned_host(host: &str) -> bool {
-    const ALLOWED: [&str; 3] = ["apple.com", "icloud.com", "cdn-apple.com"];
+    const ALLOWED: [&str; 5] = [
+        "apple.com",
+        "icloud.com",
+        "cdn-apple.com",
+        "aaplimg.com",
+        "mzstatic.com",
+    ];
     ALLOWED.iter().any(|domain| {
         host == *domain
             || (host.ends_with(domain)
@@ -196,13 +310,15 @@ fn is_apple_owned_host(host: &str) -> bool {
     })
 }
 
-/// Restricts `WebView` navigation to `about:blank` and HTTPS Apple-owned domains.
+/// Restricts `WebView` navigation to `about:blank`, `about:srcdoc`, and HTTPS
+/// (or `blob:https://`) Apple-owned domains.
 #[must_use]
 pub fn is_allowed_apple_webview_url(url: &str) -> bool {
-    if url == "about:blank" {
+    if matches!(url, "about:blank" | "about:srcdoc") {
         return true;
     }
-    extract_https_host(url).is_some_and(|host| is_apple_owned_host(&host))
+    let candidate = url.strip_prefix("blob:").unwrap_or(url);
+    extract_https_host(candidate).is_some_and(|host| is_apple_owned_host(&host))
 }
 
 /// Returns `true` when the `WebView` has landed back on Apple Developer
@@ -388,23 +504,31 @@ mod tests {
 
     #[test]
     fn webview_url_guard_allows_only_https_apple_domains_and_about_blank() {
-        assert!(is_allowed_apple_webview_url("about:blank"));
-        assert!(is_allowed_apple_webview_url(APPLE_SIGN_IN_URL));
-        assert!(is_allowed_apple_webview_url(
-            "https://idmsa.apple.com/appleauth/auth/authorize/signin"
-        ));
-        assert!(is_allowed_apple_webview_url(
-            "https://appleid.cdn-apple.com/auth/assets/app.js"
-        ));
-        assert!(is_allowed_apple_webview_url(
-            "https://setup.icloud.com/session"
-        ));
+        for allowed in [
+            "about:blank",
+            "about:srcdoc",
+            APPLE_SIGN_IN_URL,
+            "https://idmsa.apple.com/appleauth/auth/authorize/signin",
+            "https://appleid.cdn-apple.com/auth/assets/app.js",
+            "https://setup.icloud.com/session",
+            "https://static.aaplimg.com/auth/widget.js",
+            "https://is1-ssl.mzstatic.com/image/thumb/logo.png",
+            "blob:https://idmsa.apple.com/550e8400-e29b-41d4-a716-446655440000",
+        ] {
+            assert!(
+                is_allowed_apple_webview_url(allowed),
+                "url should be allowed: {allowed}"
+            );
+        }
 
         for blocked in [
             "http://developer.apple.com/download/all/",
             "https://evil-apple.com/login",
             "https://apple.com.evil.example/signin",
             "https://user@idmsa.apple.com/",
+            "blob:https://evil.example/550e8400-e29b-41d4-a716-446655440000",
+            "blob:http://apple.com/550e8400-e29b-41d4-a716-446655440000",
+            "blob:about:blank",
             "file:///etc/passwd",
             "javascript:alert(1)",
             "",
@@ -414,6 +538,43 @@ mod tests {
                 "url should be blocked: {blocked}"
             );
         }
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unit test creates isolated parent directory under OS temp dir"
+    )]
+    fn temp_webkit_profile_creates_0700_dirs_and_wipes_on_drop() {
+        let base =
+            std::env::temp_dir().join(format!("xtoolbox-apple-auth-test-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let profile = TempWebKitProfile::create_in(&base).unwrap();
+        let root = profile.root().to_path_buf();
+        assert!(profile.data_dir().is_dir());
+        assert!(profile.cache_dir().is_dir());
+        assert_eq!(
+            profile.cookies_file(),
+            profile.data_dir().join("cookies.sqlite")
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for dir in [&root, profile.data_dir(), profile.cache_dir()] {
+                let mode = std::fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o700, "{dir:?} must have 0700 permissions");
+            }
+        }
+
+        std::fs::write(profile.cookies_file(), b"transient-cookie-test").unwrap();
+        assert!(profile.cookies_file().is_file());
+        drop(profile);
+        assert!(
+            !root.exists(),
+            "TempWebKitProfile must wipe directory on drop"
+        );
+        drop(std::fs::remove_dir_all(&base));
     }
 
     #[test]

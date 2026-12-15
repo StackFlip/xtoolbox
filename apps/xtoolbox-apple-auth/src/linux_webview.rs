@@ -1,4 +1,5 @@
-//! Linux `WebKitGTK` ephemeral sign-in window (`webkit2gtk-4.0` + `gtk+-3.0`).
+//! Linux `WebKitGTK` sign-in window (`webkit2gtk-4.0` + `gtk+-3.0`) backed by a
+//! private `0700` `tmpfs` profile wiped immediately on exit.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -7,18 +8,19 @@ use std::time::Duration;
 use gtk::prelude::*;
 use webkit2gtk::traits::{
     CookieManagerExt, NavigationPolicyDecisionExt, PolicyDecisionExt, SettingsExt, URIRequestExt,
-    WebContextExt, WebViewExt,
+    WebContextExt, WebViewExt, WebsiteDataManagerExt,
 };
 use webkit2gtk::{
-    CookieManager, LoadEvent, NavigationPolicyDecision, PolicyDecision, PolicyDecisionType,
-    WebContext, WebView,
+    CookieAcceptPolicy, CookieManager, CookiePersistentStorage, LoadEvent,
+    NavigationPolicyDecision, PolicyDecision, PolicyDecisionType, WebContext, WebView,
+    WebsiteDataManager,
 };
 use xtoolbox_core::apple_auth::{AppleSessionCookies, KeyringBackend as _, OsKeyring};
 
 use crate::{
-    APPLE_SIGN_IN_URL, COOKIE_PROBE_URLS, WebViewAuthResult, extract_apple_cookies,
-    is_allowed_apple_webview_url, is_post_login_download_url, merge_apple_cookies,
-    persist_captured_cookies,
+    APPLE_SIGN_IN_URL, COOKIE_PROBE_URLS, TempWebKitProfile, WebViewAuthResult,
+    extract_apple_cookies, is_allowed_apple_webview_url, is_post_login_download_url,
+    merge_apple_cookies, persist_captured_cookies,
 };
 
 const AUTH_WINDOW_WIDTH: i32 = 520;
@@ -41,8 +43,9 @@ impl ProbeState {
     }
 }
 
-/// Opens an ephemeral `WebKitGTK` window pointed at Apple Developer Downloads,
-/// captures official session cookies into [`OsKeyring`] once authenticated, and
+/// Opens a floating `WebKitGTK` window pointed at Apple Developer Downloads
+/// inside an isolated `0700` temporary profile, captures official session
+/// cookies into [`OsKeyring`] once authenticated, wipes temporary storage, and
 /// returns a non-secret [`WebViewAuthResult`].
 #[must_use]
 pub fn run_apple_webview_sign_in(account: &str) -> WebViewAuthResult {
@@ -50,12 +53,53 @@ pub fn run_apple_webview_sign_in(account: &str) -> WebViewAuthResult {
     if !availability.available {
         return WebViewAuthResult::failure(availability.reason);
     }
+    // Wayland compositors derive xdg_toplevel.app_id from GLib prgname at GTK
+    // startup; set it before gtk::init() so floating rules (^float\.) apply.
+    glib::set_prgname(Some("float.xtoolbox"));
     if let Err(err) = gtk::init() {
         return WebViewAuthResult::failure(format!("Failed to initialize GTK: {err}"));
     }
 
+    let profile = match TempWebKitProfile::create_for_process() {
+        Ok(profile) => profile,
+        Err(err) => return WebViewAuthResult::failure(err),
+    };
+    run_gtk_session(account, &profile)
+}
+
+fn create_web_context(profile: &TempWebKitProfile) -> Result<WebContext, String> {
+    let (Some(data_dir), Some(cache_dir), Some(cookies_file)) = (
+        profile.data_dir().to_str(),
+        profile.cache_dir().to_str(),
+        profile.cookies_file().to_str(),
+    ) else {
+        return Err(String::from(
+            "Temporary WebKit profile path is not valid UTF-8.",
+        ));
+    };
+
+    let data_manager = WebsiteDataManager::builder()
+        .base_data_directory(data_dir)
+        .base_cache_directory(cache_dir)
+        .build();
+    // Apple's idmsa widget authenticates inside a cross-origin iframe on
+    // developer.apple.com, so ITP and NoThirdParty would otherwise strip cookies.
+    data_manager.set_itp_enabled(false);
+
+    let context = WebContext::with_website_data_manager(&data_manager);
+    if let Some(manager) = context.cookie_manager() {
+        manager.set_persistent_storage(cookies_file, CookiePersistentStorage::Sqlite);
+        manager.set_accept_policy(CookieAcceptPolicy::Always);
+    }
+    Ok(context)
+}
+
+fn run_gtk_session(account: &str, profile: &TempWebKitProfile) -> WebViewAuthResult {
+    let context = match create_web_context(profile) {
+        Ok(context) => context,
+        Err(err) => return WebViewAuthResult::failure(err),
+    };
     let window = build_auth_window();
-    let context = WebContext::new_ephemeral();
     let web_view = WebView::with_context(&context);
     configure_webview_settings(&web_view);
 
@@ -95,6 +139,9 @@ fn build_auth_window() -> gtk::Window {
 fn configure_webview_settings(web_view: &WebView) {
     if let Some(settings) = WebViewExt::settings(web_view) {
         settings.set_enable_javascript(true);
+        settings.set_enable_html5_local_storage(true);
+        settings.set_enable_html5_database(true);
+        settings.set_javascript_can_open_windows_automatically(true);
         settings.set_enable_developer_extras(false);
         settings.set_enable_write_console_messages_to_stdout(false);
     }
@@ -108,8 +155,7 @@ fn attach_policy_guard(web_view: &WebView) {
         ) {
             return false;
         }
-        let target_uri = navigation_target_uri(decision);
-        let Some(uri) = target_uri else {
+        let Some(uri) = navigation_target_uri(decision) else {
             decision.ignore();
             return true;
         };
@@ -123,6 +169,14 @@ fn attach_policy_guard(web_view: &WebView) {
             return true;
         }
         false
+    });
+    web_view.connect_create(|view, action| {
+        if let Some(uri) = action.request().and_then(|request| request.uri())
+            && is_allowed_apple_webview_url(uri.as_str())
+        {
+            view.load_uri(uri.as_str());
+        }
+        None
     });
 }
 

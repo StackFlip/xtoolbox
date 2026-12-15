@@ -3,12 +3,18 @@ import Foundation
 import WebKit
 
 private let signInURL = URL(string: "https://developer.apple.com/download/all/")!
-private let allowedDomains = ["apple.com", "icloud.com", "cdn-apple.com"]
+private let allowedDomains = ["apple.com", "icloud.com", "cdn-apple.com", "aaplimg.com", "mzstatic.com"]
 
 private func isAllowedAppleURL(_ url: URL?) -> Bool {
     guard let url else { return false }
-    if url.absoluteString == "about:blank" {
+    if url.absoluteString == "about:blank" || url.absoluteString == "about:srcdoc" {
         return true
+    }
+    if url.scheme?.lowercased() == "blob",
+       url.absoluteString.hasPrefix("blob:")
+    {
+        let inner = String(url.absoluteString.dropFirst("blob:".count))
+        return isAllowedAppleURL(URL(string: inner))
     }
     guard url.scheme?.lowercased() == "https",
           url.user == nil,
