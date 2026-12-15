@@ -22,8 +22,9 @@ use xtoolbox_core::xsim::{
 };
 
 use crate::daemon::{
-    DaemonShellSnapshot, connect_or_start_daemon, run_component_install, run_ios_runtime_download,
-    run_validated_pkexec_argv, run_xcode_download,
+    DaemonShellSnapshot, connect_or_start_daemon, run_component_install_streaming,
+    run_ios_runtime_download, run_validated_pkexec_argv, run_validated_pkexec_argv_streaming,
+    run_xcode_download,
 };
 use crate::prefs::{
     generate_shell_snippets, set_preferred_container_engine, set_preferred_ios_runtime,
@@ -51,6 +52,7 @@ use crate::ui::nav::NavSection;
 use crate::ui::shell_view::AppShellWindow;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(180);
+const LOG_POLL_INTERVAL: Duration = Duration::from_millis(80);
 
 /// Maximum width of the centered stepper column (responsive below this).
 const STAGE_MAX_WIDTH: f32 = 600.0;
@@ -320,6 +322,9 @@ impl AppShellWindow {
             label: format!("Installing {} ({step_num} of {total})…", item.label()),
         };
 
+        let (log_tx, log_rx) = std::sync::mpsc::sync_channel::<String>(256);
+        Self::start_install_log_drainer(log_rx, cx);
+
         let paths = self.launch.paths.clone();
         let sandbox_home = self.launch.sandbox_root.clone();
         let current_exe = self.launch.current_exe.clone();
@@ -335,6 +340,7 @@ impl AppShellWindow {
                         sandbox_home.as_deref(),
                         current_exe.as_deref(),
                         distro,
+                        move |line| drop(log_tx.try_send(line)),
                     )
                 })
                 .await;
@@ -342,6 +348,29 @@ impl AppShellWindow {
             drop(this.update_in(cx, |shell, window, cx| {
                 shell.finish_core_item_install(item, outcome, window, cx);
             }));
+        })
+        .detach();
+    }
+
+    fn start_install_log_drainer(
+        rx: std::sync::mpsc::Receiver<String>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                let (batch, closed) = drain_log_channel(&rx);
+                if !batch.is_empty()
+                    && this
+                        .update(cx, |shell, cx| apply_log_batch(shell, batch, cx))
+                        .is_err()
+                {
+                    break;
+                }
+                if closed {
+                    break;
+                }
+                cx.background_executor().timer(LOG_POLL_INTERVAL).await;
+            }
         })
         .detach();
     }
@@ -368,7 +397,7 @@ impl AppShellWindow {
             self.run_active_core_install_item(window, cx);
         } else {
             let failures = std::mem::take(&mut self.setup_ui.install_queue.failures);
-            self.setup_ui.install_queue.clear();
+            self.setup_ui.install_queue.finish_batch();
             if failures.is_empty() {
                 let msg = String::from("Core component installation finished.");
                 self.setup_ui.task_status = TaskStatus::Succeeded {
@@ -376,9 +405,15 @@ impl AppShellWindow {
                 };
                 Self::push_status_toast(window, cx, true, "Core Components", msg);
             } else {
-                // Shown inline via render_task_banner; avoid duplicate error toast.
+                let failed_items: Vec<&str> = failures
+                    .iter()
+                    .map(|entry| entry.split(':').next().unwrap_or(entry.as_str()).trim())
+                    .collect();
                 self.setup_ui.task_status = TaskStatus::Failed {
-                    message: failures.join(" · "),
+                    message: format!(
+                        "Installation failed for {} — check Install Output below.",
+                        failed_items.join(", ")
+                    ),
                 };
             }
         }
@@ -950,19 +985,27 @@ impl AppShellWindow {
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
-        let left_label = if reentry { "Close" } else { "Skip Setup" };
-        let skip = cupertino_button(
-            "setup-footer-skip",
-            CupertinoButtonLabel::Text(left_label),
-            CupertinoButtonVariant::Borderless,
-            CupertinoButtonSize::Large,
-            false,
-            tokens,
-        )
-        .text_color(tokens.label_secondary)
-        .on_click(cx.listener(|this, _, window, cx| {
-            this.skip_or_finish_setup(window, cx);
-        }));
+        let left_col = div()
+            .min_w_0()
+            .flex_1()
+            .flex()
+            .justify_start()
+            .when(reentry, |this| {
+                this.child(
+                    cupertino_button(
+                        "setup-footer-skip",
+                        CupertinoButtonLabel::Text("Close"),
+                        CupertinoButtonVariant::Borderless,
+                        CupertinoButtonSize::Large,
+                        false,
+                        tokens,
+                    )
+                    .text_color(tokens.label_secondary)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.skip_or_finish_setup(window, cx);
+                    })),
+                )
+            });
 
         // Equal-width side columns keep the step dots optically centered.
         div()
@@ -975,7 +1018,7 @@ impl AppShellWindow {
             .flex()
             .items_center()
             .gap_3()
-            .child(div().min_w_0().flex_1().flex().justify_start().child(skip))
+            .child(left_col)
             .child(step_dots(
                 SetupPane::STEPPER_DOTS.len(),
                 pane.dot_index(),
@@ -1147,6 +1190,8 @@ impl AppShellWindow {
     ) -> Div {
         let items = core_checklist_items(snap, &self.setup_ui.host_probe);
         let drawer_open = self.setup_ui.is_command_open(CMD_CORE);
+        let show_log = self.setup_ui.install_queue.is_active()
+            || !self.setup_ui.install_queue.log_lines.is_empty();
         let mut checklist = div().flex().flex_col().gap(px(9.));
         for item in &items {
             checklist = checklist.child(self.render_core_checklist_item(item, tokens));
@@ -1171,6 +1216,9 @@ impl AppShellWindow {
                     .child(self.render_core_trailing(snap, &items, tokens, cx)),
             )
             .child(checklist)
+            .when(show_log, |this| {
+                this.child(self.render_install_output_panel(tokens, cx))
+            })
             .child(Self::render_command_toggle_link(
                 CMD_CORE,
                 drawer_open,
@@ -1180,6 +1228,161 @@ impl AppShellWindow {
             .when(drawer_open, |this| {
                 this.child(self.render_core_command_drawer(snap, tokens, cx))
             })
+    }
+
+    fn render_install_output_panel(
+        &self,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let expanded = self.setup_ui.install_queue.log_expanded;
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        self.icons
+                            .icon(AppIcon::ShellShims, false)
+                            .size(px(13.))
+                            .text_color(tokens.label_secondary),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(tokens.label_secondary)
+                            .child("Install Output"),
+                    ),
+            )
+            .child(self.render_install_output_controls(expanded, tokens, cx));
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .pt_1()
+            .child(header)
+            .when(expanded, |this| {
+                this.child(self.render_install_log_console(tokens))
+            })
+    }
+
+    fn render_install_output_controls(
+        &self,
+        expanded: bool,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let queue = &self.setup_ui.install_queue;
+        let toggle_label = if expanded { "Hide" } else { "Show" };
+        let full_log = queue.log_lines.join("\n");
+        let has_lines = !queue.log_lines.is_empty();
+
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .when(has_lines, |this| {
+                this.child(
+                    cupertino_button(
+                        "setup-copy-install-log",
+                        CupertinoButtonLabel::Text("Copy"),
+                        CupertinoButtonVariant::Borderless,
+                        CupertinoButtonSize::Medium,
+                        false,
+                        tokens,
+                    )
+                    .text_color(tokens.label_secondary)
+                    .on_click(cx.listener(move |_, _, window, cx| {
+                        Self::copy_command_with_toast(
+                            full_log.clone(),
+                            "Copied Log",
+                            String::from("Copied install terminal output."),
+                            window,
+                            cx,
+                        );
+                    })),
+                )
+            })
+            .child(
+                cupertino_button(
+                    "setup-toggle-install-log",
+                    CupertinoButtonLabel::Text(toggle_label),
+                    CupertinoButtonVariant::Borderless,
+                    CupertinoButtonSize::Medium,
+                    false,
+                    tokens,
+                )
+                .text_color(tokens.label_secondary)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.setup_ui.install_queue.log_expanded =
+                        !this.setup_ui.install_queue.log_expanded;
+                    cx.notify();
+                })),
+            )
+    }
+
+    fn render_install_log_console(&self, tokens: &CupertinoTokens) -> Div {
+        let mono = self.typography.mono_family.clone();
+        let lines = &self.setup_ui.install_queue.log_lines;
+        let mut content = div()
+            .id("setup-install-log-scroll")
+            .w_full()
+            .max_h(px(148.))
+            .overflow_y_scrollbar()
+            .flex()
+            .flex_col()
+            .gap(px(2.));
+        if lines.is_empty() {
+            content = content.child(
+                div()
+                    .min_w_0()
+                    .text_size(px(11.))
+                    .line_height(px(15.))
+                    .font(tabular_font(mono, FontWeight::NORMAL))
+                    .text_color(tokens.label_tertiary)
+                    .child("Waiting for output…"),
+            );
+        } else {
+            for line in lines {
+                let lower = line.to_ascii_lowercase();
+                let color = if line.starts_with("$ ") {
+                    tokens.label
+                } else if lower.contains("failed") || lower.contains("error") {
+                    tokens.err
+                } else {
+                    tokens.label_secondary
+                };
+                content = content.child(
+                    div()
+                        .min_w_0()
+                        .text_size(px(11.))
+                        .line_height(px(15.))
+                        .font(tabular_font(mono.clone(), FontWeight::NORMAL))
+                        .text_color(color)
+                        .child(line.clone()),
+                );
+            }
+        }
+        div()
+            .w_full()
+            .px_3()
+            .py_2()
+            .rounded(px(7.))
+            .bg(tokens.inset)
+            .border_1()
+            .border_color(tokens.separator)
+            .child(content)
     }
 
     fn render_core_trailing(
@@ -1710,9 +1913,6 @@ impl AppShellWindow {
                     .child(self.render_xcode_required_row(tokens, cx))
                     .child(self.render_ios_runtime_optional_row(tokens, cx)),
             )
-            .when(show_intel_warning, |this| {
-                this.child(self.render_intel_27_warning_callout(tokens, cx))
-            })
             .child(
                 div()
                     .pt_1()
@@ -1726,6 +1926,9 @@ impl AppShellWindow {
                         "Inside Apple Store you can switch to any compatible iOS runtime or Xcode version anytime.",
                     ),
             )
+            .when(show_intel_warning, |this| {
+                this.child(self.render_intel_27_warning_callout(tokens, cx))
+            })
     }
 
     fn render_xcode_required_row(
@@ -1970,10 +2173,10 @@ impl AppShellWindow {
     ) -> Div {
         let is_arm64 = self.setup_ui.host_probe.is_arm64_host();
         let subcopy = match (is_arm64, is_27) {
-            (false, false) => "native x86_64 speed · direct Apple CDN download (no Apple ID)",
-            (true, true) => "native arm64 speed · direct Apple CDN download (no Apple ID)",
-            (false, true) => "ARM64-only runtime · experimental on x86_64",
-            (true, false) => "legacy runtime · direct Apple CDN download",
+            (false, false) => "native x86_64 · direct Apple CDN",
+            (true, true) => "native ARM64 · direct Apple CDN",
+            (false, true) => "ARM64-only · runs via emulation",
+            (true, false) => "legacy runtime · direct Apple CDN",
         };
         let subcopy = format!("iOS {short_label} · {subcopy}");
         let (glyph_icon, glyph_color) = if ready {
@@ -2020,6 +2223,7 @@ impl AppShellWindow {
                         div()
                             .min_w_0()
                             .text_size(px(11.))
+                            .line_height(px(15.))
                             .text_color(tokens.label_secondary)
                             .child(subcopy),
                     )
@@ -2253,15 +2457,38 @@ impl AppShellWindow {
     }
 }
 
+fn apply_log_batch(
+    shell: &mut AppShellWindow,
+    batch: Vec<String>,
+    cx: &mut Context<'_, AppShellWindow>,
+) {
+    for line in batch {
+        shell.setup_ui.install_queue.append_log_line(line);
+    }
+    cx.notify();
+}
+
+fn drain_log_channel(rx: &std::sync::mpsc::Receiver<String>) -> (Vec<String>, bool) {
+    let mut batch = Vec::new();
+    loop {
+        match rx.try_recv() {
+            Ok(line) => batch.push(line),
+            Err(std::sync::mpsc::TryRecvError::Empty) => return (batch, false),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => return (batch, true),
+        }
+    }
+}
+
 fn execute_core_item_install(
     item: CoreInstallItem,
     paths: &xtoolbox_core::paths::ToolboxPaths,
     sandbox_home: Option<&std::path::Path>,
     current_exe: Option<&std::path::Path>,
     distro: xtoolbox_core::xsim::DistroFamily,
+    on_line: impl FnMut(String),
 ) -> Result<(), String> {
     if let Some(component) = item.component_id() {
-        run_component_install(paths, sandbox_home, current_exe, component)
+        run_component_install_streaming(paths, sandbox_home, current_exe, component, on_line)
             .map_err(|err| err.to_string())
     } else {
         let argv = match item {
@@ -2269,7 +2496,7 @@ fn execute_core_item_install(
             CoreInstallItem::Keyring => pkexec_keyring_argv(distro),
             CoreInstallItem::Xtool | CoreInstallItem::Swift => Vec::new(),
         };
-        run_validated_pkexec_argv(&argv).map_err(|err| err.to_string())
+        run_validated_pkexec_argv_streaming(&argv, on_line).map_err(|err| err.to_string())
     }
 }
 

@@ -64,6 +64,8 @@ pub const CMD_SIMULATOR: &str = "simulator";
 
 const MB_DIVISOR: f64 = 1_048_576.0;
 const DOWNLOAD_DIR_SCAN_MAX: usize = 64;
+/// Maximum number of sanitized terminal lines retained for the collapsible Install Output drawer.
+pub const MAX_INSTALL_LOG_LINES: usize = 200;
 
 /// Five user-facing Setup Assistant panes mapped over the core 7 `SetupStep`s.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
@@ -267,6 +269,10 @@ pub struct CoreInstallQueueState {
     pub progress_label: String,
     /// Non-secret item failures collected while draining the queue.
     pub failures: Vec<String>,
+    /// Bounded live sanitized stdout/stderr lines captured from Core Components installs.
+    pub log_lines: Vec<String>,
+    /// Whether the collapsible Install Output drawer is currently expanded.
+    pub log_expanded: bool,
 }
 
 impl CoreInstallQueueState {
@@ -276,11 +282,22 @@ impl CoreInstallQueueState {
         self.total_items = self.pending.len();
         self.completed_count = 0;
         self.failures.clear();
+        self.log_lines.clear();
+        self.log_expanded = true;
         self.current = self.pending.pop_front();
         self.progress_fraction = Some(0.0);
         self.progress_label = self
             .current
             .map_or_else(String::new, |item| format!("Starting {}…", item.label()));
+    }
+
+    /// Appends one sanitized terminal output line, keeping at most [`MAX_INSTALL_LOG_LINES`].
+    pub fn append_log_line(&mut self, line: String) {
+        self.log_lines.push(line);
+        let overflow = self.log_lines.len().saturating_sub(MAX_INSTALL_LOG_LINES);
+        if overflow > 0 {
+            self.log_lines.drain(..overflow);
+        }
     }
 
     /// Records a sanitized per-item failure without aborting the remaining queue.
@@ -302,8 +319,9 @@ impl CoreInstallQueueState {
         self.current
     }
 
-    /// Clears the queue completely (e.g., on finish).
-    pub fn clear(&mut self) {
+    /// Clears active queue fields when a batch finishes while preserving `log_lines`
+    /// and `log_expanded` so users can inspect or copy the output afterward.
+    pub fn finish_batch(&mut self) {
         self.current = None;
         self.pending.clear();
         self.total_items = 0;
@@ -311,6 +329,13 @@ impl CoreInstallQueueState {
         self.progress_fraction = None;
         self.progress_label.clear();
         self.failures.clear();
+    }
+
+    /// Clears the queue completely, including retained terminal output lines.
+    pub fn clear(&mut self) {
+        self.finish_batch();
+        self.log_lines.clear();
+        self.log_expanded = false;
     }
 
     /// Returns `true` while any core component item is actively installing or queued.
@@ -1546,14 +1571,25 @@ mod tests {
         queue.start_batch(vec![CoreInstallItem::Xtool, CoreInstallItem::Swift]);
         assert_eq!(queue.current, Some(CoreInstallItem::Xtool));
         assert!(queue.is_active());
+        assert!(queue.log_expanded);
         queue.record_failure(String::from("xtool: offline"));
+        for idx in 0..210 {
+            queue.append_log_line(format!("line {idx}"));
+        }
+        assert_eq!(queue.log_lines.len(), MAX_INSTALL_LOG_LINES);
+        assert_eq!(queue.log_lines.first().map(String::as_str), Some("line 10"));
         assert_eq!(queue.advance(), Some(CoreInstallItem::Swift));
         assert_eq!(queue.completed_count, 1);
         assert_eq!(queue.failures, vec![String::from("xtool: offline")]);
         assert_eq!(queue.advance(), None);
         assert!(!queue.is_active());
-        queue.clear();
+        queue.finish_batch();
         assert_eq!(queue.failures, [] as [String; 0]);
+        assert_eq!(queue.log_lines.len(), MAX_INSTALL_LOG_LINES);
+        assert!(queue.log_expanded);
+        queue.clear();
+        assert_eq!(queue.log_lines, [] as [String; 0]);
+        assert!(!queue.log_expanded);
 
         let (_dir, paths) = temp_paths();
         let mut probe = SetupHostProbe::fast_local(&paths);

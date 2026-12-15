@@ -1,9 +1,11 @@
 //! Typed local daemon client communicating exclusively with `xtoolbox serve`
 //! over `0600 STATE/rpc.sock`, plus detached daemon auto-start and `--dry-run`.
 
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
@@ -380,6 +382,26 @@ pub fn run_xcode_download(
 }
 
 const MAX_CLI_STDERR_CHARS: usize = 220;
+const MAX_LOG_LINE_CHARS: usize = 240;
+const MAX_RAW_LINE_BYTES: usize = 4096;
+
+fn strip_ansi_csi(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' && chars.peek() == Some(&'[') {
+            let _ = chars.next();
+            for seq_ch in chars.by_ref() {
+                if ('@'..='~').contains(&seq_ch) {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
 
 fn redact_url_queries(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
@@ -405,14 +427,19 @@ fn redact_url_queries(line: &str) -> String {
     out
 }
 
-/// Extracts a bounded, non-secret single-line summary from `xtoolbox` CLI stderr.
-#[must_use]
-pub fn sanitize_cli_stderr(stderr: &[u8]) -> Option<String> {
-    let text = String::from_utf8_lossy(stderr);
-    let raw_line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
-    let stripped = raw_line
-        .strip_prefix("xtoolbox:")
-        .map_or(raw_line, str::trim);
+fn sanitize_text_line(raw: &str, strip_prefix: bool, max_chars: usize) -> Option<String> {
+    let no_ansi = strip_ansi_csi(raw);
+    let trimmed_raw = no_ansi.trim();
+    if trimmed_raw.is_empty() {
+        return None;
+    }
+    let stripped = if strip_prefix {
+        trimmed_raw
+            .strip_prefix("xtoolbox:")
+            .map_or(trimmed_raw, str::trim)
+    } else {
+        trimmed_raw
+    };
     let lower = stripped.to_ascii_lowercase();
     for secret_marker in [
         "password",
@@ -432,7 +459,118 @@ pub fn sanitize_cli_stderr(stderr: &[u8]) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    Some(trimmed.chars().take(MAX_CLI_STDERR_CHARS).collect())
+    Some(trimmed.chars().take(max_chars).collect())
+}
+
+/// Sanitizes one streamed stdout/stderr line for live terminal output inspection,
+/// stripping ANSI escapes, redacting URL query tokens, and dropping credential lines.
+#[must_use]
+pub fn sanitize_log_line(raw: &str) -> Option<String> {
+    sanitize_text_line(raw, false, MAX_LOG_LINE_CHARS)
+}
+
+/// Extracts a bounded, non-secret single-line summary from `xtoolbox` CLI stderr.
+#[must_use]
+pub fn sanitize_cli_stderr(stderr: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(stderr);
+    let raw_line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    sanitize_text_line(raw_line, true, MAX_CLI_STDERR_CHARS)
+}
+
+fn flush_stream_line(buf: &mut Vec<u8>, is_stderr: bool, tx: &SyncSender<(bool, String)>) {
+    if buf.is_empty() {
+        return;
+    }
+    let raw = String::from_utf8_lossy(buf);
+    if let Some(clean) = sanitize_log_line(&raw) {
+        drop(tx.send((is_stderr, clean)));
+    }
+    buf.clear();
+}
+
+fn pump_stream<R: std::io::Read>(reader: R, is_stderr: bool, tx: &SyncSender<(bool, String)>) {
+    let mut buf = Vec::with_capacity(256);
+    let mut discard = false;
+    for byte_res in std::io::BufReader::new(reader).bytes() {
+        let Ok(byte) = byte_res else {
+            break;
+        };
+        if matches!(byte, b'\n' | b'\r') {
+            flush_stream_line(&mut buf, is_stderr, tx);
+            discard = false;
+            continue;
+        }
+        if discard {
+            continue;
+        }
+        if buf.len() >= MAX_RAW_LINE_BYTES {
+            discard = true;
+        } else {
+            buf.push(byte);
+        }
+    }
+    flush_stream_line(&mut buf, is_stderr, tx);
+}
+
+fn spawn_stream_pump<R: std::io::Read + Send + 'static>(
+    stream: Option<R>,
+    is_stderr: bool,
+    tx: &SyncSender<(bool, String)>,
+) -> Option<std::thread::JoinHandle<()>> {
+    let reader = stream?;
+    let sender = tx.clone();
+    std::thread::Builder::new()
+        .spawn(move || pump_stream(reader, is_stderr, &sender))
+        .ok()
+}
+
+pub(crate) fn run_streaming_command<F>(
+    mut command: Command,
+    context: &'static str,
+    binary: &Path,
+    mut on_line: F,
+) -> Result<(), CoreError>
+where
+    F: FnMut(String),
+{
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|err| CoreError::io(context, binary, &err))?;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(bool, String)>(256);
+    let out_handle = spawn_stream_pump(child.stdout.take(), false, &tx);
+    let err_handle = spawn_stream_pump(child.stderr.take(), true, &tx);
+    drop(tx);
+
+    let mut last_stderr: Option<String> = None;
+    for (is_stderr, line) in rx {
+        if is_stderr {
+            last_stderr = Some(line.clone());
+        }
+        on_line(line);
+    }
+    if let Some(handle) = out_handle {
+        drop(handle.join());
+    }
+    if let Some(handle) = err_handle {
+        drop(handle.join());
+    }
+    let status = child
+        .wait()
+        .map_err(|err| CoreError::io(context, binary, &err))?;
+    if !status.success() {
+        let message = last_stderr.unwrap_or_else(|| {
+            let code = status
+                .code()
+                .map_or_else(|| String::from("signal"), |c| c.to_string());
+            format!("{context} exited with status {code}")
+        });
+        return Err(CoreError::ConfigInvalid { message });
+    }
+    Ok(())
 }
 
 /// Constructs an isolated `xtoolbox install <component> --json` command.
@@ -488,6 +626,31 @@ pub fn run_component_install(
     Ok(())
 }
 
+/// Installs a managed component (`xtool`, `swift`) via `xtoolbox install` in an isolated
+/// environment, streaming sanitized stdout/stderr lines live to `on_line`.
+///
+/// # Errors
+///
+/// Returns [`CoreError`] if spawning `xtoolbox` fails or the install exits non-zero.
+pub fn run_component_install_streaming<F>(
+    paths: &ToolboxPaths,
+    sandbox_home: Option<&Path>,
+    current_exe: Option<&Path>,
+    component: ComponentId,
+    mut on_line: F,
+) -> Result<(), CoreError>
+where
+    F: FnMut(String),
+{
+    let binary = resolve_xtoolbox_binary(current_exe, Some(paths));
+    on_line(format!("$ xtoolbox install {}", component.as_str()));
+    let mut command = Command::new(&binary);
+    command.args(["install", component.as_str()]);
+    isolate_toolbox_env(&mut command, paths, sandbox_home);
+    strip_asc_secrets(&mut command);
+    run_streaming_command(command, "run xtoolbox install", &binary, on_line)
+}
+
 /// Executes an allowlisted `pkexec` distro package-manager command built by [`build_validated_pkexec_command`].
 ///
 /// # Errors
@@ -510,6 +673,29 @@ pub fn run_validated_pkexec_argv(argv: &[String]) -> Result<(), CoreError> {
         });
     }
     Ok(())
+}
+
+/// Executes an allowlisted `pkexec` distro package-manager command and streams sanitized
+/// stdout/stderr lines live to `on_line`.
+///
+/// # Errors
+///
+/// Returns [`CoreError`] if validation fails, `pkexec` cannot spawn, or installation exits non-zero.
+pub fn run_validated_pkexec_argv_streaming<F>(
+    argv: &[String],
+    mut on_line: F,
+) -> Result<(), CoreError>
+where
+    F: FnMut(String),
+{
+    let command = build_validated_pkexec_command(argv)?;
+    on_line(format!("$ {}", argv.join(" ")));
+    run_streaming_command(
+        command,
+        "run pkexec installer",
+        Path::new("pkexec"),
+        on_line,
+    )
 }
 
 /// Starts `xtoolbox serve --socket <socket_path>` in a detached process group
@@ -1133,5 +1319,43 @@ mod tests {
             sanitize_cli_stderr(long_msg.as_bytes()).unwrap().len(),
             MAX_CLI_STDERR_CHARS
         );
+    }
+
+    #[test]
+    fn sanitize_log_line_strips_ansi_queries_and_secrets() {
+        assert_eq!(
+            sanitize_log_line("\u{1b}[31mxtoolbox:\u{1b}[0m download https://xtoolbox.dev/m?k=1")
+                .as_deref(),
+            Some("xtoolbox: download https://xtoolbox.dev/m")
+        );
+        assert_eq!(sanitize_log_line("\u{1b}[32m   \u{1b}[0m"), None);
+        assert_eq!(sanitize_log_line("Authorization: Bearer abc"), None);
+        assert_eq!(sanitize_log_line("ADCDownloadAuth=secret"), None);
+        let long_line = "x".repeat(300);
+        assert_eq!(
+            sanitize_log_line(&long_line).unwrap().len(),
+            MAX_LOG_LINE_CHARS
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn streaming_command_relays_sanitized_stdout_and_stderr_lines() {
+        let mut lines = Vec::new();
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "printf 'first\\n'; printf 'second line\\n' >&2"]);
+        run_streaming_command(cmd, "test sh", Path::new("sh"), |line| lines.push(line)).unwrap();
+        assert!(lines.iter().any(|l| l == "first"));
+        assert!(lines.iter().any(|l| l == "second line"));
+
+        let mut fail_lines = Vec::new();
+        let mut fail_cmd = Command::new("sh");
+        fail_cmd.args(["-c", "printf 'xtoolbox: offline failure\\n' >&2; exit 2"]);
+        let err = run_streaming_command(fail_cmd, "test fail", Path::new("sh"), |line| {
+            fail_lines.push(line);
+        })
+        .unwrap_err();
+        assert_eq!(fail_lines, vec![String::from("xtoolbox: offline failure")]);
+        assert!(err.to_string().contains("xtoolbox: offline failure"));
     }
 }
