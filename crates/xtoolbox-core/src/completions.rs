@@ -200,6 +200,25 @@ pub fn install_completion(
     })
 }
 
+/// Atomically installs shell completion scripts for all supported shells
+/// (`Bash`, `Zsh`, `Fish`, `Nushell`) into `CONFIG/completions` and, when
+/// `isolated_only` is `false`, into `user_home`'s per-shell completion paths.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Io`] on directory creation or atomic write failures.
+pub fn install_all_completions(
+    paths: &ToolboxPaths,
+    user_home: Option<&Path>,
+    isolated_only: bool,
+) -> Result<Vec<CompletionInstallOutcome>, CoreError> {
+    let mut outcomes = Vec::with_capacity(CompletionShell::ALL.len());
+    for shell in CompletionShell::ALL {
+        outcomes.push(install_completion(shell, paths, user_home, isolated_only)?);
+    }
+    Ok(outcomes)
+}
+
 /// Returns `true` if the target completion file for `shell` already exists on disk.
 #[must_use]
 pub fn is_completion_installed(
@@ -467,6 +486,32 @@ mod tests {
             assert!(live.installed_path.is_file());
             assert!(is_completion_installed(
                 shell,
+                &paths,
+                Some(&fake_home),
+                false
+            ));
+        }
+    }
+
+    #[test]
+    fn install_all_completions_writes_all_four_shells_in_isolated_home() {
+        let (home_dir, paths) = temp_paths();
+        let fake_home = home_dir.path().join("all-user-home");
+
+        let iso = install_all_completions(&paths, Some(&fake_home), true).unwrap();
+        assert_eq!(iso.len(), CompletionShell::ALL.len());
+        for outcome in &iso {
+            assert_eq!(outcome.installed_path, outcome.config_copy_path);
+            assert!(outcome.installed_path.is_file());
+        }
+
+        let live = install_all_completions(&paths, Some(&fake_home), false).unwrap();
+        assert_eq!(live.len(), CompletionShell::ALL.len());
+        for outcome in &live {
+            assert!(outcome.installed_path.starts_with(&fake_home));
+            assert!(outcome.installed_path.is_file());
+            assert!(is_completion_installed(
+                outcome.shell,
                 &paths,
                 Some(&fake_home),
                 false

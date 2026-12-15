@@ -445,6 +445,20 @@ pub fn usbmuxd_install_argv_for_distro(distro: DistroFamily) -> Vec<String> {
     prefix_argv("sudo", &args)
 }
 
+/// Builds the `sudo` package-manager command to install `secret-tool` (`libsecret`)
+/// for secure Apple Account keyring storage on Linux.
+#[must_use]
+pub fn secret_tool_install_argv_for_distro(distro: DistroFamily) -> Vec<String> {
+    let args: Vec<&str> = match distro {
+        DistroFamily::DebianUbuntu => vec!["apt-get", "install", "-y", "libsecret-tools"],
+        DistroFamily::FedoraRhel => vec!["dnf", "install", "-y", "libsecret"],
+        DistroFamily::Arch => vec!["pacman", "-S", "--noconfirm", "libsecret"],
+        DistroFamily::NixOs | DistroFamily::Unknown => Vec::new(),
+        DistroFamily::OpenSuse => vec!["zypper", "--non-interactive", "install", "libsecret-tools"],
+    };
+    prefix_argv("sudo", &args)
+}
+
 fn prefix_argv(prefix: &str, rest: &[&str]) -> Vec<String> {
     if rest.is_empty() {
         return Vec::new();
@@ -937,6 +951,40 @@ mod tests {
         assert_eq!(
             usbmuxd_install_argv_for_distro(DistroFamily::NixOs).len(),
             0
+        );
+    }
+
+    #[test]
+    fn secret_tool_install_argv_matches_all_distro_families() {
+        assert_eq!(
+            secret_tool_install_argv_for_distro(DistroFamily::DebianUbuntu),
+            vec!["sudo", "apt-get", "install", "-y", "libsecret-tools"]
+        );
+        assert_eq!(
+            secret_tool_install_argv_for_distro(DistroFamily::FedoraRhel),
+            vec!["sudo", "dnf", "install", "-y", "libsecret"]
+        );
+        assert_eq!(
+            secret_tool_install_argv_for_distro(DistroFamily::Arch),
+            vec!["sudo", "pacman", "-S", "--noconfirm", "libsecret"]
+        );
+        assert_eq!(
+            secret_tool_install_argv_for_distro(DistroFamily::OpenSuse),
+            vec![
+                "sudo",
+                "zypper",
+                "--non-interactive",
+                "install",
+                "libsecret-tools"
+            ]
+        );
+        assert_eq!(
+            secret_tool_install_argv_for_distro(DistroFamily::NixOs),
+            [] as [String; 0]
+        );
+        assert_eq!(
+            secret_tool_install_argv_for_distro(DistroFamily::Unknown),
+            [] as [String; 0]
         );
     }
 
