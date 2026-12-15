@@ -8,6 +8,8 @@
 
 use std::time::Duration;
 
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::{
@@ -411,7 +413,7 @@ impl AppShellWindow {
                     .collect();
                 self.setup_ui.task_status = TaskStatus::Failed {
                     message: format!(
-                        "Installation failed for {} — check Install Output below.",
+                        "Installation failed for {} — expand Install Output below for details.",
                         failed_items.join(", ")
                     ),
                 };
@@ -1243,11 +1245,18 @@ impl AppShellWindow {
             .gap_2()
             .child(
                 div()
+                    .id("setup-install-output-header")
                     .flex()
                     .items_center()
                     .gap(px(6.))
                     .min_w_0()
                     .flex_1()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.setup_ui.install_queue.log_expanded =
+                            !this.setup_ui.install_queue.log_expanded;
+                        cx.notify();
+                    }))
                     .child(
                         self.icons
                             .icon(AppIcon::ShellShims, false)
@@ -1283,7 +1292,11 @@ impl AppShellWindow {
         cx: &mut Context<'_, Self>,
     ) -> Div {
         let queue = &self.setup_ui.install_queue;
-        let toggle_label = if expanded { "Hide" } else { "Show" };
+        let chevron = if expanded {
+            IconName::ChevronDown
+        } else {
+            IconName::ChevronRight
+        };
         let full_log = queue.log_lines.join("\n");
         let has_lines = !queue.log_lines.is_empty();
 
@@ -1291,12 +1304,12 @@ impl AppShellWindow {
             .flex()
             .flex_none()
             .items_center()
-            .gap_1()
+            .gap(px(2.))
             .when(has_lines, |this| {
                 this.child(
                     cupertino_button(
                         "setup-copy-install-log",
-                        CupertinoButtonLabel::Text("Copy"),
+                        CupertinoButtonLabel::icon(self.icons.icon(AppIcon::Copy, false)),
                         CupertinoButtonVariant::Borderless,
                         CupertinoButtonSize::Medium,
                         false,
@@ -1317,7 +1330,7 @@ impl AppShellWindow {
             .child(
                 cupertino_button(
                     "setup-toggle-install-log",
-                    CupertinoButtonLabel::Text(toggle_label),
+                    CupertinoButtonLabel::icon(Icon::new(chevron)),
                     CupertinoButtonVariant::Borderless,
                     CupertinoButtonSize::Medium,
                     false,
@@ -1336,10 +1349,10 @@ impl AppShellWindow {
         let mono = self.typography.mono_family.clone();
         let lines = &self.setup_ui.install_queue.log_lines;
         let mut content = div()
-            .id("setup-install-log-scroll")
             .w_full()
-            .max_h(px(148.))
-            .overflow_y_scrollbar()
+            .max_h(px(108.))
+            .px_3()
+            .py_2()
             .flex()
             .flex_col()
             .gap(px(2.));
@@ -1374,15 +1387,19 @@ impl AppShellWindow {
                 );
             }
         }
+        let scrollable = content
+            .overflow_y_scrollbar()
+            .id("setup-install-log-scroll");
         div()
             .w_full()
-            .px_3()
-            .py_2()
+            .flex()
+            .flex_col()
             .rounded(px(7.))
             .bg(tokens.inset)
             .border_1()
             .border_color(tokens.separator)
-            .child(content)
+            .overflow_hidden()
+            .child(scrollable)
     }
 
     fn render_core_trailing(

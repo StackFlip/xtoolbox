@@ -37,6 +37,21 @@ fn normalize_two_factor_code(raw: &str) -> Option<String> {
         .then_some(code)
 }
 
+fn is_apple_signin_http_503(message: &str) -> bool {
+    message.contains("HTTP 503") || (message.contains("503") && message.contains("IDMSA"))
+}
+
+fn format_apple_sign_in_error(raw: &str) -> String {
+    if is_apple_signin_http_503(raw) {
+        return String::from(
+            "Apple rejected legacy direct sign-in (HTTP 503 — Apple now requires browser \
+             sign-in / anti-bot verification). Use Import… → Open Apple Downloads to download \
+             Xcode.xip in your browser.",
+        );
+    }
+    raw.to_owned()
+}
+
 impl AppShellWindow {
     /// Opens the Apple Account sign-in dialog on the credentials step.
     pub(super) fn open_apple_sign_in(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
@@ -138,8 +153,10 @@ impl AppShellWindow {
                     .update(cx, |input, cx| input.focus(window, cx));
             }
             Err(error) if dialog_open => {
-                self.setup_ui.overlay =
-                    SetupOverlay::AppleSignIn(AppleSignInStep::Credentials { error: Some(error) });
+                let message = format_apple_sign_in_error(&error);
+                self.setup_ui.overlay = SetupOverlay::AppleSignIn(AppleSignInStep::Credentials {
+                    error: Some(message),
+                });
             }
             // The dialog was cancelled mid-request: discard the challenge state
             // or error instead of reopening it.
@@ -366,6 +383,7 @@ impl AppShellWindow {
     ) -> Div {
         let busy = self.setup_ui.auth_busy;
         let submit_label = if busy { "Signing in…" } else { "Sign In" };
+        let show_import_fallback = error.is_some_and(is_apple_signin_http_503);
         cupertino_modal_card(tokens)
             .child(self.render_modal_header(
                 AppIcon::AppleKeyring,
@@ -390,6 +408,7 @@ impl AppShellWindow {
                 "setup-signin-submit",
                 submit_label,
                 busy,
+                show_import_fallback,
                 tokens,
                 cx,
             ))
@@ -430,6 +449,7 @@ impl AppShellWindow {
                 "setup-2fa-submit",
                 submit_label,
                 busy,
+                false,
                 tokens,
                 cx,
             ))
@@ -439,6 +459,7 @@ impl AppShellWindow {
         submit_id: &'static str,
         submit_label: &'static str,
         busy: bool,
+        show_import_fallback: bool,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
@@ -454,14 +475,40 @@ impl AppShellWindow {
         .on_click(cx.listener(|shell, _, window, cx| {
             shell.submit_active_apple_step(window, cx);
         }));
+        let switch_import = show_import_fallback.then(|| {
+            cupertino_button(
+                "setup-signin-switch-import",
+                CupertinoButtonLabel::Text("Switch to Import…"),
+                CupertinoButtonVariant::Borderless,
+                CupertinoButtonSize::Large,
+                false,
+                tokens,
+            )
+            .text_color(tokens.accent)
+            .on_click(cx.listener(|shell, _, window, cx| {
+                shell.clear_apple_secret_inputs(window, cx);
+                shell.open_xcode_import_overlay(cx);
+            }))
+        });
         div()
             .pt_1()
             .flex()
             .items_center()
-            .justify_end()
+            .justify_between()
             .gap_2()
-            .child(Self::render_modal_cancel("setup-auth-cancel", tokens, cx))
-            .child(submit)
+            .child(
+                div()
+                    .flex_none()
+                    .when_some(switch_import, ParentElement::child),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(Self::render_modal_cancel("setup-auth-cancel", tokens, cx))
+                    .child(submit),
+            )
     }
 
     fn render_modal_cancel(
@@ -601,5 +648,21 @@ mod tests {
         for bad in ["", "12345", "1234567", "12345a", "١٢٣٤٥٦", "12-456"] {
             assert_eq!(normalize_two_factor_code(bad), None, "input: {bad:?}");
         }
+    }
+
+    #[test]
+    fn apple_http_503_error_gets_import_guidance_and_preserves_other_errors() {
+        let raw_503 =
+            "Apple authentication failed at signin: IDMSA sign-in returned unexpected HTTP 503";
+        let formatted = format_apple_sign_in_error(raw_503);
+        assert!(formatted.contains("HTTP 503"));
+        assert!(formatted.contains("Import…"));
+        assert!(formatted.contains("Open Apple Downloads"));
+        assert!(is_apple_signin_http_503(raw_503));
+        assert!(is_apple_signin_http_503(&formatted));
+
+        let other = "Apple authentication failed: Invalid Apple Account or password.";
+        assert_eq!(format_apple_sign_in_error(other), other);
+        assert!(!is_apple_signin_http_503(other));
     }
 }

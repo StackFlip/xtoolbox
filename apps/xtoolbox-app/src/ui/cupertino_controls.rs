@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use gpui_kit::component::Icon;
 use gpui_kit::{
-    AnyElement, BoxShadow, Div, ElementId, Font, FontFeatures, FontStyle, FontWeight, Hsla,
-    SharedString, Stateful, div, hsla, point, prelude::*, px, relative,
+    AnyElement, Div, ElementId, Font, FontFeatures, FontStyle, FontWeight, Hsla, SharedString,
+    Stateful, div, hsla, prelude::*, px, relative,
 };
 
 use crate::theme::cupertino::{AccentColor, CupertinoTokens};
@@ -72,8 +72,8 @@ pub fn tabular_font(family: SharedString, weight: FontWeight) -> Font {
     }
 }
 
-/// Renders a macOS Sequoia push button using `tokens` (subtle top specular rim
-/// and contact shadow, with flat borderless hover tint for ghost controls).
+/// Renders a clean flat macOS Sequoia push button (`6px` radius, `25px`
+/// Medium or `28px` Large) using `tokens`.
 #[must_use]
 pub fn cupertino_button(
     id: impl Into<ElementId>,
@@ -87,6 +87,7 @@ pub fn cupertino_button(
         CupertinoButtonSize::Medium => 12.5,
         CupertinoButtonSize::Large => 13.0,
     };
+    let is_icon = matches!(label, CupertinoButtonLabel::Icon(_));
     let label_el = match label {
         CupertinoButtonLabel::Text(text) => div()
             .text_size(px(text_px))
@@ -106,31 +107,16 @@ pub fn cupertino_button(
         .when(!disabled, Styled::cursor_pointer)
         .child(label_el);
 
-    let sized = match size {
-        CupertinoButtonSize::Medium => base.h(px(25.)).px(px(11.)).rounded(px(6.)),
-        CupertinoButtonSize::Large => base.h(px(28.)).min_w(px(68.)).px(px(14.)).rounded(px(6.)),
+    let sized = match (size, is_icon) {
+        (CupertinoButtonSize::Medium, true) => base.size(px(25.)).rounded(px(6.)),
+        (CupertinoButtonSize::Medium, false) => base.h(px(25.)).px(px(11.)).rounded(px(6.)),
+        (CupertinoButtonSize::Large, true) => base.size(px(28.)).rounded(px(6.)),
+        (CupertinoButtonSize::Large, false) => {
+            base.h(px(28.)).min_w(px(68.)).px(px(14.)).rounded(px(6.))
+        }
     };
 
     style_cupertino_button(sized, variant, disabled, tokens)
-}
-
-fn sequoia_button_shadows(top_rim: Hsla, drop_shadow: Hsla) -> Vec<BoxShadow> {
-    vec![
-        BoxShadow {
-            color: top_rim,
-            offset: point(px(0.), px(1.)),
-            blur_radius: px(0.),
-            spread_radius: px(0.),
-            inset: true,
-        },
-        BoxShadow {
-            color: drop_shadow,
-            offset: point(px(0.), px(0.5)),
-            blur_radius: px(1.5),
-            spread_radius: px(0.),
-            inset: false,
-        },
-    ]
 }
 
 fn style_cupertino_button(
@@ -148,12 +134,6 @@ fn style_cupertino_button(
         CupertinoButtonVariant::Filled => base
             .bg(tokens.accent)
             .text_color(tokens.accent_foreground)
-            .border_1()
-            .border_color(tokens.button_border)
-            .shadow(sequoia_button_shadows(
-                hsla(0., 0., 1., 0.22),
-                tokens.button_shadow,
-            ))
             .when(disabled, |this| this.opacity(0.45))
             .when(!disabled, |this| {
                 this.hover(move |style| style.bg(accent_hover))
@@ -169,10 +149,6 @@ fn style_cupertino_button(
             .text_color(tokens.label)
             .border_1()
             .border_color(tokens.button_border)
-            .shadow(sequoia_button_shadows(
-                tokens.button_highlight,
-                tokens.button_shadow,
-            ))
             .hover(move |style| style.bg(button_hover))
             .active(move |style| style.bg(control_pressed)),
         CupertinoButtonVariant::Borderless if disabled => base.text_color(tokens.label_tertiary),

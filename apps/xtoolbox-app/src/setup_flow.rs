@@ -283,7 +283,7 @@ impl CoreInstallQueueState {
         self.completed_count = 0;
         self.failures.clear();
         self.log_lines.clear();
-        self.log_expanded = true;
+        self.log_expanded = false;
         self.current = self.pending.pop_front();
         self.progress_fraction = Some(0.0);
         self.progress_label = self
@@ -1571,7 +1571,8 @@ mod tests {
         queue.start_batch(vec![CoreInstallItem::Xtool, CoreInstallItem::Swift]);
         assert_eq!(queue.current, Some(CoreInstallItem::Xtool));
         assert!(queue.is_active());
-        assert!(queue.log_expanded);
+        assert!(!queue.log_expanded);
+        queue.log_expanded = true;
         queue.record_failure(String::from("xtool: offline"));
         for idx in 0..210 {
             queue.append_log_line(format!("line {idx}"));

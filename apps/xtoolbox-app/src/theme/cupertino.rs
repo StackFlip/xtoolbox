@@ -526,10 +526,6 @@ pub struct CupertinoTokens {
     pub button_hover: Hsla,
     /// Crisp hairline stroke shared by Sequoia push buttons.
     pub button_border: Hsla,
-    /// Inset `1px` top specular rim for macOS Sequoia push buttons.
-    pub button_highlight: Hsla,
-    /// Subtle `0.5px` drop contact shadow beneath Sequoia push buttons.
-    pub button_shadow: Hsla,
     /// Healthy / ready status color.
     pub ok: Hsla,
     /// Caution / attention status color.
@@ -575,10 +571,8 @@ impl CupertinoTokens {
             accent_pressed: palette.pressed,
             accent_foreground: palette.foreground,
             button_surface: rgb(0x00ff_ffff).into(),
-            button_hover: rgb(0x00f7_f7f9).into(),
-            button_border: rgba(0x0000_0000, 0.14),
-            button_highlight: rgba(0x00ff_ffff, 0.85),
-            button_shadow: rgba(0x0000_0000, 0.10),
+            button_hover: rgb(0x00f5_f5f7).into(),
+            button_border: rgba(0x0000_0000, 0.12),
             ok: rgb(0x0028_a745).into(),
             warn: rgb(0x00d9_7706).into(),
             err: rgb(0x00dc_2626).into(),
@@ -614,11 +608,9 @@ impl CupertinoTokens {
             accent_hover,
             accent_pressed: palette.pressed,
             accent_foreground: palette.foreground,
-            button_surface: rgba(0x00ff_ffff, 0.13),
-            button_hover: rgba(0x00ff_ffff, 0.18),
-            button_border: rgba(0x00ff_ffff, 0.11),
-            button_highlight: rgba(0x00ff_ffff, 0.14),
-            button_shadow: rgba(0x0000_0000, 0.36),
+            button_surface: rgba(0x00ff_ffff, 0.08),
+            button_hover: rgba(0x00ff_ffff, 0.13),
+            button_border: rgba(0x00ff_ffff, 0.10),
             ok: rgb(0x0034_c759).into(),
             warn: rgb(0x00ff_d60a).into(),
             err: rgb(0x00ff_453a).into(),

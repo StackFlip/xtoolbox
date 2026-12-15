@@ -6,7 +6,6 @@
 use gpui_kit::component::color_picker::{ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{WindowExt as _, notification::Notification};
 use gpui_kit::{
     App, Bounds, Div, Entity, FocusHandle, FontWeight, KeyDownEvent, Render, SharedString,
     TitlebarOptions, Window, WindowAppearance, WindowBounds, WindowOptions, div, prelude::*, px,
@@ -30,6 +29,10 @@ use crate::theme::fonts::{
 use crate::theme::icons::{IconRegistry, default_icon_svg_search_dirs};
 use crate::theme::phosphor_assets::AppAssets;
 use crate::ui::cupertino_controls::cupertino_pill;
+use crate::ui::cupertino_toast::{
+    CupertinoToast, TOAST_EXIT_DURATION, ToastKind, mark_toast_closing, push_toast_bounded,
+    render_toast_stack, ttl_for_kind,
+};
 use crate::ui::nav::{NavGroup, NavSection};
 use xtoolbox_core::manifest::Channel;
 use xtoolbox_core::setup::load_setup_state;
@@ -59,6 +62,8 @@ pub struct AppShellWindow {
     pub(super) active_section: NavSection,
     pub(super) checking_updates: bool,
     pub(super) last_update_summary: Option<String>,
+    pub(super) toasts: Vec<CupertinoToast>,
+    pub(super) next_toast_id: u64,
     pub(super) focus_handle: FocusHandle,
     pub(super) apple_email_input: Entity<InputState>,
     /// Masked; cleared immediately on submit, cancel, and `Escape`.
@@ -134,6 +139,8 @@ impl AppShellWindow {
             active_section: NavSection::Components,
             checking_updates: false,
             last_update_summary: None,
+            toasts: Vec::new(),
+            next_toast_id: 0,
             focus_handle: cx.focus_handle(),
             apple_email_input: inputs.email,
             apple_password_input: inputs.password,
@@ -242,12 +249,61 @@ impl AppShellWindow {
         title: &'static str,
         message: String,
     ) {
-        let note = if ok {
-            Notification::success(message).title(title)
+        let kind = if ok {
+            ToastKind::Success
         } else {
-            Notification::error(message).title(title)
+            ToastKind::Error
         };
-        window.push_notification(note.autohide(true), cx);
+        cx.defer_in(window, move |shell, _window, cx| {
+            shell.enqueue_toast(kind, title, message, cx);
+        });
+    }
+
+    fn enqueue_toast(
+        &mut self,
+        kind: ToastKind,
+        title: &'static str,
+        message: String,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let id = push_toast_bounded(
+            &mut self.toasts,
+            &mut self.next_toast_id,
+            kind,
+            title,
+            message,
+        );
+        let ttl = ttl_for_kind(kind);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(ttl).await;
+            drop(this.update(cx, |shell, cx| {
+                shell.begin_dismiss_toast(id, cx);
+            }));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn begin_dismiss_toast(&mut self, id: u64, cx: &mut Context<'_, Self>) {
+        if !mark_toast_closing(&mut self.toasts, id) {
+            return;
+        }
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(TOAST_EXIT_DURATION).await;
+            drop(this.update(cx, |shell, cx| {
+                shell.toasts.retain(|toast| toast.id != id);
+                cx.notify();
+            }));
+        })
+        .detach();
+    }
+
+    fn render_toast_layer(&self, tokens: &CupertinoTokens, cx: &Context<'_, Self>) -> Option<Div> {
+        let weak = cx.entity().downgrade();
+        render_toast_stack(&self.toasts, tokens, &self.icons, move |id, _window, cx| {
+            drop(weak.update(cx, |shell, cx| shell.begin_dismiss_toast(id, cx)));
+        })
     }
 
     pub(super) fn select_section(&mut self, section: NavSection, cx: &mut Context<'_, Self>) {
@@ -693,7 +749,9 @@ impl Render for AppShellWindow {
                     .child(self.render_content_pane(window, &tokens, cx)),
             ),
         };
-        content.when_some(self.render_setup_overlay(&tokens, cx), ParentElement::child)
+        content
+            .when_some(self.render_setup_overlay(&tokens, cx), ParentElement::child)
+            .when_some(self.render_toast_layer(&tokens, cx), ParentElement::child)
     }
 }
 
