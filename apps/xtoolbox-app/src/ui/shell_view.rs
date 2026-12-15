@@ -65,6 +65,8 @@ pub struct AppShellWindow {
     pub(super) checking_updates: bool,
     pub(super) last_update_summary: Option<String>,
     pub(super) busy_artifact_sha: Option<String>,
+    pub(super) busy_component: Option<String>,
+    pub(super) component_install_log: Vec<String>,
     pub(super) toasts: Vec<CupertinoToast>,
     pub(super) next_toast_id: u64,
     pub(super) focus_handle: FocusHandle,
@@ -135,6 +137,8 @@ impl AppShellWindow {
             checking_updates: false,
             last_update_summary: None,
             busy_artifact_sha: None,
+            busy_component: None,
+            component_install_log: Vec::new(),
             toasts: Vec::new(),
             next_toast_id: 0,
             focus_handle: cx.focus_handle(),
@@ -723,6 +727,7 @@ impl AppShellWindow {
         cx: &mut Context<'_, Self>,
     ) -> impl IntoElement {
         let body = match self.active_section {
+            NavSection::Components => self.render_components_page(tokens, cx),
             NavSection::AppleStore => self.render_apple_store_page(tokens, cx),
             NavSection::Appearance => self.render_appearance_page(window, tokens, cx),
             NavSection::About => self.render_about_page(window, tokens, cx),

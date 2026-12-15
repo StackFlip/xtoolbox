@@ -1201,6 +1201,44 @@ impl DaemonClient {
         )
     }
 
+    /// Pins or unpins a component version in `CONFIG/config.toml` via `components.pin`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when `version` fails identifier validation or the RPC call fails.
+    pub fn components_pin(
+        &self,
+        component: ComponentId,
+        version: Option<&str>,
+    ) -> Result<Option<String>, CoreError> {
+        let params = if let Some(ver) = version {
+            validate_version_str(ver)?;
+            json!({ "component": component.as_str(), "version": ver })
+        } else {
+            json!({ "component": component.as_str(), "unset": true })
+        };
+        let _reply = self.call_json("components.pin", params)?;
+        Ok(version.map(str::to_owned))
+    }
+
+    /// Atomically rolls back `component` to its previously active version via `components.rollback`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates socket or RPC errors (including when no rollback target exists).
+    pub fn components_rollback(&self, component: ComponentId) -> Result<String, CoreError> {
+        let reply = self.call_json(
+            "components.rollback",
+            json!({ "component": component.as_str() }),
+        )?;
+        let restored = reply
+            .get("restored_version")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("previous version")
+            .to_owned();
+        Ok(restored)
+    }
+
     /// Persists the preferred Linux container engine (`podman` or `docker`) via `engine.set`.
     ///
     /// # Errors
@@ -1732,5 +1770,16 @@ mod tests {
             validate_sha256_hex(&"A".repeat(64)).unwrap(),
             "a".repeat(64)
         );
+    }
+
+    #[test]
+    fn components_pin_rejects_invalid_versions_before_connecting() {
+        let client = DaemonClient::new(PathBuf::from("/nonexistent/rpc.sock"));
+        for bad in ["", "../1.0", "1.0 beta"] {
+            assert!(matches!(
+                client.components_pin(ComponentId::Xtool, Some(bad)),
+                Err(CoreError::InvalidVersion { .. })
+            ));
+        }
     }
 }

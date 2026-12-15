@@ -65,7 +65,7 @@ use crate::ui::shell_view::AppShellWindow;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(180);
 const APPLE_DOWNLOAD_POLL_INTERVAL: Duration = Duration::from_millis(300);
-const LOG_POLL_INTERVAL: Duration = Duration::from_millis(80);
+pub(super) const LOG_POLL_INTERVAL: Duration = Duration::from_millis(80);
 
 /// Visual transfer phase shared between the `Xcode` and `iOS Simulator Runtime` rows.
 #[derive(Clone, Copy)]
@@ -2946,7 +2946,7 @@ fn apply_log_batch(
     cx.notify();
 }
 
-fn drain_log_channel(rx: &std::sync::mpsc::Receiver<String>) -> (Vec<String>, bool) {
+pub(super) fn drain_log_channel(rx: &std::sync::mpsc::Receiver<String>) -> (Vec<String>, bool) {
     let mut batch = Vec::new();
     loop {
         match rx.try_recv() {

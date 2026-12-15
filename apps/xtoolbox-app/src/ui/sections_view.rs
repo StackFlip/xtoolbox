@@ -15,7 +15,7 @@ use crate::ui::nav::NavSection;
 use crate::ui::shell_view::AppShellWindow;
 
 impl AppShellWindow {
-    fn render_resume_setup_banner(
+    pub(super) fn render_resume_setup_banner(
         &self,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
