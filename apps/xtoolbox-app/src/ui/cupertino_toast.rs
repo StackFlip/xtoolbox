@@ -23,6 +23,9 @@ pub const TOAST_SUCCESS_TTL: Duration = Duration::from_millis(4_000);
 /// Auto-dismiss duration for error toasts.
 pub const TOAST_ERROR_TTL: Duration = Duration::from_millis(6_000);
 
+/// Grace period before auto-dismissing a toast after the pointer leaves.
+pub const TOAST_UNHOVER_RESUME_TTL: Duration = Duration::from_millis(2_000);
+
 /// Slide-and-fade entrance duration in milliseconds.
 pub const TOAST_ENTER_DURATION: Duration = Duration::from_millis(220);
 
@@ -53,6 +56,10 @@ pub struct CupertinoToast {
     pub message: String,
     /// Whether the toast is currently playing its exit slide/fade animation.
     pub closing: bool,
+    /// Whether the pointer is currently hovering over this toast.
+    pub hovered: bool,
+    /// Monotonic timer token incremented on hover/unhover to cancel stale timers.
+    pub timer_generation: u64,
 }
 
 /// Appends a new toast to `toasts` while enforcing [`MAX_VISIBLE_TOASTS`],
@@ -72,12 +79,43 @@ pub fn push_toast_bounded(
         title,
         message,
         closing: false,
+        hovered: false,
+        timer_generation: 0,
     });
     let overflow = toasts.len().saturating_sub(MAX_VISIBLE_TOASTS);
     if overflow > 0 {
         toasts.drain(..overflow);
     }
     id
+}
+
+/// Updates hover state for the toast matching `id` and bumps its timer token,
+/// returning `Some(new_generation)` when state changed for a non-closing toast.
+#[must_use]
+pub fn set_toast_hovered(toasts: &mut [CupertinoToast], id: u64, hovered: bool) -> Option<u64> {
+    let toast = toasts.iter_mut().find(|item| item.id == id)?;
+    if toast.closing || toast.hovered == hovered {
+        return None;
+    }
+    toast.hovered = hovered;
+    toast.timer_generation = toast.timer_generation.wrapping_add(1);
+    Some(toast.timer_generation)
+}
+
+/// Returns `true` when an auto-dismiss timer matching `(id, expected_generation)`
+/// should dismiss the toast (not hovered, not closing, and token still current).
+#[must_use]
+pub fn should_auto_dismiss_toast(
+    toasts: &[CupertinoToast],
+    id: u64,
+    expected_generation: u64,
+) -> bool {
+    toasts
+        .iter()
+        .find(|item| item.id == id)
+        .is_some_and(|toast| {
+            !toast.closing && !toast.hovered && toast.timer_generation == expected_generation
+        })
 }
 
 /// Marks the toast matching `id` as closing; returns `false` if missing or
@@ -106,21 +144,23 @@ pub const fn ttl_for_kind(kind: ToastKind) -> Duration {
 /// Renders the animated AirDrop-style toast stack cleared below the 46px
 /// workspace top bar, returning `None` when `toasts` is empty.
 #[must_use]
-pub fn render_toast_stack<F>(
+pub fn render_toast_stack<F, H>(
     toasts: &[CupertinoToast],
     tokens: &CupertinoTokens,
     icons: &IconRegistry,
     on_dismiss: F,
+    on_hover: H,
 ) -> Option<Div>
 where
     F: Fn(u64, &mut Window, &mut App) + Clone + 'static,
+    H: Fn(u64, bool, &mut Window, &mut App) + Clone + 'static,
 {
     if toasts.is_empty() {
         return None;
     }
-    let children = toasts
-        .iter()
-        .map(|toast| render_toast_wrapper(toast, tokens, icons, on_dismiss.clone()));
+    let children = toasts.iter().map(|toast| {
+        render_toast_wrapper(toast, tokens, icons, on_dismiss.clone(), on_hover.clone())
+    });
     Some(
         div()
             .absolute()
@@ -133,28 +173,30 @@ where
     )
 }
 
-fn render_toast_wrapper<F>(
+fn render_toast_wrapper<F, H>(
     toast: &CupertinoToast,
     tokens: &CupertinoTokens,
     icons: &IconRegistry,
     on_dismiss: F,
+    on_hover: H,
 ) -> AnyElement
 where
     F: Fn(u64, &mut Window, &mut App) + Clone + 'static,
+    H: Fn(u64, bool, &mut Window, &mut App) + Clone + 'static,
 {
     let toast_id = toast.id;
     let closing = toast.closing;
-    let group_name = SharedString::from(format!("cupertino-toast-group-{toast_id}"));
     let card = render_toast_card(toast, tokens, icons, on_dismiss.clone());
-    let badge = render_toast_close_badge(toast_id, group_name.clone(), tokens, on_dismiss);
+    let badge = render_toast_close_badge(toast_id, toast.hovered, tokens, on_dismiss);
     let wrapper = div()
         .id(SharedString::from(format!(
             "cupertino-toast-wrap-{toast_id}"
         )))
         .relative()
+        .occlude()
         .pt(px(7.))
         .pl(px(7.))
-        .group(group_name)
+        .on_hover(move |hovered, window, cx| on_hover(toast_id, *hovered, window, cx))
         .child(card)
         .child(badge);
     let anim_id = ElementId::NamedInteger(
@@ -188,7 +230,6 @@ where
         .id(SharedString::from(format!(
             "cupertino-toast-card-{toast_id}"
         )))
-        .occlude()
         .w(px(320.))
         .rounded(px(14.))
         .bg(tokens.elevated)
@@ -270,7 +311,7 @@ fn render_toast_card_body(title: &'static str, message: String, tokens: &Cuperti
 
 fn render_toast_close_badge<F>(
     toast_id: u64,
-    group_name: SharedString,
+    hovered: bool,
     tokens: &CupertinoTokens,
     on_dismiss: F,
 ) -> AnyElement
@@ -298,8 +339,7 @@ where
         .cursor_pointer()
         .text_color(tokens.label_secondary)
         .hover(move |style| style.bg(hover_fill).text_color(hover_icon))
-        .invisible()
-        .group_hover(group_name, Styled::visible)
+        .when(!hovered, Styled::invisible)
         .on_click(move |_, window, cx| {
             cx.stop_propagation();
             on_dismiss(toast_id, window, cx);
@@ -421,5 +461,33 @@ mod tests {
         assert_eq!(toast_card_shadow(0.0).len(), 2);
         assert_eq!(toast_card_shadow(5.0), toast_card_shadow(1.0));
         assert_eq!(close_badge_shadow().len(), 1);
+    }
+
+    #[test]
+    fn hover_pauses_auto_dismiss_and_ignores_closing_toasts() {
+        let mut toasts = Vec::new();
+        let mut next_id = 0_u64;
+        let id = push_toast_bounded(
+            &mut toasts,
+            &mut next_id,
+            ToastKind::Success,
+            "Update Check",
+            String::from("Up to date on the stable track."),
+        );
+
+        assert!(should_auto_dismiss_toast(&toasts, id, 0));
+        assert_eq!(set_toast_hovered(&mut toasts, id, true), Some(1));
+        assert_eq!(set_toast_hovered(&mut toasts, id, true), None);
+        assert!(!should_auto_dismiss_toast(&toasts, id, 0));
+        assert!(!should_auto_dismiss_toast(&toasts, id, 1));
+
+        assert_eq!(set_toast_hovered(&mut toasts, id, false), Some(2));
+        assert!(!should_auto_dismiss_toast(&toasts, id, 0));
+        assert!(!should_auto_dismiss_toast(&toasts, id, 1));
+        assert!(should_auto_dismiss_toast(&toasts, id, 2));
+
+        assert!(mark_toast_closing(&mut toasts, id));
+        assert_eq!(set_toast_hovered(&mut toasts, id, true), None);
+        assert!(!should_auto_dismiss_toast(&toasts, id, 2));
     }
 }

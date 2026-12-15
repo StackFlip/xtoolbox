@@ -30,8 +30,9 @@ use crate::theme::icons::{IconRegistry, default_icon_svg_search_dirs};
 use crate::theme::phosphor_assets::{AppAssets, BrandIconSize, PreloadedBrandIcon};
 use crate::ui::cupertino_controls::{app_brand_icon, cupertino_pill};
 use crate::ui::cupertino_toast::{
-    CupertinoToast, TOAST_EXIT_DURATION, ToastKind, mark_toast_closing, push_toast_bounded,
-    render_toast_stack, ttl_for_kind,
+    CupertinoToast, TOAST_EXIT_DURATION, TOAST_UNHOVER_RESUME_TTL, ToastKind, mark_toast_closing,
+    push_toast_bounded, render_toast_stack, set_toast_hovered, should_auto_dismiss_toast,
+    ttl_for_kind,
 };
 use crate::ui::nav::{NavGroup, NavSection};
 use xtoolbox_core::manifest::Channel;
@@ -262,14 +263,34 @@ impl AppShellWindow {
             title,
             message,
         );
-        let ttl = ttl_for_kind(kind);
+        Self::schedule_toast_auto_dismiss(id, 0, ttl_for_kind(kind), cx);
+        cx.notify();
+    }
+
+    fn schedule_toast_auto_dismiss(
+        id: u64,
+        generation: u64,
+        delay: std::time::Duration,
+        cx: &mut Context<'_, Self>,
+    ) {
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(ttl).await;
+            cx.background_executor().timer(delay).await;
             drop(this.update(cx, |shell, cx| {
-                shell.begin_dismiss_toast(id, cx);
+                if should_auto_dismiss_toast(&shell.toasts, id, generation) {
+                    shell.begin_dismiss_toast(id, cx);
+                }
             }));
         })
         .detach();
+    }
+
+    pub(super) fn set_toast_hovered(&mut self, id: u64, hovered: bool, cx: &mut Context<'_, Self>) {
+        let Some(generation) = set_toast_hovered(&mut self.toasts, id, hovered) else {
+            return;
+        };
+        if !hovered {
+            Self::schedule_toast_auto_dismiss(id, generation, TOAST_UNHOVER_RESUME_TTL, cx);
+        }
         cx.notify();
     }
 
@@ -289,10 +310,19 @@ impl AppShellWindow {
     }
 
     fn render_toast_layer(&self, tokens: &CupertinoTokens, cx: &Context<'_, Self>) -> Option<Div> {
-        let weak = cx.entity().downgrade();
-        render_toast_stack(&self.toasts, tokens, &self.icons, move |id, _window, cx| {
-            drop(weak.update(cx, |shell, cx| shell.begin_dismiss_toast(id, cx)));
-        })
+        let weak_dismiss = cx.entity().downgrade();
+        let weak_hover = cx.entity().downgrade();
+        render_toast_stack(
+            &self.toasts,
+            tokens,
+            &self.icons,
+            move |id, _window, cx| {
+                drop(weak_dismiss.update(cx, |shell, cx| shell.begin_dismiss_toast(id, cx)));
+            },
+            move |id, hovered, _window, cx| {
+                drop(weak_hover.update(cx, |shell, cx| shell.set_toast_hovered(id, hovered, cx)));
+            },
+        )
     }
 
     pub(super) fn select_section(&mut self, section: NavSection, cx: &mut Context<'_, Self>) {
