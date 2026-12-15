@@ -58,9 +58,9 @@ impl NavSection {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Components => "Components",
+            Self::Components => "Overview",
             Self::Simulators => "Simulators",
-            Self::AppleStore => "Apple Store",
+            Self::AppleStore => "Xcode & Runtimes",
             Self::UploadSign => "Upload & Sign",
             Self::ToolsMcp => "Tools & MCP",
             Self::Appearance => "Appearance",
@@ -81,13 +81,13 @@ impl NavSection {
     #[must_use]
     pub const fn subtitle(self) -> &'static str {
         match self {
-            Self::Components => "Managed toolchain versions, pins, and offline rollback",
+            Self::Components => "Development environment readiness, core build tools, and updates",
             Self::Simulators => "iOS Simulator runtimes, devices, and standby pool",
-            Self::AppleStore => "Content-addressed Apple packages under DATA/apple",
+            Self::AppleStore => "Xcode SDKs and iOS Simulator runtimes downloaded from Apple",
             Self::UploadSign => "App Store Connect uploads and local distribution signing",
-            Self::ToolsMcp => "MCP configuration, Browser Hub, and crash symbolication",
+            Self::ToolsMcp => "Developer helpers, AI integrations, and crash logs",
             Self::Appearance => "Window appearance, macOS system accent, and typography",
-            Self::About => "Application version, release track, CLI shims, and legal notices",
+            Self::About => "Application version, update channel, CLI shims, and legal notices",
         }
     }
 

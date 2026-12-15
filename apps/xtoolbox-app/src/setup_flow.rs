@@ -1120,25 +1120,70 @@ pub fn is_usbmuxd_ready(snapshot: Option<&DaemonShellSnapshot>, probe: &SetupHos
     })
 }
 
+/// Installation readiness of Apple's Xcode toolchain or locally saved archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XcodeReadiness {
+    /// Neither an active macOS Xcode installation nor a saved `Xcode.xip` exists.
+    NotInstalled,
+    /// An `Xcode.xip` archive is saved locally, without an active SDK extraction reference.
+    Downloaded,
+    /// Active Xcode on macOS or an `Xcode.xip` linked to an extracted SDK (`xtool-sdk*`).
+    Configured,
+}
+
 /// Returns `true` when an `Xcode.xip` artifact is present in `DATA/apple` or active on macOS.
 #[must_use]
 pub fn is_xcode_ready(snapshot: Option<&DaemonShellSnapshot>, is_macos: bool) -> bool {
+    xcode_readiness_state(snapshot, is_macos) != XcodeReadiness::NotInstalled
+}
+
+/// Distinguishes `NotInstalled`, `Downloaded`, and `Configured` Xcode readiness.
+#[must_use]
+pub fn xcode_readiness_state(
+    snapshot: Option<&DaemonShellSnapshot>,
+    is_macos: bool,
+) -> XcodeReadiness {
     let Some(snap) = snapshot else {
-        return false;
+        return XcodeReadiness::NotInstalled;
     };
-    if snap
-        .apple_artifacts
-        .iter()
-        .any(|artifact| artifact.kind == AppleArtifactKind::XcodeXip)
-    {
-        return true;
-    }
-    is_macos
+    if is_macos
         && snap
             .doctor
             .checks
             .iter()
             .any(|check| check.id == "xcode_installation" && check.status == CheckStatus::Ok)
+    {
+        return XcodeReadiness::Configured;
+    }
+    let mut has_archive = false;
+    for artifact in &snap.apple_artifacts {
+        if artifact.kind == AppleArtifactKind::XcodeXip {
+            has_archive = true;
+            if artifact
+                .references
+                .iter()
+                .any(|tag| tag == "xtool-sdk" || tag.starts_with("xtool-sdk-"))
+            {
+                return XcodeReadiness::Configured;
+            }
+        }
+    }
+    if has_archive {
+        XcodeReadiness::Downloaded
+    } else {
+        XcodeReadiness::NotInstalled
+    }
+}
+
+/// Returns `true` when Setup needs Linux system packages (`usbmuxd` or OS keyring) via `pkexec`.
+#[must_use]
+pub fn core_setup_needs_privileged_packages(
+    snapshot: Option<&DaemonShellSnapshot>,
+    probe: &SetupHostProbe,
+) -> bool {
+    missing_core_install_items(snapshot, probe)
+        .iter()
+        .any(|item| matches!(item, CoreInstallItem::Usbmuxd | CoreInstallItem::Keyring))
 }
 
 /// Returns `true` when an iOS Simulator runtime matching `runtime_version` (e.g. `"26.5"` or `"27.0"`)
@@ -1999,5 +2044,102 @@ mod tests {
         let after = scan_resumable_apple_downloads(&paths);
         assert!(after.xcode.is_none());
         assert!(after.simulator.is_some());
+    }
+
+    fn snapshot_with(
+        artifacts: Vec<xtoolbox_core::apple_store::AppleArtifactRecord>,
+        checks: Vec<xtoolbox_core::doctor::DoctorCheck>,
+    ) -> DaemonShellSnapshot {
+        DaemonShellSnapshot {
+            status: crate::daemon::DaemonStatusPayload {
+                version: String::from("0.1.0-dev"),
+                channel: String::from("stable"),
+                bare_shims: false,
+                container_engine: None,
+                data_dir: std::path::PathBuf::from("/tmp/data"),
+                state_dir: std::path::PathBuf::from("/tmp/state"),
+            },
+            components: crate::daemon::ComponentsSummaryPayload {
+                channel: String::from("stable"),
+                components: Vec::new(),
+            },
+            doctor: DoctorReport {
+                ok: true,
+                os: String::from("linux"),
+                arch: String::from("x86_64"),
+                checks,
+            },
+            apple_artifacts: artifacts,
+            prepared_runtimes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn xcode_readiness_distinguishes_not_installed_downloaded_and_configured() {
+        use xtoolbox_core::apple_store::AppleArtifactRecord;
+        use xtoolbox_core::doctor::DoctorCheck;
+
+        assert_eq!(
+            xcode_readiness_state(None, false),
+            XcodeReadiness::NotInstalled
+        );
+        let empty = snapshot_with(vec![], vec![]);
+        assert_eq!(
+            xcode_readiness_state(Some(&empty), false),
+            XcodeReadiness::NotInstalled
+        );
+
+        let downloaded = snapshot_with(
+            vec![AppleArtifactRecord {
+                sha256: "a".repeat(64),
+                kind: AppleArtifactKind::XcodeXip,
+                version: Some(String::from("16.3")),
+                original_filename: String::from("Xcode_16.3.xip"),
+                bytes: 100,
+                imported_at_unix: 1,
+                references: vec![],
+            }],
+            vec![],
+        );
+        assert_eq!(
+            xcode_readiness_state(Some(&downloaded), false),
+            XcodeReadiness::Downloaded
+        );
+        assert!(is_xcode_ready(Some(&downloaded), false));
+
+        let configured_sdk = snapshot_with(
+            vec![AppleArtifactRecord {
+                sha256: "b".repeat(64),
+                kind: AppleArtifactKind::XcodeXip,
+                version: Some(String::from("16.3")),
+                original_filename: String::from("Xcode_16.3.xip"),
+                bytes: 100,
+                imported_at_unix: 1,
+                references: vec![String::from("xtool-sdk-16.3")],
+            }],
+            vec![],
+        );
+        assert_eq!(
+            xcode_readiness_state(Some(&configured_sdk), false),
+            XcodeReadiness::Configured
+        );
+
+        let macos_ok = snapshot_with(
+            vec![],
+            vec![DoctorCheck {
+                id: String::from("xcode_installation"),
+                status: CheckStatus::Ok,
+                summary: String::from("ok"),
+                detail: String::new(),
+            }],
+        );
+        assert_eq!(
+            xcode_readiness_state(Some(&macos_ok), true),
+            XcodeReadiness::Configured
+        );
+        assert_eq!(
+            xcode_readiness_state(Some(&macos_ok), false),
+            XcodeReadiness::NotInstalled
+        );
     }
 }

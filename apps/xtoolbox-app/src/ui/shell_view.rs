@@ -21,7 +21,7 @@ use crate::prefs::{
 use crate::setup_flow::{RootMode, SetupUiState, resolve_initial_root_mode};
 use crate::theme::cupertino::{
     AccentPalette, AccentPreference, AppearancePreference, CupertinoTokens, SystemAccent,
-    appearance_label, detect_system_accent, hsla_to_rgb_hex, sync_component_theme,
+    detect_system_accent, hsla_to_rgb_hex, sync_component_theme,
 };
 use crate::theme::fonts::{
     TypographyOptions, TypographyResolution, default_font_search_dirs, load_typography,
@@ -64,6 +64,8 @@ pub struct AppShellWindow {
     pub(super) active_section: NavSection,
     pub(super) checking_updates: bool,
     pub(super) last_update_summary: Option<String>,
+    pub(super) updates_available: usize,
+    pub(super) components_advanced_open: bool,
     pub(super) busy_artifact_sha: Option<String>,
     pub(super) busy_component: Option<String>,
     pub(super) component_install_log: Vec<String>,
@@ -136,6 +138,8 @@ impl AppShellWindow {
             active_section: NavSection::Components,
             checking_updates: false,
             last_update_summary: None,
+            updates_available: 0,
+            components_advanced_open: false,
             busy_artifact_sha: None,
             busy_component: None,
             component_install_log: Vec::new(),
@@ -505,8 +509,10 @@ impl AppShellWindow {
                 shell.checking_updates = false;
                 match result {
                     Ok(summary) => {
+                        shell.updates_available = summary.updates_available;
                         shell.last_update_summary = Some(summary.message.clone());
                         Self::push_status_toast(window, cx, true, "Update Check", summary.message);
+                        shell.trigger_daemon_connect(false, cx);
                     }
                     Err(err) => {
                         let detail = format!("Update check skipped: {err}");
@@ -655,27 +661,30 @@ impl AppShellWindow {
     }
 
     fn section_badge(&self, section: NavSection) -> Option<String> {
-        let DaemonConnectionState::Connected(snap) = &self.daemon_state else {
-            return None;
-        };
-        match section {
-            NavSection::Components => Some(snap.components.components.len().to_string()),
-            NavSection::Simulators => Some(snap.prepared_runtimes.len().to_string()),
-            NavSection::AppleStore => Some(snap.apple_artifacts.len().to_string()),
-            _ => None,
-        }
+        compute_section_badge(section, self.daemon_snapshot(), self.updates_available)
     }
 
-    fn render_top_bar(&self, effective: WindowAppearance, tokens: &CupertinoTokens) -> Div {
-        let mode_label = format!("{} Mode", appearance_label(effective));
-        let (daemon_label, daemon_color) = match &self.daemon_state {
-            DaemonConnectionState::Connecting => ("Connecting...", tokens.accent),
-            DaemonConnectionState::Connected(_) => ("Daemon Connected", tokens.ok),
-            DaemonConnectionState::Offline(_) => ("Daemon Offline", tokens.warn),
+    fn render_top_bar(&self, tokens: &CupertinoTokens, cx: &mut Context<'_, Self>) -> Div {
+        let sandbox_badge = self
+            .launch
+            .sandbox_root
+            .is_some()
+            .then(|| cupertino_pill("Sandbox", tokens.warn, tokens));
+        let service_badge = match &self.daemon_state {
+            DaemonConnectionState::Connecting => {
+                Some(cupertino_pill("Connecting…", tokens.accent, tokens).into_any_element())
+            }
+            DaemonConnectionState::Connected(_) => None,
+            DaemonConnectionState::Offline(_) => Some(
+                cupertino_pill("Offline · Retry", tokens.warn, tokens)
+                    .id("top-bar-service-retry")
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.trigger_daemon_connect(true, cx);
+                    }))
+                    .into_any_element(),
+            ),
         };
-        let sandbox_badge = self.launch.sandbox_root.as_ref().map(|root| {
-            cupertino_pill(format!("Sandbox · {}", root.display()), tokens.warn, tokens)
-        });
 
         div()
             .flex()
@@ -708,16 +717,17 @@ impl AppShellWindow {
                             .child(self.active_section.label()),
                     ),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_2()
-                    .when_some(sandbox_badge, ParentElement::child)
-                    .child(cupertino_pill(daemon_label, daemon_color, tokens))
-                    .child(cupertino_pill(mode_label, tokens.label_secondary, tokens)),
-            )
+            .when(sandbox_badge.is_some() || service_badge.is_some(), |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_2()
+                        .when_some(sandbox_badge, ParentElement::child)
+                        .when_some(service_badge, ParentElement::child),
+                )
+            })
     }
 
     fn render_content_pane(
@@ -774,9 +784,7 @@ impl AppShellWindow {
 
 impl Render for AppShellWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
-        let effective = self.effective_appearance(window);
         let tokens = self.effective_tokens(window);
-
         let root = div()
             .id("xtoolbox-shell-root")
             .track_focus(&self.focus_handle)
@@ -801,7 +809,7 @@ impl Render for AppShellWindow {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .child(self.render_top_bar(effective, &tokens))
+                    .child(self.render_top_bar(&tokens, cx))
                     .child(self.render_content_pane(window, &tokens, cx)),
             ),
         };
@@ -876,9 +884,34 @@ pub fn run_app(launch: ResolvedLaunch) {
         });
 }
 
+fn compute_section_badge(
+    section: NavSection,
+    snap: Option<&crate::daemon::DaemonShellSnapshot>,
+    updates_available: usize,
+) -> Option<String> {
+    match section {
+        NavSection::Components => (updates_available > 0).then(|| updates_available.to_string()),
+        NavSection::Simulators => snap
+            .filter(|data| !data.prepared_runtimes.is_empty())
+            .map(|data| data.prepared_runtimes.len().to_string()),
+        NavSection::AppleStore => snap
+            .filter(|data| !data.apple_artifacts.is_empty())
+            .map(|data| data.apple_artifacts.len().to_string()),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
+    use crate::daemon::{
+        ComponentEntrySummary, ComponentsSummaryPayload, DaemonShellSnapshot, DaemonStatusPayload,
+    };
+    use xtoolbox_core::apple_store::{AppleArtifactKind, AppleArtifactRecord};
+    use xtoolbox_core::doctor::DoctorReport;
+    use xtoolbox_core::xsim::PreparedRuntimeInfo;
 
     fn assert_render<T: Render>() {}
 
@@ -889,5 +922,80 @@ mod tests {
             assert!(DEFAULT_WINDOW_HEIGHT >= MIN_WINDOW_HEIGHT);
         }
         assert_render::<AppShellWindow>();
+    }
+
+    #[test]
+    fn section_badge_hides_zero_and_slot_counts_and_surfaces_updates_only() {
+        let mut snap = DaemonShellSnapshot {
+            status: DaemonStatusPayload {
+                version: String::from("0.1.0-dev"),
+                channel: String::from("stable"),
+                bare_shims: false,
+                container_engine: None,
+                data_dir: PathBuf::from("/tmp/data"),
+                state_dir: PathBuf::from("/tmp/state"),
+            },
+            components: ComponentsSummaryPayload {
+                channel: String::from("stable"),
+                components: vec![ComponentEntrySummary {
+                    component: String::from("xtool"),
+                    active: None,
+                    previous: None,
+                    installed: vec![],
+                    pinned: None,
+                    rollback_available: false,
+                }],
+            },
+            doctor: DoctorReport {
+                ok: true,
+                os: String::from("linux"),
+                arch: String::from("x86_64"),
+                checks: vec![],
+            },
+            apple_artifacts: vec![],
+            prepared_runtimes: vec![],
+        };
+
+        assert_eq!(
+            compute_section_badge(NavSection::Components, Some(&snap), 0),
+            None
+        );
+        assert_eq!(
+            compute_section_badge(NavSection::Components, Some(&snap), 2),
+            Some(String::from("2"))
+        );
+        assert_eq!(
+            compute_section_badge(NavSection::Simulators, Some(&snap), 0),
+            None
+        );
+        assert_eq!(
+            compute_section_badge(NavSection::AppleStore, Some(&snap), 0),
+            None
+        );
+
+        snap.apple_artifacts.push(AppleArtifactRecord {
+            sha256: "a".repeat(64),
+            kind: AppleArtifactKind::XcodeXip,
+            version: Some(String::from("16.3")),
+            original_filename: String::from("Xcode.xip"),
+            bytes: 100,
+            imported_at_unix: 1,
+            references: vec![],
+        });
+        snap.prepared_runtimes.push(PreparedRuntimeInfo {
+            id: String::from("ios-26.5"),
+            version: String::from("26.5"),
+            build_version: String::from("22F77"),
+            path: PathBuf::from("/tmp/rt"),
+            prefix_dir: PathBuf::from("/tmp/prefix"),
+        });
+        assert_eq!(
+            compute_section_badge(NavSection::AppleStore, Some(&snap), 0),
+            Some(String::from("1"))
+        );
+        assert_eq!(
+            compute_section_badge(NavSection::Simulators, Some(&snap), 0),
+            Some(String::from("1"))
+        );
     }
 }

@@ -12,8 +12,8 @@ use crate::theme::cupertino::CupertinoTokens;
 use crate::theme::icons::AppIcon;
 use crate::ui::cupertino_controls::{
     CupertinoButtonLabel, CupertinoButtonSize, CupertinoButtonVariant, cupertino_button,
-    cupertino_pill, cupertino_settings_group, cupertino_warning_callout, mono_code_chip,
-    section_heading, tabular_font,
+    cupertino_pill, cupertino_settings_group, cupertino_warning_callout, section_heading,
+    tabular_font,
 };
 use crate::ui::shell_view::AppShellWindow;
 
@@ -236,23 +236,23 @@ impl AppShellWindow {
         match &self.daemon_state {
             DaemonConnectionState::Connecting => {
                 group = group.child(render_artifact_status_row(
-                    "Connecting to xtoolbox daemon over STATE/rpc.sock…",
+                    "Connecting to background service…",
                     None,
                     tokens,
                     cx,
                 ));
             }
-            DaemonConnectionState::Offline(err) => {
+            DaemonConnectionState::Offline(_) => {
                 group = group.child(render_artifact_status_row(
-                    &format!("Daemon offline ({err})"),
-                    Some("Reconnect"),
+                    "Background service unavailable.",
+                    Some("Retry"),
                     tokens,
                     cx,
                 ));
             }
             DaemonConnectionState::Connected(snap) if snap.apple_artifacts.is_empty() => {
                 group = group.child(render_artifact_status_row(
-                    "No Apple artifacts stored in DATA/apple yet. Download Xcode or a Simulator runtime above, or import a local .xip archive.",
+                    "No Xcode or iOS Simulator downloads saved yet. Download one above or import a local .xip archive.",
                     None,
                     tokens,
                     cx,
@@ -276,7 +276,7 @@ impl AppShellWindow {
             .flex()
             .flex_col()
             .gap_2()
-            .child(section_heading("Stored Artifacts (DATA/apple)", tokens))
+            .child(section_heading("Downloaded Files", tokens))
             .child(group)
     }
 
@@ -287,12 +287,12 @@ impl AppShellWindow {
             DaemonConnectionState::Connected(snap) => {
                 let count = snap.apple_artifacts.len();
                 let bytes = artifact_total_bytes(&snap.apple_artifacts);
-                let noun = if count == 1 { "artifact" } else { "artifacts" };
-                format!("{count} {noun} · {} stored", format_gigabytes(bytes))
+                let noun = if count == 1 { "item" } else { "items" };
+                format!("{count} {noun} · {} saved", format_gigabytes(bytes))
             }
-            DaemonConnectionState::Connecting => String::from("Loading DATA/apple index…"),
+            DaemonConnectionState::Connecting => String::from("Checking downloaded files…"),
             DaemonConnectionState::Offline(_) => {
-                String::from("Connect daemon to inspect stored archives")
+                String::from("Reconnect to inspect saved downloads")
             }
         };
 
@@ -317,7 +317,7 @@ impl AppShellWindow {
                             .text_size(px(13.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(tokens.label)
-                            .child("Content-Addressed Blobs"),
+                            .child("Saved Apple Downloads"),
                     )
                     .child(
                         div()
@@ -477,11 +477,16 @@ impl AppShellWindow {
                     .text_color(tokens.label_secondary)
                     .child(record.original_filename.clone()),
             )
-            .child(mono_code_chip(
-                short_hash,
-                self.typography.mono_family.clone(),
-                tokens,
-            ));
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .font(tabular_font(
+                        self.typography.mono_family.clone(),
+                        FontWeight::NORMAL,
+                    ))
+                    .text_color(tokens.label_tertiary)
+                    .child(short_hash),
+            );
 
         let mut col = div()
             .flex()
@@ -492,15 +497,7 @@ impl AppShellWindow {
             .child(heading)
             .child(meta_line);
 
-        if !record.references.is_empty() {
-            let mut refs_row = div().flex().flex_wrap().items_center().gap(px(6.));
-            for reference in &record.references {
-                refs_row = refs_row.child(cupertino_pill(
-                    format!("In use: {reference}"),
-                    tokens.label_secondary,
-                    tokens,
-                ));
-            }
+        if let Some(refs_row) = render_artifact_refs(&record.references, tokens) {
             col = col.child(refs_row);
         }
         col
@@ -533,8 +530,8 @@ impl AppShellWindow {
                             window,
                             cx,
                             true,
-                            "Artifact Removed",
-                            format!("Removed {label} from DATA/apple."),
+                            "Download Removed",
+                            format!("Removed {label} from saved downloads."),
                         );
                         shell.trigger_daemon_connect(false, cx);
                         shell.trigger_host_probe(cx);
@@ -589,6 +586,21 @@ fn render_artifact_status_row(
         );
     }
     row
+}
+
+fn render_artifact_refs(references: &[String], tokens: &CupertinoTokens) -> Option<Div> {
+    if references.is_empty() {
+        return None;
+    }
+    let mut refs_row = div().flex().flex_wrap().items_center().gap(px(6.));
+    for reference in references {
+        refs_row = refs_row.child(cupertino_pill(
+            format!("In use: {reference}"),
+            tokens.label_secondary,
+            tokens,
+        ));
+    }
+    Some(refs_row)
 }
 
 fn short_sha256(sha256: &str) -> &str {

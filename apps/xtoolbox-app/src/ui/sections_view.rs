@@ -82,7 +82,7 @@ impl AppShellWindow {
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
-        let show_resume = section == NavSection::Components
+        let show_resume = matches!(section, NavSection::Simulators | NavSection::UploadSign)
             && should_show_resume_setup_banner(
                 self.daemon_snapshot(),
                 self.setup_ui.banner_dismissed,
@@ -92,11 +92,14 @@ impl AppShellWindow {
             DaemonConnectionState::Connected(snap) => {
                 Self::render_connected_section_card(section, snap, tokens)
             }
-            DaemonConnectionState::Connecting => cupertino_card("Daemon Telemetry", tokens).child(
-                metadata_row("Status", "Connecting over STATE/rpc.sock...", false, tokens),
+            DaemonConnectionState::Connecting => cupertino_card("Service Status", tokens).child(
+                metadata_row("Status", "Connecting to background service…", false, tokens),
             ),
-            DaemonConnectionState::Offline(err) => cupertino_card("Daemon Offline", tokens)
-                .child(metadata_row("RPC Socket", err.clone(), false, tokens)),
+            DaemonConnectionState::Offline(err) => cupertino_card(
+                "Background Service Unavailable",
+                tokens,
+            )
+            .child(metadata_row("Status", err.clone(), false, tokens)),
         };
 
         div()
@@ -149,7 +152,7 @@ impl AppShellWindow {
         snap: &crate::daemon::DaemonShellSnapshot,
         tokens: &CupertinoTokens,
     ) -> Div {
-        let mut card = cupertino_card("Live Daemon Data", tokens);
+        let mut card = cupertino_card("Summary", tokens);
         match section {
             NavSection::Components => {
                 let total = snap.components.components.len();
@@ -215,26 +218,26 @@ impl AppShellWindow {
 const fn section_milestone_summary(section: NavSection) -> (&'static str, &'static str) {
     match section {
         NavSection::Components => (
-            "Milestone 5",
-            "Version installs, pinning, and offline rollback views arrive in Milestone 5.",
+            "Overview",
+            "Environment readiness, core build tools, and updates.",
         ),
         NavSection::Simulators => (
-            "Milestone 6",
-            "Simulator lifecycle, viewer launch, and standby pool arrive in Milestone 6.",
+            "Coming Soon",
+            "Create, boot, inspect, and manage iOS Simulator devices from here.",
         ),
         NavSection::AppleStore => (
-            "Milestone 4 / 7",
-            "Apple IDMSA downloads, Xcode.xip import, and runtime staging unlock in M4 & M7.",
+            "Xcode & Runtimes",
+            "Apple Account downloads, local Xcode import, and iOS runtime archives.",
         ),
         NavSection::UploadSign => (
-            "Milestone 8",
-            "Native App Store Connect upload & codesign verification arrive in Milestone 8.",
+            "Coming Soon",
+            "App Store Connect uploads and local distribution signing arrive here.",
         ),
         NavSection::ToolsMcp => (
-            "Milestone 8",
-            "MCP client setup, Browser Hub toggle, and .ips symbolication arrive in Milestone 8.",
+            "Coming Soon",
+            "AI client configuration, browser dashboard, and crash log symbolication.",
         ),
-        NavSection::Appearance | NavSection::About => ("Milestone 1", "Active shell section."),
+        NavSection::Appearance | NavSection::About => ("Active", "Settings section."),
     }
 }
 

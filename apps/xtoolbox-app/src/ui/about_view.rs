@@ -108,7 +108,19 @@ impl AppShellWindow {
                                 "Desktop v{} · Core CLI v{TOOLBOX_VERSION}",
                                 env!("CARGO_PKG_VERSION")
                             )),
-                    ),
+                    )
+                    .when_some(self.launch.sandbox_root.as_ref(), |this, root| {
+                        this.child(
+                            div()
+                                .text_size(px(11.))
+                                .font(crate::ui::cupertino_controls::tabular_font(
+                                    self.typography.mono_family.clone(),
+                                    FontWeight::NORMAL,
+                                ))
+                                .text_color(tokens.label_tertiary)
+                                .child(format!("Sandbox: {}", root.display())),
+                        )
+                    }),
             )
     }
 
@@ -199,7 +211,7 @@ impl AppShellWindow {
             .into_any_element();
 
         cupertino_settings_row(
-            "Update track",
+            "Update channel",
             "Release manifest channel used across managed toolchain components",
             control,
             true,
@@ -211,8 +223,8 @@ impl AppShellWindow {
         let btn = cupertino_button(
             "about-open-welcome",
             CupertinoButtonLabel::Text("Open"),
-            CupertinoButtonVariant::Filled,
-            CupertinoButtonSize::Large,
+            CupertinoButtonVariant::Bordered,
+            CupertinoButtonSize::Medium,
             false,
             tokens,
         )

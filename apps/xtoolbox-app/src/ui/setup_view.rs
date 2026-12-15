@@ -21,6 +21,7 @@ use gpui_kit::{
 use xtoolbox_core::apple_store::DEFAULT_DISK_SPACE_FLOOR_BYTES;
 use xtoolbox_core::completions::CompletionShell;
 use xtoolbox_core::doctor::CheckStatus;
+use xtoolbox_core::setup::load_setup_state;
 use xtoolbox_core::xsim::{
     ContainerEngine, RECOMMENDED_IOS_RUNTIME_ARM64, RECOMMENDED_IOS_RUNTIME_X86_64,
     install_plan_for_distro,
@@ -48,7 +49,8 @@ use crate::setup_flow::{
     ios_download_arch_arg, ios_runtime_cli_command, is_simulator_runtime_ready, is_usbmuxd_ready,
     is_xcode_ready, keyring_cli_command, missing_core_install_items, pkexec_keyring_argv,
     pkexec_usbmuxd_argv, poll_component_download_progress, resumable_download_fraction,
-    scan_resumable_apple_downloads, shell_source_command, usbmuxd_cli_command,
+    resume_pane_for_state, scan_resumable_apple_downloads, shell_source_command,
+    usbmuxd_cli_command,
 };
 use crate::theme::cupertino::CupertinoTokens;
 use crate::theme::icons::AppIcon;
@@ -159,10 +161,17 @@ impl AppShellWindow {
 
     pub(super) fn open_setup_stepper(&mut self, reentry: bool, cx: &mut Context<'_, Self>) {
         self.setup_ui.task_status = TaskStatus::Idle;
-        self.root_mode = RootMode::Setup {
-            pane: SetupPane::Greeting,
-            reentry,
+        let pane = if reentry {
+            SetupPane::Greeting
+        } else {
+            let setup_state = load_setup_state(&self.launch.paths).unwrap_or_default();
+            resume_pane_for_state(
+                &setup_state,
+                self.daemon_snapshot(),
+                &self.setup_ui.host_probe,
+            )
         };
+        self.root_mode = RootMode::Setup { pane, reentry };
         self.trigger_daemon_connect(false, cx);
         self.trigger_host_probe(cx);
         cx.notify();
@@ -1434,7 +1443,7 @@ impl AppShellWindow {
             })
     }
 
-    fn render_install_output_panel(
+    pub(super) fn render_install_output_panel(
         &self,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
