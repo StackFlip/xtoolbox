@@ -1,10 +1,12 @@
-//! macOS-style Light (`#ECECEC`) and Dark (`#1E1E1E`) color tokens modeled after
-//! `AppKit` semantic colors and the 8 macOS system accent palettes, projected onto
-//! `gpui-component`'s global [`Theme`].
+//! macOS-style Light Cupertino (`#F5F5F7`) and Dark Sequoia (`#242426`) color
+//! tokens modeled after `AppKit` semantic colors and the 8 macOS system accent
+//! palettes, projected onto `gpui-component`'s global [`Theme`].
+
+use std::process::{Command, Stdio};
 
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{App, Hsla, SharedString, WindowAppearance, px, rgb};
-use serde::{Deserialize, Serialize};
+use gpui_kit::{App, Hsla, Rgba, SharedString, WindowAppearance, px, rgb};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// User-selected window appearance preference.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -13,9 +15,9 @@ pub enum AppearancePreference {
     /// Automatically follow the host OS light/dark appearance.
     #[default]
     System,
-    /// Force macOS Light `#ECECEC` surfaces.
+    /// Force macOS Light Cupertino (`#F5F5F7`) surfaces.
     Light,
-    /// Force macOS Dark `#1E1E1E` surfaces.
+    /// Force macOS Dark Sequoia (`#242426`) surfaces.
     Dark,
 }
 
@@ -140,19 +142,360 @@ impl AccentColor {
             foreground: rgb(fg_hex).into(),
         }
     }
+
+    /// Canonical lowercase identifier persisted in `<CONFIG>/desktop.toml`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Blue => "blue",
+            Self::Purple => "purple",
+            Self::Pink => "pink",
+            Self::Red => "red",
+            Self::Orange => "orange",
+            Self::Yellow => "yellow",
+            Self::Green => "green",
+            Self::Graphite => "graphite",
+        }
+    }
+
+    /// Parses a preset accent identifier, case-insensitively.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "blue" => Some(Self::Blue),
+            "purple" => Some(Self::Purple),
+            "pink" => Some(Self::Pink),
+            "red" => Some(Self::Red),
+            "orange" => Some(Self::Orange),
+            "yellow" => Some(Self::Yellow),
+            "green" => Some(Self::Green),
+            "graphite" | "gray" => Some(Self::Graphite),
+            _ => None,
+        }
+    }
+}
+
+impl AccentPalette {
+    /// Derives primary, pressed, and readable foreground colors from a `24-bit` RGB hex value.
+    #[must_use]
+    pub fn from_rgb_hex(hex: u32) -> Self {
+        let clean = hex & 0x00ff_ffff;
+        let r = ((clean >> 16) & 0xff) as u8;
+        let g = ((clean >> 8) & 0xff) as u8;
+        let b = (clean & 0xff) as u8;
+        let pressed_hex = (u32::from(scale_channel(r, 86)) << 16)
+            | (u32::from(scale_channel(g, 86)) << 8)
+            | u32::from(scale_channel(b, 86));
+        let luma = (0.299 * f64::from(r) + 0.587 * f64::from(g) + 0.114 * f64::from(b)) / 255.0;
+        let fg_hex = if luma >= 0.60 {
+            0x001e_1e1e
+        } else {
+            0x00ff_ffff
+        };
+        Self {
+            accent: rgb(clean).into(),
+            pressed: rgb(pressed_hex).into(),
+            foreground: rgb(fg_hex).into(),
+        }
+    }
+}
+
+fn scale_channel(channel: u8, pct: u16) -> u8 {
+    let scaled = (u16::from(channel) * pct) / 100;
+    u8::try_from(scaled.min(255)).unwrap_or(channel)
+}
+
+/// Validates `[0.0, 1.0]` sRGB channels and packs them into `0x00RR_GGBB`.
+#[must_use]
+pub fn rgb_floats_to_hex(r: f64, g: f64, b: f64) -> Option<u32> {
+    let to_u8 = |val: f64| -> Option<u8> {
+        if !val.is_finite() || !(0.0..=1.0).contains(&val) {
+            return None;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "val is verified finite and clamped within 0.0..=1.0 before rounding"
+        )]
+        let byte = (val * 255.0).round().clamp(0.0, 255.0) as u8;
+        Some(byte)
+    };
+    let r_u8 = to_u8(r)?;
+    let g_u8 = to_u8(g)?;
+    let b_u8 = to_u8(b)?;
+    Some((u32::from(r_u8) << 16) | (u32::from(g_u8) << 8) | u32::from(b_u8))
+}
+
+/// Converts a GPUI `Hsla` value to `24-bit` RGB hex (`0x00RR_GGBB`).
+#[must_use]
+pub fn hsla_to_rgb_hex(color: Hsla) -> u32 {
+    let rgba: Rgba = color.into();
+    rgb_floats_to_hex(f64::from(rgba.r), f64::from(rgba.g), f64::from(rgba.b))
+        .unwrap_or_else(|| AccentColor::Blue.swatch_hex())
+}
+
+/// Formats a `24-bit` RGB hex integer as `#RRGGBB`.
+#[must_use]
+pub fn format_rgb_hex(hex: u32) -> String {
+    format!("#{:06X}", hex & 0x00ff_ffff)
+}
+
+/// Parses `#RRGGBB` or `RRGGBB` into `24-bit` `0x00RR_GGBB`.
+#[must_use]
+pub fn parse_rgb_hex(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(hex, 16).ok()
+}
+
+/// User-selected accent preference supporting OS detection, preset swatches, or custom hex.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AccentPreference {
+    /// Follow host OS / desktop portal accent color (falls back to Blue).
+    #[default]
+    System,
+    /// Fixed macOS preset swatch.
+    Preset(AccentColor),
+    /// User-picked `24-bit` custom RGB color.
+    Custom(u32),
+}
+
+impl AccentPreference {
+    /// Resolves the effective [`AccentPalette`] against the current [`SystemAccent`].
+    #[must_use]
+    pub fn resolve_palette(self, system: &SystemAccent) -> AccentPalette {
+        match self {
+            Self::System => system.palette,
+            Self::Preset(color) => color.palette(),
+            Self::Custom(hex) => AccentPalette::from_rgb_hex(hex),
+        }
+    }
+
+    /// Resolves the effective `24-bit` RGB hex color against `system`.
+    #[must_use]
+    pub fn resolve_hex(self, system: &SystemAccent) -> u32 {
+        match self {
+            Self::System => system.hex,
+            Self::Preset(color) => color.swatch_hex(),
+            Self::Custom(hex) => hex & 0x00ff_ffff,
+        }
+    }
+
+    /// Human-readable description displayed in Settings / Appearance and toast previews.
+    #[must_use]
+    pub fn describe(self, system: &SystemAccent) -> String {
+        match self {
+            Self::System => format!("Following {} ({})", system.source, system.label),
+            Self::Preset(color) => format!("{} preset", color.label()),
+            Self::Custom(hex) => format!("Custom {}", format_rgb_hex(hex)),
+        }
+    }
+}
+
+impl Serialize for AccentPreference {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::System => serializer.serialize_str("system"),
+            Self::Preset(color) => serializer.serialize_str(color.as_str()),
+            Self::Custom(hex) => serializer.serialize_str(&format_rgb_hex(*hex)),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for AccentPreference {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("system") {
+            return Ok(Self::System);
+        }
+        if let Some(color) = AccentColor::parse(trimmed) {
+            return Ok(Self::Preset(color));
+        }
+        if let Some(hex) = parse_rgb_hex(trimmed) {
+            return Ok(Self::Custom(hex));
+        }
+        Err(serde::de::Error::custom(format!(
+            "unsupported accent preference '{raw}' (expected system, preset name, or #RRGGBB)"
+        )))
+    }
+}
+
+/// Detected OS or desktop-portal system accent color.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SystemAccent {
+    /// Representative `24-bit` RGB hex (`0x00RR_GGBB`).
+    pub hex: u32,
+    /// Display name or `#RRGGBB` hex label.
+    pub label: String,
+    /// Human-readable source label (`macOS System Settings`, `Linux Desktop Portal`, `Default`).
+    pub source: &'static str,
+    /// Derived fill, pressed, and readable foreground colors.
+    pub palette: AccentPalette,
+}
+
+impl Default for SystemAccent {
+    fn default() -> Self {
+        Self {
+            hex: AccentColor::Blue.swatch_hex(),
+            label: String::from(AccentColor::Blue.label()),
+            source: "Default",
+            palette: AccentColor::Blue.palette(),
+        }
+    }
+}
+
+/// Parses `defaults read -g AppleAccentColor` output into a matching [`AccentColor`].
+#[must_use]
+pub fn parse_macos_apple_accent_color(raw: &str) -> AccentColor {
+    match raw.trim() {
+        "-1" => AccentColor::Graphite,
+        "0" => AccentColor::Red,
+        "1" => AccentColor::Orange,
+        "2" => AccentColor::Yellow,
+        "3" => AccentColor::Green,
+        "5" => AccentColor::Purple,
+        "6" => AccentColor::Pink,
+        _ => AccentColor::Blue,
+    }
+}
+
+/// Parses `busctl --user call ... ReadOne ss org.freedesktop.appearance accent-color` output.
+#[must_use]
+pub fn parse_busctl_accent_color(raw: &str) -> Option<u32> {
+    let rest = raw.trim().strip_prefix("v (ddd)")?.trim();
+    let mut vals = rest
+        .split_whitespace()
+        .filter_map(|tok| tok.parse::<f64>().ok());
+    let r = vals.next()?;
+    let g = vals.next()?;
+    let b = vals.next()?;
+    rgb_floats_to_hex(r, g, b)
+}
+
+/// Parses `gdbus call --session ... Settings.ReadOne org.freedesktop.appearance accent-color` output.
+#[must_use]
+pub fn parse_gdbus_accent_color(raw: &str) -> Option<u32> {
+    let start = raw.rfind('(')?;
+    let end = raw.get(start..)?.find(')')?;
+    let tuple = raw.get(start + 1..start + end)?;
+    let mut vals = tuple
+        .split(',')
+        .filter_map(|part| part.trim().parse::<f64>().ok());
+    let r = vals.next()?;
+    let g = vals.next()?;
+    let b = vals.next()?;
+    rgb_floats_to_hex(r, g, b)
+}
+
+/// Queries the active OS system accent on macOS (`AppleAccentColor`) or Linux XDG Portal
+/// (`org.freedesktop.appearance` `accent-color`), falling back cleanly to [`AccentColor::Blue`].
+#[must_use]
+pub fn detect_system_accent() -> SystemAccent {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(color) = read_macos_accent_defaults() {
+            return SystemAccent {
+                hex: color.swatch_hex(),
+                label: String::from(color.label()),
+                source: "macOS System Settings",
+                palette: color.palette(),
+            };
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(hex) = read_linux_portal_accent() {
+            return SystemAccent {
+                hex,
+                label: format_rgb_hex(hex),
+                source: "Desktop Portal",
+                palette: AccentPalette::from_rgb_hex(hex),
+            };
+        }
+    }
+    SystemAccent::default()
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_accent_defaults() -> Option<AccentColor> {
+    let output = Command::new("/usr/bin/defaults")
+        .args(["read", "-g", "AppleAccentColor"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = std::str::from_utf8(&output.stdout).ok()?;
+    Some(parse_macos_apple_accent_color(text))
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_portal_accent() -> Option<u32> {
+    if let Ok(output) = Command::new("busctl")
+        .args([
+            "--user",
+            "call",
+            "org.freedesktop.portal.Desktop",
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.Settings",
+            "ReadOne",
+            "ss",
+            "org.freedesktop.appearance",
+            "accent-color",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        && output.status.success()
+        && let Ok(text) = std::str::from_utf8(&output.stdout)
+        && let Some(hex) = parse_busctl_accent_color(text)
+    {
+        return Some(hex);
+    }
+
+    let output = Command::new("gdbus")
+        .args([
+            "call",
+            "--session",
+            "--dest",
+            "org.freedesktop.portal.Desktop",
+            "--object-path",
+            "/org/freedesktop/portal/desktop",
+            "--method",
+            "org.freedesktop.portal.Settings.ReadOne",
+            "org.freedesktop.appearance",
+            "accent-color",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = std::str::from_utf8(&output.stdout).ok()?;
+    parse_gdbus_accent_color(text)
 }
 
 /// Semantic Cupertino UI palette tokens for Light and Dark window appearances.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CupertinoTokens {
-    /// `--mac-window`: primary content canvas (`#ECECEC` Light / `#1E1E1E` Dark).
+    /// `--mac-window`: primary content canvas (`#F5F5F7` Light / `#242426` Dark).
     pub window: Hsla,
-    /// `--mac-sidebar`: source-list / sidebar background.
+    /// `--mac-sidebar`: source-list / sidebar background (`#EBEBEF` Light / `#202022` Dark).
     pub sidebar: Hsla,
-    /// `--mac-panel`: grouped card and section surface.
+    /// `--mac-panel`: grouped card and section surface (`#FFFFFF` Light / `#2D2D30` Dark).
     pub panel: Hsla,
-    /// `--mac-inset`: recessed input / code surface.
+    /// `--mac-inset`: recessed input / code surface (`#F2F2F5` Light / `#1B1B1D` Dark).
     pub inset: Hsla,
+    /// `--mac-elevated`: elevated popover / floating surface (`#FFFFFF` Light / `#38383C` Dark).
+    pub elevated: Hsla,
     /// Hairline divider and card border stroke.
     pub separator: Hsla,
     /// `--mac-label`: primary foreground text.
@@ -190,19 +533,25 @@ fn rgba(hex: u32, alpha: f32) -> Hsla {
 }
 
 impl CupertinoTokens {
-    /// Neutral macOS Light `#ECECEC` appearance palette paired with `accent`.
+    /// Light Cupertino `#F5F5F7` appearance palette paired with `accent`.
     #[must_use]
     pub fn light(accent: AccentColor) -> Self {
-        let palette = accent.palette();
+        Self::light_with_palette(accent.palette())
+    }
+
+    /// Light Cupertino `#F5F5F7` appearance palette paired with an arbitrary [`AccentPalette`].
+    #[must_use]
+    pub fn light_with_palette(palette: AccentPalette) -> Self {
         Self {
-            window: rgb(0x00ec_ecec).into(),
-            sidebar: rgb(0x00e3_e3e3).into(),
-            panel: rgb(0x00f7_f7f7).into(),
-            inset: rgb(0x00e2_e2e2).into(),
+            window: rgb(0x00f5_f5f7).into(),
+            sidebar: rgb(0x00eb_ebef).into(),
+            panel: rgb(0x00ff_ffff).into(),
+            inset: rgb(0x00f2_f2f5).into(),
+            elevated: rgb(0x00ff_ffff).into(),
             separator: rgba(0x0000_0000, 0.10),
             label: rgba(0x0000_0000, 0.86),
-            label_secondary: rgba(0x0000_0000, 0.52),
-            label_tertiary: rgba(0x0000_0000, 0.28),
+            label_secondary: rgba(0x0000_0000, 0.54),
+            label_tertiary: rgba(0x0000_0000, 0.30),
             control: rgba(0x0000_0000, 0.08),
             control_pressed: rgba(0x0000_0000, 0.16),
             control_disabled: rgba(0x0000_0000, 0.04),
@@ -216,19 +565,25 @@ impl CupertinoTokens {
         }
     }
 
-    /// Neutral macOS Dark `#1E1E1E` appearance palette paired with `accent`.
+    /// Dark Sequoia `#242426` appearance palette paired with `accent`.
     #[must_use]
     pub fn dark(accent: AccentColor) -> Self {
-        let palette = accent.palette();
+        Self::dark_with_palette(accent.palette())
+    }
+
+    /// Dark Sequoia `#242426` appearance palette paired with an arbitrary [`AccentPalette`].
+    #[must_use]
+    pub fn dark_with_palette(palette: AccentPalette) -> Self {
         Self {
-            window: rgb(0x001e_1e1e).into(),
-            sidebar: rgb(0x0025_2525).into(),
-            panel: rgb(0x0028_2828).into(),
-            inset: rgb(0x0018_1818).into(),
+            window: rgb(0x0024_2426).into(),
+            sidebar: rgb(0x0020_2022).into(),
+            panel: rgb(0x002d_2d30).into(),
+            inset: rgb(0x001b_1b1d).into(),
+            elevated: rgb(0x0038_383c).into(),
             separator: rgba(0x00ff_ffff, 0.10),
             label: rgba(0x00ff_ffff, 0.88),
-            label_secondary: rgba(0x00ff_ffff, 0.55),
-            label_tertiary: rgba(0x00ff_ffff, 0.28),
+            label_secondary: rgba(0x00ff_ffff, 0.56),
+            label_tertiary: rgba(0x00ff_ffff, 0.30),
             control: rgba(0x00ff_ffff, 0.08),
             control_pressed: rgba(0x00ff_ffff, 0.16),
             control_disabled: rgba(0x00ff_ffff, 0.04),
@@ -245,9 +600,19 @@ impl CupertinoTokens {
     /// Resolves Light or Dark Cupertino tokens from [`WindowAppearance`] and [`AccentColor`].
     #[must_use]
     pub fn for_appearance(appearance: WindowAppearance, accent: AccentColor) -> Self {
+        Self::for_appearance_palette(appearance, accent.palette())
+    }
+
+    /// Resolves Light or Dark Cupertino tokens from [`WindowAppearance`] and [`AccentPalette`].
+    #[must_use]
+    pub fn for_appearance_palette(appearance: WindowAppearance, palette: AccentPalette) -> Self {
         match appearance {
-            WindowAppearance::Light | WindowAppearance::VibrantLight => Self::light(accent),
-            WindowAppearance::Dark | WindowAppearance::VibrantDark => Self::dark(accent),
+            WindowAppearance::Light | WindowAppearance::VibrantLight => {
+                Self::light_with_palette(palette)
+            }
+            WindowAppearance::Dark | WindowAppearance::VibrantDark => {
+                Self::dark_with_palette(palette)
+            }
         }
     }
 }
@@ -277,7 +642,7 @@ pub const fn appearance_label(appearance: WindowAppearance) -> &'static str {
 /// separate [`Theme::update`], because mode switches reload the preset palette.
 pub fn sync_component_theme(
     appearance: WindowAppearance,
-    accent: AccentColor,
+    accent: AccentPalette,
     ui_font: &SharedString,
     mono_font: &SharedString,
     cx: &mut App,
@@ -286,7 +651,7 @@ pub fn sync_component_theme(
     if Theme::global(cx).mode != mode {
         Theme::change(mode, None, cx);
     }
-    let tokens = CupertinoTokens::for_appearance(appearance, accent);
+    let tokens = CupertinoTokens::for_appearance_palette(appearance, accent);
     let font_family = ui_font.clone();
     let mono_font_family = mono_font.clone();
     Theme::update(cx, move |theme| {
@@ -322,7 +687,7 @@ fn apply_surface_colors(theme: &mut Theme, tokens: &CupertinoTokens) {
     theme.colors.caret = tokens.accent;
     theme.colors.ring = tokens.accent;
     theme.colors.selection = tokens.control_pressed;
-    theme.colors.popover = tokens.panel;
+    theme.colors.popover = tokens.elevated;
     theme.colors.popover_foreground = tokens.label;
     theme.colors.group_box = tokens.panel;
     theme.colors.group_box_foreground = tokens.label;
@@ -376,11 +741,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn light_ececec_and_dark_1e1e1e_surfaces_match_macos_palette() {
+    fn light_cupertino_and_dark_sequoia_surfaces_match_palette() {
         let light = CupertinoTokens::light(AccentColor::Blue);
         let dark = CupertinoTokens::dark(AccentColor::Blue);
-        assert_eq!(light.window, Hsla::from(rgb(0x00ec_ecec)));
-        assert_eq!(dark.window, Hsla::from(rgb(0x001e_1e1e)));
+        assert_eq!(light.window, Hsla::from(rgb(0x00f5_f5f7)));
+        assert_eq!(light.sidebar, Hsla::from(rgb(0x00eb_ebef)));
+        assert_eq!(light.panel, Hsla::from(rgb(0x00ff_ffff)));
+        assert_eq!(light.inset, Hsla::from(rgb(0x00f2_f2f5)));
+        assert_eq!(light.elevated, Hsla::from(rgb(0x00ff_ffff)));
+        assert_eq!(dark.window, Hsla::from(rgb(0x0024_2426)));
+        assert_eq!(dark.sidebar, Hsla::from(rgb(0x0020_2022)));
+        assert_eq!(dark.panel, Hsla::from(rgb(0x002d_2d30)));
+        assert_eq!(dark.inset, Hsla::from(rgb(0x001b_1b1d)));
+        assert_eq!(dark.elevated, Hsla::from(rgb(0x0038_383c)));
         assert_ne!(light, dark);
         assert_eq!(
             CupertinoTokens::for_appearance(WindowAppearance::VibrantLight, AccentColor::Blue),
@@ -438,5 +811,53 @@ mod tests {
             AppearancePreference::Dark.resolve(WindowAppearance::Light),
             WindowAppearance::Dark
         );
+    }
+
+    #[test]
+    fn system_accent_parsers_and_custom_hex_palette_behave_deterministically() {
+        assert_eq!(parse_macos_apple_accent_color("-1"), AccentColor::Graphite);
+        assert_eq!(parse_macos_apple_accent_color("5\n"), AccentColor::Purple);
+        assert_eq!(parse_macos_apple_accent_color("unknown"), AccentColor::Blue);
+
+        assert_eq!(
+            parse_busctl_accent_color("v (ddd) 1 0.611765 0.694118"),
+            Some(0x00ff_9cb1)
+        );
+        assert_eq!(
+            parse_gdbus_accent_color("(<(1.0, 0.61176472902297974, 0.69411766529083252)>,)"),
+            Some(0x00ff_9cb1)
+        );
+        assert_eq!(parse_busctl_accent_color("v (ddd) 1.5 0.0 0.0"), None);
+        assert_eq!(parse_gdbus_accent_color("()"), None);
+
+        let light_pink = AccentPalette::from_rgb_hex(0x00ff_9cb1);
+        assert_eq!(light_pink.foreground, Hsla::from(rgb(0x001e_1e1e)));
+        let deep_blue = AccentPalette::from_rgb_hex(0x0000_88ff);
+        assert_eq!(deep_blue.foreground, Hsla::from(rgb(0x00ff_ffff)));
+    }
+
+    #[test]
+    fn accent_preference_serde_round_trips_presets_system_and_custom_hex() {
+        #[derive(Serialize, Deserialize, PartialEq, Eq, Debug)]
+        struct BoxPref {
+            accent: AccentPreference,
+        }
+        for (raw, expected) in [
+            ("accent = \"system\"\n", AccentPreference::System),
+            (
+                "accent = \"purple\"\n",
+                AccentPreference::Preset(AccentColor::Purple),
+            ),
+            (
+                "accent = \"#FF9CB1\"\n",
+                AccentPreference::Custom(0x00ff_9cb1),
+            ),
+        ] {
+            let parsed: BoxPref = toml::from_str(raw).unwrap();
+            assert_eq!(parsed.accent, expected);
+            let encoded = toml::to_string(&parsed).unwrap();
+            assert_eq!(toml::from_str::<BoxPref>(&encoded).unwrap(), parsed);
+        }
+        assert!(toml::from_str::<BoxPref>("accent = \"not-a-color\"\n").is_err());
     }
 }

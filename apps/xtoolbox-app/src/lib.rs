@@ -8,5 +8,6 @@
 pub mod daemon;
 pub mod launch;
 pub mod prefs;
+pub mod setup_flow;
 pub mod theme;
 pub mod ui;

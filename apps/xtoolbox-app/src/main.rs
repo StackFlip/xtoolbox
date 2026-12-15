@@ -39,7 +39,8 @@ fn run_entry(
             write_line(
                 stdout,
                 format_args!(
-                    "Usage: {PRODUCT_NAME}-app [--float] [--sandbox] [--sf] [--ui-font <family>] \
+                    "Usage: {PRODUCT_NAME}-app [--float] [--sandbox] [--setup] \
+                     [--from-installer] [--sf] [--ui-font <family>] \
                      [--mono-font <family>] [--font-dir <dir>] [--sf-symbols <dir>] \
                      [--home <abs-path>] [--socket <path>] [--dry-run] [--json] \
                      [-h|--help] [-V|--version]"
@@ -135,6 +136,8 @@ mod tests {
         let help_text = String::from_utf8_lossy(&help_out);
         assert!(help_text.contains("--float"));
         assert!(help_text.contains("--sandbox"));
+        assert!(help_text.contains("--setup"));
+        assert!(help_text.contains("--from-installer"));
         assert!(help_text.contains("--sf"));
         assert!(help_text.contains("--sf-symbols"));
         assert!(help_text.contains("--dry-run"));

@@ -1,193 +1,78 @@
-//! Welcome & Setup landing page plus read-only Milestone 1 workspace overview
-//! pages backed by live `xtoolbox serve` RPC snapshots when connected.
+//! Read-only workspace overview pages backed by live `xtoolbox serve` RPC
+//! snapshots when connected, plus the dismissible `Resume Setup` banner.
 
 use gpui_kit::{Div, FontWeight, div, prelude::*, px};
 
 use crate::daemon::DaemonConnectionState;
+use crate::setup_flow::should_show_resume_setup_banner;
 use crate::theme::cupertino::CupertinoTokens;
 use crate::theme::icons::AppIcon;
 use crate::ui::cupertino_controls::{
     CupertinoButtonLabel, CupertinoButtonSize, CupertinoButtonVariant, cupertino_button,
-    cupertino_card, cupertino_pill, metadata_row, mono_metadata_row, section_heading,
+    cupertino_card, cupertino_pill, cupertino_tinted_button, metadata_row,
 };
 use crate::ui::nav::NavSection;
 use crate::ui::shell_view::AppShellWindow;
 
 impl AppShellWindow {
-    /// Renders the Welcome & Setup landing screen.
-    pub(super) fn render_setup_welcome_page(
+    fn render_resume_setup_banner(
         &self,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
-        div()
+        let mut bg = tokens.accent;
+        bg.a = 0.08;
+        let mut border = tokens.accent;
+        border.a = 0.24;
+        let badge_icon = self
+            .icons
+            .icon(AppIcon::Setup, true)
+            .size(px(18.))
+            .text_color(tokens.accent);
+        let text_col = div()
             .flex()
             .flex_col()
-            .gap_5()
-            .child(self.render_welcome_hero(tokens, cx))
-            .child(self.render_welcome_paths_card(tokens))
-    }
-
-    fn render_welcome_hero(&self, tokens: &CupertinoTokens, cx: &mut Context<'_, Self>) -> Div {
-        let (status_label, status_color, detail) = match &self.daemon_state {
-            DaemonConnectionState::Connecting => (
-                "Connecting",
-                tokens.accent,
-                String::from("Probing 0600 STATE/rpc.sock..."),
-            ),
-            DaemonConnectionState::Connected(snap) => (
-                "Connected",
-                tokens.ok,
-                format!(
-                    "xtoolbox {} · {} doctor check(s), {} component(s), {} runtime(s)",
-                    snap.status.version,
-                    snap.doctor.checks.len(),
-                    snap.components.components.len(),
-                    snap.prepared_runtimes.len()
-                ),
-            ),
-            DaemonConnectionState::Offline(err) => (
-                "Offline",
-                tokens.warn,
-                format!("Daemon offline ({err}). Local Settings & Shims remain active."),
-            ),
-        };
+            .gap(px(2.))
+            .min_w_0()
+            .flex_1()
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(tokens.label)
+                    .child("Core toolchains need setup"),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(tokens.label_secondary)
+                    .child(
+                        "xtool or Swift is not installed yet. Open Setup to finish installation.",
+                    ),
+            );
 
         div()
             .flex()
-            .flex_col()
+            .items_center()
+            .justify_between()
             .gap_3()
-            .p_4()
+            .px_4()
+            .py(px(12.))
             .rounded(px(10.))
-            .bg(tokens.panel)
+            .bg(bg)
             .border_1()
-            .border_color(tokens.separator)
+            .border_color(border)
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .justify_between()
                     .gap_3()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                self.icons
-                                    .icon(AppIcon::Setup, true)
-                                    .size(px(18.))
-                                    .text_color(tokens.accent),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(15.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(tokens.label)
-                                    .child("Welcome to xtoolbox"),
-                            ),
-                    )
-                    .child(cupertino_pill(status_label, status_color, tokens)),
+                    .min_w_0()
+                    .flex_1()
+                    .child(div().flex_none().child(badge_icon))
+                    .child(text_col),
             )
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .text_color(tokens.label_secondary)
-                    .child(detail),
-            )
-            .child(self.render_welcome_actions(tokens, cx))
-    }
-
-    fn render_welcome_actions(&self, tokens: &CupertinoTokens, cx: &mut Context<'_, Self>) -> Div {
-        let connecting = matches!(self.daemon_state, DaemonConnectionState::Connecting);
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .flex_wrap()
-            .child(
-                cupertino_button(
-                    "welcome-refresh-daemon",
-                    CupertinoButtonLabel::Text(if connecting {
-                        "Connecting..."
-                    } else {
-                        "Reconnect Daemon"
-                    }),
-                    CupertinoButtonVariant::Filled,
-                    CupertinoButtonSize::Large,
-                    connecting,
-                    tokens,
-                )
-                .when(!connecting, |btn| {
-                    btn.on_click(cx.listener(|this, _, _, cx| {
-                        this.trigger_daemon_connect(true, cx);
-                    }))
-                }),
-            )
-            .child(
-                cupertino_button(
-                    "welcome-goto-about",
-                    CupertinoButtonLabel::Text("CLI & Shims"),
-                    CupertinoButtonVariant::Bordered,
-                    CupertinoButtonSize::Medium,
-                    false,
-                    tokens,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.select_section(NavSection::About, cx);
-                })),
-            )
-            .child(
-                cupertino_button(
-                    "welcome-goto-appearance",
-                    CupertinoButtonLabel::Text("Appearance"),
-                    CupertinoButtonVariant::Bordered,
-                    CupertinoButtonSize::Medium,
-                    false,
-                    tokens,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.select_section(NavSection::Appearance, cx);
-                })),
-            )
-    }
-
-    fn render_welcome_paths_card(&self, tokens: &CupertinoTokens) -> Div {
-        let isolation = if let Some(root) = &self.launch.sandbox_root {
-            format!("Isolated Sandbox ({})", root.display())
-        } else {
-            String::from("Standard XDG / XTOOLBOX_HOME")
-        };
-        let mono = &self.typography.mono_family;
-
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(section_heading("Environment Summary", tokens))
-            .child(
-                cupertino_card("Resolved Roots & Milestones", tokens)
-                    .child(metadata_row("Mode", isolation, true, tokens))
-                    .child(metadata_row(
-                        "Update Track",
-                        self.shims.channel.as_str(),
-                        true,
-                        tokens,
-                    ))
-                    .child(mono_metadata_row(
-                        "CONFIG Root",
-                        self.launch.paths.config_dir().display().to_string(),
-                        mono.clone(),
-                        true,
-                        tokens,
-                    ))
-                    .child(metadata_row(
-                        "Interactive Setup Wizard",
-                        "Scheduled for Milestone 2 (doctor, shell PATH, offline compat)",
-                        false,
-                        tokens,
-                    )),
-            )
+            .child(render_resume_banner_actions(tokens, cx))
     }
 
     /// Renders Milestone 1 live summary cards for upcoming workspace sections.
@@ -197,6 +82,11 @@ impl AppShellWindow {
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
+        let show_resume = section == NavSection::Components
+            && should_show_resume_setup_banner(
+                self.daemon_snapshot(),
+                self.setup_ui.banner_dismissed,
+            );
         let (milestone, summary) = section_milestone_summary(section);
         let live_card = match &self.daemon_state {
             DaemonConnectionState::Connected(snap) => {
@@ -213,6 +103,9 @@ impl AppShellWindow {
             .flex()
             .flex_col()
             .gap_5()
+            .when(show_resume, |this| {
+                this.child(self.render_resume_setup_banner(tokens, cx))
+            })
             .child(
                 cupertino_card(section.label(), tokens)
                     .child(
@@ -223,6 +116,8 @@ impl AppShellWindow {
                             .gap_3()
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .flex_1()
                                     .text_size(px(13.))
                                     .text_color(tokens.label_secondary)
                                     .child(summary),
@@ -230,17 +125,20 @@ impl AppShellWindow {
                             .child(cupertino_pill(milestone, tokens.accent, tokens)),
                     )
                     .child(
-                        cupertino_button(
-                            "overview-refresh",
-                            CupertinoButtonLabel::Text("Refresh Status"),
-                            CupertinoButtonVariant::Bordered,
-                            CupertinoButtonSize::Medium,
-                            false,
-                            tokens,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.trigger_daemon_connect(true, cx);
-                        })),
+                        // Row wrapper keeps the button at its natural width.
+                        div().flex().child(
+                            cupertino_button(
+                                "overview-refresh",
+                                CupertinoButtonLabel::Text("Refresh Status"),
+                                CupertinoButtonVariant::Bordered,
+                                CupertinoButtonSize::Medium,
+                                false,
+                                tokens,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.trigger_daemon_connect(true, cx);
+                            })),
+                        ),
                     ),
             )
             .child(live_card)
@@ -293,7 +191,6 @@ impl AppShellWindow {
             }
             NavSection::UploadSign
             | NavSection::ToolsMcp
-            | NavSection::Setup
             | NavSection::Appearance
             | NavSection::About => {
                 card = card
@@ -337,8 +234,44 @@ const fn section_milestone_summary(section: NavSection) -> (&'static str, &'stat
             "Milestone 8",
             "MCP client setup, Browser Hub toggle, and .ips symbolication arrive in Milestone 8.",
         ),
-        NavSection::Setup | NavSection::Appearance | NavSection::About => {
-            ("Milestone 1", "Active shell section.")
-        }
+        NavSection::Appearance | NavSection::About => ("Milestone 1", "Active shell section."),
     }
+}
+
+fn render_resume_banner_actions(
+    tokens: &CupertinoTokens,
+    cx: &mut Context<'_, AppShellWindow>,
+) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_2()
+        .child(
+            cupertino_button(
+                "components-banner-dismiss",
+                CupertinoButtonLabel::Text("Dismiss"),
+                CupertinoButtonVariant::Borderless,
+                CupertinoButtonSize::Medium,
+                false,
+                tokens,
+            )
+            .text_color(tokens.label_secondary)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.setup_ui.banner_dismissed = true;
+                cx.notify();
+            })),
+        )
+        .child(
+            cupertino_tinted_button(
+                "components-banner-resume",
+                "Resume Setup",
+                tokens.accent,
+                false,
+                tokens,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.open_setup_stepper(false, cx);
+            })),
+        )
 }

@@ -6,10 +6,13 @@ use std::sync::Arc;
 use gpui_kit::component::Icon;
 use gpui_kit::{
     AnyElement, Div, ElementId, Font, FontFeatures, FontStyle, FontWeight, Hsla, SharedString,
-    Stateful, div, prelude::*, px,
+    Stateful, div, prelude::*, px, relative,
 };
 
 use crate::theme::cupertino::{AccentColor, CupertinoTokens};
+
+/// Fixed width of Cupertino modal cards (sign-in and import dialogs).
+pub const MODAL_CARD_WIDTH: f32 = 420.0;
 
 /// Visual emphasis variants matching Cupertino UI buttons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,6 +220,7 @@ pub fn cupertino_settings_row_custom(
                 .flex_col()
                 .gap(px(2.))
                 .min_w_0()
+                .flex_1()
                 .child(
                     div()
                         .text_size(px(13.))
@@ -245,6 +249,7 @@ pub fn section_heading(title: &str, tokens: &CupertinoTokens) -> Div {
 pub fn cupertino_segmented_bar(tokens: &CupertinoTokens) -> Div {
     div()
         .flex()
+        .flex_none()
         .items_center()
         .gap(px(2.))
         .p(px(2.))
@@ -266,6 +271,7 @@ pub fn cupertino_segment_button(
     div()
         .id(id)
         .flex()
+        .flex_none()
         .items_center()
         .justify_center()
         .h(px(22.))
@@ -297,6 +303,7 @@ pub fn accent_swatch_button(
     div()
         .id(id)
         .flex()
+        .flex_none()
         .items_center()
         .justify_center()
         .size(px(20.))
@@ -318,6 +325,7 @@ pub fn mono_code_chip(
     tokens: &CupertinoTokens,
 ) -> Div {
     div()
+        .min_w_0()
         .font(tabular_font(mono_font, FontWeight::NORMAL))
         .text_size(px(11.5))
         .text_color(tokens.label)
@@ -341,6 +349,7 @@ pub fn cupertino_pill(
     fill.a = 0.14;
     div()
         .flex()
+        .flex_none()
         .items_center()
         .gap(px(5.))
         .px_2()
@@ -364,6 +373,7 @@ pub fn metadata_row(
     tokens: &CupertinoTokens,
 ) -> Div {
     let value_el = div()
+        .min_w_0()
         .text_size(px(12.))
         .text_color(tokens.label)
         .child(value.into())
@@ -401,9 +411,341 @@ fn metadata_row_element(
         })
         .child(
             div()
+                .flex_none()
                 .text_size(px(12.))
                 .text_color(tokens.label_secondary)
                 .child(label.to_owned()),
         )
-        .child(value)
+        .child(div().min_w_0().flex_1().flex().justify_end().child(value))
+}
+
+/// Renders an Apple-style translucent tinted action button matching `tokens`.
+#[must_use]
+pub fn cupertino_tinted_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    tint: Hsla,
+    disabled: bool,
+    tokens: &CupertinoTokens,
+) -> Stateful<Div> {
+    let mut bg = tint;
+    bg.a = 0.14;
+    let mut border = tint;
+    border.a = 0.34;
+    let mut hover_bg = tint;
+    hover_bg.a = 0.22;
+    let mut active_bg = tint;
+    active_bg.a = 0.28;
+
+    let label_str: SharedString = label.into();
+    let fg = if disabled {
+        tokens.label_tertiary
+    } else {
+        tint
+    };
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .h(px(26.))
+        .px_3()
+        .rounded(px(6.))
+        .border_1()
+        .text_size(px(12.))
+        .line_height(px(12.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(fg)
+        .when(disabled, |this| {
+            this.bg(tokens.control_disabled)
+                .border_color(tokens.separator)
+        })
+        .when(!disabled, |this| {
+            this.cursor_pointer()
+                .bg(bg)
+                .border_color(border)
+                .hover(move |style| style.bg(hover_bg))
+                .active(move |style| style.bg(active_bg))
+        })
+        .child(label_str)
+}
+
+/// Renders a recessed monochrome command drawer displaying `$ <command>` and a trailing copy control.
+#[must_use]
+pub fn command_drawer_well(
+    command: impl Into<SharedString>,
+    mono_font: SharedString,
+    copy_btn: AnyElement,
+    tokens: &CupertinoTokens,
+) -> Div {
+    let cmd_text: SharedString = command.into();
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .px_3()
+        .py(px(7.))
+        .rounded(px(6.))
+        .bg(tokens.inset)
+        .border_1()
+        .border_color(tokens.separator)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .min_w_0()
+                .flex_1()
+                .overflow_hidden()
+                .text_size(px(11.))
+                .line_height(px(15.))
+                .font(tabular_font(mono_font, FontWeight::NORMAL))
+                .child(div().text_color(tokens.label_tertiary).child("$"))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .overflow_hidden()
+                        .text_color(tokens.label_secondary)
+                        .child(cmd_text),
+                ),
+        )
+        .child(copy_btn)
+}
+
+/// Renders a slim Cupertino inline progress bar paired with a tabular monospace status caption.
+#[must_use]
+pub fn inline_progress_bar(
+    fraction: Option<f32>,
+    label: impl Into<SharedString>,
+    mono_font: SharedString,
+    tokens: &CupertinoTokens,
+) -> Div {
+    let fill_ratio = fraction.map_or(0.35_f32, |val| val.clamp(0.04, 1.0));
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .w_full()
+        .min_w_0()
+        .child(
+            div()
+                .w_full()
+                .h(px(4.))
+                .rounded_full()
+                .bg(tokens.control)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .h_full()
+                        .w(relative(fill_ratio))
+                        .rounded_full()
+                        .bg(tokens.accent),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(11.))
+                .line_height(px(14.))
+                .font(tabular_font(mono_font, FontWeight::NORMAL))
+                .text_color(tokens.label_secondary)
+                .child(label.into()),
+        )
+}
+
+/// Renders the `Auto` accent capsule: a dot showing the detected OS accent plus
+/// an `Auto` label, highlighted with an accent ring when `active`.
+#[must_use]
+pub fn accent_auto_pill(
+    id: impl Into<ElementId>,
+    system_accent: Hsla,
+    active: bool,
+    tokens: &CupertinoTokens,
+) -> Stateful<Div> {
+    let hover_bg = tokens.fill_tertiary;
+    let (bg, border, fg) = if active {
+        let mut fill = tokens.accent;
+        fill.a = 0.14;
+        (fill, tokens.accent, tokens.label)
+    } else {
+        (tokens.control, tokens.separator, tokens.label_secondary)
+    };
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(5.))
+        .h(px(22.))
+        .pl(px(5.))
+        .pr(px(9.))
+        .rounded_full()
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_size(px(11.))
+        .line_height(px(11.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(fg)
+        .cursor_pointer()
+        .when(!active, |this| this.hover(move |style| style.bg(hover_bg)))
+        .child(
+            div()
+                .flex_none()
+                .size(px(12.))
+                .rounded_full()
+                .bg(system_accent)
+                .border_1()
+                .border_color(tokens.separator),
+        )
+        .child("Auto")
+}
+
+/// Wraps a custom accent control (the color picker trigger) in a circular
+/// indicator ring that is tinted with the accent color when `active`.
+#[must_use]
+pub fn accent_custom_ring(control: AnyElement, active: bool, tokens: &CupertinoTokens) -> Div {
+    let ring = if active {
+        tokens.accent
+    } else {
+        gpui_kit::transparent_black()
+    };
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .p(px(2.))
+        .rounded(px(9.))
+        .border_2()
+        .border_color(ring)
+        .child(control)
+}
+
+/// Renders the translucent full-window scrim that centers a modal card and
+/// blocks pointer input to the content underneath.
+#[must_use]
+pub fn cupertino_modal_backdrop(id: impl Into<ElementId>, card: Div) -> Stateful<Div> {
+    div()
+        .id(id)
+        .occlude()
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .p_4()
+        .bg(gpui_kit::hsla(0., 0., 0., 0.36))
+        .child(card)
+}
+
+/// Renders an elevated [`MODAL_CARD_WIDTH`] Cupertino dialog card (`14px` radius,
+/// hairline border, soft drop shadow) that shrinks with narrow windows.
+#[must_use]
+pub fn cupertino_modal_card(tokens: &CupertinoTokens) -> Div {
+    div()
+        .w(px(MODAL_CARD_WIDTH))
+        .max_w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .p(px(22.))
+        .rounded(px(14.))
+        .bg(tokens.elevated)
+        .border_1()
+        .border_color(tokens.separator)
+        .shadow_lg()
+        .text_color(tokens.label)
+}
+
+/// Renders a compact inline error box whose message wraps inside its bounds.
+#[must_use]
+pub fn cupertino_inline_error(
+    message: impl Into<SharedString>,
+    icon: Icon,
+    tokens: &CupertinoTokens,
+) -> Div {
+    let mut bg = tokens.err;
+    bg.a = 0.10;
+    let mut border = tokens.err;
+    border.a = 0.30;
+    div()
+        .flex()
+        .items_start()
+        .gap_2()
+        .px(px(10.))
+        .py(px(8.))
+        .rounded(px(8.))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .child(
+            div()
+                .flex_none()
+                .pt(px(1.))
+                .child(icon.size(px(13.)).text_color(tokens.err)),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .text_color(tokens.label)
+                .child(message.into()),
+        )
+}
+
+/// Renders the centered Setup Assistant step dots (`active` is highlighted and
+/// slightly elongated).
+#[must_use]
+pub fn step_dots(count: usize, active: Option<usize>, tokens: &CupertinoTokens) -> Div {
+    let mut row = div().flex().flex_none().items_center().gap(px(7.));
+    for idx in 0..count {
+        let is_active = active == Some(idx);
+        let dot = div().h(px(6.)).rounded_full();
+        row = row.child(if is_active {
+            dot.w(px(16.)).bg(tokens.accent)
+        } else {
+            dot.w(px(6.)).bg(tokens.control_pressed)
+        });
+    }
+    row
+}
+
+/// Renders the tinted amber caution callout used below Setup cards: wrapping
+/// body text on the left and a fixed-size trailing action on the right.
+#[must_use]
+pub fn cupertino_warning_callout(
+    message: impl Into<SharedString>,
+    action: AnyElement,
+    tokens: &CupertinoTokens,
+) -> Div {
+    let mut bg = tokens.warn;
+    bg.a = 0.10;
+    let mut border = tokens.warn;
+    border.a = 0.28;
+    div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .px_4()
+        .py(px(10.))
+        .rounded(px(8.))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .text_color(tokens.label)
+                .child(message.into()),
+        )
+        .child(div().flex_none().child(action))
 }

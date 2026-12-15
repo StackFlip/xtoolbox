@@ -2,7 +2,7 @@
 //! `Stable` / `Nightly` track switcher, `xdev` / `xsim` / bare shim toggles,
 //! Welcome & Setup re-entry button, and Privacy / Open Source Licenses sheets.
 
-use gpui_kit::component::{WindowExt as _, notification::Notification, switch::Switch};
+use gpui_kit::component::{WindowExt as _, switch::Switch};
 use gpui_kit::{AnyElement, Div, FontWeight, SharedString, Window, div, prelude::*, px};
 use xtoolbox_core::TOOLBOX_VERSION;
 use xtoolbox_core::manifest::Channel;
@@ -14,7 +14,6 @@ use crate::ui::cupertino_controls::{
     cupertino_segment_button, cupertino_segmented_bar, cupertino_settings_group,
     cupertino_settings_row, cupertino_settings_row_custom, mono_code_chip, section_heading,
 };
-use crate::ui::nav::NavSection;
 use crate::ui::shell_view::AppShellWindow;
 
 const PRIVACY_SUMMARY: &str = "\
@@ -89,6 +88,7 @@ impl AppShellWindow {
         };
         let trailing = div()
             .flex()
+            .flex_none()
             .items_center()
             .gap_2()
             .child(mono_code_chip(
@@ -162,7 +162,7 @@ impl AppShellWindow {
             tokens,
         )
         .on_click(cx.listener(|this, _, _, cx| {
-            this.select_section(NavSection::Setup, cx);
+            this.open_setup_stepper(true, cx);
         }))
         .into_any_element();
 
@@ -312,8 +312,7 @@ impl AppShellWindow {
     }
 
     fn open_privacy_sheet(&self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let tokens =
-            CupertinoTokens::for_appearance(self.effective_appearance(window), self.prefs.accent);
+        let tokens = self.effective_tokens(window);
         window.open_sheet(cx, move |sheet, _, _| {
             sheet.title("Privacy Policy").size(px(460.)).child(
                 div()
@@ -327,8 +326,7 @@ impl AppShellWindow {
     }
 
     fn open_licenses_sheet(&self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let tokens =
-            CupertinoTokens::for_appearance(self.effective_appearance(window), self.prefs.accent);
+        let tokens = self.effective_tokens(window);
         let mono_font = self.typography.mono_family.clone();
         window.open_sheet(cx, move |sheet, _, _| {
             let mut body = div().flex().flex_col().gap_4().py_3();
@@ -363,21 +361,6 @@ impl AppShellWindow {
                 .child(body)
         });
     }
-
-    pub(super) fn push_status_toast(
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-        ok: bool,
-        title: &'static str,
-        message: String,
-    ) {
-        let note = if ok {
-            Notification::success(message).title(title)
-        } else {
-            Notification::error(message).title(title)
-        };
-        window.push_notification(note.autohide(true), cx);
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -402,11 +385,13 @@ fn format_shim_desc(
         .items_center()
         .gap_1()
         .flex_wrap()
+        .min_w_0()
         .text_size(px(12.))
         .text_color(tokens.label_secondary)
         .child(prefix.to_owned())
         .child(
             div()
+                .min_w_0()
                 .font(crate::ui::cupertino_controls::tabular_font(
                     mono_font.clone(),
                     FontWeight::NORMAL,
@@ -442,6 +427,8 @@ fn license_block(
                 .gap_2()
                 .child(
                     div()
+                        .min_w_0()
+                        .flex_1()
                         .text_size(px(13.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(tokens.label)
@@ -449,6 +436,7 @@ fn license_block(
                 )
                 .child(
                     div()
+                        .flex_none()
                         .text_size(px(11.))
                         .text_color(tokens.label_secondary)
                         .child(subtitle.to_owned()),

@@ -1,10 +1,13 @@
-//! Cupertino UI controls, navigation model, and Milestone 1 application views.
+//! Cupertino UI controls, navigation model, and Setup + Workspace application views.
 
 pub mod about_view;
 pub mod appearance_view;
 pub mod cupertino_controls;
+pub mod cupertino_toast;
 pub mod nav;
 pub mod sections_view;
+pub mod setup_modals;
+pub mod setup_view;
 pub mod shell_view;
 
 pub use shell_view::{AppShellWindow, build_window_options, run_app};

@@ -45,11 +45,25 @@ impl TypographyPreset {
     }
 }
 
+/// Initial Setup Assistant vs. Workspace launch routing requested via CLI flags.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum EntryMode {
+    /// Auto-route from `<CONFIG>/desktop.toml` (`setup_dismissed`) and `STATE/setup.json`.
+    #[default]
+    Auto,
+    /// Always open the Setup Assistant at the Welcome Greeting (`--setup`).
+    ForceSetup,
+    /// Installer hand-off (`--from-installer`): resume at the earliest incomplete step.
+    FromInstaller,
+}
+
 /// Parsed command-line options for `xtoolbox-app`.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct LaunchFlags {
     /// Selected execution mode.
     pub mode: LaunchMode,
+    /// Initial Setup Assistant vs. Workspace routing flag.
+    pub entry_mode: EntryMode,
     /// Optional explicit `XTOOLBOX_HOME` override (`--home <abs-path>`).
     pub home_override: Option<PathBuf>,
     /// Optional explicit `STATE/rpc.sock` override (`--socket <path>`).
@@ -143,6 +157,8 @@ impl LaunchEnv {
 pub struct ResolvedLaunch {
     /// Resolved `DATA`, `CACHE`, `CONFIG`, and `STATE` directories.
     pub paths: ToolboxPaths,
+    /// Requested Setup vs. Workspace entry override.
+    pub entry_mode: EntryMode,
     /// Populated when isolated via `--sandbox`, `--home`, or `XTOOLBOX_HOME`.
     pub sandbox_root: Option<PathBuf>,
     /// Effective `STATE/rpc.sock` target for daemon communication.
@@ -184,6 +200,8 @@ pub fn parse_args(args: &[String]) -> Result<LaunchFlags, String> {
                 return Ok(flags);
             }
             "--dry-run" => flags.mode = LaunchMode::DryRun,
+            "--setup" => flags.entry_mode = EntryMode::ForceSetup,
+            "--from-installer" => flags.entry_mode = EntryMode::FromInstaller,
             "--json" => flags.json = true,
             "--float" => flags.float_window = true,
             "--sandbox" => flags.sandbox = true,
@@ -288,6 +306,7 @@ pub fn resolve_launch(flags: &LaunchFlags, env: &LaunchEnv) -> Result<ResolvedLa
 
     Ok(ResolvedLaunch {
         paths,
+        entry_mode: flags.entry_mode,
         sandbox_root,
         socket_path,
         json: flags.json,
@@ -430,6 +449,12 @@ mod tests {
             alt.icon_svg_dir_override,
             Some(PathBuf::from("/tmp/alt-svgs"))
         );
+
+        let setup_flag = parse_args(&[String::from("--setup")]).unwrap();
+        assert_eq!(setup_flag.entry_mode, EntryMode::ForceSetup);
+
+        let installer_flag = parse_args(&[String::from("--from-installer")]).unwrap();
+        assert_eq!(installer_flag.entry_mode, EntryMode::FromInstaller);
     }
 
     #[test]

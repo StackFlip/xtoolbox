@@ -7,13 +7,14 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use xtoolbox_core::atomic::{ensure_dir, read_bounded, remove_file_best_effort, write_atomic};
 use xtoolbox_core::config::ToolboxConfig;
-use xtoolbox_core::env_setup::set_bare_shims;
+use xtoolbox_core::env_setup::{EnvSetupOptions, EnvSetupOutcome, set_bare_shims, setup_env};
 use xtoolbox_core::manifest::Channel;
 use xtoolbox_core::paths::ToolboxPaths;
 use xtoolbox_core::store::SHIM_RELATIVE_TARGET;
+use xtoolbox_core::xsim::{ContainerEngine, normalize_ios_runtime_preference};
 use xtoolbox_core::{CoreError, TOOLBOX_VERSION};
 
-use crate::theme::cupertino::{AccentColor, AppearancePreference};
+use crate::theme::cupertino::{AccentPreference, AppearancePreference};
 
 /// Maximum size accepted for `<CONFIG>/desktop.toml` (16 KiB).
 pub const DESKTOP_PREFS_BYTES_MAX: u64 = 16_384;
@@ -25,9 +26,15 @@ pub struct DesktopPrefs {
     /// Window light/dark/system appearance mode.
     #[serde(default)]
     pub appearance: AppearancePreference,
-    /// Selected macOS system accent swatch.
+    /// Selected accent preference (`system`, preset swatch name, or `#RRGGBB`).
     #[serde(default)]
-    pub accent: AccentColor,
+    pub accent: AccentPreference,
+    /// Persisted Setup Assistant dismissal (`Skip Setup` or `Finish`).
+    #[serde(default)]
+    pub setup_dismissed: bool,
+    /// Last authenticated Apple Account email identifier (non-secret; cookies live in OS keyring).
+    #[serde(default)]
+    pub apple_account: Option<String>,
 }
 
 impl DesktopPrefs {
@@ -221,6 +228,103 @@ pub fn set_update_channel(paths: &ToolboxPaths, channel: Channel) -> Result<Chan
     Ok(channel)
 }
 
+/// Updates `setup_dismissed` in `<CONFIG>/desktop.toml` while preserving appearance and accent.
+///
+/// # Errors
+///
+/// Propagates [`DesktopPrefs`] load or save errors.
+pub fn set_setup_dismissed(
+    paths: &ToolboxPaths,
+    dismissed: bool,
+) -> Result<DesktopPrefs, CoreError> {
+    let mut prefs = DesktopPrefs::load(paths)?;
+    prefs.setup_dismissed = dismissed;
+    prefs.save(paths)?;
+    Ok(prefs)
+}
+
+/// Persists or clears the active Apple Account email label in `<CONFIG>/desktop.toml`
+/// (cookies are never persisted in TOML; they live exclusively in the OS keyring).
+///
+/// # Errors
+///
+/// Rejects empty or whitespace-containing identifiers and propagates save errors.
+pub fn set_apple_account(
+    paths: &ToolboxPaths,
+    account: Option<String>,
+) -> Result<DesktopPrefs, CoreError> {
+    let cleaned = match account {
+        Some(raw) => {
+            let trimmed = raw.trim().to_owned();
+            if trimmed.is_empty()
+                || trimmed.len() > 256
+                || trimmed.contains(['"', '\\'])
+                || trimmed.contains(char::is_whitespace)
+            {
+                return Err(CoreError::ConfigInvalid {
+                    message: String::from("invalid Apple Account identifier"),
+                });
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+    let mut prefs = DesktopPrefs::load(paths)?;
+    prefs.apple_account = cleaned;
+    prefs.save(paths)?;
+    Ok(prefs)
+}
+
+/// Persists the selected Linux container engine (`podman` or `docker`) to `CONFIG/config.toml`.
+///
+/// # Errors
+///
+/// Propagates [`ToolboxConfig`] load, validation, or save errors.
+pub fn set_preferred_container_engine(
+    paths: &ToolboxPaths,
+    engine: ContainerEngine,
+) -> Result<ContainerEngine, CoreError> {
+    let mut config = ToolboxConfig::load(paths)?;
+    config.container_engine = Some(engine);
+    config.save(paths)?;
+    Ok(engine)
+}
+
+/// Normalizes and persists `preferred_ios_runtime` (`"26.5"` or `"27.0"`) in `CONFIG/config.toml`.
+///
+/// # Errors
+///
+/// Returns [`CoreError::InvalidVersion`] or [`ToolboxConfig`] load/save errors.
+pub fn set_preferred_ios_runtime(
+    paths: &ToolboxPaths,
+    raw_runtime: &str,
+) -> Result<String, CoreError> {
+    let normalized = normalize_ios_runtime_preference(raw_runtime)?;
+    let mut config = ToolboxConfig::load(paths)?;
+    config.preferred_ios_runtime = Some(normalized.clone());
+    config.save(paths)?;
+    Ok(normalized)
+}
+
+/// Generates `CONFIG/env` and `CONFIG/env.fish` without mutating any user shell dotfiles.
+///
+/// # Errors
+///
+/// Propagates [`CoreError`] on config read or atomic snippet write errors.
+pub fn generate_shell_snippets(
+    paths: &ToolboxPaths,
+    refresh_shims: bool,
+) -> Result<EnvSetupOutcome, CoreError> {
+    setup_env(
+        paths,
+        &EnvSetupOptions {
+            refresh: refresh_shims,
+            profile_path: None,
+            shell: None,
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
@@ -245,10 +349,27 @@ mod tests {
 
         let custom = DesktopPrefs {
             appearance: AppearancePreference::Dark,
-            accent: AccentColor::Purple,
+            accent: AccentPreference::Preset(crate::theme::cupertino::AccentColor::Purple),
+            setup_dismissed: true,
+            apple_account: Some(String::from("dev@example.com")),
         };
         custom.save(&paths).unwrap();
         assert_eq!(DesktopPrefs::load(&paths).unwrap(), custom);
+
+        let cleared = set_apple_account(&paths, None).unwrap();
+        assert_eq!(cleared.apple_account, None);
+        assert!(set_apple_account(&paths, Some(String::from("bad account"))).is_err());
+
+        // Older desktop.toml without setup_dismissed defaults setup_dismissed to false.
+        write_atomic(&DesktopPrefs::file_path(&paths), b"appearance = \"dark\"\n").unwrap();
+        let legacy = DesktopPrefs::load(&paths).unwrap();
+        assert_eq!(legacy.appearance, AppearancePreference::Dark);
+        assert_eq!(legacy.accent, AccentPreference::System);
+        assert!(!legacy.setup_dismissed);
+
+        let updated = set_setup_dismissed(&paths, true).unwrap();
+        assert!(updated.setup_dismissed);
+        assert_eq!(updated.appearance, AppearancePreference::Dark);
 
         write_atomic(&DesktopPrefs::file_path(&paths), b"unknown = 42\n").unwrap();
         assert!(matches!(
@@ -309,5 +430,27 @@ mod tests {
             Channel::Stable
         );
         assert_eq!(inspect_shims(&paths).unwrap().channel, Channel::Stable);
+    }
+
+    #[test]
+    fn setup_environment_helpers_persist_engine_runtime_and_snippets() {
+        let (_dir, paths) = temp_paths();
+
+        assert_eq!(
+            set_preferred_container_engine(&paths, ContainerEngine::Docker).unwrap(),
+            ContainerEngine::Docker
+        );
+        assert_eq!(set_preferred_ios_runtime(&paths, "27.x").unwrap(), "27.0");
+        assert!(set_preferred_ios_runtime(&paths, "../evil").is_err());
+
+        let loaded = ToolboxConfig::load(&paths).unwrap();
+        assert_eq!(loaded.container_engine, Some(ContainerEngine::Docker));
+        assert_eq!(loaded.preferred_ios_runtime.as_deref(), Some("27.0"));
+
+        let env_outcome = generate_shell_snippets(&paths, true).unwrap();
+        assert!(env_outcome.snippets.posix_env.is_file());
+        assert!(env_outcome.snippets.fish_env.is_file());
+        assert_eq!(env_outcome.snippets.posix_env, paths.env_sh_path());
+        assert_eq!(env_outcome.snippets.fish_env, paths.env_fish_path());
     }
 }

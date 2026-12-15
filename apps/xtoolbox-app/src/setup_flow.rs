@@ -1,0 +1,1467 @@
+//! Platform-aware Setup Assistant state machine, sequential installation queue,
+//! `.part` download progress polling, validated `pkexec` helpers, and host probe.
+
+use std::collections::{BTreeSet, VecDeque};
+use std::ffi::OsStr;
+use std::fmt;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use xtoolbox_core::CoreError;
+use xtoolbox_core::apple_auth::{
+    AppleCredentials, IdmsaAuthState, IdmsaClient, IdmsaConfig, KeyringBackend as _, OsKeyring,
+    SecretString, persist_session_if_supported,
+};
+use xtoolbox_core::apple_store::AppleArtifactKind;
+use xtoolbox_core::completions::{
+    CompletionInstallOutcome, CompletionShell, ShellDetectionEnv, detect_current_shell,
+    install_completion, is_completion_installed,
+};
+use xtoolbox_core::config::ToolboxConfig;
+use xtoolbox_core::dev_onboarding::OnboardingEnvSnapshot;
+use xtoolbox_core::doctor::{CheckStatus, DoctorContext, DoctorReport, run_doctor};
+use xtoolbox_core::manifest::{
+    ComponentId, PRODUCTION_MINISIGN_PUBKEY, host_asset_key, load_cached_manifest,
+};
+use xtoolbox_core::paths::ToolboxPaths;
+use xtoolbox_core::setup::{SetupState, SetupStep, StepStatus};
+use xtoolbox_core::xsim::{
+    ContainerEngine, DistroFamily, EngineProbe, RECOMMENDED_IOS_RUNTIME_ARM64,
+    RECOMMENDED_IOS_RUNTIME_X86_64, detect_host_distro, install_plan_for_distro,
+    probe_host_engines, recommended_ios_runtime_for_arch, usbmuxd_install_argv_for_distro,
+};
+
+use crate::daemon::DaemonShellSnapshot;
+use crate::launch::EntryMode;
+use crate::prefs::{DesktopPrefs, set_apple_account};
+use crate::theme::icons::AppIcon;
+
+/// Official Apple Downloads portal URL opened in the user's browser for manual `Xcode.xip` download.
+pub const APPLE_DOWNLOADS_URL: &str = "https://developer.apple.com/download/all/";
+
+/// Command drawer key for the unified Core Components row commands.
+pub const CMD_CORE: &str = "core";
+/// Command drawer key for `xtool` CLI install command.
+pub const CMD_XTOOL: &str = "xtool";
+/// Command drawer key for Swift toolchain install command.
+pub const CMD_SWIFT: &str = "swift";
+/// Command drawer key for Linux `usbmuxd` install command.
+pub const CMD_USBMUXD: &str = "usbmuxd";
+/// Command drawer key for Linux container engine setup/install command.
+pub const CMD_ENGINE: &str = "engine";
+/// Command drawer key for sourcing terminal `PATH` startup script.
+pub const CMD_SHELL: &str = "shell";
+/// Command drawer key for installing shell auto-completions.
+pub const CMD_COMPLETIONS: &str = "completions";
+/// Command drawer key for `xtoolbox apple import` command.
+pub const CMD_XCODE: &str = "xcode";
+/// Command drawer key for `xtoolbox apple login` terminal flow.
+pub const CMD_APPLE_LOGIN: &str = "apple_login";
+/// Command drawer key for unauthenticated Pallas/MobileAsset simulator runtime download.
+pub const CMD_SIMULATOR: &str = "simulator";
+
+const MB_DIVISOR: f64 = 1_048_576.0;
+const DOWNLOAD_DIR_SCAN_MAX: usize = 64;
+
+/// Five user-facing Setup Assistant panes mapped over the core 7 `SetupStep`s.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SetupPane {
+    /// Step 1: Spacious centered Welcome Greeting (`Welcome to xtoolbox`).
+    #[default]
+    Greeting,
+    /// Step 2: Host readiness plus core tools (`xtool`, `Swift`, Linux `usbmuxd`).
+    CoreComponents,
+    /// Step 3: Container runtime preference (`Podman`/`Docker` on Linux) and shell snippets.
+    Environment,
+    /// Step 4: Apple Development (`Xcode.xip` Required, iOS Simulator Runtime Optional).
+    Apple,
+    /// Step 5: Honest readiness summary before opening the workspace.
+    Ready,
+}
+
+impl SetupPane {
+    /// Ordered panes shown inside the steps 2..=5 footer dot indicator.
+    pub const STEPPER_DOTS: [Self; 4] = [
+        Self::CoreComponents,
+        Self::Environment,
+        Self::Apple,
+        Self::Ready,
+    ];
+
+    /// Heading displayed under the pane icon.
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Greeting => "Welcome to xtoolbox",
+            Self::CoreComponents => "Core Components",
+            Self::Environment => "Environment & Shell",
+            Self::Apple => "Apple Development",
+            Self::Ready => "Setup Summary",
+        }
+    }
+
+    /// Concise single-sentence subtitle explaining the pane's purpose.
+    #[must_use]
+    pub const fn subtitle(self, is_macos: bool) -> &'static str {
+        match self {
+            Self::Greeting => {
+                "Manage xtool, Swift toolchains, Apple SDKs, and iOS runtimes from one place."
+            }
+            Self::CoreComponents if is_macos => {
+                "Verify macOS host readiness and install required xtool and Swift toolchains."
+            }
+            Self::CoreComponents => {
+                "Verify Linux host readiness and install xtool, Swift, and USB device support."
+            }
+            Self::Environment if is_macos => {
+                "Review macOS native passthrough and generate shell PATH environment snippets."
+            }
+            Self::Environment => {
+                "Choose your Linux container engine and generate shell PATH snippets."
+            }
+            Self::Apple => {
+                "Import your Xcode SDK archive and optionally fetch an iOS Simulator runtime."
+            }
+            Self::Ready => "Review your setup readiness before entering the xtoolbox workspace.",
+        }
+    }
+
+    /// Semantic icon displayed at the top of the stepper stage.
+    #[must_use]
+    pub const fn icon(self) -> AppIcon {
+        match self {
+            Self::Greeting => AppIcon::Setup,
+            Self::CoreComponents => AppIcon::Components,
+            Self::Environment => AppIcon::ContainerEngine,
+            Self::Apple => AppIcon::AppleStore,
+            Self::Ready => AppIcon::ReadyOk,
+        }
+    }
+
+    /// Previous pane in the 5-step stepper, or `None` on Greeting.
+    #[must_use]
+    pub const fn prev(self) -> Option<Self> {
+        match self {
+            Self::Greeting => None,
+            Self::CoreComponents => Some(Self::Greeting),
+            Self::Environment => Some(Self::CoreComponents),
+            Self::Apple => Some(Self::Environment),
+            Self::Ready => Some(Self::Apple),
+        }
+    }
+
+    /// Next pane in the 5-step stepper, or `None` on Ready.
+    #[must_use]
+    pub const fn next(self) -> Option<Self> {
+        match self {
+            Self::Greeting => Some(Self::CoreComponents),
+            Self::CoreComponents => Some(Self::Environment),
+            Self::Environment => Some(Self::Apple),
+            Self::Apple => Some(Self::Ready),
+            Self::Ready => None,
+        }
+    }
+
+    /// Zero-based footer dot index on panes 2..=5, or `None` on the clean Greeting screen.
+    #[must_use]
+    pub const fn dot_index(self) -> Option<usize> {
+        match self {
+            Self::Greeting => None,
+            Self::CoreComponents => Some(0),
+            Self::Environment => Some(1),
+            Self::Apple => Some(2),
+            Self::Ready => Some(3),
+        }
+    }
+}
+
+/// Top-level window mode switching cleanly between Setup Stepper and normal Workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootMode {
+    /// Full-window Setup Assistant (`reentry = true` when reopened from `About -> Welcome page`).
+    Setup {
+        /// Active step pane.
+        pane: SetupPane,
+        /// When opened from About, Close/Esc return to the workspace without rewriting dismissal.
+        reentry: bool,
+    },
+    /// Normal two-pane workspace shell.
+    Workspace,
+}
+
+/// Snapshot of asynchronous work currently in flight inside Setup or quick-install banners.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub enum TaskStatus {
+    /// No Setup background command is active.
+    #[default]
+    Idle,
+    /// A component install, import, download, or engine setup command is running.
+    Running {
+        /// Concise activity summary shown inline.
+        label: String,
+    },
+    /// Most recent background Setup action succeeded.
+    Succeeded {
+        /// Concise completion message.
+        message: String,
+    },
+    /// Most recent background Setup action failed cleanly.
+    Failed {
+        /// Sanitized human-readable failure message.
+        message: String,
+    },
+}
+
+/// Individual step items supported by the sequential Core Components installer queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CoreInstallItem {
+    /// Managed `xtool` `AppImage` / binary.
+    Xtool,
+    /// Managed Swift toolchain (`swiftly` / pinned Swift).
+    Swift,
+    /// Linux `usbmuxd` system daemon installed via validated `pkexec`.
+    Usbmuxd,
+}
+
+impl CoreInstallItem {
+    /// Display label used in progress banners (`xtool`, `Swift`, `usbmuxd`).
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Xtool => "xtool",
+            Self::Swift => "Swift",
+            Self::Usbmuxd => "usbmuxd",
+        }
+    }
+
+    /// Corresponding [`ComponentId`] when backed by `xtoolbox install`.
+    #[must_use]
+    pub const fn component_id(self) -> Option<ComponentId> {
+        match self {
+            Self::Xtool => Some(ComponentId::Xtool),
+            Self::Swift => Some(ComponentId::Swift),
+            Self::Usbmuxd => None,
+        }
+    }
+}
+
+/// Sequential batch queue installing `xtool` -> `Swift` -> Linux `usbmuxd` one at a time.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct CoreInstallQueueState {
+    /// Active item currently running, if any.
+    pub current: Option<CoreInstallItem>,
+    /// Remaining queued items awaiting execution after `current`.
+    pub pending: VecDeque<CoreInstallItem>,
+    /// Total item count in the current batch (for `1 of N` clarity).
+    pub total_items: usize,
+    /// Zero-based index of the current item within the batch.
+    pub completed_count: usize,
+    /// Live byte fraction (`0.0..=1.0`) when manifest asset bytes are known.
+    pub progress_fraction: Option<f32>,
+    /// Human-readable live readout (for example `"xtool · 42% · 38.4 / 91.0 MB"`).
+    pub progress_label: String,
+}
+
+impl CoreInstallQueueState {
+    /// Replaces the queue with `items` and starts on the first entry if non-empty.
+    pub fn start_batch(&mut self, items: Vec<CoreInstallItem>) {
+        self.pending = items.into_iter().collect();
+        self.total_items = self.pending.len();
+        self.completed_count = 0;
+        self.current = self.pending.pop_front();
+        self.progress_fraction = Some(0.0);
+        self.progress_label = self
+            .current
+            .map_or_else(String::new, |item| format!("Starting {}…", item.label()));
+    }
+
+    /// Marks the active item finished and advances to the next queued item, if any.
+    #[must_use]
+    pub fn advance(&mut self) -> Option<CoreInstallItem> {
+        if self.current.is_some() {
+            self.completed_count = self.completed_count.saturating_add(1);
+        }
+        self.current = self.pending.pop_front();
+        self.progress_fraction = self.current.map(|_| 0.0);
+        self.progress_label = self
+            .current
+            .map_or_else(String::new, |item| format!("Starting {}…", item.label()));
+        self.current
+    }
+
+    /// Clears the queue completely (e.g., on failure or batch finish).
+    pub fn clear(&mut self) {
+        self.current = None;
+        self.pending.clear();
+        self.total_items = 0;
+        self.completed_count = 0;
+        self.progress_fraction = None;
+        self.progress_label.clear();
+    }
+
+    /// Returns `true` while any core component item is actively installing or queued.
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        self.current.is_some()
+    }
+}
+
+/// Live `.part` file download readout polled safely from `CACHE/downloads`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DownloadProgress {
+    /// Bytes currently written to the `.part` file.
+    pub downloaded_bytes: u64,
+    /// Expected manifest byte total, if manifest metadata is cached and valid.
+    pub total_bytes: Option<u64>,
+    /// Clamped progress ratio `0.0..=1.0`, when `total_bytes > 0`.
+    pub fraction: Option<f32>,
+    /// Human-readable status summary suitable for inline UI display.
+    pub label: String,
+}
+
+/// Active GUI Apple Account sign-in state (cookies remain strictly in OS keyring).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub enum AppleSignInStatus {
+    /// No Apple Account keyring session is active.
+    #[default]
+    SignedOut,
+    /// Authenticated session exists in the OS keyring for `account`.
+    SignedIn {
+        /// Non-secret Apple Account identifier (email).
+        account: String,
+    },
+}
+
+impl AppleSignInStatus {
+    /// Returns the signed-in email identifier when authenticated.
+    #[must_use]
+    pub fn account(&self) -> Option<&str> {
+        match self {
+            Self::SignedOut => None,
+            Self::SignedIn { account } => Some(account.as_str()),
+        }
+    }
+
+    /// Returns `true` when an authenticated OS keyring session is ready.
+    #[must_use]
+    pub const fn is_signed_in(&self) -> bool {
+        matches!(self, Self::SignedIn { .. })
+    }
+}
+
+/// Active step inside the native Cupertino Apple Sign-In modal.
+#[derive(Clone)]
+pub enum AppleSignInStep {
+    /// Entering Apple Account email and password.
+    Credentials {
+        /// Redacted non-secret error message from the last attempt, if any.
+        error: Option<String>,
+    },
+    /// Entering the trusted-device 2FA verification code.
+    TwoFactor {
+        /// Apple Account identifier currently authenticating.
+        account: String,
+        /// Active IDMSA challenge tokens retained in memory until submission/cancel.
+        state: Box<IdmsaAuthState>,
+        /// Redacted error message if code verification failed.
+        error: Option<String>,
+    },
+}
+
+impl fmt::Debug for AppleSignInStep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Credentials { error } => {
+                f.debug_struct("Credentials").field("error", error).finish()
+            }
+            Self::TwoFactor { account, error, .. } => f
+                .debug_struct("TwoFactor")
+                .field("account", account)
+                .field("state", &"<redacted>")
+                .field("error", error)
+                .finish(),
+        }
+    }
+}
+
+/// Modal overlay presented on top of the Setup Assistant window.
+#[derive(Debug, Default, Clone)]
+pub enum SetupOverlay {
+    /// No modal overlay is open.
+    #[default]
+    None,
+    /// Native Apple IDMSA authentication dialog.
+    AppleSignIn(AppleSignInStep),
+    /// Guided `Xcode.xip` download & local file import dialog.
+    XcodeImport,
+}
+
+/// Result returned after submitting email/password credentials to Apple IDMSA.
+#[derive(Clone)]
+pub enum AppleSignInOutcome {
+    /// Sign-in completed cleanly without 2FA; session cookies persisted to OS keyring.
+    Authenticated {
+        /// Authenticated Apple Account email.
+        account: String,
+    },
+    /// Password accepted; trusted-device 2FA security code required.
+    TwoFactorRequired {
+        /// Apple Account email.
+        account: String,
+        /// Challenge state needed by [`execute_apple_two_factor`].
+        state: Box<IdmsaAuthState>,
+    },
+}
+
+impl fmt::Debug for AppleSignInOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Authenticated { account } => f
+                .debug_struct("Authenticated")
+                .field("account", account)
+                .finish(),
+            Self::TwoFactorRequired { account, .. } => f
+                .debug_struct("TwoFactorRequired")
+                .field("account", account)
+                .finish(),
+        }
+    }
+}
+
+/// Non-blocking host facts cached for Setup UI rendering and refreshed asynchronously.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetupHostProbe {
+    /// `true` when running on Apple macOS (`cfg`/`OS == "macos"`).
+    pub is_macos: bool,
+    /// Canonical host CPU architecture (`std::env::consts::ARCH`).
+    pub host_arch: String,
+    /// Classified Linux distribution family for validated `pkexec` hints.
+    pub distro: DistroFamily,
+    /// Cached result of probing `podman --version` and `docker info`.
+    pub engines: EngineProbe,
+    /// Non-mutating host diagnostic check results run asynchronously.
+    pub local_doctor: Option<DoctorReport>,
+    /// Whether both `CONFIG/env` and `CONFIG/env.fish` exist on disk.
+    pub snippets_present: bool,
+    /// Persisted container engine in `CONFIG/config.toml`, if any.
+    pub configured_engine: Option<ContainerEngine>,
+    /// Persisted iOS Simulator runtime preference in `CONFIG/config.toml`, if any.
+    pub configured_runtime: Option<String>,
+    /// Active Apple Account session state resolved from `desktop.toml` + OS keyring.
+    pub apple_status: AppleSignInStatus,
+    /// Auto-detected shell from `NU_VERSION` / `SHELL`.
+    pub detected_shell: Option<CompletionShell>,
+    /// Shells whose `xtoolbox` auto-completion scripts are currently installed.
+    pub installed_completions: BTreeSet<CompletionShell>,
+}
+
+impl SetupHostProbe {
+    /// Fast, subprocess-free local read of OS/arch, distro classification, config, and snippets.
+    #[must_use]
+    pub fn fast_local(paths: &ToolboxPaths) -> Self {
+        let cfg = ToolboxConfig::load(paths).ok();
+        let is_macos = std::env::consts::OS == "macos";
+        Self {
+            is_macos,
+            host_arch: std::env::consts::ARCH.to_owned(),
+            distro: if is_macos {
+                DistroFamily::Unknown
+            } else {
+                detect_host_distro()
+            },
+            engines: EngineProbe::default(),
+            local_doctor: None,
+            snippets_present: paths.env_sh_path().is_file() && paths.env_fish_path().is_file(),
+            configured_engine: cfg.as_ref().and_then(|c| c.container_engine),
+            configured_runtime: cfg.and_then(|c| c.preferred_ios_runtime),
+            apple_status: AppleSignInStatus::SignedOut,
+            detected_shell: detect_current_shell(&ShellDetectionEnv::from_process()),
+            installed_completions: BTreeSet::new(),
+        }
+    }
+
+    /// Full probe including engines, local doctor checks, Apple keyring, and shell completions.
+    #[must_use]
+    pub fn probe_blocking(paths: &ToolboxPaths, is_sandboxed: bool) -> Self {
+        let path_env = OnboardingEnvSnapshot::from_process().path;
+        Self::probe_blocking_with_path(paths, path_env.as_deref(), is_sandboxed)
+    }
+
+    /// Full host probe parameterized by an explicit `PATH` variable for deterministic testing.
+    #[must_use]
+    pub fn probe_blocking_with_path(
+        paths: &ToolboxPaths,
+        path_env: Option<&OsStr>,
+        is_sandboxed: bool,
+    ) -> Self {
+        let mut info = Self::fast_local(paths);
+        if !info.is_macos {
+            info.engines = probe_host_engines(path_env);
+        }
+        let mut doc_ctx = DoctorContext::from_process(paths.clone());
+        if let Some(p) = path_env {
+            doc_ctx.path_env = Some(p.to_os_string());
+        }
+        info.local_doctor = Some(run_doctor(&doc_ctx));
+        info.apple_status = check_apple_sign_in_status(paths);
+
+        let user_home = (!is_sandboxed)
+            .then(|| OnboardingEnvSnapshot::from_process().home)
+            .flatten();
+        for shell in CompletionShell::ALL {
+            if is_completion_installed(shell, paths, user_home.as_deref(), is_sandboxed) {
+                info.installed_completions.insert(shell);
+            }
+        }
+        info
+    }
+
+    /// Returns whether the recommended host architecture for default runtime selection is ARM64.
+    #[must_use]
+    pub fn is_arm64_host(&self) -> bool {
+        matches!(self.host_arch.as_str(), "aarch64" | "arm64")
+    }
+}
+
+fn check_apple_sign_in_status(paths: &ToolboxPaths) -> AppleSignInStatus {
+    let Ok(prefs) = DesktopPrefs::load(paths) else {
+        return AppleSignInStatus::SignedOut;
+    };
+    let Some(account) = prefs.apple_account else {
+        return AppleSignInStatus::SignedOut;
+    };
+    let keyring = OsKeyring::from_process();
+    if keyring.availability().available && keyring.load_session(&account).ok().flatten().is_some() {
+        return AppleSignInStatus::SignedIn { account };
+    }
+    AppleSignInStatus::SignedOut
+}
+
+/// Complete mutable Setup Stepper & Components-banner state owned by `AppShellWindow`.
+#[derive(Debug, Clone)]
+pub struct SetupUiState {
+    /// Active Linux container engine selection shown in Step 3.
+    pub selected_engine: ContainerEngine,
+    /// Selected iOS Simulator runtime version (`"26.5"` or `"27.0"` — displayed as `"27.x"`).
+    pub selected_ios_runtime: String,
+    /// Selected shell target inside Step 3 Auto-Completions selector.
+    pub selected_completion_shell: CompletionShell,
+    /// Whether the terminal `PATH` setup switch in Step 3 is enabled.
+    pub snippets_enabled: bool,
+    /// Commands whose expandable `$ xtoolbox ...` drawer is currently toggled open.
+    pub open_commands: BTreeSet<&'static str>,
+    /// Non-blocking cached host/config/snippet/doctor/keyring probe.
+    pub host_probe: SetupHostProbe,
+    /// Current background action state.
+    pub task_status: TaskStatus,
+    /// Active sequential core components installation queue.
+    pub install_queue: CoreInstallQueueState,
+    /// Active modal overlay (`None`, `AppleSignIn`, or `XcodeImport`).
+    pub overlay: SetupOverlay,
+    /// User-dismissed flag for the `Components` `"Resume Setup"` banner in Workspace mode.
+    pub banner_dismissed: bool,
+    /// True while an Apple IDMSA sign-in or 2FA submission is in flight.
+    pub auth_busy: bool,
+}
+
+impl SetupUiState {
+    /// Initializes Setup UI state from fast local config and host architecture defaults.
+    #[must_use]
+    pub fn from_paths(paths: &ToolboxPaths) -> Self {
+        let host_probe = SetupHostProbe::fast_local(paths);
+        let selected_engine = host_probe
+            .configured_engine
+            .unwrap_or(ContainerEngine::Podman);
+        let default_runtime = recommended_ios_runtime_for_arch(&host_probe.host_arch).version;
+        let selected_ios_runtime = host_probe
+            .configured_runtime
+            .clone()
+            .unwrap_or(default_runtime);
+        let selected_completion_shell = host_probe.detected_shell.unwrap_or(CompletionShell::Bash);
+        let snippets_enabled = host_probe.snippets_present || !paths.config_file_path().is_file();
+
+        Self {
+            selected_engine,
+            selected_ios_runtime,
+            selected_completion_shell,
+            snippets_enabled,
+            open_commands: BTreeSet::new(),
+            host_probe,
+            task_status: TaskStatus::Idle,
+            install_queue: CoreInstallQueueState::default(),
+            overlay: SetupOverlay::None,
+            banner_dismissed: false,
+            auth_busy: false,
+        }
+    }
+
+    /// Toggles visibility of an inline `$ command` drawer identified by `key`.
+    pub fn toggle_command_drawer(&mut self, key: &'static str) {
+        if !self.open_commands.remove(key) {
+            self.open_commands.insert(key);
+        }
+    }
+
+    /// Returns whether the inline `$ command` drawer for `key` is expanded.
+    #[must_use]
+    pub fn is_command_open(&self, key: &'static str) -> bool {
+        self.open_commands.contains(key)
+    }
+
+    /// Applies a completed asynchronous host probe, syncing runtime/engine/shell defaults.
+    pub fn apply_host_probe(&mut self, probe: SetupHostProbe) {
+        if let Some(engine) = probe.configured_engine {
+            self.selected_engine = engine;
+        }
+        if let Some(runtime) = &probe.configured_runtime {
+            self.selected_ios_runtime.clone_from(runtime);
+        }
+        if self.host_probe.detected_shell.is_none()
+            && let Some(shell) = probe.detected_shell
+        {
+            self.selected_completion_shell = shell;
+        }
+        if probe.snippets_present {
+            self.snippets_enabled = true;
+        }
+        self.host_probe = probe;
+    }
+}
+
+/// Resolves the initial window mode on startup from CLI entry flags, `DesktopPrefs`, and `setup.json`.
+#[must_use]
+pub fn resolve_initial_root_mode(
+    entry_mode: EntryMode,
+    prefs: &DesktopPrefs,
+    setup_state: &SetupState,
+    snapshot: Option<&DaemonShellSnapshot>,
+    probe: &SetupHostProbe,
+) -> RootMode {
+    match entry_mode {
+        EntryMode::ForceSetup => RootMode::Setup {
+            pane: SetupPane::Greeting,
+            reentry: false,
+        },
+        EntryMode::FromInstaller => RootMode::Setup {
+            pane: resume_pane_for_state(setup_state, snapshot, probe),
+            reentry: false,
+        },
+        EntryMode::Auto => {
+            let verify_completed = setup_state
+                .steps
+                .get(&SetupStep::Verify)
+                .is_some_and(|rec| rec.status == StepStatus::Completed);
+            if prefs.setup_dismissed || verify_completed {
+                return RootMode::Workspace;
+            }
+            let pane = if setup_state.steps.is_empty() && !setup_state.from_installer {
+                SetupPane::Greeting
+            } else {
+                resume_pane_for_state(setup_state, snapshot, probe)
+            };
+            RootMode::Setup {
+                pane,
+                reentry: false,
+            }
+        }
+    }
+}
+
+/// Returns the earliest incomplete step pane (`CoreComponents..=Ready`) for resume / `--from-installer`.
+#[must_use]
+pub fn resume_pane_for_state(
+    setup_state: &SetupState,
+    snapshot: Option<&DaemonShellSnapshot>,
+    probe: &SetupHostProbe,
+) -> SetupPane {
+    let step_done = |step: SetupStep| {
+        setup_state
+            .steps
+            .get(&step)
+            .is_some_and(|rec| rec.status == StepStatus::Completed)
+    };
+    let core_ready = if snapshot.is_some() {
+        is_component_installed(snapshot, "xtool")
+            && is_component_installed(snapshot, "swift")
+            && !has_doctor_failure(snapshot, probe)
+    } else {
+        step_done(SetupStep::Doctor) && step_done(SetupStep::Components)
+    };
+    if !core_ready {
+        return SetupPane::CoreComponents;
+    }
+
+    let engine_ready = probe.is_macos
+        || probe.configured_engine.is_some()
+        || step_done(SetupStep::ContainerEngine);
+    let shell_ready = probe.snippets_present || step_done(SetupStep::Shell);
+    if !engine_ready || !shell_ready {
+        return SetupPane::Environment;
+    }
+
+    let apple_ready = is_xcode_ready(snapshot, probe.is_macos) || step_done(SetupStep::Apple);
+    if !apple_ready {
+        return SetupPane::Apple;
+    }
+
+    SetupPane::Ready
+}
+
+/// Returns whether a managed component (`xtool`, `swift`, etc.) has an active version.
+#[must_use]
+pub fn component_active_version<'a>(
+    snapshot: Option<&'a DaemonShellSnapshot>,
+    component_id: &str,
+) -> Option<&'a str> {
+    snapshot?
+        .components
+        .components
+        .iter()
+        .find(|entry| entry.component == component_id)
+        .and_then(|entry| entry.active.as_deref())
+}
+
+/// Returns `true` if `component_id` reports an active installed version.
+#[must_use]
+pub fn is_component_installed(snapshot: Option<&DaemonShellSnapshot>, component_id: &str) -> bool {
+    component_active_version(snapshot, component_id).is_some()
+}
+
+/// Returns the most recent host diagnostics, preferring the live daemon snapshot and
+/// falling back to the local non-mutating probe.
+#[must_use]
+pub fn effective_doctor<'a>(
+    snapshot: Option<&'a DaemonShellSnapshot>,
+    probe: &'a SetupHostProbe,
+) -> Option<&'a DoctorReport> {
+    snapshot
+        .map(|snap| &snap.doctor)
+        .or(probe.local_doctor.as_ref())
+}
+
+/// Returns `true` if any diagnostic check reported [`CheckStatus::Fail`].
+#[must_use]
+pub fn has_doctor_failure(snapshot: Option<&DaemonShellSnapshot>, probe: &SetupHostProbe) -> bool {
+    effective_doctor(snapshot, probe).is_some_and(|report| !report.ok)
+}
+
+/// Returns `true` if `usbmuxd` is ready (always `true` on macOS, or `doctor` check `usbmuxd == Ok` on Linux).
+#[must_use]
+pub fn is_usbmuxd_ready(snapshot: Option<&DaemonShellSnapshot>, probe: &SetupHostProbe) -> bool {
+    if probe.is_macos {
+        return true;
+    }
+    effective_doctor(snapshot, probe).is_some_and(|report| {
+        report
+            .checks
+            .iter()
+            .any(|check| check.id == "usbmuxd" && check.status == CheckStatus::Ok)
+    })
+}
+
+/// Returns `true` when an `Xcode.xip` artifact is present in `DATA/apple` or active on macOS.
+#[must_use]
+pub fn is_xcode_ready(snapshot: Option<&DaemonShellSnapshot>, is_macos: bool) -> bool {
+    let Some(snap) = snapshot else {
+        return false;
+    };
+    if snap
+        .apple_artifacts
+        .iter()
+        .any(|artifact| artifact.kind == AppleArtifactKind::XcodeXip)
+    {
+        return true;
+    }
+    is_macos
+        && snap
+            .doctor
+            .checks
+            .iter()
+            .any(|check| check.id == "xcode_installation" && check.status == CheckStatus::Ok)
+}
+
+/// Returns `true` when an iOS Simulator runtime matching `runtime_version` (e.g. `"26.5"` or `"27.0"`)
+/// is prepared or stored in `DATA/apple`.
+#[must_use]
+pub fn is_simulator_runtime_ready(
+    snapshot: Option<&DaemonShellSnapshot>,
+    runtime_version: &str,
+) -> bool {
+    let Some(snap) = snapshot else {
+        return false;
+    };
+    let major_prefix = if runtime_version.starts_with("27.") {
+        "27."
+    } else if runtime_version.starts_with("26.") {
+        "26."
+    } else {
+        runtime_version
+    };
+    let prepared = snap.prepared_runtimes.iter().any(|rt| {
+        rt.version == runtime_version
+            || (!major_prefix.is_empty() && rt.version.starts_with(major_prefix))
+    });
+    if prepared {
+        return true;
+    }
+    snap.apple_artifacts.iter().any(|artifact| {
+        artifact.kind == AppleArtifactKind::SimulatorRuntimeDmg
+            && artifact
+                .version
+                .as_deref()
+                .is_some_and(|ver| ver == runtime_version || ver.starts_with(major_prefix))
+    })
+}
+
+/// Computes the ordered list of missing core items (`xtool` -> `Swift` -> Linux `usbmuxd`).
+#[must_use]
+pub fn missing_core_install_items(
+    snapshot: Option<&DaemonShellSnapshot>,
+    probe: &SetupHostProbe,
+) -> Vec<CoreInstallItem> {
+    let mut items = Vec::new();
+    if !is_component_installed(snapshot, "xtool") {
+        items.push(CoreInstallItem::Xtool);
+    }
+    if !is_component_installed(snapshot, "swift") {
+        items.push(CoreInstallItem::Swift);
+    }
+    if !probe.is_macos
+        && !is_usbmuxd_ready(snapshot, probe)
+        && !pkexec_usbmuxd_argv(probe.distro).is_empty()
+    {
+        items.push(CoreInstallItem::Usbmuxd);
+    }
+    items
+}
+
+/// Returns `true` when Step 2 (`CoreComponents`) allows advancing without blocking required items.
+#[must_use]
+pub fn can_continue_core_components(
+    snapshot: Option<&DaemonShellSnapshot>,
+    probe: &SetupHostProbe,
+) -> bool {
+    !has_doctor_failure(snapshot, probe)
+}
+
+/// Authenticates directly with Apple IDMSA (`email` + `password`) and stores cookies
+/// in the OS keyring if completed without 2FA, saving non-secret email in `desktop.toml`.
+///
+/// # Errors
+///
+/// Returns a redacted non-secret error message on invalid input, missing keyring, or auth failure.
+pub fn execute_apple_sign_in(
+    paths: &ToolboxPaths,
+    raw_account: &str,
+    password: SecretString,
+) -> Result<AppleSignInOutcome, String> {
+    let account = raw_account.trim().to_owned();
+    if account.is_empty() || account.contains(char::is_whitespace) || password.is_empty() {
+        return Err(String::from(
+            "Enter a valid Apple Account email and password.",
+        ));
+    }
+    let keyring = OsKeyring::from_process();
+    let availability = keyring.availability();
+    if !availability.available {
+        return Err(availability.reason);
+    }
+    let client = IdmsaClient::new(IdmsaConfig::default()).map_err(|err| err.to_string())?;
+    let creds = AppleCredentials {
+        account_name: account.clone(),
+        password,
+    };
+    let state = client.sign_in(&creds).map_err(|err| err.to_string())?;
+    drop(creds);
+
+    match state {
+        IdmsaAuthState::Authenticated {
+            account_name,
+            cookies,
+        } => {
+            persist_session_if_supported(&keyring, &account_name, &cookies)
+                .map_err(|err| err.to_string())?;
+            drop(cookies);
+            set_apple_account(paths, Some(account_name.clone())).map_err(|err| err.to_string())?;
+            Ok(AppleSignInOutcome::Authenticated {
+                account: account_name,
+            })
+        }
+        state @ IdmsaAuthState::AwaitingTwoFactor { .. } => {
+            Ok(AppleSignInOutcome::TwoFactorRequired {
+                account,
+                state: Box::new(state),
+            })
+        }
+        IdmsaAuthState::Failed { message, .. } => Err(message),
+        IdmsaAuthState::Unauthenticated => {
+            Err(String::from("Apple Account sign-in did not complete."))
+        }
+    }
+}
+
+/// Submits a 6-digit 2FA verification code, persists cookies to the OS keyring,
+/// and records the non-secret Apple Account label in `desktop.toml`.
+///
+/// # Errors
+///
+/// Returns a redacted error message if code validation, 2FA submission, or keyring storage fails.
+pub fn execute_apple_two_factor(
+    paths: &ToolboxPaths,
+    state: &IdmsaAuthState,
+    code: SecretString,
+) -> Result<String, String> {
+    let keyring = OsKeyring::from_process();
+    let client = IdmsaClient::new(IdmsaConfig::default()).map_err(|err| err.to_string())?;
+    let next = client
+        .submit_two_factor_code(state, &code)
+        .map_err(|err| err.to_string())?;
+    drop(code);
+    match next {
+        IdmsaAuthState::Authenticated {
+            account_name,
+            cookies,
+        } => {
+            persist_session_if_supported(&keyring, &account_name, &cookies)
+                .map_err(|err| err.to_string())?;
+            drop(cookies);
+            set_apple_account(paths, Some(account_name.clone())).map_err(|err| err.to_string())?;
+            Ok(account_name)
+        }
+        IdmsaAuthState::Failed { message, .. } => Err(message),
+        _ => Err(String::from("Two-factor verification did not complete.")),
+    }
+}
+
+/// Signs out by clearing the Apple Account session from OS keyring and `desktop.toml`.
+///
+/// # Errors
+///
+/// Returns a non-secret error message only if updating `<CONFIG>/desktop.toml` fails.
+pub fn execute_apple_sign_out(paths: &ToolboxPaths, account: &str) -> Result<(), String> {
+    let keyring = OsKeyring::from_process();
+    drop(keyring.clear_session(account));
+    set_apple_account(paths, None).map_err(|err| err.to_string())?;
+    Ok(())
+}
+
+/// Installs shell auto-completions for `shell` cleanly respecting `--sandbox` isolation.
+///
+/// # Errors
+///
+/// Propagates [`CoreError::Io`] on directory or atomic write errors.
+pub fn install_setup_completion(
+    shell: CompletionShell,
+    paths: &ToolboxPaths,
+    is_sandboxed: bool,
+) -> Result<CompletionInstallOutcome, CoreError> {
+    let user_home = (!is_sandboxed)
+        .then(|| OnboardingEnvSnapshot::from_process().home)
+        .flatten();
+    install_completion(shell, paths, user_home.as_deref(), is_sandboxed)
+}
+
+/// Returns the user-copyable CLI command to install completions for `shell`.
+#[must_use]
+pub fn completion_cli_command(shell: CompletionShell, is_sandboxed: bool) -> String {
+    if is_sandboxed {
+        format!(
+            "xtoolbox completions install --shell {} --config-only",
+            shell.as_str()
+        )
+    } else {
+        format!("xtoolbox completions install --shell {}", shell.as_str())
+    }
+}
+
+/// Returns `true` when the dismissible `"Resume Setup"` banner should be shown in `Components`.
+#[must_use]
+pub fn should_show_resume_setup_banner(
+    snapshot: Option<&DaemonShellSnapshot>,
+    banner_dismissed: bool,
+) -> bool {
+    if banner_dismissed {
+        return false;
+    }
+    let Some(snap) = snapshot else {
+        return false;
+    };
+    !is_component_installed(Some(snap), "xtool") || !is_component_installed(Some(snap), "swift")
+}
+
+/// Returns the non-interactive `pkexec` argument vector for installing only `usbmuxd` on `distro`.
+#[must_use]
+pub fn pkexec_usbmuxd_argv(distro: DistroFamily) -> Vec<String> {
+    let sudo_argv = usbmuxd_install_argv_for_distro(distro);
+    if sudo_argv.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(sudo_argv.len());
+    out.push(String::from("pkexec"));
+    if let Some(rest) = sudo_argv.get(1..) {
+        out.extend(rest.iter().cloned());
+    }
+    out
+}
+
+/// Validates an elevated GUI `pkexec` command vector (allowlisted distro package manager, zero shell metas).
+///
+/// # Errors
+///
+/// Returns [`CoreError::ConfigInvalid`] if the vector is empty, does not invoke `pkexec`
+/// followed by an allowlisted package manager binary, or contains whitespace/shell metacharacters.
+pub fn validate_pkexec_argv(argv: &[String]) -> Result<(), CoreError> {
+    if argv.len() < 3 {
+        return Err(CoreError::ConfigInvalid {
+            message: String::from("elevated install command vector is incomplete"),
+        });
+    }
+    if argv.first().map(String::as_str) != Some("pkexec") {
+        return Err(CoreError::ConfigInvalid {
+            message: String::from("elevated GUI install must invoke 'pkexec' directly"),
+        });
+    }
+    let pkg_mgr = argv.get(1).map(String::as_str);
+    if !matches!(pkg_mgr, Some("apt-get" | "dnf" | "pacman" | "zypper")) {
+        return Err(CoreError::ConfigInvalid {
+            message: String::from("unsupported package manager for elevated GUI install"),
+        });
+    }
+    for arg in argv {
+        if arg.is_empty()
+            || arg.chars().any(|ch| {
+                ch.is_control()
+                    || ch.is_whitespace()
+                    || matches!(ch, ';' | '|' | '&' | '$' | '`' | '<' | '>' | '\'' | '"')
+            })
+        {
+            return Err(CoreError::ConfigInvalid {
+                message: String::from("invalid character in elevated install argument"),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Constructs a validated `std::process::Command` for `pkexec`, stripping sensitive ASC variables.
+///
+/// # Errors
+///
+/// Returns [`CoreError::ConfigInvalid`] if [`validate_pkexec_argv`] rejects `argv`.
+pub fn build_validated_pkexec_command(argv: &[String]) -> Result<Command, CoreError> {
+    validate_pkexec_argv(argv)?;
+    let binary = argv.first().map_or("pkexec", String::as_str);
+    let rest = argv.get(1..).unwrap_or(&[]);
+    let mut cmd = Command::new(binary);
+    cmd.args(rest);
+    for secret_var in [
+        "ASC_KEY_ID",
+        "ASC_ISSUER_ID",
+        "ASC_PRIVATE_KEY_PATH",
+        "ASC_MYACINFO",
+        "ASC_ITCTX",
+    ] {
+        cmd.env_remove(secret_var);
+    }
+    Ok(cmd)
+}
+
+/// Polls active `.part` byte progress for `component` against cached verified `manifest.json`.
+#[must_use]
+pub fn poll_component_download_progress(
+    paths: &ToolboxPaths,
+    component: ComponentId,
+) -> DownloadProgress {
+    let manifest = load_cached_manifest(paths, PRODUCTION_MINISIGN_PUBKEY, false)
+        .ok()
+        .flatten();
+    if let Some((version, expected_bytes)) = manifest.and_then(|m| {
+        m.resolve_asset(component, &host_asset_key(), false)
+            .ok()
+            .map(|(v, asset)| (v.to_owned(), asset.bytes))
+    }) {
+        let part_path = paths
+            .downloads_dir()
+            .join(format!("{}-{version}.part", component.as_str()));
+        let downloaded = fs::metadata(&part_path).map_or(0, |meta| meta.len());
+        return format_download_progress(component, downloaded, Some(expected_bytes));
+    }
+
+    let fallback_bytes = latest_matching_part_bytes(&paths.downloads_dir(), component);
+    format_download_progress(component, fallback_bytes, None)
+}
+
+fn format_download_progress(
+    component: ComponentId,
+    downloaded_bytes: u64,
+    total_bytes: Option<u64>,
+) -> DownloadProgress {
+    let name = match component {
+        ComponentId::Swift => "Swift",
+        _ => component.as_str(),
+    };
+    if let Some(total) = total_bytes
+        && total > 0
+    {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "UI progress bar ratio tolerates f64 precision on byte sizes"
+        )]
+        let ratio = (downloaded_bytes as f64 / total as f64).clamp(0.0, 1.0);
+        let pct = downloaded_bytes.saturating_mul(100) / total;
+        let pct = pct.min(100);
+        let label = format!(
+            "{name} · {pct}% · {} / {}",
+            format_megabytes(downloaded_bytes),
+            format_megabytes(total)
+        );
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "ratio is clamped to 0.0..=1.0 before narrowing to f32"
+        )]
+        return DownloadProgress {
+            downloaded_bytes,
+            total_bytes: Some(total),
+            fraction: Some(ratio as f32),
+            label,
+        };
+    }
+
+    let label = if downloaded_bytes > 0 {
+        format!("{name} · {}", format_megabytes(downloaded_bytes))
+    } else {
+        format!("Installing {name}…")
+    };
+    DownloadProgress {
+        downloaded_bytes,
+        total_bytes,
+        fraction: None,
+        label,
+    }
+}
+
+fn latest_matching_part_bytes(downloads_dir: &Path, component: ComponentId) -> u64 {
+    let prefix = format!("{}-", component.as_str());
+    let Ok(entries) = fs::read_dir(downloads_dir) else {
+        return 0;
+    };
+    entries
+        .take(DOWNLOAD_DIR_SCAN_MAX)
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let text = name.to_str()?;
+            let is_part = Path::new(text)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("part"));
+            if text.starts_with(&prefix) && is_part {
+                entry.metadata().ok().map(|meta| meta.len())
+            } else {
+                None
+            }
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+fn format_megabytes(bytes: u64) -> String {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "human-readable MB formatting does not require exact 53+ bit integer precision"
+    )]
+    let mb = bytes as f64 / MB_DIVISOR;
+    format!("{mb:.1} MB")
+}
+
+/// Returns the user-copyable CLI command to install `usbmuxd` on `distro`.
+#[must_use]
+pub fn usbmuxd_cli_command(distro: DistroFamily) -> String {
+    let argv = usbmuxd_install_argv_for_distro(distro);
+    if argv.is_empty() {
+        String::from("# Install usbmuxd using your distro package manager")
+    } else {
+        argv.join(" ")
+    }
+}
+
+/// Returns the user-copyable CLI command to install Podman or switch engine on `distro`.
+#[must_use]
+pub fn engine_cli_command(
+    engine: ContainerEngine,
+    distro: DistroFamily,
+    podman_ready: bool,
+) -> String {
+    if engine == ContainerEngine::Podman && !podman_ready {
+        let sudo_argv = install_plan_for_distro(distro).cli_sudo_argv;
+        if !sudo_argv.is_empty() {
+            return sudo_argv.join(" ");
+        }
+    }
+    format!("xtoolbox setup --engine {}", engine.as_str())
+}
+
+/// Returns the user-copyable CLI command to source `CONFIG/env`.
+#[must_use]
+pub fn shell_source_command(paths: &ToolboxPaths) -> String {
+    format!("source \"{}\"", paths.env_sh_path().display())
+}
+
+/// Returns the `--arch` flag argument for `xtoolbox apple download` given runtime selection and host arch.
+#[must_use]
+pub fn ios_download_arch_arg(selected_runtime: &str, host_arch: &str) -> &'static str {
+    if selected_runtime.starts_with("27.") || matches!(host_arch, "aarch64" | "arm64") {
+        "arm64"
+    } else {
+        "x86_64"
+    }
+}
+
+/// Returns the user-copyable CLI command for downloading the selected iOS Simulator runtime.
+#[must_use]
+pub fn ios_runtime_cli_command(selected_runtime: &str, host_arch: &str) -> String {
+    let version = if selected_runtime.trim() == "27.x" {
+        RECOMMENDED_IOS_RUNTIME_ARM64
+    } else {
+        selected_runtime.trim()
+    };
+    let arch = ios_download_arch_arg(version, host_arch);
+    format!("xtoolbox apple download {version} --kind simulator --arch {arch}")
+}
+
+/// Returns the human display pill label for `runtime_version` (`"27.x"` or `"26.5"`).
+#[must_use]
+pub fn display_ios_runtime_short(runtime_version: &str) -> &'static str {
+    if runtime_version.starts_with("27.") || runtime_version == "27.x" {
+        "27.x"
+    } else {
+        RECOMMENDED_IOS_RUNTIME_X86_64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use tempfile::TempDir;
+    use xtoolbox_core::atomic::ensure_dir;
+    use xtoolbox_core::paths::EnvSnapshot;
+    use xtoolbox_core::setup::StepRecord;
+
+    use super::*;
+
+    fn temp_paths() -> (TempDir, ToolboxPaths) {
+        let dir = TempDir::new().unwrap();
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(dir.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        (dir, paths)
+    }
+
+    #[test]
+    fn root_mode_resolution_honors_fresh_dismissal_and_force_setup() {
+        let (_dir, paths) = temp_paths();
+        let probe = SetupHostProbe::fast_local(&paths);
+        let fresh = SetupState::default();
+
+        assert_eq!(
+            resolve_initial_root_mode(
+                EntryMode::Auto,
+                &DesktopPrefs::default(),
+                &fresh,
+                None,
+                &probe
+            ),
+            RootMode::Setup {
+                pane: SetupPane::Greeting,
+                reentry: false,
+            }
+        );
+
+        let dismissed = DesktopPrefs {
+            setup_dismissed: true,
+            ..DesktopPrefs::default()
+        };
+        assert_eq!(
+            resolve_initial_root_mode(EntryMode::Auto, &dismissed, &fresh, None, &probe),
+            RootMode::Workspace
+        );
+        assert_eq!(
+            resolve_initial_root_mode(EntryMode::ForceSetup, &dismissed, &fresh, None, &probe),
+            RootMode::Setup {
+                pane: SetupPane::Greeting,
+                reentry: false,
+            }
+        );
+    }
+
+    #[test]
+    fn root_mode_resolution_honors_partial_resume_installer_and_verify() {
+        let (_dir, paths) = temp_paths();
+        let probe = SetupHostProbe::fast_local(&paths);
+        let dismissed = DesktopPrefs {
+            setup_dismissed: true,
+            ..DesktopPrefs::default()
+        };
+
+        let mut partial = SetupState::default();
+        partial.steps.insert(
+            SetupStep::Doctor,
+            StepRecord {
+                status: StepStatus::Completed,
+                updated_at_unix: 1,
+                detail: String::from("ok"),
+            },
+        );
+        partial.steps.insert(
+            SetupStep::Components,
+            StepRecord {
+                status: StepStatus::Completed,
+                updated_at_unix: 1,
+                detail: String::from("ok"),
+            },
+        );
+        assert_eq!(
+            resolve_initial_root_mode(
+                EntryMode::Auto,
+                &DesktopPrefs::default(),
+                &partial,
+                None,
+                &probe
+            ),
+            RootMode::Setup {
+                pane: SetupPane::Environment,
+                reentry: false,
+            }
+        );
+        assert_eq!(
+            resolve_initial_root_mode(EntryMode::FromInstaller, &dismissed, &partial, None, &probe),
+            RootMode::Setup {
+                pane: SetupPane::Environment,
+                reentry: false,
+            }
+        );
+
+        let mut complete = SetupState {
+            steps: BTreeMap::new(),
+            ..partial
+        };
+        complete.steps.insert(
+            SetupStep::Verify,
+            StepRecord {
+                status: StepStatus::Completed,
+                updated_at_unix: 2,
+                detail: String::from("verified"),
+            },
+        );
+        assert_eq!(
+            resolve_initial_root_mode(
+                EntryMode::Auto,
+                &DesktopPrefs::default(),
+                &complete,
+                None,
+                &probe
+            ),
+            RootMode::Workspace
+        );
+    }
+
+    #[test]
+    fn probe_blocking_with_empty_path_populates_local_doctor_and_avoids_panics() {
+        let (_dir, paths) = temp_paths();
+        let probe = SetupHostProbe::probe_blocking_with_path(&paths, Some(OsStr::new("")), true);
+        assert!(!probe.engines.podman_available);
+        assert!(!probe.engines.docker_daemon_reachable);
+        assert!(probe.local_doctor.is_some());
+        assert_eq!(probe.apple_status, AppleSignInStatus::SignedOut);
+
+        assert!(
+            install_setup_completion(CompletionShell::Zsh, &paths, true)
+                .unwrap()
+                .installed_path
+                .starts_with(paths.config_dir())
+        );
+        assert_eq!(
+            completion_cli_command(CompletionShell::Zsh, true),
+            "xtoolbox completions install --shell zsh --config-only"
+        );
+    }
+
+    #[test]
+    fn pkexec_validation_rejects_shell_injection_and_disallowed_binaries() {
+        let valid = pkexec_usbmuxd_argv(DistroFamily::DebianUbuntu);
+        assert_eq!(valid, vec!["pkexec", "apt-get", "install", "-y", "usbmuxd"]);
+        assert!(validate_pkexec_argv(&valid).is_ok());
+        assert!(build_validated_pkexec_command(&valid).is_ok());
+
+        // Negative cases: missing pkexec, raw sh, whitespace, and shell metacharacters.
+        assert!(validate_pkexec_argv(&[]).is_err());
+        assert!(
+            validate_pkexec_argv(&[
+                String::from("sudo"),
+                String::from("apt-get"),
+                String::from("install"),
+            ])
+            .is_err()
+        );
+        assert!(
+            validate_pkexec_argv(&[
+                String::from("pkexec"),
+                String::from("sh"),
+                String::from("-c"),
+            ])
+            .is_err()
+        );
+        assert!(
+            validate_pkexec_argv(&[
+                String::from("pkexec"),
+                String::from("pacman"),
+                String::from("usbmuxd;rm"),
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn download_progress_poller_formats_fallback_part_bytes_safely() {
+        let (_dir, paths) = temp_paths();
+        let empty = poll_component_download_progress(&paths, ComponentId::Xtool);
+        assert_eq!(empty.downloaded_bytes, 0);
+        assert_eq!(empty.total_bytes, None);
+        assert_eq!(empty.fraction, None);
+
+        ensure_dir(&paths.downloads_dir()).unwrap();
+        let part = paths.downloads_dir().join("xtool-1.22.0.part");
+        fs::write(&part, vec![0_u8; 2_097_152]).unwrap();
+        let partial = poll_component_download_progress(&paths, ComponentId::Xtool);
+        assert_eq!(partial.downloaded_bytes, 2_097_152);
+        assert_eq!(partial.label, "xtool · 2.0 MB");
+    }
+
+    #[test]
+    fn ios_runtime_commands_and_queue_progression_behave_deterministically() {
+        assert_eq!(
+            ios_runtime_cli_command("26.5", "x86_64"),
+            "xtoolbox apple download 26.5 --kind simulator --arch x86_64"
+        );
+        assert_eq!(
+            ios_runtime_cli_command("27.0", "x86_64"),
+            "xtoolbox apple download 27.0 --kind simulator --arch arm64"
+        );
+        assert_eq!(
+            ios_runtime_cli_command("27.x", "aarch64"),
+            "xtoolbox apple download 27.0 --kind simulator --arch arm64"
+        );
+
+        let mut queue = CoreInstallQueueState::default();
+        queue.start_batch(vec![CoreInstallItem::Xtool, CoreInstallItem::Swift]);
+        assert_eq!(queue.current, Some(CoreInstallItem::Xtool));
+        assert!(queue.is_active());
+        assert_eq!(queue.advance(), Some(CoreInstallItem::Swift));
+        assert_eq!(queue.completed_count, 1);
+        assert_eq!(queue.advance(), None);
+        assert!(!queue.is_active());
+    }
+}

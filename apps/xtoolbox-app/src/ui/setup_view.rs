@@ -1,0 +1,2627 @@
+//! Milestone 2 full-window 5-step Setup Assistant (`Greeting -> Core Components ->
+//! Environment & Shell -> Apple Development -> Ready`), async action runners,
+//! live `.part` download polling, and re-entry / dismissal handlers.
+//!
+//! Layout rule for every row in this file: text columns are `min_w_0 + flex_1`
+//! so copy wraps inside its card, and trailing controls are `flex_none` so they
+//! are never crushed or pushed out at the `820x540` minimum window size.
+
+use std::time::Duration;
+
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::switch::Switch;
+use gpui_kit::{
+    AnyElement, ClipboardItem, Div, FontWeight, Hsla, KeyDownEvent, PathPromptOptions,
+    SharedString, Stateful, Window, div, prelude::*, px,
+};
+use xtoolbox_core::completions::CompletionShell;
+use xtoolbox_core::doctor::CheckStatus;
+use xtoolbox_core::xsim::{
+    ContainerEngine, RECOMMENDED_IOS_RUNTIME_ARM64, RECOMMENDED_IOS_RUNTIME_X86_64,
+    install_plan_for_distro,
+};
+
+use crate::daemon::{
+    DaemonShellSnapshot, connect_or_start_daemon, run_ios_runtime_download,
+    run_validated_pkexec_argv, run_xcode_download,
+};
+use crate::prefs::{
+    generate_shell_snippets, set_preferred_container_engine, set_preferred_ios_runtime,
+    set_setup_dismissed,
+};
+use crate::setup_flow::{
+    AppleSignInStatus, CMD_COMPLETIONS, CMD_CORE, CMD_ENGINE, CMD_SHELL, CMD_SIMULATOR, CMD_XCODE,
+    CoreInstallItem, RootMode, SetupHostProbe, SetupPane, TaskStatus, can_continue_core_components,
+    completion_cli_command, component_active_version, display_ios_runtime_short, effective_doctor,
+    engine_cli_command, has_doctor_failure, install_setup_completion, ios_download_arch_arg,
+    ios_runtime_cli_command, is_simulator_runtime_ready, is_usbmuxd_ready, is_xcode_ready,
+    missing_core_install_items, pkexec_usbmuxd_argv, poll_component_download_progress,
+    shell_source_command, usbmuxd_cli_command,
+};
+use crate::theme::cupertino::CupertinoTokens;
+use crate::theme::icons::AppIcon;
+use crate::ui::cupertino_controls::{
+    CupertinoButtonLabel, CupertinoButtonSize, CupertinoButtonVariant, command_drawer_well,
+    cupertino_button, cupertino_pill, cupertino_segment_button, cupertino_segmented_bar,
+    cupertino_settings_group, cupertino_tinted_button, cupertino_warning_callout,
+    inline_progress_bar, step_dots, tabular_font,
+};
+use crate::ui::cupertino_toast::ToastKind;
+use crate::ui::nav::NavSection;
+use crate::ui::shell_view::AppShellWindow;
+
+const POLL_INTERVAL: Duration = Duration::from_millis(180);
+
+/// Maximum width of the centered stepper column (responsive below this).
+const STAGE_MAX_WIDTH: f32 = 600.0;
+/// Maximum number of non-passing host checks listed under Host Readiness.
+const MAX_LISTED_HOST_ISSUES: usize = 4;
+const COMPLETIONS_HINT: &str = "installs command-line tab completion";
+
+/// One entry of the unified Core Components checklist.
+struct CoreChecklistItem {
+    item: CoreInstallItem,
+    name: &'static str,
+    detail: String,
+    ready: bool,
+}
+
+/// Host Readiness summary plus the individual non-passing checks.
+struct HostDoctorStatus {
+    icon: AppIcon,
+    color: Hsla,
+    summary: String,
+    issues: Vec<(CheckStatus, String)>,
+}
+
+impl AppShellWindow {
+    pub(super) fn daemon_snapshot(&self) -> Option<&DaemonShellSnapshot> {
+        match &self.daemon_state {
+            crate::daemon::DaemonConnectionState::Connected(snap) => Some(snap),
+            _ => None,
+        }
+    }
+
+    pub(super) fn trigger_host_probe(&mut self, cx: &mut Context<'_, Self>) {
+        let paths = self.launch.paths.clone();
+        let is_sandboxed = self.launch.sandbox_root.is_some();
+        cx.spawn(async move |this, cx| {
+            let probe = cx
+                .background_executor()
+                .spawn(async move { SetupHostProbe::probe_blocking(&paths, is_sandboxed) })
+                .await;
+            drop(this.update(cx, |shell, cx| {
+                shell.setup_ui.apply_host_probe(probe);
+                cx.notify();
+            }));
+        })
+        .detach();
+    }
+
+    pub(super) fn open_setup_stepper(&mut self, reentry: bool, cx: &mut Context<'_, Self>) {
+        self.setup_ui.task_status = TaskStatus::Idle;
+        self.root_mode = RootMode::Setup {
+            pane: SetupPane::Greeting,
+            reentry,
+        };
+        self.trigger_daemon_connect(false, cx);
+        self.trigger_host_probe(cx);
+        cx.notify();
+    }
+
+    pub(super) fn skip_or_finish_setup(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let reentry = matches!(self.root_mode, RootMode::Setup { reentry: true, .. });
+        if !reentry {
+            match set_setup_dismissed(&self.launch.paths, true) {
+                Ok(updated) => self.prefs = updated,
+                Err(err) => {
+                    Self::push_status_toast(window, cx, false, "Preferences", err.to_string());
+                }
+            }
+            self.active_section = NavSection::Components;
+        }
+        self.root_mode = RootMode::Workspace;
+        cx.notify();
+    }
+
+    pub(super) fn close_setup_reentry(&mut self, cx: &mut Context<'_, Self>) {
+        if matches!(self.root_mode, RootMode::Setup { reentry: true, .. }) {
+            self.root_mode = RootMode::Workspace;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn handle_root_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if !event.keystroke.key.eq_ignore_ascii_case("escape") {
+            return;
+        }
+        if self.is_setup_overlay_open() {
+            // Dismissing a modal also wipes the password and 2FA inputs.
+            self.close_setup_overlay(window, cx);
+        } else {
+            self.close_setup_reentry(cx);
+        }
+    }
+
+    pub(super) fn go_back_setup_pane(&mut self, cx: &mut Context<'_, Self>) {
+        if let RootMode::Setup { pane, reentry } = self.root_mode
+            && let Some(prev) = pane.prev()
+        {
+            self.setup_ui.task_status = TaskStatus::Idle;
+            self.root_mode = RootMode::Setup {
+                pane: prev,
+                reentry,
+            };
+            cx.notify();
+        }
+    }
+
+    pub(super) fn advance_setup_pane(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let RootMode::Setup { pane, reentry } = self.root_mode else {
+            return;
+        };
+        if pane == SetupPane::Environment {
+            self.persist_environment_choices(window, cx);
+        }
+        if let Some(next) = pane.next() {
+            self.setup_ui.task_status = TaskStatus::Idle;
+            self.root_mode = RootMode::Setup {
+                pane: next,
+                reentry,
+            };
+            cx.notify();
+        } else {
+            self.skip_or_finish_setup(window, cx);
+        }
+    }
+
+    fn persist_environment_choices(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if !self.setup_ui.host_probe.is_macos {
+            let engine = self.setup_ui.selected_engine;
+            if let Err(err) = set_preferred_container_engine(&self.launch.paths, engine) {
+                Self::push_status_toast(window, cx, false, "Container Engine", err.to_string());
+            } else {
+                self.setup_ui.host_probe.configured_engine = Some(engine);
+                self.sync_daemon_engine_async(engine, cx);
+            }
+        }
+        if self.setup_ui.snippets_enabled {
+            match generate_shell_snippets(&self.launch.paths, false) {
+                Ok(_) => self.setup_ui.host_probe.snippets_present = true,
+                Err(err) => {
+                    Self::push_status_toast(window, cx, false, "Terminal PATH", err.to_string());
+                }
+            }
+        }
+    }
+
+    fn sync_daemon_engine_async(&self, engine: ContainerEngine, cx: &mut Context<'_, Self>) {
+        let client = self.daemon_client.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { client.engine_set(engine) })
+                .await;
+            if result.is_ok() {
+                drop(this.update(cx, |shell, cx| {
+                    shell.trigger_daemon_connect(false, cx);
+                }));
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn select_container_engine(
+        &mut self,
+        engine: ContainerEngine,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.setup_ui.selected_engine = engine;
+        match set_preferred_container_engine(&self.launch.paths, engine) {
+            Ok(_) => {
+                self.setup_ui.host_probe.configured_engine = Some(engine);
+                self.sync_daemon_engine_async(engine, cx);
+            }
+            Err(err) => {
+                Self::push_status_toast(window, cx, false, "Container Engine", err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_shell_snippets(
+        &mut self,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.setup_ui.snippets_enabled = enabled;
+        if enabled {
+            match generate_shell_snippets(&self.launch.paths, false) {
+                Ok(_) => {
+                    self.setup_ui.host_probe.snippets_present = true;
+                    Self::push_status_toast(
+                        window,
+                        cx,
+                        true,
+                        "Terminal PATH",
+                        String::from(
+                            "Wrote CONFIG/env and CONFIG/env.fish. Source one from your shell profile to finish.",
+                        ),
+                    );
+                }
+                Err(err) => {
+                    Self::push_status_toast(window, cx, false, "Terminal PATH", err.to_string());
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn select_ios_runtime(
+        &mut self,
+        version: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        match set_preferred_ios_runtime(&self.launch.paths, version) {
+            Ok(normalized) => {
+                self.setup_ui.selected_ios_runtime.clone_from(&normalized);
+                self.setup_ui.host_probe.configured_runtime = Some(normalized);
+            }
+            Err(err) => {
+                Self::push_status_toast(window, cx, false, "iOS Runtime", err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn start_core_install_batch(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.setup_ui.install_queue.is_active() {
+            return;
+        }
+        let items = missing_core_install_items(self.daemon_snapshot(), &self.setup_ui.host_probe);
+        if items.is_empty() {
+            Self::push_status_toast(
+                window,
+                cx,
+                true,
+                "Core Components",
+                String::from("All required core components are already ready."),
+            );
+            return;
+        }
+        self.setup_ui.install_queue.start_batch(items);
+        self.run_active_core_install_item(window, cx);
+        self.start_part_progress_poller(cx);
+        cx.notify();
+    }
+
+    fn run_active_core_install_item(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Some(item) = self.setup_ui.install_queue.current else {
+            return;
+        };
+        let step_num = self
+            .setup_ui
+            .install_queue
+            .completed_count
+            .saturating_add(1);
+        let total = self.setup_ui.install_queue.total_items.max(1);
+        self.setup_ui.task_status = TaskStatus::Running {
+            label: format!("Installing {} ({step_num} of {total})…", item.label()),
+        };
+
+        let client = self.daemon_client.clone();
+        let sandbox_home = self.launch.sandbox_root.clone();
+        let current_exe = self.launch.current_exe.clone();
+        let distro = self.setup_ui.host_probe.distro;
+
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    execute_core_item_install(
+                        item,
+                        &client,
+                        sandbox_home.as_deref(),
+                        current_exe.as_deref(),
+                        distro,
+                    )
+                })
+                .await;
+
+            drop(this.update_in(cx, |shell, window, cx| {
+                shell.finish_core_item_install(item, outcome, window, cx);
+            }));
+        })
+        .detach();
+    }
+
+    fn finish_core_item_install(
+        &mut self,
+        item: CoreInstallItem,
+        outcome: Result<(), String>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        match outcome {
+            Ok(()) => {
+                self.trigger_daemon_connect(false, cx);
+                self.trigger_host_probe(cx);
+                if self.setup_ui.install_queue.advance().is_some() {
+                    self.run_active_core_install_item(window, cx);
+                } else {
+                    self.setup_ui.install_queue.clear();
+                    self.setup_ui.task_status = TaskStatus::Succeeded {
+                        message: String::from("Core component installation finished."),
+                    };
+                    Self::push_status_toast(
+                        window,
+                        cx,
+                        true,
+                        "Core Components",
+                        String::from("Core component installation finished."),
+                    );
+                }
+            }
+            Err(err) => {
+                self.setup_ui.install_queue.clear();
+                let msg = format!("Failed installing {}: {err}", item.label());
+                self.setup_ui.task_status = TaskStatus::Failed {
+                    message: msg.clone(),
+                };
+                Self::push_status_toast(window, cx, false, "Core Components", msg);
+            }
+        }
+        cx.notify();
+    }
+
+    fn start_part_progress_poller(&self, cx: &mut Context<'_, Self>) {
+        let paths = self.launch.paths.clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(POLL_INTERVAL).await;
+                let state = this
+                    .read_with(cx, |shell, _| {
+                        (
+                            shell.setup_ui.install_queue.is_active(),
+                            shell
+                                .setup_ui
+                                .install_queue
+                                .current
+                                .and_then(CoreInstallItem::component_id),
+                        )
+                    })
+                    .unwrap_or((false, None));
+                let (active, component_opt) = state;
+                if !active {
+                    break;
+                }
+                let Some(component) = component_opt else {
+                    continue;
+                };
+                let paths_for_poll = paths.clone();
+                let progress = cx
+                    .background_executor()
+                    .spawn(
+                        async move { poll_component_download_progress(&paths_for_poll, component) },
+                    )
+                    .await;
+                let updated = this.update(cx, |shell, cx| {
+                    apply_polled_progress(shell, component, progress, cx);
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn trigger_podman_install(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let argv = install_plan_for_distro(self.setup_ui.host_probe.distro).gpui_pkexec_argv;
+        if argv.is_empty() {
+            Self::push_status_toast(
+                window,
+                cx,
+                false,
+                "Container Engine",
+                String::from("Install Podman using your distro package manager."),
+            );
+            return;
+        }
+        self.setup_ui.task_status = TaskStatus::Running {
+            label: String::from("Installing Podman & usbmuxd via pkexec…"),
+        };
+        let paths = self.launch.paths.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    run_validated_pkexec_argv(&argv).map_err(|err| err.to_string())?;
+                    drop(set_preferred_container_engine(
+                        &paths,
+                        ContainerEngine::Podman,
+                    ));
+                    Ok::<(), String>(())
+                })
+                .await;
+            drop(this.update_in(cx, |shell, window, cx| {
+                match result {
+                    Ok(()) => {
+                        shell.setup_ui.selected_engine = ContainerEngine::Podman;
+                        shell.setup_ui.task_status = TaskStatus::Succeeded {
+                            message: String::from("Podman & usbmuxd installed cleanly."),
+                        };
+                        Self::push_status_toast(
+                            window,
+                            cx,
+                            true,
+                            "Container Engine",
+                            String::from("Podman & usbmuxd installed."),
+                        );
+                        shell.trigger_host_probe(cx);
+                        shell.trigger_daemon_connect(false, cx);
+                    }
+                    Err(err) => {
+                        shell.setup_ui.task_status = TaskStatus::Failed {
+                            message: err.clone(),
+                        };
+                        Self::push_status_toast(window, cx, false, "Container Engine", err);
+                    }
+                }
+                cx.notify();
+            }));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn trigger_xcode_import_picker(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(SharedString::from("Select Xcode.xip archive")),
+        });
+        let client = self.daemon_client.clone();
+        let sandbox_home = self.launch.sandbox_root.clone();
+        let current_exe = self.launch.current_exe.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                return;
+            };
+            let Some(chosen) = paths.into_iter().next() else {
+                return;
+            };
+            drop(this.update(cx, |shell, cx| {
+                shell.setup_ui.task_status = TaskStatus::Running {
+                    label: String::from("Verifying & importing Xcode.xip into DATA/apple…"),
+                };
+                cx.notify();
+            }));
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    if let crate::daemon::DaemonConnectionState::Offline(err) =
+                        connect_or_start_daemon(
+                            &client,
+                            sandbox_home.as_deref(),
+                            current_exe.as_deref(),
+                        )
+                    {
+                        return Err(err);
+                    }
+                    client
+                        .apple_import(&chosen, Some("xcode_xip"))
+                        .map(|_| String::from("Xcode.xip imported and verified in DATA/apple."))
+                        .map_err(|err| err.to_string())
+                })
+                .await;
+            drop(this.update_in(cx, |shell, window, cx| {
+                shell.apply_apple_task_outcome("Xcode Import", result, window, cx);
+            }));
+        })
+        .detach();
+    }
+
+    pub(super) fn trigger_ios_runtime_download(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let version = self.setup_ui.selected_ios_runtime.clone();
+        let arch = ios_download_arch_arg(&version, &self.setup_ui.host_probe.host_arch);
+        self.setup_ui.task_status = TaskStatus::Running {
+            label: format!("Downloading iOS {version} ({arch}) runtime from Apple CDN…"),
+        };
+        let paths = self.launch.paths.clone();
+        let sandbox_home = self.launch.sandbox_root.clone();
+        let current_exe = self.launch.current_exe.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    run_ios_runtime_download(
+                        &paths,
+                        sandbox_home.as_deref(),
+                        current_exe.as_deref(),
+                        &version,
+                        arch,
+                    )
+                    .map_err(|err| err.to_string())
+                })
+                .await;
+            drop(this.update_in(cx, |shell, window, cx| {
+                shell.apply_apple_task_outcome("iOS Simulator Runtime", result, window, cx);
+            }));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn apply_apple_task_outcome(
+        &mut self,
+        toast_title: &'static str,
+        outcome: Result<String, String>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        match outcome {
+            Ok(msg) => {
+                self.setup_ui.task_status = TaskStatus::Succeeded {
+                    message: msg.clone(),
+                };
+                Self::push_status_toast(window, cx, true, toast_title, msg);
+                self.trigger_daemon_connect(false, cx);
+            }
+            Err(err) => {
+                self.setup_ui.task_status = TaskStatus::Failed {
+                    message: err.clone(),
+                };
+                Self::push_status_toast(window, cx, false, toast_title, err);
+            }
+        }
+        cx.notify();
+    }
+
+    fn copy_command_with_toast(
+        command: String,
+        title: &'static str,
+        body: String,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        cx.write_to_clipboard(ClipboardItem::new_string(command));
+        Self::push_status_toast(window, cx, true, title, body);
+    }
+
+    /// Downloads the latest `Xcode.xip` straight from Apple's CDN using the
+    /// signed-in Apple Account session held in the OS keyring.
+    pub(super) fn trigger_xcode_download(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(account) = self
+            .setup_ui
+            .host_probe
+            .apple_status
+            .account()
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        self.setup_ui.task_status = TaskStatus::Running {
+            label: format!("Downloading Xcode from Apple as {account}…"),
+        };
+        let paths = self.launch.paths.clone();
+        let sandbox_home = self.launch.sandbox_root.clone();
+        let current_exe = self.launch.current_exe.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    run_xcode_download(
+                        &paths,
+                        sandbox_home.as_deref(),
+                        current_exe.as_deref(),
+                        &account,
+                    )
+                    .map_err(|err| err.to_string())
+                })
+                .await;
+            drop(this.update_in(cx, |shell, window, cx| {
+                shell.apply_apple_task_outcome("Xcode Download", result, window, cx);
+            }));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Installs tab completions for the selected shell on the background
+    /// executor, then refreshes the host probe and reports the written path.
+    pub(super) fn install_shell_completion(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let shell = self.setup_ui.selected_completion_shell;
+        let paths = self.launch.paths.clone();
+        let is_sandboxed = self.launch.sandbox_root.is_some();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    install_setup_completion(shell, &paths, is_sandboxed)
+                        .map(|outcome| {
+                            format!(
+                                "Installed {} completions at {}. {}",
+                                shell.label(),
+                                outcome.installed_path.display(),
+                                outcome.activation_hint
+                            )
+                        })
+                        .map_err(|err| err.to_string())
+                })
+                .await;
+            drop(this.update_in(cx, |win, _, cx| {
+                match result {
+                    Ok(message) => {
+                        win.push_toast(ToastKind::Success, "Shell Auto-Completions", message, cx);
+                    }
+                    Err(err) => win.push_toast(ToastKind::Error, "Shell Auto-Completions", err, cx),
+                }
+                win.trigger_host_probe(cx);
+                cx.notify();
+            }));
+        })
+        .detach();
+    }
+
+    pub(super) fn render_setup_root(
+        &self,
+        pane: SetupPane,
+        reentry: bool,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let sandbox_tag = self.launch.sandbox_root.as_ref().map(|_| {
+            div()
+                .text_size(px(11.))
+                .font(tabular_font(
+                    self.typography.mono_family.clone(),
+                    FontWeight::NORMAL,
+                ))
+                .text_color(tokens.label_tertiary)
+                .child("Sandbox")
+        });
+
+        let root = div()
+            .flex_1()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(tokens.window)
+            .text_color(tokens.label)
+            .when_some(sandbox_tag, |this, tag| {
+                this.child(div().w_full().px_6().pt_3().flex().justify_end().child(tag))
+            });
+
+        if pane == SetupPane::Greeting {
+            return root.child(self.render_greeting_pane(reentry, tokens, cx));
+        }
+
+        root.child(self.render_stepper_stage(pane, tokens, cx))
+            .child(self.render_stepper_footer(pane, reentry, tokens, cx))
+    }
+
+    fn render_greeting_pane(
+        &self,
+        reentry: bool,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let skip_label = if reentry { "Close" } else { "Skip setup" };
+        div()
+            .flex_1()
+            .w_full()
+            .px_6()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .child(self.render_icon_badge(AppIcon::Setup, 64.0, 16.0, 28.0, tokens))
+            .child(
+                div()
+                    .mt(px(20.))
+                    .text_size(px(26.))
+                    .line_height(px(32.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(tokens.label)
+                    .child(SetupPane::Greeting.title()),
+            )
+            .child(
+                div()
+                    .mt(px(8.))
+                    .max_w(px(420.))
+                    .text_center()
+                    .text_size(px(13.))
+                    .line_height(px(19.))
+                    .text_color(tokens.label_secondary)
+                    .child(SetupPane::Greeting.subtitle(self.setup_ui.host_probe.is_macos)),
+            )
+            .child(
+                div()
+                    .mt(px(24.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        cupertino_button(
+                            "setup-greeting-start",
+                            CupertinoButtonLabel::Text("Get Started"),
+                            CupertinoButtonVariant::Filled,
+                            CupertinoButtonSize::Large,
+                            false,
+                            tokens,
+                        )
+                        .min_w(px(136.))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.advance_setup_pane(window, cx);
+                        })),
+                    )
+                    .child(
+                        cupertino_button(
+                            "setup-greeting-skip",
+                            CupertinoButtonLabel::Text(skip_label),
+                            CupertinoButtonVariant::Borderless,
+                            CupertinoButtonSize::Medium,
+                            false,
+                            tokens,
+                        )
+                        .text_color(tokens.label_secondary)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.skip_or_finish_setup(window, cx);
+                        })),
+                    ),
+            )
+    }
+
+    fn render_stepper_stage(
+        &self,
+        pane: SetupPane,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> impl IntoElement {
+        let body = match pane {
+            SetupPane::Greeting => div(),
+            SetupPane::CoreComponents => self.render_core_components_pane(tokens, cx),
+            SetupPane::Environment => self.render_environment_pane(tokens, cx),
+            SetupPane::Apple => self.render_apple_pane(tokens, cx),
+            SetupPane::Ready => self.render_ready_pane(tokens),
+        };
+
+        div()
+            .id("setup-stage-scroll")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scrollbar()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(STAGE_MAX_WIDTH))
+                    .mx_auto()
+                    .px_6()
+                    .pt(px(32.))
+                    .pb(px(24.))
+                    .flex()
+                    .flex_col()
+                    .gap_5()
+                    .child(self.render_stage_header(pane, tokens))
+                    .when_some(self.render_task_banner(tokens), ParentElement::child)
+                    .child(body),
+            )
+    }
+
+    fn render_stage_header(&self, pane: SetupPane, tokens: &CupertinoTokens) -> Div {
+        let subtitle = stage_subtitle(pane, self.setup_ui.host_probe.is_macos);
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(self.render_icon_badge(pane.icon(), 48.0, 12.0, 22.0, tokens))
+            .child(
+                div()
+                    .mt(px(14.))
+                    .w_full()
+                    .min_w_0()
+                    .text_center()
+                    .text_size(px(26.))
+                    .line_height(px(31.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(tokens.label)
+                    .child(pane.title()),
+            )
+            .child(
+                div()
+                    .mt(px(6.))
+                    .w_full()
+                    .max_w(px(440.))
+                    .min_w_0()
+                    .text_center()
+                    .text_size(px(13.))
+                    .line_height(px(18.))
+                    .text_color(tokens.label_secondary)
+                    .child(subtitle),
+            )
+    }
+
+    fn render_icon_badge(
+        &self,
+        icon: AppIcon,
+        box_px: f32,
+        radius_px: f32,
+        icon_px: f32,
+        tokens: &CupertinoTokens,
+    ) -> Div {
+        let mut fill = tokens.accent;
+        fill.a = 0.14;
+        let mut border = tokens.accent;
+        border.a = 0.28;
+        div()
+            .flex_none()
+            .w(px(box_px))
+            .h(px(box_px))
+            .rounded(px(radius_px))
+            .bg(fill)
+            .border_1()
+            .border_color(border)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                self.icons
+                    .icon(icon, true)
+                    .size(px(icon_px))
+                    .text_color(tokens.accent),
+            )
+    }
+
+    fn render_task_banner(&self, tokens: &CupertinoTokens) -> Option<Div> {
+        let (icon, color, message) = match &self.setup_ui.task_status {
+            TaskStatus::Idle => return None,
+            TaskStatus::Running { label } => (AppIcon::Refresh, tokens.accent, label.clone()),
+            TaskStatus::Succeeded { message } => (AppIcon::ReadyOk, tokens.ok, message.clone()),
+            TaskStatus::Failed { message } => (AppIcon::Error, tokens.err, message.clone()),
+        };
+        let mut bg = color;
+        bg.a = 0.10;
+        let mut border = color;
+        border.a = 0.28;
+        Some(
+            div()
+                .flex()
+                .items_start()
+                .gap(px(10.))
+                .px_3()
+                .py(px(9.))
+                .rounded(px(8.))
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .child(
+                    div()
+                        .flex_none()
+                        .pt(px(1.))
+                        .child(self.icons.icon(icon, true).size(px(14.)).text_color(color)),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .text_color(tokens.label)
+                        .child(message),
+                ),
+        )
+    }
+
+    fn render_stepper_footer(
+        &self,
+        pane: SetupPane,
+        reentry: bool,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let left_label = if reentry { "Close" } else { "Skip Setup" };
+        let skip = cupertino_button(
+            "setup-footer-skip",
+            CupertinoButtonLabel::Text(left_label),
+            CupertinoButtonVariant::Borderless,
+            CupertinoButtonSize::Large,
+            false,
+            tokens,
+        )
+        .text_color(tokens.label_secondary)
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.skip_or_finish_setup(window, cx);
+        }));
+
+        // Equal-width side columns keep the step dots optically centered.
+        div()
+            .h(px(56.))
+            .flex_none()
+            .w_full()
+            .px_5()
+            .border_t_1()
+            .border_color(tokens.separator)
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(div().min_w_0().flex_1().flex().justify_start().child(skip))
+            .child(step_dots(
+                SetupPane::STEPPER_DOTS.len(),
+                pane.dot_index(),
+                tokens,
+            ))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .justify_end()
+                    .child(self.render_footer_nav_buttons(pane, tokens, cx)),
+            )
+    }
+
+    fn render_footer_nav_buttons(
+        &self,
+        pane: SetupPane,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let snap = self.daemon_snapshot();
+        let primary_label = if pane == SetupPane::Ready {
+            "Open xtoolbox"
+        } else {
+            "Continue"
+        };
+        let primary_disabled = match pane {
+            SetupPane::CoreComponents => {
+                !can_continue_core_components(snap, &self.setup_ui.host_probe)
+                    || self.setup_ui.install_queue.is_active()
+            }
+            SetupPane::Environment => {
+                matches!(self.setup_ui.task_status, TaskStatus::Running { .. })
+            }
+            _ => false,
+        };
+
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .when(pane.prev().is_some(), |this| {
+                this.child(
+                    cupertino_button(
+                        "setup-footer-back",
+                        CupertinoButtonLabel::Text("Back"),
+                        CupertinoButtonVariant::Bordered,
+                        CupertinoButtonSize::Large,
+                        false,
+                        tokens,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.go_back_setup_pane(cx);
+                    })),
+                )
+            })
+            .child(
+                cupertino_button(
+                    "setup-footer-next",
+                    CupertinoButtonLabel::Text(primary_label),
+                    CupertinoButtonVariant::Filled,
+                    CupertinoButtonSize::Large,
+                    primary_disabled,
+                    tokens,
+                )
+                .min_w(px(88.))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if !primary_disabled {
+                        this.advance_setup_pane(window, cx);
+                    }
+                })),
+            )
+    }
+
+    fn render_core_components_pane(
+        &self,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let snap = self.daemon_snapshot();
+        cupertino_settings_group(tokens)
+            .child(self.render_host_doctor_row(snap, tokens, cx))
+            .child(self.render_core_components_row(snap, tokens, cx))
+    }
+
+    fn render_host_doctor_row(
+        &self,
+        snap: Option<&DaemonShellSnapshot>,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let status = host_doctor_status(snap, &self.setup_ui.host_probe, tokens);
+        let recheck_btn = cupertino_button(
+            "setup-recheck-doctor",
+            CupertinoButtonLabel::Text("Re-check"),
+            CupertinoButtonVariant::Bordered,
+            CupertinoButtonSize::Medium,
+            false,
+            tokens,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.trigger_daemon_connect(false, cx);
+            this.trigger_host_probe(cx);
+        }));
+
+        div()
+            .flex()
+            .items_start()
+            .gap_3()
+            .px_4()
+            .py(px(12.))
+            .border_b_1()
+            .border_color(tokens.separator)
+            .child(self.render_doctor_label_col(&status, tokens))
+            .child(recheck_btn)
+    }
+
+    fn render_doctor_label_col(&self, status: &HostDoctorStatus, tokens: &CupertinoTokens) -> Div {
+        let mut text = div()
+            .flex()
+            .flex_col()
+            .gap(px(3.))
+            .min_w_0()
+            .flex_1()
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(tokens.label)
+                    .child("Host Readiness"),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .text_size(px(11.))
+                    .line_height(px(15.))
+                    .text_color(tokens.label_secondary)
+                    .child(status.summary.clone()),
+            );
+        for (severity, summary) in &status.issues {
+            text = text.child(render_host_issue_line(*severity, summary, tokens));
+        }
+        div()
+            .flex()
+            .items_start()
+            .gap(px(10.))
+            .min_w_0()
+            .flex_1()
+            .child(
+                div().flex_none().pt(px(2.)).child(
+                    self.icons
+                        .icon(status.icon, true)
+                        .size(px(15.))
+                        .text_color(status.color),
+                ),
+            )
+            .child(text)
+    }
+
+    /// Unified Core Components row: header with one install action, the live
+    /// `xtool` / `Swift` / `usbmuxd` checklist, and one shared command drawer.
+    fn render_core_components_row(
+        &self,
+        snap: Option<&DaemonShellSnapshot>,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let items = core_checklist_items(snap, &self.setup_ui.host_probe);
+        let drawer_open = self.setup_ui.is_command_open(CMD_CORE);
+        let mut checklist = div().flex().flex_col().gap(px(9.));
+        for item in &items {
+            checklist = checklist.child(self.render_core_checklist_item(item, tokens));
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .px_4()
+            .py(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(row_heading(
+                        "Core Components",
+                        cupertino_pill("Required", tokens.accent, tokens),
+                        tokens,
+                    ))
+                    .child(self.render_core_trailing(snap, &items, tokens, cx)),
+            )
+            .child(checklist)
+            .child(Self::render_command_toggle_link(
+                CMD_CORE,
+                drawer_open,
+                tokens,
+                cx,
+            ))
+            .when(drawer_open, |this| {
+                this.child(self.render_core_command_drawer(snap, tokens, cx))
+            })
+    }
+
+    fn render_core_trailing(
+        &self,
+        snap: Option<&DaemonShellSnapshot>,
+        items: &[CoreChecklistItem],
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let installing = self.setup_ui.install_queue.is_active();
+        let missing = missing_core_install_items(snap, &self.setup_ui.host_probe);
+        if installing || !missing.is_empty() {
+            let label = if installing {
+                "Installing…"
+            } else {
+                "Install"
+            };
+            return cupertino_button(
+                "setup-install-core",
+                CupertinoButtonLabel::Text(label),
+                CupertinoButtonVariant::Filled,
+                CupertinoButtonSize::Medium,
+                installing,
+                tokens,
+            )
+            .min_w(px(72.))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.start_core_install_batch(window, cx);
+            }))
+            .into_any_element();
+        }
+        if items.iter().all(|item| item.ready) {
+            cupertino_pill("Installed", tokens.ok, tokens).into_any_element()
+        } else {
+            // Nothing left that xtoolbox can install itself (see the commands drawer).
+            cupertino_pill("Manual step", tokens.warn, tokens).into_any_element()
+        }
+    }
+
+    fn render_core_item_glyph(
+        &self,
+        ready: bool,
+        installing: bool,
+        tokens: &CupertinoTokens,
+    ) -> AnyElement {
+        let (icon, color) = match (ready, installing) {
+            (true, _) => (AppIcon::ReadyOk, tokens.ok),
+            (false, true) => (AppIcon::Refresh, tokens.accent),
+            (false, false) => {
+                // Hollow ring: pending, nothing running yet.
+                return div()
+                    .size(px(12.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(tokens.label_tertiary)
+                    .into_any_element();
+            }
+        };
+        self.icons
+            .icon(icon, true)
+            .size(px(14.))
+            .text_color(color)
+            .into_any_element()
+    }
+
+    fn render_core_checklist_item(
+        &self,
+        item: &CoreChecklistItem,
+        tokens: &CupertinoTokens,
+    ) -> Div {
+        let installing = self.setup_ui.install_queue.current == Some(item.item);
+        let glyph = self.render_core_item_glyph(item.ready, installing, tokens);
+        let caption = div()
+            .flex()
+            .flex_wrap()
+            .items_baseline()
+            .gap_x_1p5()
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(tokens.label)
+                    .child(item.name),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .text_size(px(11.))
+                    .text_color(tokens.label_secondary)
+                    .child(item.detail.clone()),
+            );
+
+        div()
+            .flex()
+            .items_start()
+            .gap(px(9.))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(15.))
+                    .h(px(17.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(glyph),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .child(caption)
+                    .when(installing, |this| {
+                        this.child(inline_progress_bar(
+                            self.setup_ui.install_queue.progress_fraction,
+                            self.setup_ui.install_queue.progress_label.clone(),
+                            self.typography.mono_family.clone(),
+                            tokens,
+                        ))
+                    }),
+            )
+    }
+
+    fn render_core_command_drawer(
+        &self,
+        snap: Option<&DaemonShellSnapshot>,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let commands = core_cli_commands(snap, &self.setup_ui.host_probe);
+        self.render_command_stack(CMD_CORE, commands, tokens, cx)
+    }
+
+    fn render_environment_pane(&self, tokens: &CupertinoTokens, cx: &mut Context<'_, Self>) -> Div {
+        let probe = &self.setup_ui.host_probe;
+        let show_docker_callout =
+            !probe.is_macos && self.setup_ui.selected_engine == ContainerEngine::Docker;
+        let engine_row = if probe.is_macos {
+            self.render_macos_passthrough_row(tokens)
+        } else {
+            self.render_container_engine_row(tokens, cx)
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                cupertino_settings_group(tokens)
+                    .child(engine_row)
+                    .child(self.render_terminal_path_row(tokens, cx))
+                    .child(self.render_shell_completions_row(tokens, cx)),
+            )
+            .when(show_docker_callout, |this| {
+                this.child(Self::render_docker_warning_callout(tokens, cx))
+            })
+    }
+
+    fn render_macos_passthrough_row(&self, tokens: &CupertinoTokens) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .px_4()
+            .py(px(12.))
+            .border_b_1()
+            .border_color(tokens.separator)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        div().flex_none().child(
+                            self.icons
+                                .icon(AppIcon::ReadyOk, true)
+                                .size(px(15.))
+                                .text_color(tokens.ok),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .min_w_0()
+                            .flex_1()
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(tokens.label)
+                                    .child("macOS Native Passthrough"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(tokens.label_secondary)
+                                    .child("Uses Apple's native xcrun simctl runtime directly (no container engine needed)."),
+                            ),
+                    ),
+            )
+            .child(cupertino_pill("Native", tokens.ok, tokens))
+    }
+
+    fn render_container_engine_row(
+        &self,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let probe = &self.setup_ui.host_probe;
+        let selected = self.setup_ui.selected_engine;
+        let drawer_open = self.setup_ui.is_command_open(CMD_ENGINE);
+        let controls = self.render_engine_controls(tokens, cx);
+        let label_col = Self::render_engine_label_col(probe, drawer_open, tokens, cx);
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_4()
+            .py(px(12.))
+            .border_b_1()
+            .border_color(tokens.separator)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(label_col)
+                    .child(controls),
+            )
+            .when(drawer_open, |this| {
+                let cmd =
+                    engine_cli_command(selected, probe.distro, probe.engines.podman_available);
+                this.child(self.render_drawer_box(CMD_ENGINE, cmd, tokens, cx))
+            })
+    }
+
+    fn render_engine_controls(&self, tokens: &CupertinoTokens, cx: &mut Context<'_, Self>) -> Div {
+        let probe = &self.setup_ui.host_probe;
+        let selected = self.setup_ui.selected_engine;
+        let can_install_podman = !probe.engines.podman_available
+            && !install_plan_for_distro(probe.distro)
+                .gpui_pkexec_argv
+                .is_empty();
+        let busy = matches!(self.setup_ui.task_status, TaskStatus::Running { .. });
+
+        let seg = cupertino_segmented_bar(tokens)
+            .child(
+                cupertino_segment_button(
+                    "setup-engine-podman",
+                    "Podman",
+                    selected == ContainerEngine::Podman,
+                    tokens,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.select_container_engine(ContainerEngine::Podman, window, cx);
+                })),
+            )
+            .child(
+                cupertino_segment_button(
+                    "setup-engine-docker",
+                    "Docker",
+                    selected == ContainerEngine::Docker,
+                    tokens,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.select_container_engine(ContainerEngine::Docker, window, cx);
+                })),
+            );
+
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .child(seg)
+            .when(can_install_podman, |this| {
+                this.child(
+                    cupertino_tinted_button(
+                        "setup-install-podman",
+                        "Install Podman",
+                        tokens.accent,
+                        busy,
+                        tokens,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if !matches!(this.setup_ui.task_status, TaskStatus::Running { .. }) {
+                            this.trigger_podman_install(window, cx);
+                        }
+                    })),
+                )
+            })
+    }
+
+    fn render_engine_label_col(
+        probe: &SetupHostProbe,
+        drawer_open: bool,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let status_detail = match (
+            probe.engines.podman_available,
+            probe.engines.docker_daemon_reachable,
+        ) {
+            (true, _) => "Podman detected on PATH (rootless containers ready)",
+            (false, true) => "Docker daemon reachable · Podman not installed yet",
+            (false, false) => "Optional for building Linux xtool/xsim containers",
+        };
+        let heading = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(tokens.label)
+                    .child("Container Engine"),
+            )
+            .child(cupertino_pill("Podman Recommended", tokens.accent, tokens));
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(3.))
+            .min_w_0()
+            .flex_1()
+            .child(heading)
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(tokens.label_secondary)
+                    .child(status_detail),
+            )
+            .child(Self::render_command_toggle_link(
+                CMD_ENGINE,
+                drawer_open,
+                tokens,
+                cx,
+            ))
+    }
+
+    fn render_docker_warning_callout(tokens: &CupertinoTokens, cx: &mut Context<'_, Self>) -> Div {
+        let action =
+            cupertino_tinted_button("setup-use-podman", "Use Podman", tokens.warn, false, tokens)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.select_container_engine(ContainerEngine::Podman, window, cx);
+                }))
+                .into_any_element();
+        cupertino_warning_callout(
+            "Podman is recommended for rootless Linux containers without a root daemon. \
+             Docker works if already installed.",
+            action,
+            tokens,
+        )
+    }
+
+    fn render_terminal_path_row(
+        &self,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let drawer_open = self.setup_ui.is_command_open(CMD_SHELL);
+        let switch = Switch::new("setup-shell-snippets-switch")
+            .checked(self.setup_ui.snippets_enabled)
+            .accessibility_label("Add xtoolbox to terminal PATH")
+            .on_change(cx.listener(|this, checked: &bool, window, cx| {
+                this.toggle_shell_snippets(*checked, window, cx);
+            }));
+        let mut heading_pill = None;
+        if self.setup_ui.host_probe.snippets_present {
+            heading_pill = Some(cupertino_pill("Generated", tokens.ok, tokens));
+        }
+        let label_col = div()
+            .flex()
+            .flex_col()
+            .gap(px(3.))
+            .min_w_0()
+            .flex_1()
+            .child(row_heading_opt(
+                "Add to Terminal PATH",
+                heading_pill,
+                tokens,
+            ))
+            .child(row_detail(
+                "Writes CONFIG/env and CONFIG/env.fish so your terminal can find xtoolbox, \
+                 xtool, and swift. Add the line below to your shell profile to load them \
+                 automatically; xtoolbox never edits ~/.zshrc or ~/.bashrc for you.",
+                tokens,
+            ))
+            .child(Self::render_command_toggle_link(
+                CMD_SHELL,
+                drawer_open,
+                tokens,
+                cx,
+            ));
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_4()
+            .py(px(12.))
+            .border_b_1()
+            .border_color(tokens.separator)
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap_3()
+                    .child(label_col)
+                    .child(div().flex_none().pt(px(1.)).child(switch)),
+            )
+            .when(drawer_open, |this| {
+                let cmd = shell_source_command(&self.launch.paths);
+                this.child(self.render_drawer_box(CMD_SHELL, cmd, tokens, cx))
+            })
+    }
+
+    fn render_shell_completions_row(
+        &self,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let probe = &self.setup_ui.host_probe;
+        let shell = self.setup_ui.selected_completion_shell;
+        let installed = probe.installed_completions.contains(&shell);
+        let drawer_open = self.setup_ui.is_command_open(CMD_COMPLETIONS);
+        let detail = probe.detected_shell.map_or_else(
+            || format!("Shell not detected · {COMPLETIONS_HINT}"),
+            |detected| format!("Detected: {} · {COMPLETIONS_HINT}", detected.label()),
+        );
+        let heading_pill = installed.then(|| cupertino_pill("Installed", tokens.ok, tokens));
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_4()
+            .py(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .min_w_0()
+                    .child(row_heading_opt(
+                        "Shell Auto-Completions",
+                        heading_pill,
+                        tokens,
+                    ))
+                    .child(row_detail(detail, tokens)),
+            )
+            .child(Self::render_completion_controls(
+                shell, installed, tokens, cx,
+            ))
+            .child(Self::render_command_toggle_link(
+                CMD_COMPLETIONS,
+                drawer_open,
+                tokens,
+                cx,
+            ))
+            .when(drawer_open, |this| {
+                let cmd = completion_cli_command(shell, self.launch.sandbox_root.is_some());
+                this.child(self.render_drawer_box(CMD_COMPLETIONS, cmd, tokens, cx))
+            })
+    }
+
+    fn render_completion_controls(
+        selected: CompletionShell,
+        installed: bool,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let mut switcher = cupertino_segmented_bar(tokens);
+        for shell in CompletionShell::ALL {
+            switcher = switcher.child(
+                cupertino_segment_button(
+                    SharedString::from(format!("setup-completion-{}", shell.as_str())),
+                    shell.label(),
+                    shell == selected,
+                    tokens,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.setup_ui.selected_completion_shell = shell;
+                    cx.notify();
+                })),
+            );
+        }
+        let install_btn = if installed {
+            cupertino_button(
+                "setup-install-completions",
+                CupertinoButtonLabel::Text("Reinstall"),
+                CupertinoButtonVariant::Bordered,
+                CupertinoButtonSize::Medium,
+                false,
+                tokens,
+            )
+        } else {
+            cupertino_tinted_button(
+                "setup-install-completions",
+                "Install",
+                tokens.accent,
+                false,
+                tokens,
+            )
+        }
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.install_shell_completion(window, cx);
+        }));
+
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(switcher)
+            .child(install_btn)
+    }
+
+    fn render_apple_pane(&self, tokens: &CupertinoTokens, cx: &mut Context<'_, Self>) -> Div {
+        let probe = &self.setup_ui.host_probe;
+        let show_intel_warning =
+            !probe.is_arm64_host() && self.setup_ui.selected_ios_runtime.starts_with("27.");
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                cupertino_settings_group(tokens)
+                    .child(self.render_xcode_required_row(tokens, cx))
+                    .child(self.render_ios_runtime_optional_row(tokens, cx)),
+            )
+            .when(show_intel_warning, |this| {
+                this.child(Self::render_intel_27_warning_callout(tokens, cx))
+            })
+            .child(
+                div()
+                    .pt_1()
+                    .w_full()
+                    .min_w_0()
+                    .text_center()
+                    .text_size(px(11.))
+                    .line_height(px(16.))
+                    .text_color(tokens.label_secondary)
+                    .child(
+                        "Inside Apple Store you can switch to any compatible iOS runtime or Xcode version anytime.",
+                    ),
+            )
+    }
+
+    fn render_xcode_required_row(
+        &self,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let ready = is_xcode_ready(self.daemon_snapshot(), self.setup_ui.host_probe.is_macos);
+        let drawer_open = self.setup_ui.is_command_open(CMD_XCODE);
+        let trailing = self.render_xcode_actions(ready, tokens, cx);
+        let label_col = self.render_xcode_label_col(ready, drawer_open, tokens, cx);
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_4()
+            .py(px(12.))
+            .border_b_1()
+            .border_color(tokens.separator)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(label_col)
+                    .child(trailing),
+            )
+            .when(drawer_open, |this| {
+                let commands = xcode_cli_commands(&self.setup_ui.host_probe.apple_status);
+                this.child(
+                    div()
+                        .pl(px(25.))
+                        .child(self.render_command_stack(CMD_XCODE, commands, tokens, cx)),
+                )
+            })
+    }
+
+    fn render_xcode_label_col(
+        &self,
+        ready: bool,
+        drawer_open: bool,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let status = &self.setup_ui.host_probe.apple_status;
+        let (glyph_icon, glyph_color) = if ready {
+            (AppIcon::ReadyOk, tokens.ok)
+        } else {
+            (AppIcon::AppleStore, tokens.label_tertiary)
+        };
+        let subtitle = match (ready, status.is_signed_in()) {
+            (true, _) => "Verified Xcode SDK stored in DATA/apple",
+            (false, true) => {
+                "Needed to compile iOS apps · download the latest Xcode from Apple or import a local .xip"
+            }
+            (false, false) => {
+                "Needed to compile iOS apps · sign in to download from Apple, or import a local .xip"
+            }
+        };
+        let account_line = status
+            .account()
+            .map(|account| Self::render_apple_account_line(account, tokens, cx));
+
+        div()
+            .flex()
+            .items_start()
+            .gap(px(10.))
+            .min_w_0()
+            .flex_1()
+            .child(
+                div().flex_none().pt(px(2.)).child(
+                    self.icons
+                        .icon(glyph_icon, ready)
+                        .size(px(15.))
+                        .text_color(glyph_color),
+                ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .min_w_0()
+                    .flex_1()
+                    .child(row_heading(
+                        "Xcode SDK Archive",
+                        cupertino_pill("Required", tokens.accent, tokens),
+                        tokens,
+                    ))
+                    .child(row_detail(subtitle, tokens))
+                    .when_some(account_line, ParentElement::child)
+                    .child(Self::render_command_toggle_link(
+                        CMD_XCODE,
+                        drawer_open,
+                        tokens,
+                        cx,
+                    )),
+            )
+    }
+
+    /// Subtle `Signed in as <account>` line with an inline `Sign out` action.
+    fn render_apple_account_line(
+        account: &str,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let hover_color = tokens.accent_pressed;
+        div()
+            .flex()
+            .flex_wrap()
+            .items_baseline()
+            .gap_x_1p5()
+            .min_w_0()
+            .text_size(px(11.))
+            .child(
+                div()
+                    .min_w_0()
+                    .text_color(tokens.label_secondary)
+                    .child(format!("Signed in as {account}")),
+            )
+            .child(
+                div()
+                    .id("setup-apple-signout")
+                    .flex_none()
+                    .cursor_pointer()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(tokens.accent)
+                    .hover(move |style| style.text_color(hover_color))
+                    .child("Sign out")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.trigger_apple_sign_out(window, cx);
+                    })),
+            )
+    }
+
+    fn render_xcode_actions(
+        &self,
+        ready: bool,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let busy = matches!(self.setup_ui.task_status, TaskStatus::Running { .. });
+        let signed_in = self.setup_ui.host_probe.apple_status.is_signed_in();
+        // Import is the primary action only while signed out with no Xcode yet.
+        let import_btn = if ready || signed_in {
+            cupertino_button(
+                "setup-xcode-import",
+                CupertinoButtonLabel::Text("Import…"),
+                CupertinoButtonVariant::Bordered,
+                CupertinoButtonSize::Medium,
+                busy,
+                tokens,
+            )
+        } else {
+            cupertino_tinted_button("setup-xcode-import", "Import…", tokens.accent, busy, tokens)
+        }
+        .on_click(cx.listener(|this, _, _, cx| {
+            if !matches!(this.setup_ui.task_status, TaskStatus::Running { .. }) {
+                this.open_xcode_import_overlay(cx);
+            }
+        }));
+
+        let row = div().flex().flex_none().items_center().gap(px(6.));
+        let row = if ready {
+            row.child(cupertino_pill("Ready", tokens.ok, tokens))
+        } else if signed_in {
+            row.child(Self::render_xcode_download_button(busy, tokens, cx))
+        } else {
+            row.child(Self::render_apple_sign_in_button(tokens, cx))
+        };
+        row.child(import_btn)
+    }
+
+    fn render_xcode_download_button(
+        busy: bool,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Stateful<Div> {
+        cupertino_button(
+            "setup-xcode-download",
+            CupertinoButtonLabel::Text("Download"),
+            CupertinoButtonVariant::Filled,
+            CupertinoButtonSize::Medium,
+            busy,
+            tokens,
+        )
+        .on_click(cx.listener(|this, _, window, cx| {
+            if !matches!(this.setup_ui.task_status, TaskStatus::Running { .. }) {
+                this.trigger_xcode_download(window, cx);
+            }
+        }))
+    }
+
+    fn render_apple_sign_in_button(
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Stateful<Div> {
+        cupertino_button(
+            "setup-apple-signin",
+            CupertinoButtonLabel::Text("Sign in"),
+            CupertinoButtonVariant::Bordered,
+            CupertinoButtonSize::Medium,
+            false,
+            tokens,
+        )
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.open_apple_sign_in(window, cx);
+        }))
+    }
+
+    fn render_ios_runtime_optional_row(
+        &self,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let selected = &self.setup_ui.selected_ios_runtime;
+        let short_label = display_ios_runtime_short(selected);
+        let ready = is_simulator_runtime_ready(self.daemon_snapshot(), selected);
+        let drawer_open = self.setup_ui.is_command_open(CMD_SIMULATOR);
+        let busy = matches!(self.setup_ui.task_status, TaskStatus::Running { .. });
+        let is_27 = selected.starts_with("27.");
+
+        let label_col =
+            self.render_ios_runtime_label_col(short_label, ready, is_27, drawer_open, tokens, cx);
+        let controls = Self::render_ios_runtime_controls(ready, is_27, busy, tokens, cx);
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px_4()
+            .py(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(label_col)
+                    .child(controls),
+            )
+            .when(drawer_open, |this| {
+                let cmd = ios_runtime_cli_command(selected, &self.setup_ui.host_probe.host_arch);
+                this.child(div().pl(px(25.)).child(self.render_drawer_box(
+                    CMD_SIMULATOR,
+                    cmd,
+                    tokens,
+                    cx,
+                )))
+            })
+    }
+
+    fn render_ios_runtime_label_col(
+        &self,
+        short_label: &str,
+        ready: bool,
+        is_27: bool,
+        drawer_open: bool,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let is_arm64 = self.setup_ui.host_probe.is_arm64_host();
+        let subcopy = match (is_arm64, is_27) {
+            (false, false) => "native x86_64 speed · direct Apple CDN download (no Apple ID)",
+            (true, true) => "native arm64 speed · direct Apple CDN download (no Apple ID)",
+            (false, true) => "ARM64-only runtime · experimental on x86_64",
+            (true, false) => "legacy runtime · direct Apple CDN download",
+        };
+        let subcopy = format!("iOS {short_label} · {subcopy}");
+        let (glyph_icon, glyph_color) = if ready {
+            (AppIcon::ReadyOk, tokens.ok)
+        } else {
+            (AppIcon::Download, tokens.label_tertiary)
+        };
+        let heading = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(tokens.label)
+                    .child("iOS Simulator Runtime"),
+            )
+            .child(cupertino_pill("Optional", tokens.label_secondary, tokens));
+
+        div()
+            .flex()
+            .items_start()
+            .gap(px(10.))
+            .min_w_0()
+            .flex_1()
+            .child(
+                div().flex_none().pt(px(2.)).child(
+                    self.icons
+                        .icon(glyph_icon, ready)
+                        .size(px(15.))
+                        .text_color(glyph_color),
+                ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .min_w_0()
+                    .flex_1()
+                    .child(heading)
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_size(px(11.))
+                            .text_color(tokens.label_secondary)
+                            .child(subcopy),
+                    )
+                    .child(Self::render_command_toggle_link(
+                        CMD_SIMULATOR,
+                        drawer_open,
+                        tokens,
+                        cx,
+                    )),
+            )
+    }
+
+    fn render_ios_runtime_controls(
+        ready: bool,
+        is_27: bool,
+        busy: bool,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let switcher = cupertino_segmented_bar(tokens)
+            .child(
+                cupertino_segment_button("setup-ios-26", "26.5", !is_27, tokens).on_click(
+                    cx.listener(|this, _, window, cx| {
+                        this.select_ios_runtime(RECOMMENDED_IOS_RUNTIME_X86_64, window, cx);
+                    }),
+                ),
+            )
+            .child(
+                cupertino_segment_button("setup-ios-27", "27.x", is_27, tokens).on_click(
+                    cx.listener(|this, _, window, cx| {
+                        this.select_ios_runtime(RECOMMENDED_IOS_RUNTIME_ARM64, window, cx);
+                    }),
+                ),
+            );
+        let action_el = if ready {
+            cupertino_pill("Ready", tokens.ok, tokens).into_any_element()
+        } else {
+            cupertino_tinted_button(
+                "setup-download-ios",
+                "Download",
+                tokens.accent,
+                busy,
+                tokens,
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                if !matches!(this.setup_ui.task_status, TaskStatus::Running { .. }) {
+                    this.trigger_ios_runtime_download(window, cx);
+                }
+            }))
+            .into_any_element()
+        };
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .child(switcher)
+            .child(action_el)
+    }
+
+    fn render_intel_27_warning_callout(
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let action =
+            cupertino_tinted_button("setup-use-ios-26", "Use 26.5", tokens.warn, false, tokens)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.select_ios_runtime(RECOMMENDED_IOS_RUNTIME_X86_64, window, cx);
+                }))
+                .into_any_element();
+        cupertino_warning_callout(
+            "iOS 26.5 runs natively on x86_64; iOS 27.x is ARM64-only and experimental on Intel.",
+            action,
+            tokens,
+        )
+    }
+
+    fn render_ready_pane(&self, tokens: &CupertinoTokens) -> Div {
+        let snap = self.daemon_snapshot();
+        let probe = &self.setup_ui.host_probe;
+        let xtool_ok = component_active_version(snap, "xtool").is_some();
+        let swift_ok = component_active_version(snap, "swift").is_some();
+        let core_ok = xtool_ok && swift_ok && !has_doctor_failure(snap, probe);
+        let env_ok =
+            probe.snippets_present && (probe.is_macos || probe.configured_engine.is_some());
+        let xcode_ok = is_xcode_ready(snap, probe.is_macos);
+        let sim_ok = is_simulator_runtime_ready(snap, &self.setup_ui.selected_ios_runtime);
+
+        let core_detail = if core_ok {
+            "xtool and Swift toolchain verified on this machine"
+        } else {
+            "xtool or Swift missing — complete anytime from Components"
+        };
+        let env_detail = if probe.is_macos {
+            "macOS native passthrough & terminal PATH configured"
+        } else if env_ok {
+            "Container engine preference saved & terminal PATH files written"
+        } else {
+            "Container engine or terminal PATH can be finished later"
+        };
+        let apple_detail = match (xcode_ok, sim_ok) {
+            (true, true) => "Xcode SDK and iOS Simulator runtime ready",
+            (true, false) => "Xcode SDK ready · Simulator runtime optional in Apple Store",
+            (false, true) => "Simulator runtime ready · Import Xcode.xip in Apple Store",
+            (false, false) => "Import Xcode.xip later in Apple Store to build apps",
+        };
+
+        cupertino_settings_group(tokens)
+            .child(render_summary_row(
+                "Core Components",
+                core_detail,
+                core_ok,
+                true,
+                tokens,
+            ))
+            .child(render_summary_row(
+                "Environment & Shell",
+                env_detail,
+                env_ok,
+                true,
+                tokens,
+            ))
+            .child(render_summary_row(
+                "Apple Development",
+                apple_detail,
+                xcode_ok,
+                false,
+                tokens,
+            ))
+    }
+
+    fn render_command_toggle_link(
+        cmd_key: &'static str,
+        open: bool,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        // Drawers that list several commands use the plural label.
+        let plural = cmd_key == CMD_CORE || cmd_key == CMD_XCODE;
+        let label = match (open, plural) {
+            (true, true) => "Hide commands",
+            (true, false) => "Hide command",
+            (false, true) => "Show commands",
+            (false, false) => "Show command",
+        };
+        let hover_color = tokens.label;
+        div().flex().pt(px(2.)).child(
+            div()
+                .id(SharedString::from(format!("setup-toggle-{cmd_key}")))
+                .flex_none()
+                .cursor_pointer()
+                .text_size(px(11.))
+                .text_color(tokens.label_secondary)
+                .hover(move |style| style.text_color(hover_color))
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.setup_ui.toggle_command_drawer(cmd_key);
+                    cx.notify();
+                })),
+        )
+    }
+
+    fn render_drawer_box(
+        &self,
+        cmd_key: &'static str,
+        command: String,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let copy_id = SharedString::from(format!("setup-copy-{cmd_key}"));
+        self.render_drawer_box_with_id(copy_id, command, tokens, cx)
+    }
+
+    /// Stacks one copyable command well per entry of `commands`.
+    fn render_command_stack(
+        &self,
+        cmd_key: &'static str,
+        commands: Vec<String>,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let mut stack = div().flex().flex_col().gap(px(6.)).min_w_0();
+        for (idx, command) in commands.into_iter().enumerate() {
+            let copy_id = SharedString::from(format!("setup-copy-{cmd_key}-{idx}"));
+            stack = stack.child(self.render_drawer_box_with_id(copy_id, command, tokens, cx));
+        }
+        stack
+    }
+
+    fn render_drawer_box_with_id(
+        &self,
+        copy_id: SharedString,
+        command: String,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let cmd_for_copy = command.clone();
+        let copy_btn = cupertino_button(
+            copy_id,
+            CupertinoButtonLabel::icon(self.icons.icon(AppIcon::Copy, false)),
+            CupertinoButtonVariant::Borderless,
+            CupertinoButtonSize::Medium,
+            false,
+            tokens,
+        )
+        .on_click(cx.listener(move |_, _, window, cx| {
+            Self::copy_command_with_toast(
+                cmd_for_copy.clone(),
+                "Copied Command",
+                format!("Copied: {cmd_for_copy}"),
+                window,
+                cx,
+            );
+        }))
+        .into_any_element();
+
+        command_drawer_well(
+            command,
+            self.typography.mono_family.clone(),
+            copy_btn,
+            tokens,
+        )
+    }
+}
+
+fn execute_core_item_install(
+    item: CoreInstallItem,
+    client: &crate::daemon::DaemonClient,
+    sandbox_home: Option<&std::path::Path>,
+    current_exe: Option<&std::path::Path>,
+    distro: xtoolbox_core::xsim::DistroFamily,
+) -> Result<(), String> {
+    if let Some(component) = item.component_id() {
+        if let crate::daemon::DaemonConnectionState::Offline(err) =
+            connect_or_start_daemon(client, sandbox_home, current_exe)
+        {
+            return Err(err);
+        }
+        client
+            .components_install(component)
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    } else {
+        let argv = pkexec_usbmuxd_argv(distro);
+        run_validated_pkexec_argv(&argv).map_err(|err| err.to_string())
+    }
+}
+
+fn render_summary_row(
+    title: &'static str,
+    detail: &'static str,
+    ready: bool,
+    show_divider: bool,
+    tokens: &CupertinoTokens,
+) -> Div {
+    let (badge, color) = if ready {
+        ("Ready", tokens.ok)
+    } else {
+        ("Pending", tokens.warn)
+    };
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .px_4()
+        .py(px(12.))
+        .when(show_divider, |this| {
+            this.border_b_1().border_color(tokens.separator)
+        })
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .min_w_0()
+                .flex_1()
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(tokens.label)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(tokens.label_secondary)
+                        .child(detail),
+                ),
+        )
+        .child(cupertino_pill(badge, color, tokens))
+}
+
+fn apply_polled_progress(
+    shell: &mut AppShellWindow,
+    component: xtoolbox_core::manifest::ComponentId,
+    progress: crate::setup_flow::DownloadProgress,
+    cx: &mut Context<'_, AppShellWindow>,
+) {
+    if shell
+        .setup_ui
+        .install_queue
+        .current
+        .and_then(CoreInstallItem::component_id)
+        == Some(component)
+    {
+        shell.setup_ui.install_queue.progress_fraction = progress.fraction;
+        shell.setup_ui.install_queue.progress_label = progress.label;
+        cx.notify();
+    }
+}
+
+/// Step subtitle shown under the pane title. Steps 3 and 4 use copy that
+/// matches the terminal PATH, auto-completion, and Apple sign-in rows.
+const fn stage_subtitle(pane: SetupPane, is_macos: bool) -> &'static str {
+    match pane {
+        SetupPane::Environment if is_macos => {
+            "Review macOS native passthrough, add xtoolbox to your terminal PATH, and install shell auto-completions."
+        }
+        SetupPane::Environment => {
+            "Choose your container engine, add xtoolbox to your terminal PATH, and install shell auto-completions."
+        }
+        SetupPane::Apple => {
+            "Sign in to download Xcode or import a local archive, and optionally fetch an iOS Simulator runtime."
+        }
+        other => other.subtitle(is_macos),
+    }
+}
+
+/// Row title plus a trailing status pill; the title wraps and the pill keeps its size.
+fn row_heading(title: &'static str, pill: Div, tokens: &CupertinoTokens) -> Div {
+    row_heading_opt(title, Some(pill), tokens)
+}
+
+fn row_heading_opt(title: &'static str, pill: Option<Div>, tokens: &CupertinoTokens) -> Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .min_w_0()
+        .flex_1()
+        .child(
+            div()
+                .min_w_0()
+                .text_size(px(13.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(tokens.label)
+                .child(title),
+        )
+        .when_some(pill, ParentElement::child)
+}
+
+/// Secondary `11px` row description that wraps inside its column.
+fn row_detail(text: impl Into<SharedString>, tokens: &CupertinoTokens) -> Div {
+    div()
+        .min_w_0()
+        .text_size(px(11.))
+        .line_height(px(15.))
+        .text_color(tokens.label_secondary)
+        .child(text.into())
+}
+
+fn render_host_issue_line(severity: CheckStatus, summary: &str, tokens: &CupertinoTokens) -> Div {
+    let color = match severity {
+        CheckStatus::Fail => tokens.err,
+        CheckStatus::Warn => tokens.warn,
+        CheckStatus::Ok => tokens.ok,
+    };
+    div()
+        .flex()
+        .items_start()
+        .gap(px(6.))
+        .min_w_0()
+        .child(
+            div()
+                .flex_none()
+                .mt(px(5.))
+                .size(px(5.))
+                .rounded_full()
+                .bg(color),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .text_size(px(11.))
+                .line_height(px(15.))
+                .text_color(tokens.label_secondary)
+                .child(summary.to_owned()),
+        )
+}
+
+/// Summarizes real host diagnostics, preferring the live daemon report and
+/// falling back to the local probe so the row never waits on the daemon.
+fn host_doctor_status(
+    snap: Option<&DaemonShellSnapshot>,
+    probe: &SetupHostProbe,
+    tokens: &CupertinoTokens,
+) -> HostDoctorStatus {
+    let Some(report) = effective_doctor(snap, probe) else {
+        return HostDoctorStatus {
+            icon: AppIcon::Doctor,
+            color: tokens.label_secondary,
+            summary: String::from("Checking this host…"),
+            issues: Vec::new(),
+        };
+    };
+    let count = |status: CheckStatus| {
+        report
+            .checks
+            .iter()
+            .filter(|check| check.status == status)
+            .count()
+    };
+    let (fails, warns) = (count(CheckStatus::Fail), count(CheckStatus::Warn));
+    let host = format!("{} {}", report.os, report.arch);
+    let issues = report
+        .checks
+        .iter()
+        .filter(|check| check.status != CheckStatus::Ok)
+        .take(MAX_LISTED_HOST_ISSUES)
+        .map(|check| (check.status, check.summary.clone()))
+        .collect();
+    let (icon, color, verdict) = if !report.ok || fails > 0 {
+        (
+            AppIcon::Error,
+            tokens.err,
+            format!("{} blocking · {warns} optional", fails.max(1)),
+        )
+    } else if warns > 0 {
+        (
+            AppIcon::Warning,
+            tokens.warn,
+            format!("required checks passed · {warns} optional"),
+        )
+    } else {
+        (
+            AppIcon::ReadyOk,
+            tokens.ok,
+            format!("all {} host checks passed", report.checks.len()),
+        )
+    };
+    HostDoctorStatus {
+        icon,
+        color,
+        summary: format!("{host} · {verdict}"),
+        issues,
+    }
+}
+
+/// Builds the ordered Core Components checklist (`usbmuxd` on Linux only).
+fn core_checklist_items(
+    snap: Option<&DaemonShellSnapshot>,
+    probe: &SetupHostProbe,
+) -> Vec<CoreChecklistItem> {
+    let versioned = |component: &str, label: &str, pending: &str| {
+        component_active_version(snap, component).map_or_else(
+            || (format!("{label} · {pending}"), false),
+            |version| (format!("{label} · v{version}"), true),
+        )
+    };
+    let (xtool_detail, xtool_ready) = versioned("xtool", "xtool CLI", "builds and signs iOS apps");
+    let (swift_detail, swift_ready) = versioned(
+        "swift",
+        "Swift Toolchain",
+        "managed compiler for iOS builds",
+    );
+    let mut items = vec![
+        CoreChecklistItem {
+            item: CoreInstallItem::Xtool,
+            name: "xtool",
+            detail: xtool_detail,
+            ready: xtool_ready,
+        },
+        CoreChecklistItem {
+            item: CoreInstallItem::Swift,
+            name: "Swift",
+            detail: swift_detail,
+            ready: swift_ready,
+        },
+    ];
+    if !probe.is_macos {
+        let ready = is_usbmuxd_ready(snap, probe);
+        let state = if ready {
+            "Active"
+        } else if pkexec_usbmuxd_argv(probe.distro).is_empty() {
+            "install with your package manager"
+        } else {
+            "needed to pair iPhone and iPad over USB"
+        };
+        items.push(CoreChecklistItem {
+            item: CoreInstallItem::Usbmuxd,
+            name: "usbmuxd",
+            detail: format!("USB device daemon · {state}"),
+            ready,
+        });
+    }
+    items
+}
+
+/// CLI equivalents of the Core Components install action.
+fn core_cli_commands(snap: Option<&DaemonShellSnapshot>, probe: &SetupHostProbe) -> Vec<String> {
+    let mut commands = vec![
+        String::from("xtoolbox install xtool"),
+        String::from("xtoolbox install swift"),
+    ];
+    if !probe.is_macos && !is_usbmuxd_ready(snap, probe) {
+        commands.push(usbmuxd_cli_command(probe.distro));
+    }
+    commands
+}
+
+/// CLI equivalents of the Xcode row actions for the current sign-in state.
+fn xcode_cli_commands(status: &AppleSignInStatus) -> Vec<String> {
+    let first = status.account().map_or_else(
+        || String::from("xtoolbox apple login"),
+        |account| format!("xtoolbox apple download latest --kind xip --account {account}"),
+    );
+    vec![
+        first,
+        String::from("xtoolbox apple import ~/Downloads/Xcode.xip"),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xcode_commands_follow_sign_in_state() {
+        let signed_out = xcode_cli_commands(&AppleSignInStatus::SignedOut);
+        assert_eq!(
+            signed_out.first().map(String::as_str),
+            Some("xtoolbox apple login")
+        );
+        let signed_in = xcode_cli_commands(&AppleSignInStatus::SignedIn {
+            account: String::from("dev@example.com"),
+        });
+        assert_eq!(
+            signed_in.first().map(String::as_str),
+            Some("xtoolbox apple download latest --kind xip --account dev@example.com")
+        );
+        for commands in [signed_out, signed_in] {
+            assert_eq!(commands.len(), 2);
+            assert!(commands.iter().any(|cmd| cmd.contains("apple import")));
+        }
+    }
+
+    #[test]
+    fn stage_subtitle_overrides_only_environment_and_apple() {
+        for is_macos in [false, true] {
+            assert!(stage_subtitle(SetupPane::Environment, is_macos).contains("terminal PATH"));
+            assert!(stage_subtitle(SetupPane::Environment, is_macos).contains("auto-completions"));
+            assert!(stage_subtitle(SetupPane::Apple, is_macos).contains("Sign in"));
+            for pane in [
+                SetupPane::Greeting,
+                SetupPane::CoreComponents,
+                SetupPane::Ready,
+            ] {
+                assert_eq!(stage_subtitle(pane, is_macos), pane.subtitle(is_macos));
+            }
+        }
+    }
+}

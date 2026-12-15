@@ -25,10 +25,8 @@ impl NavGroup {
 /// Top-level pages accessible from the persistent sidebar.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NavSection {
-    /// Welcome & host readiness screen (`Setup Wizard` landing view).
-    #[default]
-    Setup,
     /// Managed toolchain components (`xtool`, `swift`, `xsim`, `xdev`).
+    #[default]
     Components,
     /// Simulator devices and standby pool.
     Simulators,
@@ -46,8 +44,7 @@ pub enum NavSection {
 
 impl NavSection {
     /// All sidebar items in macOS Settings display order.
-    pub const ALL: [Self; 8] = [
-        Self::Setup,
+    pub const ALL: [Self; 7] = [
         Self::Components,
         Self::Simulators,
         Self::AppleStore,
@@ -61,7 +58,6 @@ impl NavSection {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Setup => "Setup Wizard",
             Self::Components => "Components",
             Self::Simulators => "Simulators",
             Self::AppleStore => "Apple Store",
@@ -85,7 +81,6 @@ impl NavSection {
     #[must_use]
     pub const fn subtitle(self) -> &'static str {
         match self {
-            Self::Setup => "Welcome & host environment overview",
             Self::Components => "Managed toolchain versions, pins, and offline rollback",
             Self::Simulators => "iOS Simulator runtimes, devices, and standby pool",
             Self::AppleStore => "Content-addressed Apple packages under DATA/apple",
@@ -100,7 +95,6 @@ impl NavSection {
     #[must_use]
     pub const fn icon(self) -> AppIcon {
         match self {
-            Self::Setup => AppIcon::Setup,
             Self::Components => AppIcon::Components,
             Self::Simulators => AppIcon::Simulators,
             Self::AppleStore => AppIcon::AppleStore,
@@ -115,11 +109,9 @@ impl NavSection {
     #[must_use]
     pub const fn group(self) -> NavGroup {
         match self {
-            Self::Setup
-            | Self::Components
-            | Self::Simulators
-            | Self::AppleStore
-            | Self::UploadSign => NavGroup::Workspace,
+            Self::Components | Self::Simulators | Self::AppleStore | Self::UploadSign => {
+                NavGroup::Workspace
+            }
             Self::ToolsMcp | Self::Appearance | Self::About => NavGroup::System,
         }
     }

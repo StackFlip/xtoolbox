@@ -1,11 +1,15 @@
 //! Milestone 1 Cupertino split-view desktop shell hosting the 30-icon `AppIcon`
 //! sidebar, live OS & override theme synchronization, async daemon auto-start,
-//! and the **Setup**, **Appearance**, and **About** views.
+//! and the **Setup**, **Appearance**, and **About** views, plus the floating
+//! toast stack and Setup modal layer rendered above both root modes.
 
+use gpui_kit::component::color_picker::{ColorPickerEvent, ColorPickerState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::{
-    App, Bounds, Div, FocusHandle, FontWeight, Render, SharedString, TitlebarOptions, Window,
-    WindowAppearance, WindowBounds, WindowOptions, div, prelude::*, px, size,
+    App, Bounds, Div, Entity, FocusHandle, FontWeight, KeyDownEvent, Render, SharedString,
+    TitlebarOptions, Window, WindowAppearance, WindowBounds, WindowOptions, div, prelude::*, px,
+    size,
 };
 
 use crate::daemon::{DaemonClient, DaemonConnectionState, connect_or_start_daemon};
@@ -14,8 +18,10 @@ use crate::prefs::{
     DesktopPrefs, ShimInventory, inspect_shims, set_bare_shims_preserving_named, set_named_shim,
     set_update_channel,
 };
+use crate::setup_flow::{RootMode, SetupUiState, resolve_initial_root_mode};
 use crate::theme::cupertino::{
-    AccentColor, AppearancePreference, CupertinoTokens, appearance_label, sync_component_theme,
+    AccentPalette, AccentPreference, AppearancePreference, CupertinoTokens, SystemAccent,
+    appearance_label, detect_system_accent, hsla_to_rgb_hex, sync_component_theme,
 };
 use crate::theme::fonts::{
     TypographyOptions, TypographyResolution, default_font_search_dirs, load_typography,
@@ -23,8 +29,10 @@ use crate::theme::fonts::{
 use crate::theme::icons::{IconRegistry, default_icon_svg_search_dirs};
 use crate::theme::phosphor_assets::AppAssets;
 use crate::ui::cupertino_controls::cupertino_pill;
+use crate::ui::cupertino_toast::CupertinoToast;
 use crate::ui::nav::{NavGroup, NavSection};
 use xtoolbox_core::manifest::Channel;
+use xtoolbox_core::setup::load_setup_state;
 
 /// Default window width in logical pixels.
 pub const DEFAULT_WINDOW_WIDTH: f32 = 1040.0;
@@ -42,13 +50,47 @@ pub struct AppShellWindow {
     pub(super) typography: TypographyResolution,
     pub(super) icons: IconRegistry,
     pub(super) prefs: DesktopPrefs,
+    pub(super) system_accent: SystemAccent,
     pub(super) shims: ShimInventory,
     pub(super) daemon_client: DaemonClient,
     pub(super) daemon_state: DaemonConnectionState,
+    pub(super) root_mode: RootMode,
+    pub(super) setup_ui: SetupUiState,
     pub(super) active_section: NavSection,
     pub(super) checking_updates: bool,
     pub(super) last_update_summary: Option<String>,
     pub(super) focus_handle: FocusHandle,
+    /// Active floating toasts, oldest first (see `cupertino_toast`).
+    pub(super) toasts: Vec<CupertinoToast>,
+    pub(super) next_toast_id: u64,
+    pub(super) apple_email_input: Entity<InputState>,
+    /// Masked; cleared immediately on submit, cancel, and `Escape`.
+    pub(super) apple_password_input: Entity<InputState>,
+    /// Cleared immediately on submit, cancel, and `Escape`.
+    pub(super) apple_2fa_input: Entity<InputState>,
+    pub(super) accent_picker_state: Entity<ColorPickerState>,
+}
+
+/// Text inputs owned by the Apple Account sign-in dialog.
+struct AppleSignInInputs {
+    email: Entity<InputState>,
+    password: Entity<InputState>,
+    two_factor: Entity<InputState>,
+}
+
+impl AppleSignInInputs {
+    fn new(window: &mut Window, cx: &mut Context<'_, AppShellWindow>) -> Self {
+        Self {
+            email: cx.new(|cx| InputState::new(window, cx).placeholder("Apple Account email")),
+            password: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .masked(true)
+                    .placeholder("Password")
+            }),
+            two_factor: cx
+                .new(|cx| InputState::new(window, cx).placeholder("6-digit verification code")),
+        }
+    }
 }
 
 impl AppShellWindow {
@@ -64,40 +106,134 @@ impl AppShellWindow {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
+        let setup_ui = SetupUiState::from_paths(&launch.paths);
+        let setup_state = load_setup_state(&launch.paths).unwrap_or_default();
+        let root_mode = resolve_initial_root_mode(
+            launch.entry_mode,
+            &prefs,
+            &setup_state,
+            None,
+            &setup_ui.host_probe,
+        );
         let daemon_client = DaemonClient::new(launch.socket_path.clone());
+        let inputs = AppleSignInInputs::new(window, cx);
+        let initial_accent = prefs
+            .accent
+            .resolve_palette(&SystemAccent::default())
+            .accent;
+        let accent_picker_state =
+            cx.new(|cx| ColorPickerState::new(window, cx).default_value(initial_accent));
         let shell = Self {
             launch,
             typography,
             icons,
             prefs,
+            system_accent: SystemAccent::default(),
             shims,
             daemon_client,
             daemon_state: DaemonConnectionState::Connecting,
-            active_section: NavSection::Setup,
+            root_mode,
+            setup_ui,
+            active_section: NavSection::Components,
             checking_updates: false,
             last_update_summary: None,
             focus_handle: cx.focus_handle(),
+            toasts: Vec::new(),
+            next_toast_id: 0,
+            apple_email_input: inputs.email,
+            apple_password_input: inputs.password,
+            apple_2fa_input: inputs.two_factor,
+            accent_picker_state,
         };
         shell.sync_theme(window, cx);
+        shell.wire_overlay_subscriptions(window, cx);
         cx.observe_window_appearance(window, |this, window, cx| {
             this.sync_theme(window, cx);
+            Self::trigger_system_accent_refresh(window, cx);
             cx.notify();
         })
         .detach();
         let mut shell = shell;
         shell.trigger_daemon_connect(true, cx);
+        shell.trigger_host_probe(cx);
+        Self::trigger_system_accent_refresh(window, cx);
         shell
+    }
+
+    /// Subscribes to the custom accent picker and binds `Enter` inside the
+    /// Apple Account sign-in inputs to the active dialog step.
+    fn wire_overlay_subscriptions(&self, window: &Window, cx: &mut Context<'_, Self>) {
+        cx.subscribe_in(
+            &self.accent_picker_state,
+            window,
+            |this, _, event: &ColorPickerEvent, window, cx| {
+                if let ColorPickerEvent::Change(Some(color)) = event {
+                    let custom = AccentPreference::Custom(hsla_to_rgb_hex(*color));
+                    this.apply_accent(custom, window, cx);
+                }
+            },
+        )
+        .detach();
+        for input in [
+            &self.apple_email_input,
+            &self.apple_password_input,
+            &self.apple_2fa_input,
+        ] {
+            cx.subscribe_in(input, window, |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_active_apple_step(window, cx);
+                }
+            })
+            .detach();
+        }
+    }
+
+    /// Points the custom color picker at the currently effective accent color
+    /// without emitting a change event.
+    pub(super) fn sync_accent_picker(&self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let accent = self.effective_accent_palette().accent;
+        self.accent_picker_state
+            .update(cx, |picker, cx| picker.set_value(accent, window, cx));
     }
 
     pub(super) fn effective_appearance(&self, window: &Window) -> WindowAppearance {
         self.prefs.appearance.resolve(window.appearance())
     }
 
+    pub(super) fn effective_accent_palette(&self) -> AccentPalette {
+        self.prefs.accent.resolve_palette(&self.system_accent)
+    }
+
+    pub(super) fn effective_tokens(&self, window: &Window) -> CupertinoTokens {
+        CupertinoTokens::for_appearance_palette(
+            self.effective_appearance(window),
+            self.effective_accent_palette(),
+        )
+    }
+
+    pub(super) fn trigger_system_accent_refresh(window: &Window, cx: &mut Context<'_, Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            let detected = cx
+                .background_executor()
+                .spawn(async move { detect_system_accent() })
+                .await;
+            drop(this.update_in(cx, |shell, window, cx| {
+                shell.system_accent = detected;
+                shell.sync_theme(window, cx);
+                if shell.prefs.accent == AccentPreference::System {
+                    shell.sync_accent_picker(window, cx);
+                }
+                cx.notify();
+            }));
+        })
+        .detach();
+    }
+
     pub(super) fn sync_theme(&self, window: &Window, cx: &mut App) {
         let effective = self.effective_appearance(window);
         sync_component_theme(
             effective,
-            self.prefs.accent,
+            self.effective_accent_palette(),
             &self.typography.ui_family,
             &self.typography.mono_family,
             cx,
@@ -123,9 +259,22 @@ impl AppShellWindow {
         cx.notify();
     }
 
+    /// Selects `accent` and mirrors it into the custom color picker.
     pub(super) fn set_accent(
         &mut self,
-        accent: AccentColor,
+        accent: AccentPreference,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.apply_accent(accent, window, cx);
+        self.sync_accent_picker(window, cx);
+    }
+
+    /// Persists and applies `accent` without touching the color picker (used
+    /// while the picker itself is driving the change).
+    fn apply_accent(
+        &mut self,
+        accent: AccentPreference,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
@@ -412,6 +561,7 @@ impl AppShellWindow {
             .flex()
             .items_center()
             .justify_between()
+            .gap_3()
             .px_5()
             .h(px(46.))
             .flex_none()
@@ -422,6 +572,8 @@ impl AppShellWindow {
                     .flex()
                     .items_center()
                     .gap_2()
+                    .min_w_0()
+                    .flex_1()
                     .text_size(px(13.))
                     .child(
                         div()
@@ -439,6 +591,7 @@ impl AppShellWindow {
             .child(
                 div()
                     .flex()
+                    .flex_none()
                     .items_center()
                     .gap_2()
                     .when_some(sandbox_badge, ParentElement::child)
@@ -454,7 +607,6 @@ impl AppShellWindow {
         cx: &mut Context<'_, Self>,
     ) -> impl IntoElement {
         let body = match self.active_section {
-            NavSection::Setup => self.render_setup_welcome_page(tokens, cx),
             NavSection::Appearance => self.render_appearance_page(window, tokens, cx),
             NavSection::About => self.render_about_page(tokens, cx),
             other => self.render_workspace_overview_page(other, tokens, cx),
@@ -501,18 +653,26 @@ impl AppShellWindow {
 impl Render for AppShellWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let effective = self.effective_appearance(window);
-        let tokens = CupertinoTokens::for_appearance(effective, self.prefs.accent);
+        let tokens = self.effective_tokens(window);
 
-        div()
+        let root = div()
             .id("xtoolbox-shell-root")
             .track_focus(&self.focus_handle)
+            .relative()
             .size_full()
             .flex()
             .bg(tokens.window)
             .text_color(tokens.label)
             .font_family(self.typography.ui_family.clone())
-            .child(self.render_sidebar(&tokens, cx))
-            .child(
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.handle_root_key_down(event, window, cx);
+            }));
+
+        let content = match self.root_mode {
+            RootMode::Setup { pane, reentry } => {
+                root.child(self.render_setup_root(pane, reentry, &tokens, cx))
+            }
+            RootMode::Workspace => root.child(self.render_sidebar(&tokens, cx)).child(
                 div()
                     .flex_1()
                     .min_w_0()
@@ -521,7 +681,12 @@ impl Render for AppShellWindow {
                     .flex_col()
                     .child(self.render_top_bar(effective, &tokens))
                     .child(self.render_content_pane(window, &tokens, cx)),
-            )
+            ),
+        };
+        // Modal first, toasts last: banners stay visible above any dialog.
+        content
+            .when_some(self.render_setup_overlay(&tokens, cx), ParentElement::child)
+            .when_some(self.render_toast_overlay(&tokens, cx), ParentElement::child)
     }
 }
 

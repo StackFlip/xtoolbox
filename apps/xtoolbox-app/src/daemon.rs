@@ -9,12 +9,18 @@ use std::time::{Duration, Instant};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use xtoolbox_core::CoreError;
 use xtoolbox_core::apple_store::AppleArtifactRecord;
 use xtoolbox_core::doctor::DoctorReport;
-use xtoolbox_core::paths::ToolboxPaths;
+use xtoolbox_core::manifest::ComponentId;
+use xtoolbox_core::paths::{
+    ENV_XTOOLBOX_CACHE_DIR, ENV_XTOOLBOX_CONFIG_DIR, ENV_XTOOLBOX_DATA_DIR, ENV_XTOOLBOX_HOME,
+    ENV_XTOOLBOX_STATE_DIR, ToolboxPaths,
+};
 use xtoolbox_core::rpc::{RPC_PROTOCOL_VERSION, RpcRequest, RpcResponse, send_rpc_request};
-use xtoolbox_core::xsim::PreparedRuntimeInfo;
+use xtoolbox_core::xsim::{ContainerEngine, PreparedRuntimeInfo};
+use xtoolbox_core::{CoreError, validate_version_str};
+
+use crate::setup_flow::build_validated_pkexec_command;
 
 /// Default wait timeout when auto-starting `xtoolbox serve` for the GUI shell.
 pub const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(4);
@@ -132,15 +138,81 @@ pub enum DaemonConnectionState {
     Offline(String),
 }
 
-/// Resolves the `xtoolbox` CLI executable, preferring a non-symlink sibling next to `current_exe`.
+fn is_regular_file(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|meta| meta.is_file())
+}
+
+/// Resolves the `xtoolbox` CLI executable, checking sibling binary, `DATA/bin/xtoolbox`,
+/// and workspace ancestor `target/{debug,release}/xtoolbox` directories (non-symlinks only).
 #[must_use]
-pub fn resolve_xtoolbox_binary(current_exe: Option<&Path>) -> PathBuf {
-    current_exe
-        .and_then(Path::parent)
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .map(|parent| parent.join("xtoolbox"))
-        .filter(|path| path.symlink_metadata().is_ok_and(|meta| meta.is_file()))
-        .unwrap_or_else(|| PathBuf::from("xtoolbox"))
+pub fn resolve_xtoolbox_binary(
+    current_exe: Option<&Path>,
+    paths: Option<&ToolboxPaths>,
+) -> PathBuf {
+    if let Some(exe) = current_exe {
+        if let Some(parent) = exe.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+            let sibling = parent.join("xtoolbox");
+            if is_regular_file(&sibling) {
+                return sibling;
+            }
+        }
+        if let Some(found) = find_workspace_xtoolbox_binary(exe) {
+            return found;
+        }
+    }
+    if let Some(bin_path) = paths.map(|p| p.bin_dir().join("xtoolbox"))
+        && is_regular_file(&bin_path)
+    {
+        return bin_path;
+    }
+    PathBuf::from("xtoolbox")
+}
+
+fn find_workspace_xtoolbox_binary(exe: &Path) -> Option<PathBuf> {
+    let prefer_release = exe
+        .components()
+        .any(|part| part.as_os_str() == std::ffi::OsStr::new("release"));
+    let profiles = if prefer_release {
+        ["release", "debug"]
+    } else {
+        ["debug", "release"]
+    };
+    let mut cursor = exe.parent();
+    for _ in 0..6 {
+        let dir = cursor?;
+        for profile in profiles {
+            let candidate = dir.join("target").join(profile).join("xtoolbox");
+            if is_regular_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+        cursor = dir.parent();
+    }
+    None
+}
+
+fn strip_asc_secrets(command: &mut Command) {
+    for secret_var in [
+        "ASC_KEY_ID",
+        "ASC_ISSUER_ID",
+        "ASC_PRIVATE_KEY_PATH",
+        "ASC_MYACINFO",
+        "ASC_ITCTX",
+    ] {
+        command.env_remove(secret_var);
+    }
+}
+
+fn isolate_toolbox_env(command: &mut Command, paths: &ToolboxPaths, sandbox_home: Option<&Path>) {
+    command.env_remove(ENV_XTOOLBOX_HOME);
+    if let Some(home) = sandbox_home {
+        command.env(ENV_XTOOLBOX_HOME, home);
+    }
+    command
+        .env(ENV_XTOOLBOX_DATA_DIR, paths.data_dir())
+        .env(ENV_XTOOLBOX_CONFIG_DIR, paths.config_dir())
+        .env(ENV_XTOOLBOX_CACHE_DIR, paths.cache_dir())
+        .env(ENV_XTOOLBOX_STATE_DIR, paths.state_dir());
 }
 
 fn build_serve_command(binary: &Path, socket: &Path, home_override: Option<&Path>) -> Command {
@@ -152,23 +224,183 @@ fn build_serve_command(binary: &Path, socket: &Path, home_override: Option<&Path
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     if let Some(home) = home_override {
-        command.env("XTOOLBOX_HOME", home);
+        command.env(ENV_XTOOLBOX_HOME, home);
     }
-    for secret_var in [
-        "ASC_KEY_ID",
-        "ASC_ISSUER_ID",
-        "ASC_PRIVATE_KEY_PATH",
-        "ASC_MYACINFO",
-        "ASC_ITCTX",
-    ] {
-        command.env_remove(secret_var);
-    }
+    strip_asc_secrets(&mut command);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
         command.process_group(0);
     }
     command
+}
+
+/// Constructs an isolated `xtoolbox apple download <version> --kind simulator --arch <arch> --json` command.
+///
+/// # Errors
+///
+/// Returns [`CoreError::InvalidVersion`] or [`CoreError::ConfigInvalid`] for invalid operands.
+pub fn build_ios_runtime_download_command(
+    binary: &Path,
+    paths: &ToolboxPaths,
+    sandbox_home: Option<&Path>,
+    version: &str,
+    arch: &str,
+) -> Result<Command, CoreError> {
+    validate_version_str(version)?;
+    if !matches!(arch, "arm64" | "x86_64" | "universal" | "all") {
+        return Err(CoreError::ConfigInvalid {
+            message: format!("unsupported simulator download arch '{arch}'"),
+        });
+    }
+    let mut command = Command::new(binary);
+    command
+        .args([
+            "apple",
+            "download",
+            version,
+            "--kind",
+            "simulator",
+            "--arch",
+            arch,
+            "--json",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    isolate_toolbox_env(&mut command, paths, sandbox_home);
+    strip_asc_secrets(&mut command);
+    Ok(command)
+}
+
+/// Runs `xtoolbox apple download` for a Pallas/MobileAsset simulator runtime in an isolated env.
+///
+/// # Errors
+///
+/// Returns [`CoreError`] when input operands are invalid or the child invocation fails.
+pub fn run_ios_runtime_download(
+    paths: &ToolboxPaths,
+    sandbox_home: Option<&Path>,
+    current_exe: Option<&Path>,
+    version: &str,
+    arch: &str,
+) -> Result<String, CoreError> {
+    let binary = resolve_xtoolbox_binary(current_exe, Some(paths));
+    let mut command =
+        build_ios_runtime_download_command(&binary, paths, sandbox_home, version, arch)?;
+    let output = command
+        .output()
+        .map_err(|err| CoreError::io("run xtoolbox apple download", &binary, &err))?;
+    if !output.status.success() {
+        let code = output
+            .status
+            .code()
+            .map_or_else(|| String::from("signal"), |c| c.to_string());
+        return Err(CoreError::ConfigInvalid {
+            message: format!("iOS {version} ({arch}) runtime download exited with status {code}"),
+        });
+    }
+    Ok(format!("iOS {version} ({arch}) runtime downloaded."))
+}
+
+fn validate_apple_account_operand(account: &str) -> Result<&str, CoreError> {
+    let trimmed = account.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed.contains(['"', '\\'])
+        || trimmed.contains(char::is_whitespace)
+    {
+        return Err(CoreError::ConfigInvalid {
+            message: String::from("invalid Apple Account identifier"),
+        });
+    }
+    Ok(trimmed)
+}
+
+/// Constructs an isolated `xtoolbox apple download latest --kind xip --account <account> --json` command.
+///
+/// # Errors
+///
+/// Returns [`CoreError::ConfigInvalid`] if `account` fails strict identifier validation.
+pub fn build_xcode_download_command(
+    binary: &Path,
+    paths: &ToolboxPaths,
+    sandbox_home: Option<&Path>,
+    account: &str,
+) -> Result<Command, CoreError> {
+    let clean_account = validate_apple_account_operand(account)?;
+    let mut command = Command::new(binary);
+    command
+        .args([
+            "apple",
+            "download",
+            "latest",
+            "--kind",
+            "xip",
+            "--account",
+            clean_account,
+            "--json",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    isolate_toolbox_env(&mut command, paths, sandbox_home);
+    strip_asc_secrets(&mut command);
+    Ok(command)
+}
+
+/// Downloads the latest `Xcode.xip` via `xtoolbox apple download` using an active OS keyring session.
+///
+/// # Errors
+///
+/// Returns [`CoreError`] when `account` is invalid or `xtoolbox apple download` exits non-zero.
+pub fn run_xcode_download(
+    paths: &ToolboxPaths,
+    sandbox_home: Option<&Path>,
+    current_exe: Option<&Path>,
+    account: &str,
+) -> Result<String, CoreError> {
+    let binary = resolve_xtoolbox_binary(current_exe, Some(paths));
+    let mut command = build_xcode_download_command(&binary, paths, sandbox_home, account)?;
+    let output = command
+        .output()
+        .map_err(|err| CoreError::io("run xtoolbox apple download", &binary, &err))?;
+    if !output.status.success() {
+        let code = output
+            .status
+            .code()
+            .map_or_else(|| String::from("signal"), |c| c.to_string());
+        return Err(CoreError::ConfigInvalid {
+            message: format!("Xcode SDK download exited with status {code}"),
+        });
+    }
+    Ok(String::from(
+        "Xcode SDK downloaded and verified in DATA/apple.",
+    ))
+}
+
+/// Executes an allowlisted `pkexec` distro package-manager command built by [`build_validated_pkexec_command`].
+///
+/// # Errors
+///
+/// Returns [`CoreError`] if validation fails, `pkexec` cannot spawn, or installation exits non-zero.
+pub fn run_validated_pkexec_argv(argv: &[String]) -> Result<(), CoreError> {
+    let mut command = build_validated_pkexec_command(argv)?;
+    let status = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|err| CoreError::io("run pkexec installer", Path::new("pkexec"), &err))?;
+    if !status.success() {
+        let code = status
+            .code()
+            .map_or_else(|| String::from("cancelled"), |c| c.to_string());
+        return Err(CoreError::ConfigInvalid {
+            message: format!("System package installer exited with status {code}"),
+        });
+    }
+    Ok(())
 }
 
 /// Starts `xtoolbox serve --socket <socket_path>` in a detached process group
@@ -182,7 +414,7 @@ pub fn spawn_local_serve_daemon(
     sandbox_home: Option<&Path>,
     current_exe: Option<&Path>,
 ) -> Result<u32, CoreError> {
-    let binary = resolve_xtoolbox_binary(current_exe);
+    let binary = resolve_xtoolbox_binary(current_exe, None);
     let mut command = build_serve_command(&binary, socket_path, sandbox_home);
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new()
@@ -370,6 +602,52 @@ impl DaemonClient {
         Ok(summarize_update_check(&raw))
     }
 
+    /// Installs or updates a managed component (`xtool`, `swift`) via daemon `components.install`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates socket or RPC installation errors.
+    pub fn components_install(
+        &self,
+        component: ComponentId,
+    ) -> Result<serde_json::Value, CoreError> {
+        self.call_json(
+            "components.install",
+            json!({ "component": component.as_str() }),
+        )
+    }
+
+    /// Persists the preferred Linux container engine (`podman` or `docker`) via `engine.set`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates socket or RPC configuration errors.
+    pub fn engine_set(&self, engine: ContainerEngine) -> Result<ContainerEngine, CoreError> {
+        let _reply = self.call_json("engine.set", json!({ "engine": engine.as_str() }))?;
+        Ok(engine)
+    }
+
+    /// Imports an Apple `.xip` or `.dmg` archive into `DATA/apple` via `apple.import`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] if the path is non-UTF-8 or the daemon rejects the import.
+    pub fn apple_import(
+        &self,
+        path: &Path,
+        expected_kind: Option<&str>,
+    ) -> Result<serde_json::Value, CoreError> {
+        let raw_path = path.to_str().ok_or_else(|| CoreError::ConfigInvalid {
+            message: String::from("selected archive path must be valid UTF-8"),
+        })?;
+        let mut params = serde_json::Map::new();
+        params.insert(String::from("path"), json!(raw_path));
+        if let Some(kind) = expected_kind {
+            params.insert(String::from("kind"), json!(kind));
+        }
+        self.call_json("apple.import", serde_json::Value::Object(params))
+    }
+
     /// Fetches the combined Milestone 1 shell snapshot (`status`, `components.list`,
     /// `doctor`, `apple.list`, `runtimes.list`).
     ///
@@ -521,11 +799,39 @@ mod tests {
         let sibling_cli = dir.path().join("xtoolbox");
         fs::write(&gui_exe, b"gui").unwrap();
         fs::write(&sibling_cli, b"cli").unwrap();
-        assert_eq!(resolve_xtoolbox_binary(Some(&gui_exe)), sibling_cli);
+        assert_eq!(resolve_xtoolbox_binary(Some(&gui_exe), None), sibling_cli);
 
         assert_eq!(
-            resolve_xtoolbox_binary(Some(Path::new("/nonexistent/xtoolbox-app"))),
+            resolve_xtoolbox_binary(Some(Path::new("/nonexistent/xtoolbox-app")), None),
             PathBuf::from("xtoolbox")
+        );
+    }
+
+    #[test]
+    fn resolve_xtoolbox_binary_finds_workspace_target_and_bin_fallback() {
+        let root = TempDir::new().unwrap();
+        let app_bin = root
+            .path()
+            .join("apps/xtoolbox-app/target/debug/xtoolbox-app");
+        let ws_cli = root.path().join("target/debug/xtoolbox");
+        fs::create_dir_all(app_bin.parent().unwrap()).unwrap();
+        fs::create_dir_all(ws_cli.parent().unwrap()).unwrap();
+        fs::write(&app_bin, b"app").unwrap();
+        fs::write(&ws_cli, b"cli").unwrap();
+        assert_eq!(resolve_xtoolbox_binary(Some(&app_bin), None), ws_cli);
+
+        let home = TempDir::new().unwrap();
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(home.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        let bin_cli = paths.bin_dir().join("xtoolbox");
+        fs::create_dir_all(paths.bin_dir()).unwrap();
+        fs::write(&bin_cli, b"bin-cli").unwrap();
+        assert_eq!(
+            resolve_xtoolbox_binary(Some(Path::new("/nonexistent/xtoolbox-app")), Some(&paths)),
+            bin_cli
         );
     }
 
@@ -565,9 +871,120 @@ mod tests {
         let ping = client.ping().unwrap();
         assert_eq!(ping["pong"], true);
 
+        assert_eq!(
+            client.engine_set(ContainerEngine::Docker).unwrap(),
+            ContainerEngine::Docker
+        );
+        assert!(
+            client
+                .apple_import(Path::new("/nonexistent/Xcode.xip"), Some("xcode_xip"))
+                .is_err()
+        );
+
         let shutdown = client.shutdown().unwrap();
         assert!(shutdown.is_object() || shutdown.is_null() || shutdown.is_boolean());
         let report = handle.join().unwrap();
         assert!(report.shutdown_requested);
+    }
+
+    #[test]
+    fn runtime_download_command_builder_validates_operands_and_isolates_env() {
+        let dir = TempDir::new().unwrap();
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(dir.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        let cmd = build_ios_runtime_download_command(
+            Path::new("/usr/bin/xtoolbox"),
+            &paths,
+            Some(dir.path()),
+            "26.5",
+            "x86_64",
+        )
+        .unwrap();
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "apple",
+                "download",
+                "26.5",
+                "--kind",
+                "simulator",
+                "--arch",
+                "x86_64",
+                "--json"
+            ]
+        );
+        assert!(
+            build_ios_runtime_download_command(
+                Path::new("/usr/bin/xtoolbox"),
+                &paths,
+                None,
+                "../evil",
+                "arm64"
+            )
+            .is_err()
+        );
+        assert!(
+            build_ios_runtime_download_command(
+                Path::new("/usr/bin/xtoolbox"),
+                &paths,
+                None,
+                "27.0",
+                "mips"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn xcode_download_command_builder_validates_account_and_flags() {
+        let dir = TempDir::new().unwrap();
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(dir.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        let cmd = build_xcode_download_command(
+            Path::new("/usr/bin/xtoolbox"),
+            &paths,
+            Some(dir.path()),
+            "dev@example.com",
+        )
+        .unwrap();
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "apple",
+                "download",
+                "latest",
+                "--kind",
+                "xip",
+                "--account",
+                "dev@example.com",
+                "--json",
+            ]
+        );
+        assert!(
+            build_xcode_download_command(Path::new("/usr/bin/xtoolbox"), &paths, None, "").is_err()
+        );
+        assert!(
+            build_xcode_download_command(
+                Path::new("/usr/bin/xtoolbox"),
+                &paths,
+                None,
+                "bad account"
+            )
+            .is_err()
+        );
     }
 }
