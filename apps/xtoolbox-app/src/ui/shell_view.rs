@@ -67,6 +67,8 @@ pub struct AppShellWindow {
     pub(super) active_section: NavSection,
     pub(super) checking_updates: bool,
     pub(super) last_update_summary: Option<String>,
+    pub(super) last_update_verified: bool,
+    pub(super) update_check_generation: u64,
     pub(super) updatable_components: BTreeSet<String>,
     pub(super) components_advanced_open: bool,
     pub(super) busy_artifact_sha: Option<String>,
@@ -141,6 +143,8 @@ impl AppShellWindow {
             active_section: NavSection::Components,
             checking_updates: false,
             last_update_summary: None,
+            last_update_verified: false,
+            update_check_generation: 0,
             updatable_components: BTreeSet::new(),
             components_advanced_open: false,
             busy_artifact_sha: None,
@@ -384,6 +388,18 @@ impl AppShellWindow {
         cx.notify();
     }
 
+    pub(super) fn invalidate_update_state(&mut self, component: Option<&str>) {
+        self.update_check_generation = self.update_check_generation.wrapping_add(1);
+        self.last_update_verified = false;
+        self.last_update_summary = None;
+        match component {
+            Some(id) => {
+                self.updatable_components.remove(id);
+            }
+            None => self.updatable_components.clear(),
+        }
+    }
+
     pub(super) fn switch_channel(
         &mut self,
         channel: Channel,
@@ -393,8 +409,7 @@ impl AppShellWindow {
         match set_update_channel(&self.launch.paths, channel) {
             Ok(updated) => {
                 self.shims.channel = updated;
-                self.updatable_components.clear();
-                self.last_update_summary = None;
+                self.invalidate_update_state(None);
                 Self::push_status_toast(
                     window,
                     cx,
@@ -503,7 +518,12 @@ impl AppShellWindow {
     }
 
     pub(super) fn trigger_update_check(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.checking_updates {
+            return;
+        }
         self.checking_updates = true;
+        let request_gen = self.update_check_generation.wrapping_add(1);
+        self.update_check_generation = request_gen;
         let client = self.daemon_client.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
@@ -512,8 +532,14 @@ impl AppShellWindow {
                 .await;
             drop(this.update_in(cx, |shell, window, cx| {
                 shell.checking_updates = false;
+                if !should_apply_update_check(shell.update_check_generation, request_gen) {
+                    cx.notify();
+                    return;
+                }
                 match result {
                     Ok(summary) => {
+                        shell.last_update_verified =
+                            summary.manifest_cached && summary.updatable_components.is_empty();
                         shell.updatable_components = summary.updatable_components;
                         shell.last_update_summary = Some(summary.message.clone());
                         Self::push_status_toast(
@@ -527,6 +553,8 @@ impl AppShellWindow {
                     }
                     Err(err) => {
                         let detail = format!("Update check skipped: {err}");
+                        shell.updatable_components.clear();
+                        shell.last_update_verified = false;
                         shell.last_update_summary = Some(detail.clone());
                         Self::push_status_toast(window, cx, false, "Update Check", detail);
                     }
@@ -899,6 +927,10 @@ pub fn run_app(launch: ResolvedLaunch) {
         });
 }
 
+const fn should_apply_update_check(current_gen: u64, request_gen: u64) -> bool {
+    current_gen == request_gen
+}
+
 fn compute_section_badge(
     section: NavSection,
     snap: Option<&crate::daemon::DaemonShellSnapshot>,
@@ -1012,5 +1044,11 @@ mod tests {
             compute_section_badge(NavSection::Simulators, Some(&snap), 0),
             Some(String::from("1"))
         );
+    }
+
+    #[test]
+    fn should_apply_update_check_rejects_stale_generation_after_channel_switch() {
+        assert!(should_apply_update_check(3, 3));
+        assert!(!should_apply_update_check(4, 3));
     }
 }

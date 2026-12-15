@@ -56,6 +56,7 @@ use crate::setup_flow::{
 use crate::theme::cupertino::CupertinoTokens;
 use crate::theme::icons::AppIcon;
 use crate::theme::phosphor_assets::BrandIconSize;
+use crate::ui::components_view::{ActiveComponentOp, ComponentOpKind};
 use crate::ui::cupertino_controls::{
     CupertinoButtonLabel, CupertinoButtonSize, CupertinoButtonVariant, app_brand_icon,
     command_drawer_well, cupertino_button, cupertino_info_callout, cupertino_pill,
@@ -69,6 +70,7 @@ use crate::ui::shell_view::AppShellWindow;
 const POLL_INTERVAL: Duration = Duration::from_millis(180);
 const APPLE_DOWNLOAD_POLL_INTERVAL: Duration = Duration::from_millis(300);
 pub(super) const LOG_POLL_INTERVAL: Duration = Duration::from_millis(80);
+const STREAMING_LOG_CHANNEL_CAPACITY: usize = 256;
 
 /// Visual transfer phase shared between the `Xcode` and `iOS Simulator Runtime` rows.
 #[derive(Clone, Copy)]
@@ -161,7 +163,7 @@ impl AppShellWindow {
     }
 
     pub(super) fn open_setup_stepper(&mut self, reentry: bool, cx: &mut Context<'_, Self>) {
-        self.setup_ui.task_status = TaskStatus::Idle;
+        clear_finished_task_status(&mut self.setup_ui.task_status);
         let pane = if reentry {
             SetupPane::Greeting
         } else {
@@ -218,10 +220,13 @@ impl AppShellWindow {
     }
 
     pub(super) fn go_back_setup_pane(&mut self, cx: &mut Context<'_, Self>) {
+        if self.is_component_action_locked() {
+            return;
+        }
         if let RootMode::Setup { pane, reentry } = self.root_mode
             && let Some(prev) = pane.prev()
         {
-            self.setup_ui.task_status = TaskStatus::Idle;
+            clear_finished_task_status(&mut self.setup_ui.task_status);
             self.root_mode = RootMode::Setup {
                 pane: prev,
                 reentry,
@@ -238,7 +243,7 @@ impl AppShellWindow {
             self.persist_environment_choices(window, cx);
         }
         if let Some(next) = pane.next() {
-            self.setup_ui.task_status = TaskStatus::Idle;
+            clear_finished_task_status(&mut self.setup_ui.task_status);
             self.root_mode = RootMode::Setup {
                 pane: next,
                 reentry,
@@ -356,7 +361,7 @@ impl AppShellWindow {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if self.setup_ui.install_queue.is_active() {
+        if self.is_component_action_locked() {
             return;
         }
         let items = missing_core_install_items(self.daemon_snapshot(), &self.setup_ui.host_probe);
@@ -390,7 +395,8 @@ impl AppShellWindow {
             label: format!("Installing {} ({step_num} of {total})…", item.label()),
         };
 
-        let (log_tx, log_rx) = std::sync::mpsc::sync_channel::<String>(256);
+        let (log_tx, log_rx) =
+            std::sync::mpsc::sync_channel::<String>(STREAMING_LOG_CHANNEL_CAPACITY);
         Self::start_install_log_drainer(log_rx, cx);
 
         let paths = self.launch.paths.clone();
@@ -452,10 +458,18 @@ impl AppShellWindow {
     ) {
         match outcome {
             Ok(()) => {
+                match item {
+                    CoreInstallItem::Xtool => self.invalidate_update_state(Some("xtool")),
+                    CoreInstallItem::Swift => self.invalidate_update_state(Some("swift")),
+                    CoreInstallItem::Usbmuxd | CoreInstallItem::Keyring => {}
+                }
                 self.trigger_daemon_connect(false, cx);
                 self.trigger_host_probe(cx);
             }
             Err(err) => {
+                self.setup_ui
+                    .install_queue
+                    .append_log_line(format!("error ({}): {err}", item.label()));
                 self.setup_ui
                     .install_queue
                     .record_failure(format!("{}: {err}", item.label()));
@@ -729,17 +743,29 @@ impl AppShellWindow {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if self.busy_component.is_some()
-            || self.setup_ui.install_queue.is_active()
-            || matches!(self.setup_ui.task_status, TaskStatus::Running { .. })
-        {
+        if self.is_component_action_locked() {
             return;
         }
+        if component_active_version(self.daemon_snapshot(), "xtool").is_none() {
+            Self::push_status_toast(
+                window,
+                cx,
+                false,
+                "Xcode SDK Setup",
+                String::from("Install xtool first to configure the Xcode SDK."),
+            );
+            return;
+        }
+        self.busy_component = Some(ActiveComponentOp {
+            component: String::from("xcode"),
+            kind: ComponentOpKind::ConfigureSdk,
+        });
         self.setup_ui.task_status = TaskStatus::Running {
             label: String::from("Configuring Xcode SDK from saved archive…"),
         };
         self.component_install_log.clear();
-        let (log_tx, log_rx) = std::sync::mpsc::sync_channel::<String>(256);
+        let (log_tx, log_rx) =
+            std::sync::mpsc::sync_channel::<String>(STREAMING_LOG_CHANNEL_CAPACITY);
         Self::start_component_log_drainer(log_rx, cx);
 
         let paths = self.launch.paths.clone();
@@ -759,6 +785,7 @@ impl AppShellWindow {
                 })
                 .await;
             drop(this.update_in(cx, |shell, window, cx| {
+                shell.busy_component = None;
                 match result {
                     Ok(()) => {
                         let msg = String::from("Xcode SDK configured and ready.");
@@ -899,7 +926,7 @@ impl AppShellWindow {
                     cx,
                     true,
                     "Partial Download Removed",
-                    String::from("Removed staged chunks from CACHE/downloads."),
+                    String::from("Removed staged partial download files."),
                 );
             }
             Err(err) => {
@@ -1315,6 +1342,7 @@ impl AppShellWindow {
         cx: &mut Context<'_, Self>,
     ) -> Div {
         let snap = self.daemon_snapshot();
+        let locked = self.is_component_action_locked();
         let primary_label = if pane == SetupPane::Ready {
             "Open xtoolbox"
         } else {
@@ -1322,12 +1350,9 @@ impl AppShellWindow {
         };
         let primary_disabled = match pane {
             SetupPane::CoreComponents => {
-                !can_continue_core_components(snap, &self.setup_ui.host_probe)
-                    || self.setup_ui.install_queue.is_active()
+                !can_continue_core_components(snap, &self.setup_ui.host_probe) || locked
             }
-            SetupPane::Environment => {
-                matches!(self.setup_ui.task_status, TaskStatus::Running { .. })
-            }
+            SetupPane::Environment | SetupPane::Apple => locked,
             _ => false,
         };
 
@@ -1343,11 +1368,13 @@ impl AppShellWindow {
                         CupertinoButtonLabel::Text("Back"),
                         CupertinoButtonVariant::Bordered,
                         CupertinoButtonSize::Large,
-                        false,
+                        locked,
                         tokens,
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.go_back_setup_pane(cx);
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !locked {
+                            this.go_back_setup_pane(cx);
+                        }
                     })),
                 )
             })
@@ -1613,6 +1640,7 @@ impl AppShellWindow {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.setup_ui.install_queue.log_lines.clear();
                         this.setup_ui.install_queue.log_expanded = false;
+                        clear_finished_task_status(&mut this.setup_ui.task_status);
                         cx.notify();
                     })),
                 )
@@ -2234,7 +2262,7 @@ impl AppShellWindow {
                     .line_height(px(16.))
                     .text_color(tokens.label_secondary)
                     .child(
-                        "Inside Xcode & Runtimes you can switch to any compatible iOS runtime or Xcode version anytime.",
+                        "Manage saved Xcode archives and iOS Simulator runtimes anytime in Xcode & Runtimes.",
                     ),
             )
             .when(show_intel_warning, |this| {
@@ -2368,8 +2396,13 @@ impl AppShellWindow {
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
-        let readiness =
-            xcode_readiness_state(self.daemon_snapshot(), self.setup_ui.host_probe.is_macos);
+        let configuring_sdk = self.is_configuring_xcode_sdk();
+        let readiness = if configuring_sdk {
+            XcodeReadiness::Downloaded
+        } else {
+            xcode_readiness_state(self.daemon_snapshot(), self.setup_ui.host_probe.is_macos)
+        };
+        let xtool_installed = component_active_version(self.daemon_snapshot(), "xtool").is_some();
         let partial = self.setup_ui.resumable_downloads.xcode.as_ref();
         let phase = DownloadRowPhase::from_slot(
             self.setup_ui.active_apple_download,
@@ -2383,9 +2416,17 @@ impl AppShellWindow {
             partial,
         );
         let drawer_open = self.setup_ui.is_command_open(CMD_XCODE);
-        let trailing = self.render_xcode_actions(readiness, has_space, phase, tokens, cx);
-        let label_col =
-            self.render_xcode_label_col(readiness, has_space, drawer_open, phase, tokens, cx);
+        let trailing =
+            self.render_xcode_actions(readiness, has_space, xtool_installed, phase, tokens, cx);
+        let label_col = self.render_xcode_label_col(
+            readiness,
+            has_space,
+            drawer_open,
+            xtool_installed,
+            phase,
+            tokens,
+            cx,
+        );
 
         div()
             .flex()
@@ -2416,18 +2457,24 @@ impl AppShellWindow {
             })
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "private GPUI row column splits label args cleanly without boxing a view struct"
+    )]
     fn render_xcode_label_col(
         &self,
         readiness: XcodeReadiness,
         has_space: bool,
         drawer_open: bool,
+        xtool_installed: bool,
         phase: DownloadRowPhase<'_>,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
         let configured = readiness == XcodeReadiness::Configured;
         let needs_download = readiness == XcodeReadiness::NotInstalled;
-        let (glyph_icon, glyph_color, subtitle) = xcode_readiness_presentation(readiness, tokens);
+        let (glyph_icon, glyph_color, subtitle) =
+            xcode_readiness_presentation(readiness, xtool_installed, tokens);
         let account_line = self
             .setup_ui
             .host_probe
@@ -2526,11 +2573,13 @@ impl AppShellWindow {
         &self,
         readiness: XcodeReadiness,
         has_space: bool,
+        xtool_installed: bool,
         phase: DownloadRowPhase<'_>,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
-        let busy = matches!(self.setup_ui.task_status, TaskStatus::Running { .. });
+        let busy = self.is_component_action_locked();
+        let configuring_sdk = self.is_configuring_xcode_sdk();
         let signed_in = self.setup_ui.host_probe.apple_status.is_signed_in();
         let import_btn = cupertino_button(
             "setup-xcode-import",
@@ -2541,7 +2590,7 @@ impl AppShellWindow {
             tokens,
         )
         .on_click(cx.listener(|this, _, _, cx| {
-            if !matches!(this.setup_ui.task_status, TaskStatus::Running { .. }) {
+            if !this.is_component_action_locked() {
                 this.open_xcode_import_overlay(cx);
             }
         }));
@@ -2551,9 +2600,15 @@ impl AppShellWindow {
             XcodeReadiness::Configured => row
                 .child(cupertino_pill("Ready", tokens.ok, tokens))
                 .child(import_btn),
-            XcodeReadiness::Downloaded => row
-                .child(import_btn)
-                .child(Self::render_xcode_configure_sdk_button(busy, tokens, cx)),
+            XcodeReadiness::Downloaded => {
+                row.child(import_btn)
+                    .child(Self::render_xcode_configure_sdk_button(
+                        busy || !xtool_installed,
+                        configuring_sdk,
+                        tokens,
+                        cx,
+                    ))
+            }
             XcodeReadiness::NotInstalled if phase.is_active() => row.child(import_btn).child(
                 cupertino_button(
                     "setup-xcode-pause",
@@ -2588,12 +2643,18 @@ impl AppShellWindow {
 
     fn render_xcode_configure_sdk_button(
         disabled: bool,
+        configuring: bool,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Stateful<Div> {
+        let label = if configuring {
+            "Configuring…"
+        } else {
+            "Configure SDK"
+        };
         cupertino_button(
             "setup-xcode-configure-sdk",
-            CupertinoButtonLabel::Text("Configure SDK"),
+            CupertinoButtonLabel::Text(label),
             CupertinoButtonVariant::Filled,
             CupertinoButtonSize::Medium,
             disabled,
@@ -2623,7 +2684,7 @@ impl AppShellWindow {
             tokens,
         )
         .on_click(cx.listener(move |this, _, window, cx| {
-            if has_space && !matches!(this.setup_ui.task_status, TaskStatus::Running { .. }) {
+            if has_space && !this.is_component_action_locked() {
                 if signed_in {
                     this.trigger_xcode_download(window, cx);
                 } else {
@@ -2639,7 +2700,8 @@ impl AppShellWindow {
         cx: &mut Context<'_, Self>,
     ) -> Div {
         let selected = &self.setup_ui.selected_ios_runtime;
-        let busy = matches!(self.setup_ui.task_status, TaskStatus::Running { .. });
+        let busy = self.is_component_action_locked();
+        let is_macos = self.setup_ui.host_probe.is_macos;
         let drawer_open = self.setup_ui.is_command_open(CMD_SIMULATOR);
         let partial = self.setup_ui.resumable_downloads.simulator.as_ref();
         let phase = DownloadRowPhase::from_slot(
@@ -2661,7 +2723,7 @@ impl AppShellWindow {
         };
 
         let label_col = self.render_ios_runtime_label_col(&view, drawer_open, tokens, cx);
-        let controls = Self::render_ios_runtime_controls(&view, busy, tokens, cx);
+        let controls = Self::render_ios_runtime_controls(&view, is_macos, busy, tokens, cx);
 
         div()
             .flex()
@@ -2696,18 +2758,19 @@ impl AppShellWindow {
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
+        let is_macos = self.setup_ui.host_probe.is_macos;
         let is_arm64 = self.setup_ui.host_probe.is_arm64_host();
-        let subcopy = match (is_arm64, view.is_27) {
-            (false, false) => "native x86_64 · direct Apple CDN",
-            (true, true) => "native ARM64 · direct Apple CDN",
-            (false, true) => "ARM64-only · runs via emulation",
-            (true, false) => "legacy runtime · direct Apple CDN",
-        };
-        let subcopy = format!("iOS {} · {subcopy}", view.short_label);
-        let (glyph_icon, glyph_color) = if view.ready {
-            (AppIcon::ReadyOk, tokens.ok)
+        let subcopy = format!(
+            "iOS {} · {}",
+            view.short_label,
+            ios_runtime_subcopy(is_macos, is_arm64, view.is_27)
+        );
+        let (glyph_icon, glyph_color, icon_active) = if view.ready && is_macos {
+            (AppIcon::ReadyOk, tokens.ok, true)
+        } else if view.ready {
+            (AppIcon::Download, tokens.accent, false)
         } else {
-            (AppIcon::Download, tokens.label_tertiary)
+            (AppIcon::Download, tokens.label_tertiary, false)
         };
         let space_note = ios_runtime_space_note(
             &self.setup_ui.host_probe,
@@ -2728,7 +2791,7 @@ impl AppShellWindow {
             .child(
                 div().flex_none().pt(px(2.)).child(
                     self.icons
-                        .icon(glyph_icon, view.ready)
+                        .icon(glyph_icon, icon_active)
                         .size(px(15.))
                         .text_color(glyph_color),
                 ),
@@ -2759,11 +2822,11 @@ impl AppShellWindow {
 
     fn render_ios_runtime_controls(
         view: &IosRuntimeRowView<'_>,
+        is_macos: bool,
         busy: bool,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
-        let can_download = view.has_space;
         let switcher = cupertino_segmented_bar(tokens)
             .child(
                 cupertino_segment_button("setup-ios-26", "26.5", !view.is_27, tokens).on_click(
@@ -2779,8 +2842,31 @@ impl AppShellWindow {
                     }),
                 ),
             );
-        let action_el = if view.ready {
-            cupertino_pill("Ready", tokens.ok, tokens).into_any_element()
+        let action_el = Self::render_ios_runtime_action_el(view, is_macos, busy, tokens, cx);
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .child(switcher)
+            .child(action_el)
+    }
+
+    fn render_ios_runtime_action_el(
+        view: &IosRuntimeRowView<'_>,
+        is_macos: bool,
+        busy: bool,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let can_download = view.has_space;
+        if view.ready {
+            let (label, color) = if is_macos {
+                ("Ready", tokens.ok)
+            } else {
+                ("Saved", tokens.accent)
+            };
+            cupertino_pill(label, color, tokens).into_any_element()
         } else if view.phase.is_active() {
             cupertino_button(
                 "setup-pause-ios",
@@ -2808,20 +2894,12 @@ impl AppShellWindow {
                 tokens,
             )
             .on_click(cx.listener(move |this, _, window, cx| {
-                if can_download && !matches!(this.setup_ui.task_status, TaskStatus::Running { .. })
-                {
+                if can_download && !this.is_component_action_locked() {
                     this.trigger_ios_runtime_download(window, cx);
                 }
             }))
             .into_any_element()
-        };
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_2()
-            .child(switcher)
-            .child(action_el)
+        }
     }
 
     fn render_apple_download_progress(
@@ -2892,8 +2970,13 @@ impl AppShellWindow {
             this.select_ios_runtime(RECOMMENDED_IOS_RUNTIME_X86_64, window, cx);
         }))
         .into_any_element();
+        let message = if self.setup_ui.host_probe.is_macos {
+            "iOS 27.x is ARM64-only and runs via emulation on Intel. iOS 26.5 runs natively on x86_64."
+        } else {
+            "iOS 27.x is ARM64-only. On x86_64 hosts, iOS 26.5 is the x86_64 simulator runtime archive."
+        };
         cupertino_info_callout(
-            "iOS 27.x is ARM64-only and runs via emulation on Intel. iOS 26.5 runs natively on x86_64.",
+            message,
             self.icons.icon(AppIcon::About, false),
             action,
             tokens,
@@ -2905,21 +2988,19 @@ impl AppShellWindow {
         let probe = &self.setup_ui.host_probe;
         let xtool_ok = component_active_version(snap, "xtool").is_some();
         let swift_ok = component_active_version(snap, "swift").is_some();
-        let core_ok =
-            missing_core_install_items(snap, probe).is_empty() && !has_doctor_failure(snap, probe);
+        let doctor_failed = has_doctor_failure(snap, probe);
+        let core_ok = missing_core_install_items(snap, probe).is_empty() && !doctor_failed;
         let env_ok =
             probe.snippets_present && (probe.is_macos || probe.configured_engine.is_some());
         let xcode_state = xcode_readiness_state(snap, probe.is_macos);
         let xcode_ok = xcode_state == XcodeReadiness::Configured;
         let sim_ok = is_simulator_runtime_ready(snap, &self.setup_ui.selected_ios_runtime);
 
-        let core_detail = if core_ok {
-            "xtool and Swift toolchain verified on this machine"
-        } else if xtool_ok && swift_ok {
-            "Linux USB or keyring setup can be finished anytime from Setup"
-        } else {
-            "xtool or Swift missing — complete anytime from Overview"
-        };
+        let core_detail = ready_core_detail(
+            core_ok,
+            doctor_failed,
+            !probe.is_macos && xtool_ok && swift_ok,
+        );
         let env_detail = if probe.is_macos {
             "macOS native passthrough & terminal PATH configured"
         } else if env_ok {
@@ -2927,24 +3008,7 @@ impl AppShellWindow {
         } else {
             "Container engine or terminal PATH can be finished later"
         };
-        let apple_detail = match (xcode_state, sim_ok) {
-            (XcodeReadiness::Configured, true) if probe.is_macos => {
-                "Xcode SDK and iOS Simulator runtime ready"
-            }
-            (XcodeReadiness::Configured, true) => "Xcode SDK ready · iOS Simulator runtime saved",
-            (XcodeReadiness::Configured, false) => {
-                "Xcode SDK ready · Simulator runtime optional in Xcode & Runtimes"
-            }
-            (XcodeReadiness::Downloaded, _) => {
-                "Xcode archive downloaded — click Configure SDK on Overview or Xcode & Runtimes"
-            }
-            (XcodeReadiness::NotInstalled, true) => {
-                "Simulator runtime saved · Import Xcode in Xcode & Runtimes"
-            }
-            (XcodeReadiness::NotInstalled, false) => {
-                "Download or import Xcode anytime in Xcode & Runtimes to build apps"
-            }
-        };
+        let apple_detail = ready_apple_detail(xcode_state, sim_ok, probe.is_macos);
 
         cupertino_settings_group(tokens)
             .child(render_summary_row(
@@ -3311,9 +3375,70 @@ fn host_doctor_status(
     }
 }
 
+/// Clears finished/failed status banners while preserving in-flight [`TaskStatus::Running`].
+fn clear_finished_task_status(status: &mut TaskStatus) {
+    if !matches!(status, TaskStatus::Running { .. }) {
+        *status = TaskStatus::Idle;
+    }
+}
+
+/// Platform-honest iOS runtime row subtitle avoiding Stage 3 execution claims on Linux.
+const fn ios_runtime_subcopy(is_macos: bool, is_arm64: bool, is_27: bool) -> &'static str {
+    match (is_macos, is_arm64, is_27) {
+        (true, false, false) => "native x86_64 · direct Apple CDN",
+        (true, true, true) => "native ARM64 · direct Apple CDN",
+        (true, false, true) => "ARM64-only · runs via emulation",
+        (true, true, false) => "legacy runtime · direct Apple CDN",
+        (false, _, false) => "x86_64 archive · direct Apple CDN",
+        (false, _, true) => "ARM64 archive · direct Apple CDN",
+    }
+}
+
+const fn ready_core_detail(
+    core_ok: bool,
+    doctor_failed: bool,
+    tools_only_linux: bool,
+) -> &'static str {
+    if core_ok {
+        "xtool and Swift toolchain verified on this machine"
+    } else if doctor_failed {
+        "Host diagnostics reported a blocking issue — review in Setup"
+    } else if tools_only_linux {
+        "Linux USB or keyring setup can be finished anytime from Setup"
+    } else {
+        "xtool or Swift missing — complete anytime from Overview"
+    }
+}
+
+const fn ready_apple_detail(
+    xcode_state: XcodeReadiness,
+    sim_ok: bool,
+    is_macos: bool,
+) -> &'static str {
+    match (xcode_state, sim_ok) {
+        (XcodeReadiness::Configured, true) if is_macos => {
+            "Xcode SDK and iOS Simulator runtime ready"
+        }
+        (XcodeReadiness::Configured, true) => "Xcode SDK ready · iOS Simulator runtime saved",
+        (XcodeReadiness::Configured, false) => {
+            "Xcode SDK ready · Simulator runtime optional in Xcode & Runtimes"
+        }
+        (XcodeReadiness::Downloaded, _) => {
+            "Xcode archive downloaded — configure the SDK from Overview or Xcode & Runtimes"
+        }
+        (XcodeReadiness::NotInstalled, true) => {
+            "Simulator runtime saved · Import Xcode in Xcode & Runtimes"
+        }
+        (XcodeReadiness::NotInstalled, false) => {
+            "Download or import Xcode anytime in Xcode & Runtimes to build apps"
+        }
+    }
+}
+
 /// Maps [`XcodeReadiness`] to its setup-pane icon, tint, and subtitle copy.
 fn xcode_readiness_presentation(
     readiness: XcodeReadiness,
+    xtool_installed: bool,
     tokens: &CupertinoTokens,
 ) -> (AppIcon, Hsla, &'static str) {
     match readiness {
@@ -3321,6 +3446,11 @@ fn xcode_readiness_presentation(
             AppIcon::ReadyOk,
             tokens.ok,
             "Xcode SDK configured and ready",
+        ),
+        XcodeReadiness::Downloaded if !xtool_installed => (
+            AppIcon::AppleStore,
+            tokens.accent,
+            "Install xtool first to configure the Xcode SDK from your saved archive",
         ),
         XcodeReadiness::Downloaded => (
             AppIcon::AppleStore,
@@ -3527,5 +3657,41 @@ mod tests {
                 assert_eq!(stage_subtitle(pane, is_macos), pane.subtitle(is_macos));
             }
         }
+    }
+
+    #[test]
+    fn clear_finished_task_status_preserves_running_and_resets_terminal_states() {
+        let mut running = TaskStatus::Running {
+            label: String::from("Configuring Xcode SDK…"),
+        };
+        clear_finished_task_status(&mut running);
+        assert!(matches!(running, TaskStatus::Running { .. }));
+
+        let mut failed = TaskStatus::Failed {
+            message: String::from("failed"),
+        };
+        clear_finished_task_status(&mut failed);
+        assert_eq!(failed, TaskStatus::Idle);
+
+        let mut succeeded = TaskStatus::Succeeded {
+            message: String::from("done"),
+        };
+        clear_finished_task_status(&mut succeeded);
+        assert_eq!(succeeded, TaskStatus::Idle);
+    }
+
+    #[test]
+    fn ios_runtime_subcopy_and_xcode_presentation_respect_platform_and_xtool() {
+        assert!(!ios_runtime_subcopy(false, false, true).contains("emulation"));
+        assert!(!ios_runtime_subcopy(false, false, false).contains("native"));
+        assert!(ios_runtime_subcopy(true, false, true).contains("emulation"));
+
+        let tokens = CupertinoTokens::dark(crate::theme::cupertino::AccentColor::Blue);
+        let (_, _, missing_xtool) =
+            xcode_readiness_presentation(XcodeReadiness::Downloaded, false, &tokens);
+        assert!(missing_xtool.contains("Install xtool first"));
+        let (_, _, ready_to_configure) =
+            xcode_readiness_presentation(XcodeReadiness::Downloaded, true, &tokens);
+        assert!(ready_to_configure.contains("configure the SDK"));
     }
 }

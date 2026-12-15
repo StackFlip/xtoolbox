@@ -41,8 +41,8 @@ pub enum OverviewHeroState {
     Connecting,
     /// Local background service unreachable; never claim tools are missing.
     Offline,
-    /// Core build tools or a component update are currently installing.
-    Installing,
+    /// Core build tools, an optional component, or the Xcode SDK are configuring.
+    Installing(HeroInstallKind),
     /// `xtool`, `Swift`, or Linux system packages (`usbmuxd` / keyring) need setup.
     SetupNeeded {
         /// `true` when setup includes privileged Linux package installation.
@@ -59,8 +59,22 @@ pub enum OverviewHeroState {
         /// Active update channel name (`stable` or `nightly`).
         channel: String,
     },
-    /// Core build tools and Xcode are configured and up to date.
-    Ready,
+    /// Core build tools and Xcode are configured.
+    Ready {
+        /// `true` when the latest update check confirmed a cached manifest with 0 updates.
+        updates_verified: bool,
+    },
+}
+
+/// Distinguishes what long-running installation owns the overview hero card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeroInstallKind {
+    /// Installing `xtool`, `Swift`, or required Linux host packages.
+    BuildTools,
+    /// Installing or updating an individual tool such as `xdev` or `xtoolbox`.
+    Component,
+    /// Extracting and configuring the `xtool` Darwin SDK from a saved `Xcode.xip`.
+    XcodeSdk,
 }
 
 /// Action kind shown for an installed/missing component inside `Advanced`.
@@ -90,6 +104,8 @@ pub(super) enum ComponentOpKind {
     Pin,
     /// Rolling back to the previous component version via daemon RPC.
     Rollback,
+    /// Configuring the `xtool` Darwin SDK from a locally stored `Xcode.xip`.
+    ConfigureSdk,
 }
 
 /// Active single-component operation tracked on the UI shell.
@@ -119,16 +135,16 @@ impl AppShellWindow {
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
-        let hero_installing = self.setup_ui.install_queue.is_active()
-            || self
-                .busy_component
-                .as_ref()
-                .is_some_and(|op| op.kind == ComponentOpKind::Install);
+        let hero_install = active_hero_install(
+            self.setup_ui.install_queue.is_active(),
+            self.busy_component.as_ref(),
+        );
         let hero_state = resolve_overview_hero_state(
             &self.daemon_state,
             &self.setup_ui.host_probe,
-            hero_installing,
+            hero_install,
             self.updatable_components.len(),
+            self.last_update_verified,
         );
         let show_core_log = self.setup_ui.install_queue.is_active()
             || !self.setup_ui.install_queue.log_lines.is_empty();
@@ -236,14 +252,17 @@ impl AppShellWindow {
                 row.child(row_caption("Checking…", tokens.label_secondary))
             }
             OverviewHeroState::Offline => row.child(hero_retry_button(tokens, cx)),
-            OverviewHeroState::Installing => {
-                row.child(cupertino_pill("Installing…", tokens.accent, tokens))
-            }
+            OverviewHeroState::Installing(kind) => row.child(cupertino_pill(
+                installing_pill_label(*kind),
+                tokens.accent,
+                tokens,
+            )),
             OverviewHeroState::SetupNeeded {
                 needs_privileged: true,
             } => row.child(hero_nav_button(
                 "overview-hero-continue-setup",
                 "Continue Setup",
+                false,
                 tokens,
                 |this, _, _, cx| this.open_setup_stepper(false, cx),
                 cx,
@@ -255,6 +274,7 @@ impl AppShellWindow {
                 .child(hero_nav_button(
                     "overview-hero-install-tools",
                     "Install Build Tools",
+                    action_locked,
                     tokens,
                     |this, _, window, cx| this.start_core_install_batch(window, cx),
                     cx,
@@ -262,16 +282,15 @@ impl AppShellWindow {
             OverviewHeroState::XcodeNeeded => row.child(hero_nav_button(
                 "overview-hero-setup-xcode",
                 "Set Up Xcode",
+                false,
                 tokens,
                 |this, _, _, cx| this.select_section(NavSection::AppleStore, cx),
                 cx,
             )),
-            OverviewHeroState::XcodeArchiveSaved if action_locked => {
-                row.child(cupertino_pill("Configuring…", tokens.accent, tokens))
-            }
             OverviewHeroState::XcodeArchiveSaved => row.child(hero_nav_button(
                 "overview-hero-finish-xcode",
                 "Configure Xcode SDK",
+                action_locked,
                 tokens,
                 |this, _, window, cx| this.trigger_xcode_sdk_install(window, cx),
                 cx,
@@ -279,6 +298,7 @@ impl AppShellWindow {
             OverviewHeroState::UpdatesAvailable { .. } => row.child(hero_nav_button(
                 "overview-hero-review-updates",
                 "Review Updates",
+                false,
                 tokens,
                 |this, _, _, cx| {
                     this.components_advanced_open = true;
@@ -286,7 +306,9 @@ impl AppShellWindow {
                 },
                 cx,
             )),
-            OverviewHeroState::Ready => row.child(cupertino_pill("Ready", tokens.ok, tokens)),
+            OverviewHeroState::Ready { .. } => {
+                row.child(cupertino_pill("Ready", tokens.ok, tokens))
+            }
         }
     }
 
@@ -362,6 +384,13 @@ impl AppShellWindow {
                 "Unavailable",
                 tokens.label_secondary,
                 "Reconnect background service to inspect Xcode status",
+                false,
+            )
+        } else if self.is_configuring_xcode_sdk() {
+            (
+                "Configuring…",
+                tokens.accent,
+                "Configuring Xcode SDK from your saved archive…",
                 false,
             )
         } else {
@@ -872,10 +901,16 @@ impl AppShellWindow {
         row
     }
 
-    const fn is_component_action_locked(&self) -> bool {
+    pub(super) const fn is_component_action_locked(&self) -> bool {
         self.busy_component.is_some()
             || self.setup_ui.install_queue.is_active()
             || matches!(self.setup_ui.task_status, TaskStatus::Running { .. })
+    }
+
+    pub(super) fn is_configuring_xcode_sdk(&self) -> bool {
+        self.busy_component
+            .as_ref()
+            .is_some_and(|op| op.kind == ComponentOpKind::ConfigureSdk)
     }
 
     pub(super) fn trigger_component_install(
@@ -958,8 +993,7 @@ impl AppShellWindow {
         let meta = component_display_meta(component.as_str());
         match outcome {
             Ok(()) => {
-                self.updatable_components.remove(component.as_str());
-                self.last_update_summary = None;
+                self.invalidate_update_state(Some(component.as_str()));
                 Self::push_status_toast(
                     window,
                     cx,
@@ -1006,8 +1040,7 @@ impl AppShellWindow {
                 let meta = component_display_meta(component.as_str());
                 match result {
                     Ok(Some(ver)) => {
-                        shell.updatable_components.remove(component.as_str());
-                        shell.last_update_summary = None;
+                        shell.invalidate_update_state(Some(component.as_str()));
                         Self::push_status_toast(
                             window,
                             cx,
@@ -1018,6 +1051,9 @@ impl AppShellWindow {
                         shell.trigger_daemon_connect(false, cx);
                     }
                     Ok(None) => {
+                        shell.update_check_generation =
+                            shell.update_check_generation.wrapping_add(1);
+                        shell.last_update_verified = false;
                         shell.last_update_summary = None;
                         Self::push_status_toast(
                             window,
@@ -1067,8 +1103,7 @@ impl AppShellWindow {
                 let meta = component_display_meta(component.as_str());
                 match result {
                     Ok(restored) => {
-                        shell.updatable_components.clear();
-                        shell.last_update_summary = None;
+                        shell.invalidate_update_state(Some(component.as_str()));
                         Self::push_status_toast(
                             window,
                             cx,
@@ -1091,16 +1126,35 @@ impl AppShellWindow {
     }
 }
 
+pub(super) fn active_hero_install(
+    queue_active: bool,
+    busy_component: Option<&ActiveComponentOp>,
+) -> Option<HeroInstallKind> {
+    if queue_active {
+        return Some(HeroInstallKind::BuildTools);
+    }
+    let op = busy_component?;
+    match op.kind {
+        ComponentOpKind::ConfigureSdk => Some(HeroInstallKind::XcodeSdk),
+        ComponentOpKind::Install if matches!(op.component.as_str(), "xtool" | "swift") => {
+            Some(HeroInstallKind::BuildTools)
+        }
+        ComponentOpKind::Install => Some(HeroInstallKind::Component),
+        ComponentOpKind::Pin | ComponentOpKind::Rollback => None,
+    }
+}
+
 /// Computes the single hero state for **Workspace / Overview**.
 #[must_use]
 pub fn resolve_overview_hero_state(
     daemon_state: &DaemonConnectionState,
     probe: &SetupHostProbe,
-    installing: bool,
+    active_install: Option<HeroInstallKind>,
     updates_available: usize,
+    updates_verified: bool,
 ) -> OverviewHeroState {
-    if installing {
-        return OverviewHeroState::Installing;
+    if let Some(kind) = active_install {
+        return OverviewHeroState::Installing(kind);
     }
     let snap = match daemon_state {
         DaemonConnectionState::Connecting => return OverviewHeroState::Connecting,
@@ -1121,7 +1175,15 @@ pub fn resolve_overview_hero_state(
                 channel: snap.components.channel.clone(),
             }
         }
-        XcodeReadiness::Configured => OverviewHeroState::Ready,
+        XcodeReadiness::Configured => OverviewHeroState::Ready { updates_verified },
+    }
+}
+
+const fn installing_pill_label(kind: HeroInstallKind) -> &'static str {
+    match kind {
+        HeroInstallKind::BuildTools => "Installing…",
+        HeroInstallKind::Component => "Updating…",
+        HeroInstallKind::XcodeSdk => "Configuring…",
     }
 }
 
@@ -1142,11 +1204,23 @@ fn hero_copy(
             "Background service offline",
             String::from("Retry connecting before making toolchain changes."),
         ),
-        OverviewHeroState::Installing => (
+        OverviewHeroState::Installing(HeroInstallKind::BuildTools) => (
             AppIcon::Download,
             tokens.accent,
             "Installing build tools",
             String::from("Downloading and verifying your core development environment…"),
+        ),
+        OverviewHeroState::Installing(HeroInstallKind::Component) => (
+            AppIcon::Download,
+            tokens.accent,
+            "Updating tools",
+            String::from("Installing the selected tool in the background…"),
+        ),
+        OverviewHeroState::Installing(HeroInstallKind::XcodeSdk) => (
+            AppIcon::AppleStore,
+            tokens.accent,
+            "Configuring Xcode SDK",
+            String::from("Extracting and configuring the Xcode SDK from your saved archive…"),
         ),
         OverviewHeroState::SetupNeeded { .. } => (
             AppIcon::Setup,
@@ -1172,12 +1246,19 @@ fn hero_copy(
             "Updates available",
             format!("{count} update(s) ready on the {channel} channel."),
         ),
-        OverviewHeroState::Ready => (
-            AppIcon::ReadyOk,
-            tokens.ok,
-            "iOS development is ready",
-            String::from("Your build tools and Xcode are configured and up to date."),
-        ),
+        OverviewHeroState::Ready { updates_verified } => {
+            let subtitle = if *updates_verified {
+                "Your build tools and Xcode are configured and up to date."
+            } else {
+                "Your build tools and Xcode are configured and ready."
+            };
+            (
+                AppIcon::ReadyOk,
+                tokens.ok,
+                "iOS development is ready",
+                String::from(subtitle),
+            )
+        }
     }
 }
 
@@ -1219,6 +1300,7 @@ fn hero_guided_setup_link(
 fn hero_nav_button(
     id: &'static str,
     label: &'static str,
+    disabled: bool,
     tokens: &CupertinoTokens,
     handler: impl Fn(
         &mut AppShellWindow,
@@ -1233,10 +1315,14 @@ fn hero_nav_button(
         CupertinoButtonLabel::Text(label),
         CupertinoButtonVariant::Filled,
         CupertinoButtonSize::Large,
-        false,
+        disabled,
         tokens,
     )
-    .on_click(cx.listener(handler))
+    .on_click(cx.listener(move |this, event, window, cx| {
+        if !disabled {
+            handler(this, event, window, cx);
+        }
+    }))
 }
 
 struct CapabilityRowSpec {
@@ -1440,9 +1526,9 @@ fn simulator_env_row_status(
             } else {
                 (
                     "Saved",
-                    tokens.ok,
+                    tokens.accent,
                     format!("{count} simulator runtime(s) saved"),
-                    true,
+                    false,
                 )
             }
         }
@@ -1465,7 +1551,7 @@ fn simulator_env_row_status(
             String::from(if is_macos {
                 "Download an iOS Simulator runtime for Simulator"
             } else {
-                "Optional — save an iOS Simulator runtime archive for later"
+                "Save an iOS Simulator runtime archive for later"
             }),
             false,
         ),
@@ -1644,21 +1730,28 @@ mod tests {
     fn overview_hero_state_covers_offline_connecting_setup_xcode_updates_and_ready() {
         let probe = base_probe(true);
         assert_eq!(
-            resolve_overview_hero_state(&DaemonConnectionState::Connecting, &probe, false, 0),
+            resolve_overview_hero_state(&DaemonConnectionState::Connecting, &probe, None, 0, false),
             OverviewHeroState::Connecting
         );
         assert_eq!(
             resolve_overview_hero_state(
                 &DaemonConnectionState::Offline(String::from("down")),
                 &probe,
+                None,
+                0,
                 false,
-                0
             ),
             OverviewHeroState::Offline
         );
         assert_eq!(
-            resolve_overview_hero_state(&DaemonConnectionState::Connecting, &probe, true, 0),
-            OverviewHeroState::Installing
+            resolve_overview_hero_state(
+                &DaemonConnectionState::Connecting,
+                &probe,
+                Some(HeroInstallKind::BuildTools),
+                0,
+                false,
+            ),
+            OverviewHeroState::Installing(HeroInstallKind::BuildTools)
         );
 
         let missing = DaemonConnectionState::Connected(Box::new(base_snapshot(
@@ -1666,7 +1759,7 @@ mod tests {
             vec![],
         )));
         assert_eq!(
-            resolve_overview_hero_state(&missing, &probe, false, 0),
+            resolve_overview_hero_state(&missing, &probe, None, 0, false),
             OverviewHeroState::SetupNeeded {
                 needs_privileged: false
             }
@@ -1680,7 +1773,7 @@ mod tests {
             vec![],
         )));
         assert_eq!(
-            resolve_overview_hero_state(&tools_only, &probe, false, 0),
+            resolve_overview_hero_state(&tools_only, &probe, None, 0, false),
             OverviewHeroState::XcodeNeeded
         );
 
@@ -1692,10 +1785,45 @@ mod tests {
             vec![xip_artifact(vec![])],
         )));
         assert_eq!(
-            resolve_overview_hero_state(&xcode_saved, &probe, false, 0),
+            resolve_overview_hero_state(&xcode_saved, &probe, None, 0, false),
             OverviewHeroState::XcodeArchiveSaved
         );
+    }
 
+    #[test]
+    fn active_hero_install_and_configuring_sdk_outrank_provisional_ref() {
+        assert_eq!(
+            active_hero_install(
+                false,
+                Some(&ActiveComponentOp {
+                    component: String::from("xdev"),
+                    kind: ComponentOpKind::Install,
+                }),
+            ),
+            Some(HeroInstallKind::Component)
+        );
+        assert_eq!(
+            active_hero_install(
+                false,
+                Some(&ActiveComponentOp {
+                    component: String::from("xtool"),
+                    kind: ComponentOpKind::Pin,
+                }),
+            ),
+            None
+        );
+        assert_eq!(
+            active_hero_install(
+                false,
+                Some(&ActiveComponentOp {
+                    component: String::from("xcode"),
+                    kind: ComponentOpKind::ConfigureSdk,
+                }),
+            ),
+            Some(HeroInstallKind::XcodeSdk)
+        );
+
+        let probe = base_probe(true);
         let configured = DaemonConnectionState::Connected(Box::new(base_snapshot(
             vec![
                 entry("xtool", Some("1.9"), None, vec!["1.9"], None, false),
@@ -1704,15 +1832,34 @@ mod tests {
             vec![xip_artifact(vec!["xtool-sdk-16.3"])],
         )));
         assert_eq!(
-            resolve_overview_hero_state(&configured, &probe, false, 2),
+            resolve_overview_hero_state(
+                &configured,
+                &probe,
+                Some(HeroInstallKind::XcodeSdk),
+                0,
+                false,
+            ),
+            OverviewHeroState::Installing(HeroInstallKind::XcodeSdk),
+            "in-flight SDK configure must outrank provisional xtool-sdk ref"
+        );
+        assert_eq!(
+            resolve_overview_hero_state(&configured, &probe, None, 2, false),
             OverviewHeroState::UpdatesAvailable {
                 count: 2,
                 channel: String::from("stable")
             }
         );
         assert_eq!(
-            resolve_overview_hero_state(&configured, &probe, false, 0),
-            OverviewHeroState::Ready
+            resolve_overview_hero_state(&configured, &probe, None, 0, false),
+            OverviewHeroState::Ready {
+                updates_verified: false,
+            }
+        );
+        assert_eq!(
+            resolve_overview_hero_state(&configured, &probe, None, 0, true),
+            OverviewHeroState::Ready {
+                updates_verified: true,
+            }
         );
     }
 
@@ -1798,13 +1945,43 @@ mod tests {
             prefix_dir: PathBuf::from("/tmp/prefix"),
         });
         let tokens = CupertinoTokens::dark(crate::theme::cupertino::AccentColor::Blue);
-        let (_, _, linux_saved_detail, _) =
+        let (linux_pill, _, linux_saved_detail, linux_icon_ready) =
             simulator_env_row_status(Some(&prepared), linux_probe.is_macos, &tokens);
+        assert_eq!(linux_pill, "Saved");
+        assert!(!linux_icon_ready);
         assert_eq!(linux_saved_detail, "1 simulator runtime(s) saved");
         assert!(!linux_saved_detail.contains("ready"));
-        let (_, _, mac_ready_detail, _) =
+        let (mac_pill, _, mac_ready_detail, mac_icon_ready) =
             simulator_env_row_status(Some(&prepared), mac_probe.is_macos, &tokens);
+        assert_eq!(mac_pill, "Ready");
+        assert!(mac_icon_ready);
         assert_eq!(mac_ready_detail, "1 iOS Simulator runtime(s) ready");
+
+        let unverified = hero_copy(
+            &OverviewHeroState::Ready {
+                updates_verified: false,
+            },
+            &tokens,
+        );
+        assert!(!unverified.3.contains("up to date"));
+        let verified = hero_copy(
+            &OverviewHeroState::Ready {
+                updates_verified: true,
+            },
+            &tokens,
+        );
+        assert!(verified.3.contains("up to date"));
+
+        let comp_busy = hero_copy(
+            &OverviewHeroState::Installing(HeroInstallKind::Component),
+            &tokens,
+        );
+        assert_eq!(comp_busy.2, "Updating tools");
+        let sdk_busy = hero_copy(
+            &OverviewHeroState::Installing(HeroInstallKind::XcodeSdk),
+            &tokens,
+        );
+        assert_eq!(sdk_busy.2, "Configuring Xcode SDK");
     }
 
     #[test]

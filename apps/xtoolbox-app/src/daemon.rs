@@ -112,14 +112,20 @@ pub struct DaemonShellSnapshot {
 pub struct UpdateCheckSummary {
     /// Release channel checked.
     pub channel: String,
-    /// Number of installed, unpinned components with updates available.
-    pub updates_available: usize,
     /// Per-component identifiers (`xtool`, `swift`, `xdev`, `xtoolbox`) with available updates.
     pub updatable_components: BTreeSet<String>,
     /// `true` when the daemon had a matching cached manifest for `channel`.
     pub manifest_cached: bool,
     /// Short human-readable summary suitable for a status toast and Overview subtitle.
     pub message: String,
+}
+
+impl UpdateCheckSummary {
+    /// Number of installed, unpinned components with updates available.
+    #[must_use]
+    pub fn updates_available(&self) -> usize {
+        self.updatable_components.len()
+    }
 }
 
 /// Machine-readable probe report emitted by `xtoolbox-app --dry-run --json`.
@@ -135,7 +141,7 @@ pub struct DryRunProbeReport {
     pub config_dir: PathBuf,
     /// Daemon CLI version when connected.
     pub version: Option<String>,
-    /// Effective update track reported by daemon when connected.
+    /// Effective update channel reported by daemon when connected.
     pub channel: Option<String>,
     /// Bare `PATH` shim toggle reported by daemon when connected.
     pub bare_shims: Option<bool>,
@@ -1430,10 +1436,11 @@ fn summarize_update_check(raw: &serde_json::Value) -> UpdateCheckSummary {
         .unwrap_or("stable")
         .to_owned();
     let Some(entries) = raw.get("updates").and_then(serde_json::Value::as_array) else {
-        let message = format!("No cached update info yet for the {channel} channel.");
+        let message = format!(
+            "No cached update info yet for the {channel} channel. Run `xtoolbox update --check` to refresh."
+        );
         return UpdateCheckSummary {
             channel,
-            updates_available: 0,
             updatable_components: BTreeSet::new(),
             manifest_cached: false,
             message,
@@ -1470,7 +1477,6 @@ fn summarize_update_check(raw: &serde_json::Value) -> UpdateCheckSummary {
     };
     UpdateCheckSummary {
         channel,
-        updates_available,
         updatable_components,
         manifest_cached: true,
         message,
@@ -1851,15 +1857,16 @@ mod tests {
     fn summarize_update_check_parses_updates_array_and_handles_missing_manifest() {
         let missing = summarize_update_check(&json!({ "channel": "stable", "updates": null }));
         assert!(!missing.manifest_cached);
-        assert_eq!(missing.updates_available, 0);
+        assert_eq!(missing.updates_available(), 0);
         assert!(missing.updatable_components.is_empty());
         assert!(missing.message.contains("channel"));
+        assert!(missing.message.contains("xtoolbox update --check"));
         assert!(!missing.message.contains("track"));
         assert!(!missing.message.contains("Up to date"));
 
         let empty = summarize_update_check(&json!({ "channel": "stable", "updates": [] }));
         assert!(empty.manifest_cached);
-        assert_eq!(empty.updates_available, 0);
+        assert_eq!(empty.updates_available(), 0);
         assert_eq!(empty.message, "Up to date on the stable channel.");
 
         let available = summarize_update_check(&json!({
@@ -1872,7 +1879,7 @@ mod tests {
             ]
         }));
         assert!(available.manifest_cached);
-        assert_eq!(available.updates_available, 1);
+        assert_eq!(available.updates_available(), 1);
         assert_eq!(
             available.updatable_components,
             BTreeSet::from([String::from("xtool")])

@@ -617,7 +617,7 @@ fn short_sha256(sha256: &str) -> &str {
 
 const fn artifact_kind_label(kind: AppleArtifactKind) -> &'static str {
     match kind {
-        AppleArtifactKind::XcodeXip => "Xcode SDK (.xip)",
+        AppleArtifactKind::XcodeXip => "Xcode archive (.xip)",
         AppleArtifactKind::SimulatorRuntimeDmg => "iOS Simulator Runtime (.dmg)",
     }
 }
@@ -664,7 +664,7 @@ mod tests {
     fn artifact_kind_total_and_remove_guards_behave_deterministically() {
         assert_eq!(
             artifact_kind_label(AppleArtifactKind::XcodeXip),
-            "Xcode SDK (.xip)"
+            "Xcode archive (.xip)"
         );
         assert_eq!(
             artifact_kind_label(AppleArtifactKind::SimulatorRuntimeDmg),

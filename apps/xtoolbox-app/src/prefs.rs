@@ -79,7 +79,7 @@ impl DesktopPrefs {
     }
 }
 
-/// Snapshot of managed CLI shims in `DATA/bin` and the active update track.
+/// Snapshot of managed CLI shims in `DATA/bin` and the active update channel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShimInventory {
     /// Resolved `DATA/bin` directory.
@@ -216,7 +216,7 @@ pub fn set_bare_shims_preserving_named(
     inspect_shims(paths)
 }
 
-/// Persists the selected update release track (`stable` or `nightly`) to `CONFIG/config.toml`.
+/// Persists the selected update release channel (`stable` or `nightly`) to `CONFIG/config.toml`.
 ///
 /// # Errors
 ///

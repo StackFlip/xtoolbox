@@ -1,5 +1,5 @@
 //! Cupertino **Settings / About** page: application version & update check,
-//! `Stable` / `Nightly` track switcher, `xdev` / `xsim` / bare shim toggles,
+//! `Stable` / `Nightly` channel switcher, `xdev` / `xsim` / bare shim toggles,
 //! Welcome & Setup re-entry button, and Privacy / Open Source Licenses sheets.
 
 use gpui_kit::component::{WindowExt as _, switch::Switch};
@@ -31,8 +31,7 @@ const CORE_LICENSES_SUMMARY: &[(&str, &str, &str)] = &[
     (
         "xtoolbox",
         "MIT License · StackFlip",
-        "Core Rust CLI, local 0600 RPC daemon, component store, Apple Artifact Store, \
-         and desktop client.",
+        "Core Rust CLI, local background service, component store, and desktop client.",
     ),
     (
         "gpui-kit & gpui-component",
@@ -137,7 +136,7 @@ impl AppShellWindow {
             .child(
                 cupertino_settings_group(tokens)
                     .child(self.render_version_row(tokens, cx))
-                    .child(self.render_track_row(tokens, cx))
+                    .child(self.render_channel_row(tokens, cx))
                     .child(Self::render_welcome_row(tokens, cx)),
             )
     }
@@ -183,12 +182,12 @@ impl AppShellWindow {
         cupertino_settings_row("Version", &desc, trailing, true, tokens)
     }
 
-    fn render_track_row(&self, tokens: &CupertinoTokens, cx: &mut Context<'_, Self>) -> Div {
+    fn render_channel_row(&self, tokens: &CupertinoTokens, cx: &mut Context<'_, Self>) -> Div {
         let current = self.shims.channel;
         let control = cupertino_segmented_bar(tokens)
             .child(
                 cupertino_segment_button(
-                    "track-stable",
+                    "channel-stable",
                     "Stable",
                     current == Channel::Stable,
                     tokens,
@@ -199,7 +198,7 @@ impl AppShellWindow {
             )
             .child(
                 cupertino_segment_button(
-                    "track-nightly",
+                    "channel-nightly",
                     "Nightly",
                     current == Channel::Nightly,
                     tokens,

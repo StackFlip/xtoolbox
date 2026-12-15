@@ -230,7 +230,7 @@ impl AppShellWindow {
                         tokens,
                     ))
                     .child(mono_metadata_row(
-                        "Service Socket",
+                        "Local Service",
                         self.launch.socket_path.display().to_string(),
                         mono.clone(),
                         true,

@@ -472,7 +472,7 @@ mod tests {
             &mut next_id,
             ToastKind::Success,
             "Update Check",
-            String::from("Up to date on the stable track."),
+            String::from("Up to date on the stable channel."),
         );
 
         assert!(should_auto_dismiss_toast(&toasts, id, 0));

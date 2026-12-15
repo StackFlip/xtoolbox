@@ -38,7 +38,7 @@ pub enum NavSection {
     ToolsMcp,
     /// Cupertino light/dark mode, 8 macOS accents, and typography info.
     Appearance,
-    /// Version, update track, `xdev`/`xsim` shim toggles, Welcome, and legal sheets.
+    /// Version, update channel, `xdev`/`xsim` shim toggles, Welcome, and legal sheets.
     About,
 }
 
