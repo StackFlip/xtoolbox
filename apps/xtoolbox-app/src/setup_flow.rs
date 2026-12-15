@@ -1042,8 +1042,7 @@ pub fn resume_pane_for_state(
             .is_some_and(|rec| rec.status == StepStatus::Completed)
     };
     let core_ready = if snapshot.is_some() {
-        is_component_installed(snapshot, "xtool")
-            && is_component_installed(snapshot, "swift")
+        missing_core_install_items(snapshot, probe).is_empty()
             && !has_doctor_failure(snapshot, probe)
     } else {
         step_done(SetupStep::Doctor) && step_done(SetupStep::Components)
@@ -1060,7 +1059,8 @@ pub fn resume_pane_for_state(
         return SetupPane::Environment;
     }
 
-    let apple_ready = is_xcode_ready(snapshot, probe.is_macos) || step_done(SetupStep::Apple);
+    let apple_ready = xcode_readiness_state(snapshot, probe.is_macos) == XcodeReadiness::Configured
+        || step_done(SetupStep::Apple);
     if !apple_ready {
         return SetupPane::Apple;
     }
@@ -2140,6 +2140,71 @@ mod tests {
         assert_eq!(
             xcode_readiness_state(Some(&macos_ok), false),
             XcodeReadiness::NotInstalled
+        );
+    }
+
+    #[test]
+    fn resume_pane_matches_overview_for_privileged_linux_and_downloaded_xcode() {
+        use crate::daemon::ComponentEntrySummary;
+        use xtoolbox_core::apple_store::AppleArtifactRecord;
+
+        let tools_ready_entries = vec![
+            ComponentEntrySummary {
+                component: String::from("xtool"),
+                active: Some(String::from("1.9.0")),
+                previous: None,
+                installed: vec![String::from("1.9.0")],
+                pinned: None,
+                rollback_available: false,
+            },
+            ComponentEntrySummary {
+                component: String::from("swift"),
+                active: Some(String::from("6.1.0")),
+                previous: None,
+                installed: vec![String::from("6.1.0")],
+                pinned: None,
+                rollback_available: false,
+            },
+        ];
+
+        let mut linux_probe =
+            SetupHostProbe::probe_blocking_with_path(&temp_paths().1, Some(OsStr::new("")), true);
+        linux_probe.is_macos = false;
+        linux_probe.distro = DistroFamily::DebianUbuntu;
+        linux_probe.keyring_ready = false;
+        linux_probe.snippets_present = true;
+        linux_probe.configured_engine = Some(ContainerEngine::Podman);
+
+        let mut snap = snapshot_with(vec![], vec![]);
+        snap.components.components.clone_from(&tools_ready_entries);
+        assert_eq!(
+            resume_pane_for_state(&SetupState::default(), Some(&snap), &linux_probe),
+            SetupPane::CoreComponents
+        );
+
+        let mut macos_probe = linux_probe;
+        macos_probe.is_macos = true;
+        macos_probe.keyring_ready = true;
+        snap.apple_artifacts.push(AppleArtifactRecord {
+            sha256: "c".repeat(64),
+            kind: AppleArtifactKind::XcodeXip,
+            version: Some(String::from("16.3")),
+            original_filename: String::from("Xcode_16.3.xip"),
+            bytes: 100,
+            imported_at_unix: 1,
+            references: vec![],
+        });
+        assert_eq!(
+            resume_pane_for_state(&SetupState::default(), Some(&snap), &macos_probe),
+            SetupPane::Apple
+        );
+
+        if let Some(first) = snap.apple_artifacts.first_mut() {
+            first.references.push(String::from("xtool-sdk-16.3"));
+        }
+        assert_eq!(
+            resume_pane_for_state(&SetupState::default(), Some(&snap), &macos_probe),
+            SetupPane::Ready
         );
     }
 }

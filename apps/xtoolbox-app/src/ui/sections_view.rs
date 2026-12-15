@@ -186,7 +186,7 @@ impl AppShellWindow {
             }
             NavSection::AppleStore => {
                 card = card.child(metadata_row(
-                    "Stored Apple Artifacts",
+                    "Saved Apple Downloads",
                     snap.apple_artifacts.len().to_string(),
                     false,
                     tokens,
@@ -198,13 +198,13 @@ impl AppShellWindow {
             | NavSection::About => {
                 card = card
                     .child(metadata_row(
-                        "Daemon CLI Version",
+                        "CLI Version",
                         snap.status.version.clone(),
                         true,
                         tokens,
                     ))
                     .child(metadata_row(
-                        "Doctor Checks",
+                        "Host Checks",
                         snap.doctor.checks.len().to_string(),
                         false,
                         tokens,

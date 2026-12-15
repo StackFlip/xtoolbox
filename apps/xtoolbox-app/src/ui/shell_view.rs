@@ -3,6 +3,8 @@
 //! and the **Setup**, **Appearance**, and **About** views, plus the Setup modal
 //! layer.
 
+use std::collections::BTreeSet;
+
 use gpui_kit::component::color_picker::{ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -28,6 +30,7 @@ use crate::theme::fonts::{
 };
 use crate::theme::icons::{IconRegistry, default_icon_svg_search_dirs};
 use crate::theme::phosphor_assets::{AppAssets, BrandIconSize, PreloadedBrandIcon};
+use crate::ui::components_view::ActiveComponentOp;
 use crate::ui::cupertino_controls::{app_brand_icon, cupertino_pill};
 use crate::ui::cupertino_toast::{
     CupertinoToast, TOAST_EXIT_DURATION, TOAST_UNHOVER_RESUME_TTL, ToastKind, mark_toast_closing,
@@ -64,10 +67,10 @@ pub struct AppShellWindow {
     pub(super) active_section: NavSection,
     pub(super) checking_updates: bool,
     pub(super) last_update_summary: Option<String>,
-    pub(super) updates_available: usize,
+    pub(super) updatable_components: BTreeSet<String>,
     pub(super) components_advanced_open: bool,
     pub(super) busy_artifact_sha: Option<String>,
-    pub(super) busy_component: Option<String>,
+    pub(super) busy_component: Option<ActiveComponentOp>,
     pub(super) component_install_log: Vec<String>,
     pub(super) toasts: Vec<CupertinoToast>,
     pub(super) next_toast_id: u64,
@@ -138,7 +141,7 @@ impl AppShellWindow {
             active_section: NavSection::Components,
             checking_updates: false,
             last_update_summary: None,
-            updates_available: 0,
+            updatable_components: BTreeSet::new(),
             components_advanced_open: false,
             busy_artifact_sha: None,
             busy_component: None,
@@ -390,17 +393,19 @@ impl AppShellWindow {
         match set_update_channel(&self.launch.paths, channel) {
             Ok(updated) => {
                 self.shims.channel = updated;
+                self.updatable_components.clear();
+                self.last_update_summary = None;
                 Self::push_status_toast(
                     window,
                     cx,
                     true,
-                    "Update Track",
-                    format!("Switched update track to {}.", updated.as_str()),
+                    "Update Channel",
+                    format!("Switched update channel to {}.", updated.as_str()),
                 );
                 self.trigger_daemon_connect(false, cx);
             }
             Err(err) => {
-                Self::push_status_toast(window, cx, false, "Update Track", err.to_string());
+                Self::push_status_toast(window, cx, false, "Update Channel", err.to_string());
             }
         }
         cx.notify();
@@ -509,9 +514,15 @@ impl AppShellWindow {
                 shell.checking_updates = false;
                 match result {
                     Ok(summary) => {
-                        shell.updates_available = summary.updates_available;
+                        shell.updatable_components = summary.updatable_components;
                         shell.last_update_summary = Some(summary.message.clone());
-                        Self::push_status_toast(window, cx, true, "Update Check", summary.message);
+                        Self::push_status_toast(
+                            window,
+                            cx,
+                            summary.manifest_cached,
+                            "Update Check",
+                            summary.message,
+                        );
                         shell.trigger_daemon_connect(false, cx);
                     }
                     Err(err) => {
@@ -661,7 +672,11 @@ impl AppShellWindow {
     }
 
     fn section_badge(&self, section: NavSection) -> Option<String> {
-        compute_section_badge(section, self.daemon_snapshot(), self.updates_available)
+        compute_section_badge(
+            section,
+            self.daemon_snapshot(),
+            self.updatable_components.len(),
+        )
     }
 
     fn render_top_bar(&self, tokens: &CupertinoTokens, cx: &mut Context<'_, Self>) -> Div {

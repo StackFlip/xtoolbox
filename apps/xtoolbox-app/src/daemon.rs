@@ -1,6 +1,7 @@
 //! Typed local daemon client communicating exclusively with `xtoolbox serve`
 //! over `0600 STATE/rpc.sock`, plus detached daemon auto-start and `--dry-run`.
 
+use std::collections::BTreeSet;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -111,9 +112,13 @@ pub struct DaemonShellSnapshot {
 pub struct UpdateCheckSummary {
     /// Release channel checked.
     pub channel: String,
-    /// Number of components with newer manifest versions available.
+    /// Number of installed, unpinned components with updates available.
     pub updates_available: usize,
-    /// Short human-readable summary suitable for a status toast.
+    /// Per-component identifiers (`xtool`, `swift`, `xdev`, `xtoolbox`) with available updates.
+    pub updatable_components: BTreeSet<String>,
+    /// `true` when the daemon had a matching cached manifest for `channel`.
+    pub manifest_cached: bool,
+    /// Short human-readable summary suitable for a status toast and Overview subtitle.
     pub message: String,
 }
 
@@ -563,7 +568,7 @@ pub fn run_xcode_download_cancellable(
         return Ok(CancellableDownloadOutcome::Paused);
     }
     Ok(CancellableDownloadOutcome::Completed(String::from(
-        "Xcode SDK downloaded and verified in DATA/apple.",
+        "Xcode archive downloaded and verified.",
     )))
 }
 
@@ -594,9 +599,45 @@ pub fn run_xcode_download(
         let message = sanitize_cli_stderr(&output.stderr).unwrap_or_else(fallback);
         return Err(CoreError::ConfigInvalid { message });
     }
-    Ok(String::from(
-        "Xcode SDK downloaded and verified in DATA/apple.",
-    ))
+    Ok(String::from("Xcode archive downloaded and verified."))
+}
+
+/// Constructs an isolated `xtoolbox apple install-sdk` command.
+#[must_use]
+pub fn build_xcode_sdk_install_command(
+    binary: &Path,
+    paths: &ToolboxPaths,
+    sandbox_home: Option<&Path>,
+) -> Command {
+    let mut command = Command::new(binary);
+    command
+        .args(["apple", "install-sdk"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    isolate_toolbox_env(&mut command, paths, sandbox_home);
+    strip_asc_secrets(&mut command);
+    command
+}
+
+/// Configures the `xtool` Darwin SDK from a saved `Xcode.xip`, streaming sanitized lines.
+///
+/// # Errors
+///
+/// Returns [`CoreError`] when spawning `xtoolbox` fails or `apple install-sdk` exits non-zero.
+pub fn run_xcode_sdk_install_streaming<F>(
+    paths: &ToolboxPaths,
+    sandbox_home: Option<&Path>,
+    current_exe: Option<&Path>,
+    mut on_line: F,
+) -> Result<(), CoreError>
+where
+    F: FnMut(String),
+{
+    let binary = resolve_xtoolbox_binary(current_exe, Some(paths));
+    on_line(String::from("$ xtoolbox apple install-sdk"));
+    let command = build_xcode_sdk_install_command(&binary, paths, sandbox_home);
+    run_streaming_command(command, "run xtoolbox apple install-sdk", &binary, on_line)
 }
 
 const MAX_CLI_STDERR_CHARS: usize = 220;
@@ -1388,27 +1429,50 @@ fn summarize_update_check(raw: &serde_json::Value) -> UpdateCheckSummary {
         .and_then(serde_json::Value::as_str)
         .unwrap_or("stable")
         .to_owned();
-    let updates_available = raw
-        .get("components")
-        .and_then(serde_json::Value::as_array)
-        .map_or(0, |entries| {
-            entries
-                .iter()
-                .filter(|item| {
-                    item.get("update_available")
-                        .and_then(serde_json::Value::as_bool)
-                        .unwrap_or(false)
-                })
-                .count()
-        });
+    let Some(entries) = raw.get("updates").and_then(serde_json::Value::as_array) else {
+        let message = format!("No cached update info yet for the {channel} channel.");
+        return UpdateCheckSummary {
+            channel,
+            updates_available: 0,
+            updatable_components: BTreeSet::new(),
+            manifest_cached: false,
+            message,
+        };
+    };
+    let mut updatable_components = BTreeSet::new();
+    for item in entries {
+        let update_available = item
+            .get("update_available")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let skipped = item
+            .get("skipped_due_to_pin")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let installed = item
+            .get("installed_version")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|ver| !ver.trim().is_empty());
+        let component = item
+            .get("component")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        if update_available && !skipped && installed && component != "xsim" && !component.is_empty()
+        {
+            updatable_components.insert(component.to_owned());
+        }
+    }
+    let updates_available = updatable_components.len();
     let message = if updates_available == 0 {
-        format!("Up to date on the {channel} track.")
+        format!("Up to date on the {channel} channel.")
     } else {
-        format!("{updates_available} component update(s) available on {channel}.")
+        format!("{updates_available} tool update(s) available on the {channel} channel.")
     };
     UpdateCheckSummary {
         channel,
         updates_available,
+        updatable_components,
+        manifest_cached: true,
         message,
     }
 }
@@ -1781,5 +1845,59 @@ mod tests {
                 Err(CoreError::InvalidVersion { .. })
             ));
         }
+    }
+
+    #[test]
+    fn summarize_update_check_parses_updates_array_and_handles_missing_manifest() {
+        let missing = summarize_update_check(&json!({ "channel": "stable", "updates": null }));
+        assert!(!missing.manifest_cached);
+        assert_eq!(missing.updates_available, 0);
+        assert!(missing.updatable_components.is_empty());
+        assert!(missing.message.contains("channel"));
+        assert!(!missing.message.contains("track"));
+        assert!(!missing.message.contains("Up to date"));
+
+        let empty = summarize_update_check(&json!({ "channel": "stable", "updates": [] }));
+        assert!(empty.manifest_cached);
+        assert_eq!(empty.updates_available, 0);
+        assert_eq!(empty.message, "Up to date on the stable channel.");
+
+        let available = summarize_update_check(&json!({
+            "channel": "nightly",
+            "updates": [
+                { "component": "xtool", "installed_version": "1.9.0", "update_available": true, "skipped_due_to_pin": false },
+                { "component": "swift", "installed_version": null, "update_available": true, "skipped_due_to_pin": false },
+                { "component": "xdev", "installed_version": "0.2.0", "update_available": true, "skipped_due_to_pin": true },
+                { "component": "xsim", "installed_version": "0.1.0", "update_available": true, "skipped_due_to_pin": false }
+            ]
+        }));
+        assert!(available.manifest_cached);
+        assert_eq!(available.updates_available, 1);
+        assert_eq!(
+            available.updatable_components,
+            BTreeSet::from([String::from("xtool")])
+        );
+        assert!(available.message.contains("nightly channel"));
+        assert!(!available.message.contains("track"));
+    }
+
+    #[test]
+    fn xcode_sdk_install_command_isolates_env_and_args() {
+        let dir = TempDir::new().unwrap();
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(dir.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        let cmd = build_xcode_sdk_install_command(
+            Path::new("/usr/bin/xtoolbox"),
+            &paths,
+            Some(dir.path()),
+        );
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, vec!["apple", "install-sdk"]);
     }
 }

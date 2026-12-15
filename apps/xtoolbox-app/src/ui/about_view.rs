@@ -212,7 +212,7 @@ impl AppShellWindow {
 
         cupertino_settings_row(
             "Update channel",
-            "Release manifest channel used across managed toolchain components",
+            "Release channel used for tool updates",
             control,
             true,
             tokens,

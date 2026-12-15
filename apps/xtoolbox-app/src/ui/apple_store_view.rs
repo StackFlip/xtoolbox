@@ -31,6 +31,9 @@ impl AppShellWindow {
             .flex_col()
             .gap_5()
             .when_some(self.render_task_banner(tokens), ParentElement::child)
+            .when(!self.component_install_log.is_empty(), |this| {
+                this.child(self.render_component_log_card(tokens, cx))
+            })
             .child(self.render_apple_account_section(tokens, cx))
             .when_some(
                 self.render_apple_storage_card(tokens, cx),
@@ -537,7 +540,7 @@ impl AppShellWindow {
                         shell.trigger_host_probe(cx);
                     }
                     Err(err) => {
-                        Self::push_status_toast(window, cx, false, "Artifact Remove Failed", err);
+                        Self::push_status_toast(window, cx, false, "Remove Failed", err);
                     }
                 }
                 cx.notify();
@@ -594,11 +597,12 @@ fn render_artifact_refs(references: &[String], tokens: &CupertinoTokens) -> Opti
     }
     let mut refs_row = div().flex().flex_wrap().items_center().gap(px(6.));
     for reference in references {
-        refs_row = refs_row.child(cupertino_pill(
-            format!("In use: {reference}"),
-            tokens.label_secondary,
-            tokens,
-        ));
+        let label = if reference == "xtool-sdk" || reference.starts_with("xtool-sdk-") {
+            String::from("In use by Xcode SDK")
+        } else {
+            format!("In use: {reference}")
+        };
+        refs_row = refs_row.child(cupertino_pill(label, tokens.label_secondary, tokens));
     }
     Some(refs_row)
 }

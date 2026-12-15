@@ -3,6 +3,8 @@
 //! and a collapsed `Advanced` disclosure housing individual component
 //! versions, `Pin`/`Unpin`, and atomic `Roll Back`.
 
+use std::collections::BTreeSet;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::{Div, FontWeight, Hsla, SharedString, Window, div, prelude::*, px};
@@ -79,6 +81,26 @@ impl AdvancedActionKind {
     }
 }
 
+/// Subcommand kind for an in-flight single-component operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ComponentOpKind {
+    /// Installing or updating a component via CLI streaming.
+    Install,
+    /// Pinning or unpinning a component version via daemon RPC.
+    Pin,
+    /// Rolling back to the previous component version via daemon RPC.
+    Rollback,
+}
+
+/// Active single-component operation tracked on the UI shell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ActiveComponentOp {
+    /// Target component name (for example, `"xtool"` or `"swift"`).
+    pub component: String,
+    /// Operation currently running on the target component.
+    pub kind: ComponentOpKind,
+}
+
 /// UI presentation metadata for an advanced component row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ComponentDisplayMeta {
@@ -97,11 +119,16 @@ impl AppShellWindow {
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
+        let hero_installing = self.setup_ui.install_queue.is_active()
+            || self
+                .busy_component
+                .as_ref()
+                .is_some_and(|op| op.kind == ComponentOpKind::Install);
         let hero_state = resolve_overview_hero_state(
             &self.daemon_state,
             &self.setup_ui.host_probe,
-            self.setup_ui.install_queue.is_active() || self.busy_component.is_some(),
-            self.updates_available,
+            hero_installing,
+            self.updatable_components.len(),
         );
         let show_core_log = self.setup_ui.install_queue.is_active()
             || !self.setup_ui.install_queue.log_lines.is_empty();
@@ -111,6 +138,9 @@ impl AppShellWindow {
             .flex_col()
             .gap_5()
             .child(self.render_overview_hero_card(&hero_state, tokens, cx))
+            .when_some(self.render_task_banner(tokens), |this, banner| {
+                this.child(banner)
+            })
             .child(self.render_environment_section(tokens, cx))
             .child(self.render_updates_section(tokens, cx))
             .when(show_core_log, |this| {
@@ -172,7 +202,12 @@ impl AppShellWindow {
                                 .child(row_caption(subtitle, tokens.label_secondary)),
                         ),
                 )
-                .child(Self::render_hero_actions(hero_state, tokens, cx)),
+                .child(Self::render_hero_actions(
+                    hero_state,
+                    self.is_component_action_locked(),
+                    tokens,
+                    cx,
+                )),
         );
 
         if self.setup_ui.install_queue.is_active() {
@@ -191,6 +226,7 @@ impl AppShellWindow {
 
     fn render_hero_actions(
         hero_state: &OverviewHeroState,
+        action_locked: bool,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
@@ -230,11 +266,14 @@ impl AppShellWindow {
                 |this, _, _, cx| this.select_section(NavSection::AppleStore, cx),
                 cx,
             )),
+            OverviewHeroState::XcodeArchiveSaved if action_locked => {
+                row.child(cupertino_pill("Configuring…", tokens.accent, tokens))
+            }
             OverviewHeroState::XcodeArchiveSaved => row.child(hero_nav_button(
                 "overview-hero-finish-xcode",
-                "Continue Setup",
+                "Configure Xcode SDK",
                 tokens,
-                |this, _, _, cx| this.open_setup_stepper(false, cx),
+                |this, _, window, cx| this.trigger_xcode_sdk_install(window, cx),
                 cx,
             )),
             OverviewHeroState::UpdatesAvailable { .. } => row.child(hero_nav_button(
@@ -258,12 +297,16 @@ impl AppShellWindow {
     ) -> Div {
         let snap = self.daemon_snapshot();
         let probe = &self.setup_ui.host_probe;
-        let install_busy = self.is_component_action_locked();
+        let build_tools_installing = self.setup_ui.install_queue.is_active()
+            || self.busy_component.as_ref().is_some_and(|op| {
+                op.kind == ComponentOpKind::Install
+                    && matches!(op.component.as_str(), "xtool" | "swift")
+            });
 
         let group = cupertino_settings_group(tokens)
-            .child(self.render_build_tools_row(snap, probe, install_busy, tokens))
+            .child(self.render_build_tools_row(snap, probe, build_tools_installing, tokens))
             .child(self.render_xcode_env_row(snap, probe.is_macos, tokens, cx))
-            .child(self.render_simulator_env_row(snap, tokens, cx));
+            .child(self.render_simulator_env_row(snap, probe.is_macos, tokens, cx));
 
         div()
             .flex()
@@ -277,44 +320,11 @@ impl AppShellWindow {
         &self,
         snap: Option<&DaemonShellSnapshot>,
         probe: &SetupHostProbe,
-        install_busy: bool,
+        build_tools_installing: bool,
         tokens: &CupertinoTokens,
     ) -> Div {
-        let xtool_ver = component_active_version(snap, "xtool");
-        let swift_ver = component_active_version(snap, "swift");
-        let missing = snap.map(|s| missing_core_install_items(Some(s), probe));
-
-        let (pill_label, pill_color, detail) = if install_busy {
-            (
-                "Installing…",
-                tokens.accent,
-                String::from("Installing core build tools and host dependencies…"),
-            )
-        } else if let Some(items) = missing {
-            if items.is_empty() {
-                let x_ver = xtool_ver.unwrap_or("ready");
-                let s_ver = swift_ver.unwrap_or("ready");
-                (
-                    "Ready",
-                    tokens.ok,
-                    format!(
-                        "Compiles, signs, and packages iOS apps · xtool v{x_ver} · Swift v{s_ver}"
-                    ),
-                )
-            } else {
-                (
-                    "Setup needed",
-                    tokens.label_secondary,
-                    String::from("Compiles, signs, and packages iOS apps (xtool and Swift)"),
-                )
-            }
-        } else {
-            (
-                "Unavailable",
-                tokens.label_secondary,
-                String::from("Reconnect background service to inspect xtool and Swift"),
-            )
-        };
+        let (pill_label, pill_color, detail) =
+            build_tools_row_status(snap, probe, build_tools_installing, tokens);
 
         render_capability_row(
             CapabilityRowSpec {
@@ -415,45 +425,12 @@ impl AppShellWindow {
     fn render_simulator_env_row(
         &self,
         snap: Option<&DaemonShellSnapshot>,
+        is_macos: bool,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
-        let (pill_label, pill_color, detail, ready_icon) = match snap {
-            None => (
-                "Unavailable",
-                tokens.label_secondary,
-                String::from("Reconnect background service to inspect Simulator runtimes"),
-                false,
-            ),
-            Some(data) if !data.prepared_runtimes.is_empty() => (
-                "Ready",
-                tokens.ok,
-                format!(
-                    "{} iOS Simulator runtime(s) ready",
-                    data.prepared_runtimes.len()
-                ),
-                true,
-            ),
-            Some(data)
-                if data
-                    .apple_artifacts
-                    .iter()
-                    .any(|item| item.kind == AppleArtifactKind::SimulatorRuntimeDmg) =>
-            {
-                (
-                    "Downloaded",
-                    tokens.accent,
-                    String::from("iOS Simulator runtime archive saved locally"),
-                    false,
-                )
-            }
-            Some(_) => (
-                "Optional",
-                tokens.label_secondary,
-                String::from("Download an iOS Simulator runtime to test apps on this machine"),
-                false,
-            ),
-        };
+        let (pill_label, pill_color, detail, ready_icon) =
+            simulator_env_row_status(snap, is_macos, tokens);
 
         let manage_btn = cupertino_button(
             "overview-env-sim-manage",
@@ -561,12 +538,12 @@ impl AppShellWindow {
             .child(cupertino_settings_group(tokens).child(row))
     }
 
-    fn render_component_log_card(
+    pub(super) fn render_component_log_card(
         &self,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
-        let clear_disabled = self.busy_component.is_some();
+        let clear_disabled = self.is_component_action_locked();
         let mut lines_col = div()
             .flex()
             .flex_col()
@@ -829,8 +806,10 @@ impl AppShellWindow {
     ) -> Div {
         let parsed = ComponentId::parse(&entry.component);
         let locked = self.is_component_action_locked() || parsed.is_none();
-        let is_target = self.busy_component.as_deref() == Some(entry.component.as_str());
-        let primary_action = advanced_component_action(entry, self.updates_available);
+        let is_target = self.busy_component.as_ref().is_some_and(|op| {
+            op.component == entry.component && op.kind == ComponentOpKind::Install
+        });
+        let primary_action = advanced_component_action(entry, &self.updatable_components);
 
         let mut row = div().flex().flex_none().items_center().gap(px(6.));
         if let Some((pin_label, pin_target)) = component_pin_action(entry) {
@@ -908,7 +887,10 @@ impl AppShellWindow {
         if self.is_component_action_locked() {
             return;
         }
-        self.busy_component = Some(component.as_str().to_owned());
+        self.busy_component = Some(ActiveComponentOp {
+            component: component.as_str().to_owned(),
+            kind: ComponentOpKind::Install,
+        });
         self.component_install_log.clear();
 
         let (log_tx, log_rx) = std::sync::mpsc::sync_channel::<String>(256);
@@ -939,7 +921,7 @@ impl AppShellWindow {
         cx.notify();
     }
 
-    fn start_component_log_drainer(
+    pub(super) fn start_component_log_drainer(
         rx: std::sync::mpsc::Receiver<String>,
         cx: &mut Context<'_, Self>,
     ) {
@@ -976,6 +958,8 @@ impl AppShellWindow {
         let meta = component_display_meta(component.as_str());
         match outcome {
             Ok(()) => {
+                self.updatable_components.remove(component.as_str());
+                self.last_update_summary = None;
                 Self::push_status_toast(
                     window,
                     cx,
@@ -1003,7 +987,10 @@ impl AppShellWindow {
         if self.is_component_action_locked() {
             return;
         }
-        self.busy_component = Some(component.as_str().to_owned());
+        self.busy_component = Some(ActiveComponentOp {
+            component: component.as_str().to_owned(),
+            kind: ComponentOpKind::Pin,
+        });
         let client = self.daemon_client.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
@@ -1019,6 +1006,8 @@ impl AppShellWindow {
                 let meta = component_display_meta(component.as_str());
                 match result {
                     Ok(Some(ver)) => {
+                        shell.updatable_components.remove(component.as_str());
+                        shell.last_update_summary = None;
                         Self::push_status_toast(
                             window,
                             cx,
@@ -1029,6 +1018,7 @@ impl AppShellWindow {
                         shell.trigger_daemon_connect(false, cx);
                     }
                     Ok(None) => {
+                        shell.last_update_summary = None;
                         Self::push_status_toast(
                             window,
                             cx,
@@ -1058,7 +1048,10 @@ impl AppShellWindow {
         if self.is_component_action_locked() {
             return;
         }
-        self.busy_component = Some(component.as_str().to_owned());
+        self.busy_component = Some(ActiveComponentOp {
+            component: component.as_str().to_owned(),
+            kind: ComponentOpKind::Rollback,
+        });
         let client = self.daemon_client.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
@@ -1074,6 +1067,8 @@ impl AppShellWindow {
                 let meta = component_display_meta(component.as_str());
                 match result {
                     Ok(restored) => {
+                        shell.updatable_components.clear();
+                        shell.last_update_summary = None;
                         Self::push_status_toast(
                             window,
                             cx,
@@ -1169,7 +1164,7 @@ fn hero_copy(
             AppIcon::AppleStore,
             tokens.accent,
             "Finish configuring Xcode",
-            String::from("Xcode is saved locally. Complete SDK setup to start building."),
+            String::from("Configure the Xcode SDK from your saved archive to start building."),
         ),
         OverviewHeroState::UpdatesAvailable { count, channel } => (
             AppIcon::Refresh,
@@ -1376,20 +1371,119 @@ fn component_status_pill(
     (String::from("Not installed"), tokens.label_secondary, false)
 }
 
+fn build_tools_row_status(
+    snap: Option<&DaemonShellSnapshot>,
+    probe: &SetupHostProbe,
+    build_tools_installing: bool,
+    tokens: &CupertinoTokens,
+) -> (&'static str, Hsla, String) {
+    if build_tools_installing {
+        return (
+            "Installing…",
+            tokens.accent,
+            String::from("Installing core build tools and host dependencies…"),
+        );
+    }
+    let Some(snap) = snap else {
+        return (
+            "Unavailable",
+            tokens.label_secondary,
+            String::from("Reconnect background service to inspect xtool and Swift"),
+        );
+    };
+    let xtool_ver = component_active_version(Some(snap), "xtool");
+    let swift_ver = component_active_version(Some(snap), "swift");
+    if missing_core_install_items(Some(snap), probe).is_empty() {
+        let x_ver = xtool_ver.unwrap_or("ready");
+        let s_ver = swift_ver.unwrap_or("ready");
+        (
+            "Ready",
+            tokens.ok,
+            format!("Compiles, signs, and packages iOS apps · xtool v{x_ver} · Swift v{s_ver}"),
+        )
+    } else if xtool_ver.is_some() && swift_ver.is_some() {
+        (
+            "Setup needed",
+            tokens.label_secondary,
+            String::from("xtool and Swift installed · Linux USB or keyring setup needed"),
+        )
+    } else {
+        (
+            "Setup needed",
+            tokens.label_secondary,
+            String::from("Compiles, signs, and packages iOS apps (xtool and Swift)"),
+        )
+    }
+}
+
+fn simulator_env_row_status(
+    snap: Option<&DaemonShellSnapshot>,
+    is_macos: bool,
+    tokens: &CupertinoTokens,
+) -> (&'static str, Hsla, String, bool) {
+    match snap {
+        None => (
+            "Unavailable",
+            tokens.label_secondary,
+            String::from("Reconnect background service to inspect Simulator runtimes"),
+            false,
+        ),
+        Some(data) if !data.prepared_runtimes.is_empty() => {
+            let count = data.prepared_runtimes.len();
+            if is_macos {
+                (
+                    "Ready",
+                    tokens.ok,
+                    format!("{count} iOS Simulator runtime(s) ready"),
+                    true,
+                )
+            } else {
+                (
+                    "Saved",
+                    tokens.ok,
+                    format!("{count} simulator runtime(s) saved"),
+                    true,
+                )
+            }
+        }
+        Some(data)
+            if data
+                .apple_artifacts
+                .iter()
+                .any(|item| item.kind == AppleArtifactKind::SimulatorRuntimeDmg) =>
+        {
+            (
+                "Downloaded",
+                tokens.accent,
+                String::from("iOS Simulator runtime archive saved locally"),
+                false,
+            )
+        }
+        Some(_) => (
+            "Optional",
+            tokens.label_secondary,
+            String::from(if is_macos {
+                "Download an iOS Simulator runtime for Simulator"
+            } else {
+                "Optional — save an iOS Simulator runtime archive for later"
+            }),
+            false,
+        ),
+    }
+}
+
 fn advanced_component_action(
     entry: &ComponentEntrySummary,
-    updates_available: usize,
+    updatable: &BTreeSet<String>,
 ) -> Option<AdvancedActionKind> {
+    let has_update =
+        entry.active.is_some() && entry.pinned.is_none() && updatable.contains(&entry.component);
     if entry.component == "xtoolbox" {
-        return if entry.active.is_some() && updates_available > 0 {
-            Some(AdvancedActionKind::Update)
-        } else {
-            None
-        };
+        return has_update.then_some(AdvancedActionKind::Update);
     }
     if entry.active.is_none() {
         Some(AdvancedActionKind::Install)
-    } else if updates_available > 0 {
+    } else if has_update {
         Some(AdvancedActionKind::Update)
     } else {
         None
@@ -1500,7 +1594,7 @@ mod tests {
             configured_runtime: None,
             apple_status: crate::setup_flow::AppleSignInStatus::SignedOut,
             detected_shell: None,
-            installed_completions: std::collections::BTreeSet::new(),
+            installed_completions: BTreeSet::new(),
             keyring_ready: true,
             disk_space: None,
         }
@@ -1635,18 +1729,37 @@ mod tests {
         let ids: Vec<&str> = visible.iter().map(|e| e.component.as_str()).collect();
         assert_eq!(ids, vec!["xtool", "swift", "xdev", "xtoolbox"]);
 
-        assert_eq!(advanced_component_action(&all[0], 0), None);
+        let empty = BTreeSet::new();
+        let updatable = BTreeSet::from([String::from("xtool")]);
+
+        assert_eq!(advanced_component_action(&all[0], &updatable), None);
+        let xtoolbox_installed = entry("xtoolbox", Some("0.1.0"), None, vec!["0.1.0"], None, false);
         assert_eq!(
-            advanced_component_action(&all[2], 0),
+            advanced_component_action(&xtoolbox_installed, &updatable),
+            None
+        );
+        assert_eq!(
+            advanced_component_action(&all[2], &empty),
             None,
             "up-to-date component should not show Update"
         );
         assert_eq!(
-            advanced_component_action(&all[2], 1),
+            advanced_component_action(&all[2], &updatable),
             Some(AdvancedActionKind::Update)
         );
+        let pinned_xtool = entry("xtool", Some("1.9"), None, vec!["1.9"], Some("1.9"), false);
         assert_eq!(
-            advanced_component_action(&all[3], 0),
+            advanced_component_action(&pinned_xtool, &updatable),
+            None,
+            "pinned component must not offer Update"
+        );
+        let swift_installed = entry("swift", Some("6.1"), None, vec!["6.1"], None, false);
+        assert_eq!(
+            advanced_component_action(&swift_installed, &updatable),
+            None
+        );
+        assert_eq!(
+            advanced_component_action(&all[3], &updatable),
             Some(AdvancedActionKind::Install)
         );
     }
@@ -1656,7 +1769,16 @@ mod tests {
         for id in ["xtoolbox", "xtool", "swift", "xdev", "future"] {
             let meta = component_display_meta(id);
             assert_ne!(meta.description, "");
-            for banned in ["0600", "DATA/", "rpc.sock", "manifest", "track", "blob"] {
+            for banned in [
+                "0600",
+                "DATA/",
+                "rpc.sock",
+                "manifest",
+                "track",
+                "blob",
+                "xtool-sdk",
+                "Apple Store",
+            ] {
                 assert!(
                     !meta.description.contains(banned),
                     "{id} leaked '{banned}' in '{}'",
@@ -1664,6 +1786,25 @@ mod tests {
                 );
             }
         }
+
+        let linux_probe = base_probe(false);
+        let mac_probe = base_probe(true);
+        let mut prepared = base_snapshot(vec![], vec![]);
+        prepared.prepared_runtimes.push(PreparedRuntimeInfo {
+            id: String::from("ios-26.5"),
+            version: String::from("26.5"),
+            build_version: String::from("23F1"),
+            path: PathBuf::from("/tmp/rt"),
+            prefix_dir: PathBuf::from("/tmp/prefix"),
+        });
+        let tokens = CupertinoTokens::dark(crate::theme::cupertino::AccentColor::Blue);
+        let (_, _, linux_saved_detail, _) =
+            simulator_env_row_status(Some(&prepared), linux_probe.is_macos, &tokens);
+        assert_eq!(linux_saved_detail, "1 simulator runtime(s) saved");
+        assert!(!linux_saved_detail.contains("ready"));
+        let (_, _, mac_ready_detail, _) =
+            simulator_env_row_status(Some(&prepared), mac_probe.is_macos, &tokens);
+        assert_eq!(mac_ready_detail, "1 iOS Simulator runtime(s) ready");
     }
 
     #[test]
