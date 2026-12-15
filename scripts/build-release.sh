@@ -1,9 +1,9 @@
 #!/bin/sh
 set -eu
 
-# Reproducible release build & tarball packaging script for xtoolbox (ADR-002).
+# Reproducible release build & rsyncable tarball packaging script for xtoolbox (ADR-002).
 # Builds the `xtoolbox` binary, verifies static linkage for Linux musl targets,
-# packages a deterministic `.tar.gz` via `tools/xtoolbox-release`, and updates
+# packages a deterministic rsyncable `.tar.gz` via `tools/xtoolbox-release`, and updates
 # `<out-dir>/SHA256SUMS`. Never attempts network toolchain installs.
 
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -47,7 +47,8 @@ Options:
   --allow-glibc-dev          Allow local Linux *-unknown-linux-gnu targets for offline
                              development dry runs (emits warning; never for releases).
   --skip-static-check        Skip static linkage verification on *-unknown-linux-musl targets.
-  --emit-zsync               Emit a deterministic <archive>.zsync delta control file.
+  --emit-zsync               Emit a deterministic <archive>.zsync delta control file for
+                             rolling self-upgrades over the rsyncable release tarball.
   --dry-run-matrix           Validate all 4 release target keys and ADR-002 guardrails offline
                              without invoking cargo build.
   -h, --help                 Show this help message.

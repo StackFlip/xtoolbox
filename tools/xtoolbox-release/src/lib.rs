@@ -15,11 +15,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use flate2::read::GzDecoder;
-use flate2::{Compression, GzBuilder};
 use minisign::{KeyPair, PublicKey, SecretKey, SecretKeyBox};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tar::{Archive, Builder, EntryType, Header};
+use tar::{Archive, EntryType};
 use xtoolbox_core::apple_catalog::{
     CATALOG_RESPONSE_BYTES_MAX, SdkToSimulatorMapping, normalize_catalog_platform,
     parse_sdk_to_simulator_mappings,
@@ -40,7 +39,7 @@ use xtoolbox_core::manifest::{
 };
 use xtoolbox_core::zsync::{
     ZSYNC_CONTROL_BYTES_MAX, ZSYNC_DEFAULT_BLOCKSIZE, ZsyncBuildOptions, ZsyncControl,
-    ZsyncHashLengths, build_zsync_for_file, write_zsync_file,
+    ZsyncHashLengths, build_zsync_for_file, write_deterministic_rsyncable_tar_gz, write_zsync_file,
 };
 use xtoolbox_core::{CoreError, unix_timestamp_secs, validate_version_str};
 use zeroize::Zeroizing;
@@ -1673,46 +1672,20 @@ fn write_deterministic_tar_gz(
     binary_bytes: u64,
     out_temp_path: &Path,
 ) -> Result<(), ReleaseError> {
-    let src =
-        File::open(bin_path).map_err(|err| ReleaseError::io("open binary", bin_path, &err))?;
-    let mut limited_src = src.take(binary_bytes);
-
     let out_file = open_new_temp_file(out_temp_path, false)?;
-    let gz = GzBuilder::new()
-        .mtime(0)
-        .operating_system(3)
-        .write(out_file, Compression::default());
-    let mut builder = Builder::new(gz);
-
-    let mut header = Header::new_ustar();
-    header.set_entry_type(EntryType::Regular);
-    header.set_size(binary_bytes);
-    header.set_mode(0o755);
-    header.set_mtime(0);
-    header.set_uid(0);
-    header.set_gid(0);
-    header.set_cksum();
-
-    builder
-        .append_data(&mut header, RELEASE_ARCHIVE_ENTRY_PATH, &mut limited_src)
-        .map_err(|err| ReleaseError::io("append tar entry", out_temp_path, &err))?;
-    if limited_src.limit() != 0 {
+    let written = write_deterministic_rsyncable_tar_gz(
+        bin_path,
+        RELEASE_ARCHIVE_ENTRY_PATH,
+        out_file,
+        out_temp_path,
+        RELEASE_BIN_BYTES_MAX,
+    )?;
+    if written != binary_bytes {
         return Err(ReleaseError::ArchiveInvalid {
             path: bin_path.to_path_buf(),
-            message: String::from("input binary truncated while packaging"),
+            message: String::from("input binary size changed while packaging"),
         });
     }
-    builder
-        .finish()
-        .map_err(|err| ReleaseError::io("finish tar", out_temp_path, &err))?;
-    let gz = builder
-        .into_inner()
-        .map_err(|err| ReleaseError::io("unwrap gzip encoder", out_temp_path, &err))?;
-    let file = gz
-        .finish()
-        .map_err(|err| ReleaseError::io("finish gzip", out_temp_path, &err))?;
-    file.sync_all()
-        .map_err(|err| ReleaseError::io("sync tarball", out_temp_path, &err))?;
     Ok(())
 }
 
@@ -3018,10 +2991,12 @@ fn sync_dir(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flate2::{Compression, GzBuilder};
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
     use std::process::Command;
     use std::thread;
+    use tar::{Builder, Header};
     use tempfile::TempDir;
 
     fn sample_spec_json(base_url: &str, targets: &[&str]) -> serde_json::Value {
@@ -4393,6 +4368,62 @@ cmp "$8" "$RELEASE_DIR/SHA256SUMS.minisig"
                 blocksize: 512,
             })
             .is_err()
+        );
+    }
+
+    #[test]
+    fn package_tarball_and_build_zsync_achieve_over_50_percent_delta_reuse() {
+        let dir = TempDir::new().unwrap();
+        let mut bin_v1 = vec![0u8; 256 * 1024];
+        let mut state: u32 = 0x2468_ace1;
+        for (idx, byte) in bin_v1.iter_mut().enumerate() {
+            if idx % 16 < 4 {
+                *byte = u8::try_from((idx / 16) % 251).unwrap();
+            } else {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *byte = u8::try_from((state >> 24) & 0xff).unwrap();
+            }
+        }
+        let banner_v1 = b"#!/bin/sh\necho 'xtoolbox 1.0.0'\n";
+        bin_v1[..banner_v1.len()].copy_from_slice(banner_v1);
+        let mut bin_v2 = bin_v1.clone();
+        let banner_v2 = b"#!/bin/sh\necho 'xtoolbox 1.0.1'\n";
+        bin_v2[..banner_v2.len()].copy_from_slice(banner_v2);
+
+        let bin1_path = dir.path().join("xtoolbox-v1");
+        let bin2_path = dir.path().join("xtoolbox-v2");
+        write_fake_binary(&bin1_path, &bin_v1);
+        write_fake_binary(&bin2_path, &bin_v2);
+
+        let tar1 = dir.path().join("xtoolbox-v1.tar.gz");
+        let tar2 = dir.path().join("xtoolbox-v2.tar.gz");
+        let zsync2 = dir.path().join("xtoolbox-v2.tar.gz.zsync");
+        run_package_tarball(&PackageTarballOptions {
+            bin_path: bin1_path,
+            out_path: tar1.clone(),
+        })
+        .unwrap();
+        run_package_tarball(&PackageTarballOptions {
+            bin_path: bin2_path,
+            out_path: tar2.clone(),
+        })
+        .unwrap();
+        run_build_zsync(&BuildZsyncOptions {
+            in_path: tar2,
+            out_path: zsync2.clone(),
+            filename: Some(String::from("xtoolbox-linux-x86_64.tar.gz")),
+            url: Some(String::from("xtoolbox-linux-x86_64.tar.gz")),
+            blocksize: ZSYNC_DEFAULT_BLOCKSIZE,
+        })
+        .unwrap();
+
+        let ctrl = ZsyncControl::parse(&fs::read(&zsync2).unwrap()).unwrap();
+        let plan = xtoolbox_core::zsync::match_seed_blocks(&ctrl, &tar1).unwrap();
+        assert!(
+            plan.matched_bytes.saturating_mul(100) > ctrl.length.saturating_mul(50),
+            "expected >50% real compressed reuse, got {}/{} bytes",
+            plan.matched_bytes,
+            ctrl.length
         );
     }
 

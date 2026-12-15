@@ -9,10 +9,12 @@
 
 use std::cmp::Ordering;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use flate2::{Compress, Compression, Crc, FlushCompress, Status};
 use sha1::{Digest as _, Sha1};
+use tar::{Builder, EntryType, Header};
 
 use crate::CoreError;
 use crate::artifact_downloader::NativeRangeDownloader;
@@ -54,6 +56,18 @@ pub const ZSYNC_HEADER_LINES_MAX: usize = 64;
 
 /// Maximum coalesced HTTP Range spans fetched in delta mode before falling back.
 pub const ZSYNC_RANGES_MAX: usize = 4_096;
+
+/// Minimum uncompressed bytes between rsyncable DEFLATE full-flush boundaries (4 KiB).
+pub const RSYNCABLE_CHUNK_MIN_BYTES: usize = 4_096;
+
+/// Maximum uncompressed bytes before forcing an rsyncable DEFLATE full-flush boundary (32 KiB).
+pub const RSYNCABLE_CHUNK_MAX_BYTES: usize = 32_768;
+
+/// Top-12-bit Gear hash mask yielding an average ~8 KiB rsyncable chunk cadence (`4 KiB + 4 KiB`).
+const RSYNCABLE_TOP_MASK: u32 = 0xFFF0_0000;
+const RSYNCABLE_OUT_BUF_BYTES: usize = 32_768;
+const RSYNCABLE_FLUSH_ITERS_MAX: usize = 4_096;
+const GZIP_DETERMINISTIC_HEADER: [u8; 10] = [0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0x03];
 
 const MD4_DIGEST_LEN: usize = 16;
 const SHA1_HEX_LEN: usize = 40;
@@ -1089,14 +1103,11 @@ fn process_full_window(
     let candidates = lookup_rsum_candidates(index, key);
 
     if !candidates.is_empty()
-        && let Some(matched_idx) =
-            verify_window_candidates(window, buf, cursor, control, candidates, matched)
+        && candidates
+            .iter()
+            .any(|&(_, idx_u32)| matched.get(idx_u32 as usize).is_some_and(Option::is_none))
+        && apply_window_candidate_matches(buf, cursor, file_offset, control, candidates, matched)
     {
-        if let Some(slot) = matched.get_mut(matched_idx)
-            && slot.is_none()
-        {
-            *slot = Some(file_offset);
-        }
         state.reset_rsum();
         return block_usize;
     }
@@ -1111,34 +1122,45 @@ fn process_full_window(
     1
 }
 
-fn verify_window_candidates(
-    window: &[u8],
+fn apply_window_candidate_matches(
     buf: &[u8],
     cursor: usize,
+    file_offset: u64,
     control: &ZsyncControl,
     candidates: &[(u32, u32)],
-    matched: &[Option<u64>],
-) -> Option<usize> {
+    matched: &mut [Option<u64>],
+) -> bool {
+    let block_usize = control.blocksize as usize;
+    let Some(window) = buf.get(cursor..cursor.saturating_add(block_usize)) else {
+        return false;
+    };
     let digest = md4_digest(window);
     let strong_len = control.hash_lengths.strong_len as usize;
-    let digest_prefix = digest.get(..strong_len)?;
+    let Some(digest_prefix) = digest.get(..strong_len) else {
+        return false;
+    };
 
+    let mut matched_any = false;
     for &(_, idx_u32) in candidates {
         let idx = idx_u32 as usize;
+        if matched.get(idx).is_none_or(Option::is_some) {
+            continue;
+        }
         let Some(target) = control.blocks.get(idx) else {
             continue;
         };
         if target.strong.get(..strong_len) != Some(digest_prefix) {
             continue;
         }
-        if control.hash_lengths.seq_matches == 1 || control.blocks.len() <= 1 {
-            return Some(idx);
-        }
-        if seq_match_second_confirmed(buf, cursor, control, idx, matched) {
-            return Some(idx);
+        let confirmed = control.hash_lengths.seq_matches == 1
+            || control.blocks.len() <= 1
+            || seq_match_second_confirmed(buf, cursor, control, idx, matched);
+        if confirmed && let Some(slot) = matched.get_mut(idx) {
+            *slot = Some(file_offset);
+            matched_any = true;
         }
     }
-    None
+    matched_any
 }
 
 fn seq_match_second_confirmed(
@@ -1198,8 +1220,15 @@ fn check_padded_eof_window(
     let Some(digest_prefix) = digest.get(..strong_len) else {
         return;
     };
+    let block_u64 = u64::from(control.blocksize);
+    let tail_len_u64 = tail.len() as u64;
     for &(_, idx_u32) in candidates {
         let idx = idx_u32 as usize;
+        let target_offset = (idx as u64).saturating_mul(block_u64);
+        let target_block_len = block_u64.min(control.length.saturating_sub(target_offset));
+        if target_block_len == 0 || target_block_len > tail_len_u64 {
+            continue;
+        }
         if let Some(target) = control.blocks.get(idx)
             && target.strong.get(..strong_len) == Some(digest_prefix)
             && (control.hash_lengths.seq_matches == 1
@@ -1209,7 +1238,6 @@ fn check_padded_eof_window(
             && slot.is_none()
         {
             *slot = Some(file_offset);
-            break;
         }
     }
 }
@@ -1557,14 +1585,14 @@ fn url_origin(url: &str) -> Option<&str> {
     )
 }
 
-fn read_matched_block(file: &mut impl Read, buf: &mut [u8]) -> std::io::Result<()> {
+fn read_matched_block(file: &mut impl Read, buf: &mut [u8]) -> io::Result<()> {
     if read_full_or_eof(file, buf)? != buf.len() {
-        return Err(std::io::ErrorKind::UnexpectedEof.into());
+        return Err(io::ErrorKind::UnexpectedEof.into());
     }
     Ok(())
 }
 
-fn read_full_or_eof(file: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
+fn read_full_or_eof(file: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
     let mut filled = 0usize;
     while filled < buf.len() {
         let remaining = buf.get_mut(filled..).unwrap_or(&mut []);
@@ -1642,9 +1670,241 @@ pub fn is_safe_seed_file(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file())
 }
 
+/// Deterministic single-member RFC 1952 gzip encoder with content-defined
+/// DEFLATE full-flush boundaries (`FlushCompress::Full`) for high `.zsync` block reuse.
+///
+/// Produces standard single-member `.gz` streams readable by `flate2::read::GzDecoder`,
+/// `tar -xzf`, and `gunzip` while re-synchronizing compressed bytes within ~8 KiB after
+/// edits or insertions.
+pub struct RsyncableGzipWriter<W: Write> {
+    inner: W,
+    compress: Compress,
+    crc: Crc,
+    out_buf: Vec<u8>,
+    chunk_len: usize,
+    rolling_hash: u32,
+    header_written: bool,
+}
+
+impl<W: Write> std::fmt::Debug for RsyncableGzipWriter<W> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RsyncableGzipWriter")
+            .field("chunk_len", &self.chunk_len)
+            .field("header_written", &self.header_written)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<W: Write> RsyncableGzipWriter<W> {
+    /// Creates a deterministic rsyncable gzip writer wrapping `inner`.
+    #[must_use]
+    pub fn new(inner: W) -> Self {
+        Self {
+            inner,
+            compress: Compress::new(Compression::default(), false),
+            crc: Crc::new(),
+            out_buf: vec![0u8; RSYNCABLE_OUT_BUF_BYTES],
+            chunk_len: 0,
+            rolling_hash: 0,
+            header_written: false,
+        }
+    }
+
+    /// Finishes the DEFLATE stream, writes the RFC 1952 CRC32/ISIZE trailer, and returns `inner`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if writing the final compressed bytes or trailer fails.
+    pub fn finish(mut self) -> io::Result<W> {
+        self.ensure_header()?;
+        self.drain_flush(FlushCompress::Finish)?;
+        self.inner.write_all(&self.crc.sum().to_le_bytes())?;
+        self.inner.write_all(&self.crc.amount().to_le_bytes())?;
+        self.inner.flush()?;
+        Ok(self.inner)
+    }
+
+    fn ensure_header(&mut self) -> io::Result<()> {
+        if !self.header_written {
+            self.inner.write_all(&GZIP_DETERMINISTIC_HEADER)?;
+            self.header_written = true;
+        }
+        Ok(())
+    }
+
+    fn compress_slice(&mut self, slice: &[u8]) -> io::Result<()> {
+        if slice.is_empty() {
+            return Ok(());
+        }
+        self.crc.update(slice);
+        let mut offset = 0usize;
+        for _ in 0..RSYNCABLE_FLUSH_ITERS_MAX {
+            let input = slice.get(offset..).unwrap_or(&[]);
+            if input.is_empty() {
+                return Ok(());
+            }
+            let before_in = self.compress.total_in();
+            let before_out = self.compress.total_out();
+            let status = self
+                .compress
+                .compress(input, &mut self.out_buf, FlushCompress::None)
+                .map_err(|err| io::Error::other(format!("rsyncable deflate failed: {err}")))?;
+            let consumed = usize::try_from(self.compress.total_in().saturating_sub(before_in))
+                .unwrap_or(input.len());
+            let produced =
+                usize::try_from(self.compress.total_out().saturating_sub(before_out)).unwrap_or(0);
+            if produced > 0 {
+                let out_slice = self.out_buf.get(..produced).unwrap_or(&[]);
+                self.inner.write_all(out_slice)?;
+            }
+            offset = offset.saturating_add(consumed);
+            if consumed == 0 && produced == 0 && status != Status::Ok {
+                return Err(io::Error::other("rsyncable deflate stalled"));
+            }
+        }
+        Err(io::Error::other("rsyncable deflate exceeded iteration cap"))
+    }
+
+    fn drain_flush(&mut self, flush: FlushCompress) -> io::Result<()> {
+        for _ in 0..RSYNCABLE_FLUSH_ITERS_MAX {
+            let before_out = self.compress.total_out();
+            let status = self
+                .compress
+                .compress(&[], &mut self.out_buf, flush)
+                .map_err(|err| io::Error::other(format!("rsyncable flush failed: {err}")))?;
+            let produced =
+                usize::try_from(self.compress.total_out().saturating_sub(before_out)).unwrap_or(0);
+            if produced > 0 {
+                let out_slice = self.out_buf.get(..produced).unwrap_or(&[]);
+                self.inner.write_all(out_slice)?;
+            }
+            match (flush, status) {
+                (FlushCompress::Finish, Status::StreamEnd) => return Ok(()),
+                (FlushCompress::Full, Status::Ok | Status::BufError)
+                    if produced < self.out_buf.len() =>
+                {
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        Err(io::Error::other("rsyncable flush exceeded iteration cap"))
+    }
+}
+
+impl<W: Write> Write for RsyncableGzipWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.ensure_header()?;
+        let mut start = 0usize;
+        for (idx, &byte) in buf.iter().enumerate() {
+            self.rolling_hash = (self.rolling_hash << 1).wrapping_add(gear_mix(byte));
+            self.chunk_len = self.chunk_len.saturating_add(1);
+            let hit_boundary = self.chunk_len >= RSYNCABLE_CHUNK_MAX_BYTES
+                || (self.chunk_len >= RSYNCABLE_CHUNK_MIN_BYTES
+                    && (self.rolling_hash & RSYNCABLE_TOP_MASK) == 0);
+            if hit_boundary {
+                let end = idx.saturating_add(1);
+                self.compress_slice(buf.get(start..end).unwrap_or(&[]))?;
+                self.drain_flush(FlushCompress::Full)?;
+                self.chunk_len = 0;
+                self.rolling_hash = 0;
+                start = end;
+            }
+        }
+        if start < buf.len() {
+            self.compress_slice(buf.get(start..).unwrap_or(&[]))?;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+const fn gear_mix(byte: u8) -> u32 {
+    let x = (byte as u32).wrapping_add(1).wrapping_mul(0x9e37_79b1);
+    let y = (x ^ (x >> 16)).wrapping_mul(0x85eb_ca6b);
+    let z = (y ^ (y >> 13)).wrapping_mul(0xc2b2_ae35);
+    z ^ (z >> 16)
+}
+
+/// Packages a single regular binary at `bin_path` into a deterministic rsyncable `.tar.gz`
+/// archive containing only `entry_path` (mode `0o755`, mtime `0`, uid `0`, gid `0`).
+///
+/// Shared by the release packager (`tools/xtoolbox-release`) and the self-upgrade seed
+/// reconstructor (`installer.rs`) so producer and consumer generate byte-identical gzip
+/// chunks and achieve high `.zsync` rolling-delta reuse across small binary updates.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Io`] or [`CoreError::DownloadFailed`] if `bin_path` is not a
+/// regular file, changes length mid-read, exceeds `max_binary_bytes`, or writing fails.
+pub fn write_deterministic_rsyncable_tar_gz(
+    bin_path: &Path,
+    entry_path: &str,
+    out_file: File,
+    out_path: &Path,
+    max_binary_bytes: u64,
+) -> Result<u64, CoreError> {
+    let meta = fs::symlink_metadata(bin_path)
+        .map_err(|err| CoreError::io("stat binary for rsyncable tarball", bin_path, &err))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(zsync_err(format!(
+            "tarball input '{}' must be a regular non-symlink file",
+            bin_path.display()
+        )));
+    }
+    let binary_bytes = meta.len();
+    if binary_bytes == 0 || binary_bytes > max_binary_bytes {
+        return Err(zsync_err(format!(
+            "tarball input size ({binary_bytes} bytes) must be in 1..={max_binary_bytes}"
+        )));
+    }
+
+    let src = File::open(bin_path)
+        .map_err(|err| CoreError::io("open binary for rsyncable tarball", bin_path, &err))?;
+    let mut limited_src = src.take(binary_bytes);
+    let gz = RsyncableGzipWriter::new(out_file);
+    let mut builder = Builder::new(gz);
+
+    let mut header = Header::new_ustar();
+    header.set_entry_type(EntryType::Regular);
+    header.set_size(binary_bytes);
+    header.set_mode(0o755);
+    header.set_mtime(0);
+    header.set_uid(0);
+    header.set_gid(0);
+    header.set_cksum();
+
+    builder
+        .append_data(&mut header, entry_path, &mut limited_src)
+        .map_err(|err| CoreError::io("append rsyncable tar entry", out_path, &err))?;
+    if limited_src.limit() != 0 {
+        return Err(zsync_err(String::from(
+            "input binary truncated while packaging rsyncable tarball",
+        )));
+    }
+    builder
+        .finish()
+        .map_err(|err| CoreError::io("finish rsyncable tar", out_path, &err))?;
+    let gz = builder
+        .into_inner()
+        .map_err(|err| CoreError::io("unwrap rsyncable gzip writer", out_path, &err))?;
+    let file = gz
+        .finish()
+        .map_err(|err| CoreError::io("finish rsyncable gzip", out_path, &err))?;
+    file.sync_all()
+        .map_err(|err| CoreError::io("sync rsyncable tarball", out_path, &err))?;
+    Ok(binary_bytes)
+}
+
 #[cfg(test)]
 mod tests {
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
@@ -1669,7 +1929,7 @@ mod tests {
     fn interrupted_block_reads_stop_at_limit() {
         let mut reader = InterruptedReader::new(b"ab", EINTR_RETRIES_MAX + 1);
         let err = read_full_or_eof(&mut reader, &mut [0; 2]).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
         assert_eq!(reader.calls, EINTR_RETRIES_MAX + 1);
     }
 
@@ -1868,7 +2128,7 @@ mod tests {
             while !stop.load(AtomicOrdering::SeqCst) {
                 let (mut stream, _) = match listener.accept() {
                     Ok(conn) => conn,
-                    Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    Err(ref err) if err.kind() == io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
                         continue;
                     }
@@ -2125,5 +2385,223 @@ mod tests {
             Err(CoreError::ChecksumMismatch { .. })
         ));
         assert!(!part_path.exists());
+    }
+
+    fn duplicate_block_fixtures() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let bsize = 512usize;
+        let block_a: Vec<u8> = (0..bsize)
+            .map(|i| u8::try_from((i * 19 + 5) % 251).unwrap())
+            .collect();
+        let block_b: Vec<u8> = (0..bsize)
+            .map(|i| u8::try_from((i * 43 + 17) % 251).unwrap())
+            .collect();
+        let block_new: Vec<u8> = vec![0x7e; bsize];
+        (block_a, block_b, block_new)
+    }
+
+    fn build_test_control(
+        path: &Path,
+        name: &str,
+        blocksize: u32,
+        hash_lengths: ZsyncHashLengths,
+    ) -> ZsyncControl {
+        build_zsync_for_file(
+            path,
+            &ZsyncBuildOptions {
+                filename: Some(name.to_owned()),
+                url: name.to_owned(),
+                blocksize,
+                hash_lengths,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn repeated_identical_target_blocks_all_match_single_seed_block() {
+        let dir = TempDir::new().unwrap();
+        let (block_a, block_b, block_new) = duplicate_block_fixtures();
+        // Target repeats block_a at indices 0, 2, 4, 5; seed only has block_a once.
+        let target: Vec<u8> = [
+            &block_a[..],
+            &block_new,
+            &block_a,
+            &block_b,
+            &block_a,
+            &block_a,
+        ]
+        .concat();
+        let seed: Vec<u8> = [&block_a[..], &block_b].concat();
+        let target_path = dir.path().join("target-dup.bin");
+        let seed_path = dir.path().join("seed-dup.bin");
+        fs::write(&target_path, &target).unwrap();
+        fs::write(&seed_path, &seed).unwrap();
+
+        let ctrl = build_test_control(
+            &target_path,
+            "target-dup.bin",
+            512,
+            ZsyncHashLengths::default(),
+        );
+        let plan = match_seed_blocks(&ctrl, &seed_path).unwrap();
+        assert_eq!(plan.matched_block_count, 5);
+        assert_eq!(
+            plan.matched_blocks,
+            vec![Some(0), None, Some(0), Some(512), Some(0), Some(0)]
+        );
+        assert_eq!(
+            plan.missing_ranges,
+            vec![ByteRange {
+                start: 512,
+                end_inclusive: 1_023
+            }]
+        );
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let (base_url, stats, handle) = spawn_zsync_test_server(
+            vec![
+                (String::from("/dup.zsync"), ctrl.encode().unwrap()),
+                (String::from("/target-dup.bin"), target.clone()),
+            ],
+            true,
+            Arc::clone(&stop),
+        );
+        let part_path = dir.path().join("dup.part");
+        let z_url = format!("{base_url}/dup.zsync");
+        let asset_url = format!("{base_url}/target-dup.bin");
+        let outcome = run_fallback_probe(
+            &test_download_client(),
+            &NativeRangeDownloader::new(5),
+            (&z_url, &asset_url),
+            (&seed_path, &part_path),
+            target.len() as u64,
+            &sha256_hex(&target),
+        );
+        stop.store(true, AtomicOrdering::SeqCst);
+        handle.join().unwrap();
+
+        assert!(matches!(
+            outcome,
+            ZsyncAttemptOutcome::Completed {
+                bytes_transferred: 512,
+                matched_bytes: 2_560,
+                ..
+            }
+        ));
+        assert_eq!(stats.range_requests.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(fs::read(&part_path).unwrap(), target);
+    }
+
+    #[test]
+    fn repeated_identical_target_blocks_match_with_seq_matches_two() {
+        let dir = TempDir::new().unwrap();
+        let (block_a, block_b, block_new) = duplicate_block_fixtures();
+        let seed: Vec<u8> = [&block_a[..], &block_b].concat();
+        let target_seq2: Vec<u8> =
+            [&block_a[..], &block_b, &block_new, &block_a, &block_b].concat();
+        let seed_path = dir.path().join("seed-seq2.bin");
+        let target_path = dir.path().join("target-seq2.bin");
+        fs::write(&seed_path, &seed).unwrap();
+        fs::write(&target_path, &target_seq2).unwrap();
+
+        let ctrl_seq2 = build_zsync_for_file(
+            &target_path,
+            &ZsyncBuildOptions {
+                filename: Some(String::from("target-seq2.bin")),
+                url: String::from("target-seq2.bin"),
+                blocksize: 512,
+                hash_lengths: ZsyncHashLengths {
+                    rsum_len: 4,
+                    strong_len: 16,
+                    seq_matches: 2,
+                },
+            },
+        )
+        .unwrap();
+        let plan_seq2 = match_seed_blocks(&ctrl_seq2, &seed_path).unwrap();
+        assert_eq!(plan_seq2.matched_block_count, 4);
+        assert_eq!(
+            plan_seq2.matched_blocks,
+            vec![Some(0), Some(512), None, Some(0), Some(512)]
+        );
+    }
+
+    #[test]
+    fn rsyncable_tar_gz_achieves_over_50_percent_real_block_reuse_after_edit() {
+        let dir = TempDir::new().unwrap();
+        // Deterministic pseudo-binary payload (256 KiB, mixed compressible & high-entropy data).
+        let mut bin_v1 = vec![0u8; 256 * 1024];
+        let mut state: u32 = 0x1357_9bdf;
+        for (idx, byte) in bin_v1.iter_mut().enumerate() {
+            if idx % 16 < 4 {
+                *byte = u8::try_from((idx / 16) % 251).unwrap();
+            } else {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *byte = u8::try_from((state >> 24) & 0xff).unwrap();
+            }
+        }
+        let header_v1 = b"#!/bin/sh\necho 'xtoolbox 1.0.0'\n";
+        bin_v1[..header_v1.len()].copy_from_slice(header_v1);
+
+        // Simulate a small release update: version edit + 128-byte shift near the start.
+        let mut bin_v2 = Vec::with_capacity(bin_v1.len() + 128);
+        let header_v2 = b"#!/bin/sh\necho 'xtoolbox 1.0.1'\n";
+        bin_v2.extend_from_slice(header_v2);
+        bin_v2.extend_from_slice(&[0x42u8; 128]);
+        bin_v2.extend_from_slice(&bin_v1[header_v1.len()..]);
+
+        let bin_v1_path = dir.path().join("xtoolbox-v1");
+        let bin_v2_path = dir.path().join("xtoolbox-v2");
+        let tar_v1_path = dir.path().join("xtoolbox-v1.tar.gz");
+        let tar_v2_path = dir.path().join("xtoolbox-v2.tar.gz");
+        fs::write(&bin_v1_path, &bin_v1).unwrap();
+        fs::write(&bin_v2_path, &bin_v2).unwrap();
+
+        write_deterministic_rsyncable_tar_gz(
+            &bin_v1_path,
+            "bin/xtoolbox",
+            File::create(&tar_v1_path).unwrap(),
+            &tar_v1_path,
+            ZSYNC_FILE_BYTES_MAX,
+        )
+        .unwrap();
+        write_deterministic_rsyncable_tar_gz(
+            &bin_v2_path,
+            "bin/xtoolbox",
+            File::create(&tar_v2_path).unwrap(),
+            &tar_v2_path,
+            ZSYNC_FILE_BYTES_MAX,
+        )
+        .unwrap();
+
+        // Standard single-member GzDecoder extraction via archive::extract_tar_gz_safe must succeed.
+        let extract_dir = dir.path().join("extracted");
+        crate::archive::extract_tar_gz_safe(&tar_v2_path, &extract_dir).unwrap();
+        assert_eq!(fs::read(extract_dir.join("bin/xtoolbox")).unwrap(), bin_v2);
+
+        // Real zsync delta scan of v1 .tar.gz against v2 .tar.gz.zsync must exceed 50% reuse.
+        let ctrl = build_zsync_for_file(
+            &tar_v2_path,
+            &ZsyncBuildOptions {
+                filename: Some(String::from("xtoolbox-v2.tar.gz")),
+                url: String::from("xtoolbox-v2.tar.gz"),
+                blocksize: ZSYNC_DEFAULT_BLOCKSIZE,
+                hash_lengths: ZsyncHashLengths::default(),
+            },
+        )
+        .unwrap();
+        let plan = match_seed_blocks(&ctrl, &tar_v1_path).unwrap();
+        assert!(
+            plan.matched_bytes.saturating_mul(100) > ctrl.length.saturating_mul(50),
+            "expected >50% real compressed block reuse, got {}/{} bytes",
+            plan.matched_bytes,
+            ctrl.length
+        );
+        assert!(
+            plan.missing_bytes < ctrl.length / 2,
+            "expected <50% missing bytes, got {}/{}",
+            plan.missing_bytes,
+            ctrl.length
+        );
     }
 }

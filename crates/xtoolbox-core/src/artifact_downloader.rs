@@ -9,7 +9,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -62,6 +62,15 @@ pub const CHUNK_STATE_BYTES_MAX: u64 = 262_144;
 
 /// Default retry attempts per chunk or stream.
 pub const CHUNK_RETRIES_MAX: u32 = 3;
+
+/// Maximum disjoint byte ranges batched into a single RFC 9110 multi-range HTTP request.
+pub const MULTI_RANGE_BATCH_MAX: usize = 32;
+
+/// Maximum `Range:` header byte length permitted for a single multi-range HTTP request.
+const MULTI_RANGE_HEADER_BYTES_MAX: usize = 2_048;
+const MULTIPART_LINE_BYTES_MAX: usize = 1_024;
+const MULTIPART_HEADERS_MAX: usize = 16;
+const MULTIPART_PREAMBLE_LINES_MAX: usize = 16;
 
 /// Official Apple CDN hostnames permitted for direct authenticated downloads (ADR-002).
 pub const OFFICIAL_APPLE_CDN_HOSTS: [&str; 5] = [
@@ -286,7 +295,54 @@ pub fn select_artifact_downloader(path_env: Option<&str>) -> Box<dyn ArtifactDow
     Box::new(NativeRangeDownloader::default())
 }
 
+/// Selects [`Aria2cDownloader`] when `request.expected_sha256.is_some()` and `aria2c` is on
+/// `path_env`, otherwise returns [`NativeRangeDownloader`].
+#[must_use]
+pub fn select_artifact_downloader_for_request(
+    request: &ArtifactDownloadRequest,
+    path_env: Option<&str>,
+) -> Box<dyn ArtifactDownloader> {
+    if request.expected_sha256.is_some() {
+        return select_artifact_downloader(path_env);
+    }
+    Box::new(NativeRangeDownloader::default())
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "subprocess seam: reads host PATH once to select optional aria2c downloader"
+)]
+pub(crate) fn select_host_artifact_downloader(
+    request: &ArtifactDownloadRequest,
+) -> Box<dyn ArtifactDownloader> {
+    let path_env = std::env::var("PATH").ok();
+    select_artifact_downloader_for_request(request, path_env.as_deref())
+}
+
+/// Deduplicates candidate mirror URLs while preserving first-seen order and enforcing
+/// [`MIRROR_CANDIDATES_MAX`].
+#[must_use]
+pub fn deduplicate_mirror_urls(urls: &[String]) -> Vec<String> {
+    let mut unique = Vec::with_capacity(urls.len().min(MIRROR_CANDIDATES_MAX));
+    for raw in urls {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !unique.iter().any(|existing: &String| existing == trimmed) {
+            unique.push(trimmed.to_owned());
+            if unique.len() >= MIRROR_CANDIDATES_MAX {
+                break;
+            }
+        }
+    }
+    unique
+}
+
 /// Probes candidate Apple CDN mirrors with bounded timeouts and picks the fastest healthy edge.
+///
+/// Deduplicates identical candidate URLs before probing and probes multiple distinct edges
+/// concurrently with deterministic candidate-order tie-breaking.
 ///
 /// # Errors
 ///
@@ -311,37 +367,41 @@ pub fn probe_fastest_mirror(
     for url in candidates {
         ensure_allowed_cdn_url(url, allow_loopback_http)?;
     }
+    let unique = deduplicate_mirror_urls(candidates);
+    if unique.is_empty() {
+        return Err(CoreError::DownloadFailed {
+            url: String::new(),
+            message: String::from("mirror candidate list is empty after deduplication"),
+        });
+    }
 
     on_event(&DownloadEvent::MirrorProbeStarted {
-        candidate_count: candidates.len(),
+        candidate_count: unique.len(),
     });
 
     let agent = build_probe_agent(timeout_secs.max(1));
-    let mut best: Option<MirrorProbeResult> = None;
+    let outcomes = probe_mirrors_concurrently(&agent, &unique, cookies, allow_loopback_http);
+    let mut best: Option<(usize, MirrorProbeResult)> = None;
     let mut last_error = String::from("no healthy mirrors responded");
 
-    for url in candidates {
-        match probe_single_mirror(&agent, url, cookies, allow_loopback_http) {
+    for (idx, outcome) in outcomes.into_iter().enumerate() {
+        match outcome {
             Ok(result) => {
-                let replace = best
-                    .as_ref()
-                    .is_none_or(|cur| result.latency_ms < cur.latency_ms);
+                let replace = best.as_ref().is_none_or(|(best_idx, cur)| {
+                    result.latency_ms < cur.latency_ms
+                        || (result.latency_ms == cur.latency_ms && idx < *best_idx)
+                });
                 if replace {
-                    best = Some(result);
+                    best = Some((idx, result));
                 }
             }
-            Err(err) => {
-                last_error = err;
-            }
+            Err(err) => last_error = err,
         }
     }
 
-    let winner = best.ok_or_else(|| CoreError::DownloadFailed {
-        url: redact_url_for_diagnostics(candidates.first().map_or("", String::as_str)),
-        message: format!(
-            "all {} mirror probes failed: {last_error}",
-            candidates.len()
-        ),
+    let (_, winner) = best.ok_or_else(|| CoreError::DownloadFailed {
+        url: redact_url_for_diagnostics(unique.first().map_or("", String::as_str)),
+        message: format!("all {} mirror probes failed: {last_error}", unique.len()),
     })?;
 
     on_event(&DownloadEvent::MirrorSelected {
@@ -349,6 +409,38 @@ pub fn probe_fastest_mirror(
         latency_ms: winner.latency_ms,
     });
     Ok(winner)
+}
+
+fn probe_mirrors_concurrently(
+    agent: &ureq::Agent,
+    candidates: &[String],
+    cookies: Option<&AppleSessionCookies>,
+    allow_loopback_http: bool,
+) -> Vec<Result<MirrorProbeResult, String>> {
+    if let [single] = candidates {
+        return vec![probe_single_mirror(
+            agent,
+            single,
+            cookies,
+            allow_loopback_http,
+        )];
+    }
+    thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(candidates.len());
+        for url in candidates {
+            handles.push(
+                scope.spawn(move || probe_single_mirror(agent, url, cookies, allow_loopback_http)),
+            );
+        }
+        let mut results = Vec::with_capacity(handles.len());
+        for handle in handles {
+            match handle.join() {
+                Ok(res) => results.push(res),
+                Err(_) => results.push(Err(String::from("mirror probe worker panicked"))),
+            }
+        }
+        results
+    })
 }
 
 fn probe_single_mirror(
@@ -519,35 +611,48 @@ impl NativeRangeDownloader {
             return Ok(0);
         }
 
+        let merged = coalesce_adjacent_ranges(ranges, options.expected_total_bytes, url)?;
+        let batches = batch_byte_ranges(&merged);
         let agent = build_stream_agent(self.timeout_secs);
         let attempts = options.retries_max.max(1);
         let mut pinned_etag: Option<String> = None;
+        let mut multi_range_supported = true;
         let mut total_transferred: u64 = 0;
 
-        for range in ranges {
-            if range.start > range.end_inclusive {
-                return Err(CoreError::DownloadFailed {
-                    url: redact_url_for_diagnostics(url),
-                    message: String::from("requested byte range start exceeds end"),
-                });
+        for batch in batches {
+            if batch.len() > 1 && multi_range_supported {
+                match fetch_multi_byte_range_with_retry(
+                    &agent,
+                    url,
+                    dest_path,
+                    batch,
+                    options,
+                    allowlist,
+                    attempts,
+                    &mut pinned_etag,
+                )? {
+                    MultiRangeOutcome::Completed(written) => {
+                        total_transferred = total_transferred.saturating_add(written);
+                        continue;
+                    }
+                    MultiRangeOutcome::FallbackSingleRange => {
+                        multi_range_supported = false;
+                    }
+                }
             }
-            if range.end_inclusive >= options.expected_total_bytes {
-                return Err(CoreError::DownloadFailed {
-                    url: redact_url_for_diagnostics(url),
-                    message: String::from("requested byte range exceeds expected target size"),
-                });
+            for range in batch {
+                let written = fetch_single_byte_range_with_retry(
+                    &agent,
+                    url,
+                    dest_path,
+                    *range,
+                    options,
+                    allowlist,
+                    attempts,
+                    &mut pinned_etag,
+                )?;
+                total_transferred = total_transferred.saturating_add(written);
             }
-            let written = fetch_single_byte_range_with_retry(
-                &agent,
-                url,
-                dest_path,
-                *range,
-                options,
-                allowlist,
-                attempts,
-                &mut pinned_etag,
-            )?;
-            total_transferred = total_transferred.saturating_add(written);
         }
 
         OpenOptions::new()
@@ -558,6 +663,469 @@ impl NativeRangeDownloader {
             .map_err(|err| CoreError::io("sync range target", dest_path, &err))?;
         Ok(total_transferred)
     }
+}
+
+enum MultiRangeOutcome {
+    Completed(u64),
+    FallbackSingleRange,
+}
+
+fn coalesce_adjacent_ranges(
+    ranges: &[ByteRange],
+    expected_total_bytes: u64,
+    url: &str,
+) -> Result<Vec<ByteRange>, CoreError> {
+    let mut sorted = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        if range.start > range.end_inclusive {
+            return Err(CoreError::DownloadFailed {
+                url: redact_url_for_diagnostics(url),
+                message: String::from("requested byte range start exceeds end"),
+            });
+        }
+        if range.end_inclusive >= expected_total_bytes {
+            return Err(CoreError::DownloadFailed {
+                url: redact_url_for_diagnostics(url),
+                message: String::from("requested byte range exceeds expected target size"),
+            });
+        }
+        sorted.push(*range);
+    }
+    sorted.sort_unstable_by_key(|r| (r.start, r.end_inclusive));
+
+    let mut merged: Vec<ByteRange> = Vec::with_capacity(sorted.len());
+    for span in sorted {
+        if let Some(last) = merged.last_mut()
+            && span.start <= last.end_inclusive.saturating_add(1)
+        {
+            last.end_inclusive = last.end_inclusive.max(span.end_inclusive);
+        } else {
+            merged.push(span);
+        }
+    }
+    Ok(merged)
+}
+
+fn batch_byte_ranges(ranges: &[ByteRange]) -> Vec<&[ByteRange]> {
+    let mut batches = Vec::new();
+    let mut start = 0usize;
+    while start < ranges.len() {
+        let mut end = start;
+        let mut hdr_len = "bytes=".len();
+        while end < ranges.len() && end.saturating_sub(start) < MULTI_RANGE_BATCH_MAX {
+            let Some(span) = ranges.get(end) else {
+                break;
+            };
+            let sep = usize::from(end > start);
+            let piece_len = format!("{}-{}", span.start, span.end_inclusive).len();
+            if end > start
+                && hdr_len.saturating_add(sep).saturating_add(piece_len)
+                    > MULTI_RANGE_HEADER_BYTES_MAX
+            {
+                break;
+            }
+            hdr_len = hdr_len.saturating_add(sep).saturating_add(piece_len);
+            end = end.saturating_add(1);
+        }
+        if end == start {
+            end = start.saturating_add(1);
+        }
+        if let Some(slice) = ranges.get(start..end) {
+            batches.push(slice);
+        }
+        start = end;
+    }
+    batches
+}
+
+fn format_multi_range_header(batch: &[ByteRange]) -> String {
+    let mut header = String::from("bytes=");
+    for (idx, span) in batch.iter().enumerate() {
+        if idx > 0 {
+            header.push(',');
+        }
+        if fmt::Write::write_fmt(
+            &mut header,
+            format_args!("{}-{}", span.start, span.end_inclusive),
+        )
+        .is_err()
+        {}
+    }
+    header
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper coordinating multi-range batch, allowlist, retries, and ETag pinning"
+)]
+fn fetch_multi_byte_range_with_retry(
+    agent: &ureq::Agent,
+    url: &str,
+    dest_path: &Path,
+    batch: &[ByteRange],
+    options: RangeFetchOptions,
+    allowlist: RedirectAllowlist,
+    attempts: u32,
+    pinned_etag: &mut Option<String>,
+) -> Result<MultiRangeOutcome, CoreError> {
+    let mut last_err: Option<CoreError> = None;
+    for _ in 0..attempts {
+        match fetch_multi_byte_range(
+            agent,
+            url,
+            dest_path,
+            batch,
+            options,
+            allowlist,
+            pinned_etag,
+        ) {
+            Ok(outcome) => return Ok(outcome),
+            Err(RangeSpanError::Fatal(err)) => return Err(err),
+            Err(RangeSpanError::Retryable(err)) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| CoreError::DownloadFailed {
+        url: redact_url_for_diagnostics(url),
+        message: String::from("multi-range fetch retries exhausted"),
+    }))
+}
+
+fn fetch_multi_byte_range(
+    agent: &ureq::Agent,
+    url: &str,
+    dest_path: &Path,
+    batch: &[ByteRange],
+    options: RangeFetchOptions,
+    allowlist: RedirectAllowlist,
+    pinned_etag: &mut Option<String>,
+) -> Result<MultiRangeOutcome, RangeSpanError> {
+    let range_hdr = format_multi_range_header(batch);
+    let (final_url, response) = execute_with_allowlist(
+        agent,
+        RedirectMethod::Get,
+        url,
+        Some((&range_hdr, pinned_etag.as_deref())),
+        None,
+        options.allow_loopback_http,
+        allowlist,
+    )
+    .map_err(|detail| {
+        RangeSpanError::Retryable(CoreError::DownloadFailed {
+            url: redact_url_for_diagnostics(url),
+            message: format!("multi-range request failed: {detail}"),
+        })
+    })?;
+
+    let status = response.status().as_u16();
+    let redacted = redact_url_for_diagnostics(&final_url);
+    if status == 404 || (status == 412 && pinned_etag.is_some()) {
+        return Err(RangeSpanError::Fatal(CoreError::DownloadFailed {
+            url: redacted,
+            message: format!("multi-range fetch returned HTTP {status}"),
+        }));
+    }
+    if matches!(status, 200 | 400 | 416) {
+        return Ok(MultiRangeOutcome::FallbackSingleRange);
+    }
+    if status != 206 {
+        return Err(RangeSpanError::Retryable(CoreError::DownloadFailed {
+            url: redacted,
+            message: format!("multi-range fetch expected HTTP 206, got HTTP {status}"),
+        }));
+    }
+    let Some(boundary) = parse_multipart_byteranges_boundary(response.headers()) else {
+        return Ok(MultiRangeOutcome::FallbackSingleRange);
+    };
+    verify_or_pin_etag(response.headers(), &redacted, pinned_etag)?;
+    let bytes = write_multipart_ranges_to_file(
+        response.into_body().into_reader(),
+        dest_path,
+        &redacted,
+        &boundary,
+        batch,
+        options.expected_total_bytes,
+    )
+    .map_err(RangeSpanError::Fatal)?;
+    Ok(MultiRangeOutcome::Completed(bytes))
+}
+
+fn verify_or_pin_etag(
+    headers: &ureq::http::HeaderMap,
+    redacted_url: &str,
+    pinned_etag: &mut Option<String>,
+) -> Result<(), RangeSpanError> {
+    if let Some(expected_tag) = pinned_etag.as_deref() {
+        if strong_etag(headers) != Some(expected_tag) {
+            return Err(RangeSpanError::Fatal(CoreError::DownloadFailed {
+                url: redacted_url.to_owned(),
+                message: String::from("server ETag rotated during delta range fetch"),
+            }));
+        }
+    } else if let Some(tag) = strong_etag(headers) {
+        *pinned_etag = Some(tag.to_owned());
+    }
+    Ok(())
+}
+
+fn parse_multipart_byteranges_boundary(headers: &ureq::http::HeaderMap) -> Option<String> {
+    let raw = headers.get("content-type")?.to_str().ok()?;
+    let mut parts = raw.split(';').map(str::trim);
+    let media_type = parts.next()?;
+    if !media_type.eq_ignore_ascii_case("multipart/byteranges") {
+        return None;
+    }
+    for param in parts {
+        let Some((key, val)) = param.split_once('=') else {
+            continue;
+        };
+        if !key.trim().eq_ignore_ascii_case("boundary") {
+            continue;
+        }
+        let cleaned = val
+            .trim()
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or_else(|| val.trim());
+        if !cleaned.is_empty()
+            && cleaned.len() <= 128
+            && !cleaned.bytes().any(|b| b.is_ascii_control())
+        {
+            return Some(cleaned.to_owned());
+        }
+    }
+    None
+}
+
+fn write_multipart_ranges_to_file<R: Read>(
+    reader: R,
+    dest_path: &Path,
+    redacted_url: &str,
+    boundary: &str,
+    batch: &[ByteRange],
+    expected_total_bytes: u64,
+) -> Result<u64, CoreError> {
+    let mut buf_reader = BufReader::new(reader);
+    let delim = format!("--{boundary}");
+    let close_delim = format!("--{boundary}--");
+    consume_multipart_preamble(&mut buf_reader, &delim, redacted_url)?;
+
+    let mut file = OpenOptions::new()
+        .write(true)
+        .open(dest_path)
+        .map_err(|err| CoreError::io("open dest file for multi-range", dest_path, &err))?;
+    let mut received = vec![false; batch.len()];
+    let mut total_written: u64 = 0;
+    let mut copy_buf = vec![0u8; DOWNLOAD_BUFFER_BYTES];
+
+    for _ in 0..batch.len() {
+        let span = read_multipart_part_range(&mut buf_reader, expected_total_bytes, redacted_url)?;
+        let slot_idx = batch
+            .iter()
+            .enumerate()
+            .find(|(idx, candidate)| **candidate == span && received.get(*idx) == Some(&false))
+            .map(|(idx, _)| idx)
+            .ok_or_else(|| CoreError::DownloadFailed {
+                url: redacted_url.to_owned(),
+                message: String::from("multipart/byteranges returned unexpected or duplicate span"),
+            })?;
+        file.seek(SeekFrom::Start(span.start))
+            .map_err(|err| CoreError::io("seek multi-range offset", dest_path, &err))?;
+        let part_len = span.len_bytes();
+        copy_exact_bytes(
+            &mut buf_reader,
+            &mut file,
+            dest_path,
+            redacted_url,
+            part_len,
+            &mut copy_buf,
+        )?;
+        if let Some(flag) = received.get_mut(slot_idx) {
+            *flag = true;
+        }
+        total_written = total_written.saturating_add(part_len);
+
+        let is_closed =
+            consume_next_multipart_boundary(&mut buf_reader, &delim, &close_delim, redacted_url)?;
+        if is_closed {
+            break;
+        }
+    }
+
+    if !received.iter().all(|flag| *flag) {
+        return Err(CoreError::DownloadFailed {
+            url: redacted_url.to_owned(),
+            message: String::from("multipart/byteranges response omitted requested spans"),
+        });
+    }
+    file.sync_data()
+        .map_err(|err| CoreError::io("sync multi-range data", dest_path, &err))?;
+    Ok(total_written)
+}
+
+fn consume_multipart_preamble<R: BufRead>(
+    reader: &mut R,
+    delim: &str,
+    redacted_url: &str,
+) -> Result<(), CoreError> {
+    let mut line = String::new();
+    for _ in 0..MULTIPART_PREAMBLE_LINES_MAX {
+        if !read_line_bounded(reader, &mut line, redacted_url)? {
+            break;
+        }
+        if line.trim_end_matches(['\r', '\n', ' ', '\t']) == delim {
+            return Ok(());
+        }
+    }
+    Err(CoreError::DownloadFailed {
+        url: redacted_url.to_owned(),
+        message: String::from("multipart/byteranges missing opening boundary"),
+    })
+}
+
+fn read_multipart_part_range<R: BufRead>(
+    reader: &mut R,
+    expected_total_bytes: u64,
+    redacted_url: &str,
+) -> Result<ByteRange, CoreError> {
+    let mut line = String::new();
+    let mut found: Option<ByteRange> = None;
+    for _ in 0..MULTIPART_HEADERS_MAX {
+        if !read_line_bounded(reader, &mut line, redacted_url)? {
+            return Err(CoreError::DownloadFailed {
+                url: redacted_url.to_owned(),
+                message: String::from("multipart/byteranges part truncated in headers"),
+            });
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            return found.ok_or_else(|| CoreError::DownloadFailed {
+                url: redacted_url.to_owned(),
+                message: String::from("multipart/byteranges part missing Content-Range"),
+            });
+        }
+        if let Some((key, value)) = trimmed.split_once(':')
+            && key.trim().eq_ignore_ascii_case("content-range")
+        {
+            found = parse_content_range_span(value, expected_total_bytes);
+        }
+    }
+    Err(CoreError::DownloadFailed {
+        url: redacted_url.to_owned(),
+        message: String::from("multipart/byteranges part headers exceeded line cap"),
+    })
+}
+
+fn consume_next_multipart_boundary<R: BufRead>(
+    reader: &mut R,
+    delim: &str,
+    close_delim: &str,
+    redacted_url: &str,
+) -> Result<bool, CoreError> {
+    let mut line = String::new();
+    for _ in 0..4 {
+        if !read_line_bounded(reader, &mut line, redacted_url)? {
+            return Err(CoreError::DownloadFailed {
+                url: redacted_url.to_owned(),
+                message: String::from("multipart/byteranges missing closing boundary"),
+            });
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n', ' ', '\t']);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == close_delim {
+            return Ok(true);
+        }
+        if trimmed == delim {
+            return Ok(false);
+        }
+        return Err(CoreError::DownloadFailed {
+            url: redacted_url.to_owned(),
+            message: String::from("multipart/byteranges unexpected delimiter"),
+        });
+    }
+    Err(CoreError::DownloadFailed {
+        url: redacted_url.to_owned(),
+        message: String::from("multipart/byteranges excessive blank lines before boundary"),
+    })
+}
+
+fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    out: &mut String,
+    redacted_url: &str,
+) -> Result<bool, CoreError> {
+    out.clear();
+    let mut raw = Vec::new();
+    let mut limited = reader.take((MULTIPART_LINE_BYTES_MAX as u64).saturating_add(1));
+    let got = retry_interrupted(|| limited.read_until(b'\n', &mut raw)).map_err(|_| {
+        CoreError::DownloadFailed {
+            url: redacted_url.to_owned(),
+            message: String::from("failed reading multipart header line"),
+        }
+    })?;
+    if got == 0 {
+        return Ok(false);
+    }
+    if raw.len() > MULTIPART_LINE_BYTES_MAX {
+        return Err(CoreError::DownloadFailed {
+            url: redacted_url.to_owned(),
+            message: String::from("multipart header line exceeded length cap"),
+        });
+    }
+    let text = std::str::from_utf8(&raw).map_err(|_| CoreError::DownloadFailed {
+        url: redacted_url.to_owned(),
+        message: String::from("multipart header line is not valid UTF-8"),
+    })?;
+    out.push_str(text);
+    Ok(true)
+}
+
+fn copy_exact_bytes<R: Read>(
+    reader: &mut R,
+    file: &mut File,
+    dest_path: &Path,
+    redacted_url: &str,
+    expected_len: u64,
+    buffer: &mut [u8],
+) -> Result<(), CoreError> {
+    let mut remaining = expected_len;
+    while remaining > 0 {
+        let want = usize::try_from(remaining.min(buffer.len() as u64)).unwrap_or(buffer.len());
+        let slice = buffer.get_mut(..want).unwrap_or(&mut []);
+        let read_count =
+            retry_interrupted(|| reader.read(slice)).map_err(|_| CoreError::DownloadFailed {
+                url: redacted_url.to_owned(),
+                message: String::from("multipart range body read failed"),
+            })?;
+        if read_count == 0 {
+            return Err(CoreError::DownloadFailed {
+                url: redacted_url.to_owned(),
+                message: String::from("multipart range body truncated before Content-Range length"),
+            });
+        }
+        let valid = buffer.get(..read_count).unwrap_or(&[]);
+        write_all_bounded(file, valid)
+            .map_err(|err| CoreError::io("write multipart range body", dest_path, &err))?;
+        remaining = remaining.saturating_sub(read_count as u64);
+    }
+    Ok(())
+}
+
+fn parse_content_range_span(header: &str, expected_total: u64) -> Option<ByteRange> {
+    let rest = header.trim().strip_prefix("bytes ")?;
+    let (range_part, total_part) = rest.trim().split_once('/')?;
+    let parsed_total = total_part.trim().parse::<u64>().ok()?;
+    if parsed_total != expected_total {
+        return None;
+    }
+    let (s, e) = range_part.trim().split_once('-')?;
+    let start = s.trim().parse::<u64>().ok()?;
+    let end_inclusive = e.trim().parse::<u64>().ok()?;
+    (start <= end_inclusive && end_inclusive < expected_total).then_some(ByteRange {
+        start,
+        end_inclusive,
+    })
 }
 
 #[expect(
@@ -736,7 +1304,18 @@ impl ArtifactDownloader for NativeRangeDownloader {
             MIRROR_PROBE_TIMEOUT_SECS,
             on_event,
         )?;
+        self.download_with_probed_mirror(request, &mirror, &part_path, on_event)
+    }
+}
 
+impl NativeRangeDownloader {
+    fn download_with_probed_mirror(
+        &self,
+        request: &ArtifactDownloadRequest,
+        mirror: &MirrorProbeResult,
+        part_path: &Path,
+        on_event: &mut dyn FnMut(&DownloadEvent),
+    ) -> Result<ArtifactDownloadResult, CoreError> {
         let connections = clamped_connections(request.connections);
         let min_chunk = request.min_chunk_bytes.max(1);
         let use_parallel = mirror.supports_ranges
@@ -750,25 +1329,25 @@ impl ArtifactDownloader for NativeRangeDownloader {
             connections: if use_parallel { connections } else { 1 },
         });
 
-        let state_path = chunks_state_path(&part_path);
+        let state_path = chunks_state_path(part_path);
         if !use_parallel
-            || self.download_parallel_chunks(request, &mirror, &part_path, &state_path, on_event)?
+            || self.download_parallel_chunks(request, mirror, part_path, &state_path, on_event)?
                 == ParallelOutcome::FallbackSingleStream
         {
             remove_chunk_plan(&state_path)?;
-            self.download_single_stream(request, &mirror.url, &part_path, on_event)?;
+            self.download_single_stream(request, &mirror.url, part_path, on_event)?;
         }
 
         let (sha256, bytes) =
-            verify_downloaded_file(&part_path, Some(&state_path), request, on_event)?;
+            verify_downloaded_file(part_path, Some(&state_path), request, on_event)?;
         remove_file_best_effort(&state_path);
         on_event(&DownloadEvent::Completed {
-            path: part_path.clone(),
+            path: part_path.to_path_buf(),
             sha256: sha256.clone(),
             bytes,
         });
         Ok(ArtifactDownloadResult {
-            part_path,
+            part_path: part_path.to_path_buf(),
             selected_url: redact_url_for_diagnostics(&mirror.url),
             sha256,
             bytes,
@@ -1405,7 +1984,8 @@ impl ArtifactDownloader for Aria2cDownloader {
             on_event,
         )?;
         if mirror.url.contains(['?', '#']) {
-            return NativeRangeDownloader::default().download_artifact(request, on_event);
+            return NativeRangeDownloader::default()
+                .download_with_probed_mirror(request, &mirror, &part_path, on_event);
         }
         let connections = clamped_connections(request.connections);
         on_event(&DownloadEvent::DownloadStarted {
@@ -1415,29 +1995,28 @@ impl ArtifactDownloader for Aria2cDownloader {
         });
 
         let cookie_guard = create_cookie_jar_guard(request, &mirror.url)?;
-        let output = run_aria2c_command(
+        let aria2_control = aria2_control_path(&part_path);
+        let run_res = run_aria2c_command(
             &self.binary_path,
             request,
             &mirror.url,
             connections,
             cookie_guard.as_ref().map(CookieFileGuard::path),
-        )?;
+        );
         drop(cookie_guard);
 
-        let redacted = redact_url_for_diagnostics(&mirror.url);
-        if output.timed_out {
-            return Err(CoreError::DownloadFailed {
-                url: redacted,
-                message: format!("aria2c timed out after {ARIA2C_DOWNLOAD_TIMEOUT_SECS}s"),
-            });
-        }
-        if !output.success {
-            return Err(CoreError::DownloadFailed {
-                url: redacted,
-                message: format!("aria2c exited with status {:?}", output.exit_code),
-            });
+        let aria2_ok = matches!(
+            run_res,
+            Ok(ref out) if !out.timed_out && out.success
+        );
+        if !aria2_ok {
+            remove_file_best_effort(&aria2_control);
+            remove_file_best_effort(&part_path);
+            return NativeRangeDownloader::default()
+                .download_with_probed_mirror(request, &mirror, &part_path, on_event);
         }
 
+        remove_file_best_effort(&aria2_control);
         let (sha256, bytes) = verify_downloaded_file(&part_path, None, request, on_event)?;
         on_event(&DownloadEvent::Completed {
             path: part_path.clone(),
@@ -1452,6 +2031,10 @@ impl ArtifactDownloader for Aria2cDownloader {
             backend: "aria2c",
         })
     }
+}
+
+fn aria2_control_path(part_path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.aria2", part_path.display()))
 }
 
 fn run_aria2c_command(
@@ -1896,7 +2479,7 @@ fn parse_and_verify_content_range(
 
 #[cfg(test)]
 mod tests {
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::Write;
     use std::net::TcpListener;
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
@@ -2594,5 +3177,267 @@ mod tests {
         handle.join().unwrap();
         assert!(!res.selected_url.contains("token=secret"));
         assert_eq!(fs::read(&res.part_path).unwrap(), *payload);
+    }
+
+    fn spawn_multi_range_server(
+        payload: Arc<[u8]>,
+        support_multipart: bool,
+        stop_flag: Arc<AtomicBool>,
+    ) -> (String, Arc<AtomicUsize>, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let count_clone = Arc::clone(&req_count);
+
+        let handle = thread::spawn(move || {
+            while !stop_flag.load(Ordering::SeqCst) {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(conn) => conn,
+                    Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                count_clone.fetch_add(1, Ordering::SeqCst);
+                serve_multi_range_connection(&mut stream, &payload, support_multipart);
+            }
+        });
+        (format!("http://{addr}"), req_count, handle)
+    }
+
+    fn parse_multi_range_specs(rest: &str, max_idx: usize) -> Vec<(usize, usize)> {
+        rest.trim()
+            .split(',')
+            .filter_map(|spec| {
+                let (s, e) = spec.trim().split_once('-')?;
+                let start = s.parse::<usize>().ok()?;
+                let end = e.parse::<usize>().ok()?;
+                Some((start, end.min(max_idx)))
+            })
+            .collect()
+    }
+
+    fn serve_multi_range_connection(
+        stream: &mut std::net::TcpStream,
+        payload: &[u8],
+        support_multipart: bool,
+    ) {
+        if let Err(_err) = stream.set_nonblocking(false) {}
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut req_line = String::new();
+        if reader.read_line(&mut req_line).is_err() {
+            return;
+        }
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+                break;
+            }
+            if let Some(rest) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                spans.extend(parse_multi_range_specs(
+                    rest,
+                    payload.len().saturating_sub(1),
+                ));
+            }
+        }
+        if spans.len() == 1 {
+            let (start, end) = spans[0];
+            let slice = &payload[start..=end];
+            let hdr = format!(
+                "HTTP/1.1 206 Partial Content\r\nETag: \"mr-v1\"\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len(),
+                slice.len()
+            );
+            if let Err(_err) = stream
+                .write_all(hdr.as_bytes())
+                .and_then(|()| stream.write_all(slice))
+            {}
+            return;
+        }
+        if spans.len() > 1 && support_multipart {
+            let boundary = "XTOOLBOX_MR_BOUNDARY";
+            let mut body = Vec::new();
+            for (start, end) in spans {
+                let part_hdr = format!(
+                    "--{boundary}\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes {start}-{end}/{}\r\n\r\n",
+                    payload.len()
+                );
+                body.extend_from_slice(part_hdr.as_bytes());
+                body.extend_from_slice(&payload[start..=end]);
+                body.extend_from_slice(b"\r\n");
+            }
+            body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+            let hdr = format!(
+                "HTTP/1.1 206 Partial Content\r\nETag: \"mr-v1\"\r\nContent-Type: multipart/byteranges; boundary=\"{boundary}\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            if let Err(_err) = stream
+                .write_all(hdr.as_bytes())
+                .and_then(|()| stream.write_all(&body))
+            {}
+            return;
+        }
+        let hdr = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        );
+        if let Err(_err) = stream
+            .write_all(hdr.as_bytes())
+            .and_then(|()| stream.write_all(payload))
+        {}
+    }
+
+    fn run_range_batch_case(
+        payload: &Arc<[u8]>,
+        ranges: &[ByteRange],
+        support_multipart: bool,
+        dest: &Path,
+    ) -> (u64, usize, Vec<u8>) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (url, hits, handle) =
+            spawn_multi_range_server(Arc::clone(payload), support_multipart, Arc::clone(&stop));
+        fs::write(dest, vec![0u8; payload.len()]).unwrap();
+        let bytes = NativeRangeDownloader::new(5)
+            .fetch_ranges_into_file(
+                &format!("{url}/asset.tar.gz"),
+                dest,
+                ranges,
+                RangeFetchOptions {
+                    expected_total_bytes: payload.len() as u64,
+                    allow_loopback_http: true,
+                    allow_non_apple_https: true,
+                    retries_max: 2,
+                },
+            )
+            .unwrap();
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+        (bytes, hits.load(Ordering::SeqCst), fs::read(dest).unwrap())
+    }
+
+    #[test]
+    fn fetch_ranges_coalesces_adjacent_batches_multipart_and_falls_back_cleanly() {
+        let payload: Arc<[u8]> = Arc::from(
+            (0..8_192u32)
+                .map(|i| u8::try_from((i * 13 + 7) % 251).unwrap())
+                .collect::<Vec<_>>(),
+        );
+        let dir = TempDir::new().unwrap();
+        let ranges = vec![
+            ByteRange {
+                start: 512,
+                end_inclusive: 1_023,
+            },
+            ByteRange {
+                start: 0,
+                end_inclusive: 511,
+            },
+            ByteRange {
+                start: 3_072,
+                end_inclusive: 3_583,
+            },
+            ByteRange {
+                start: 7_168,
+                end_inclusive: 8_191,
+            },
+        ];
+
+        let (bytes_mp, hits_mp, written_mp) =
+            run_range_batch_case(&payload, &ranges, true, &dir.path().join("multi.part"));
+        assert_eq!(bytes_mp, 1_024 + 512 + 1_024);
+        assert_eq!(hits_mp, 1);
+        assert_eq!(&written_mp[0..1_024], &payload[0..1_024]);
+        assert_eq!(&written_mp[3_072..3_584], &payload[3_072..3_584]);
+        assert_eq!(&written_mp[7_168..8_192], &payload[7_168..8_192]);
+
+        let (bytes_sr, hits_sr, written_sr) =
+            run_range_batch_case(&payload, &ranges, false, &dir.path().join("single.part"));
+        assert_eq!(bytes_sr, 1_024 + 512 + 1_024);
+        // 1 multi-range probe + 3 coalesced single-range requests = 4 total.
+        assert_eq!(hits_sr, 4);
+        assert_eq!(written_sr, written_mp);
+    }
+
+    #[test]
+    fn probe_fastest_mirror_deduplicates_candidates_and_selects_fastest() {
+        let payload: Arc<[u8]> = Arc::from(b"mirror-dedup-fixture".as_slice());
+        let stop = Arc::new(AtomicBool::new(false));
+        let (slow_url, slow_hits, slow_h) =
+            spawn_range_server(Arc::clone(&payload), 100, true, Arc::clone(&stop));
+        let (fast_url, fast_hits, fast_h) =
+            spawn_range_server(Arc::clone(&payload), 0, true, Arc::clone(&stop));
+
+        let candidates = vec![
+            format!("{slow_url}/a.dmg"),
+            format!("{fast_url}/a.dmg"),
+            format!("{slow_url}/a.dmg"),
+            format!("{fast_url}/a.dmg"),
+        ];
+        let mut started_count = 0usize;
+        let winner = probe_fastest_mirror(&candidates, None, true, 5, &mut |ev| {
+            if let DownloadEvent::MirrorProbeStarted { candidate_count } = ev {
+                started_count = *candidate_count;
+            }
+        })
+        .unwrap();
+        stop.store(true, Ordering::SeqCst);
+        slow_h.join().unwrap();
+        fast_h.join().unwrap();
+
+        assert_eq!(started_count, 2);
+        assert_eq!(slow_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(fast_hits.load(Ordering::SeqCst), 1);
+        assert!(winner.url.starts_with(&fast_url));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn aria2c_selection_requires_sha256_and_falls_back_cleanly_on_aria2c_failure() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let payload: Arc<[u8]> = Arc::from(b"aria2c-fallback-verified-payload".as_slice());
+        let sha = sha256_hex(&payload);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (url, hits, handle) =
+            spawn_range_server(Arc::clone(&payload), 0, true, Arc::clone(&stop));
+
+        let dir = TempDir::new().unwrap();
+        let bin_dir = dir.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let failing_aria2c = bin_dir.join("aria2c");
+        fs::write(&failing_aria2c, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&failing_aria2c, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut req = ArtifactDownloadRequest {
+            mirror_urls: vec![format!("{url}/Xcode.xip")],
+            destination_dir: dir.path().join("dl"),
+            filename: String::from("Xcode.xip.part"),
+            expected_sha256: None,
+            expected_bytes: payload.len() as u64,
+            connections: 2,
+            min_chunk_bytes: 1_024,
+            disk_space_floor_bytes: 1_024,
+            retries_max: 1,
+            allow_loopback_http: true,
+            cookies: None,
+        };
+        let without_sha = select_artifact_downloader_for_request(&req, bin_dir.to_str());
+        assert_eq!(without_sha.backend_name(), "native-range");
+
+        req.expected_sha256 = Some(sha);
+        let with_sha = select_artifact_downloader_for_request(&req, bin_dir.to_str());
+        assert_eq!(with_sha.backend_name(), "aria2c");
+
+        let result = with_sha.download_artifact(&req, &mut |_| {}).unwrap();
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+
+        assert_eq!(result.backend, "native-range");
+        assert_eq!(fs::read(&result.part_path).unwrap(), *payload);
+        // 1 HEAD probe (no double-probe!) + 1 GET fallback = 2 requests total.
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 }

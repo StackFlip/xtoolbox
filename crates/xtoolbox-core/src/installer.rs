@@ -1,7 +1,9 @@
 //! Unified 10-step component installer, self-updater, and package-manager guard (ADR-002).
 
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -11,7 +13,9 @@ use crate::atomic::{ensure_dir, remove_dir_best_effort, remove_file_best_effort}
 use crate::config::ToolboxConfig;
 use crate::downloader::DownloadClient;
 use crate::env_setup::write_env_snippets;
-use crate::manifest::{AssetSpec, CompatEvaluation, ComponentId, SignedManifest, host_asset_key};
+use crate::manifest::{
+    ASSET_BYTES_MAX, AssetSpec, CompatEvaluation, ComponentId, SignedManifest, host_asset_key,
+};
 use crate::paths::ToolboxPaths;
 use crate::store::{ActivationResult, ComponentStore, InstallSentinel, RollbackResult};
 use crate::swift::{
@@ -20,8 +24,11 @@ use crate::swift::{
 };
 use crate::zsync::{
     ZsyncAttemptOutcome, ZsyncDownloadRequest, is_safe_seed_file, try_zsync_delta_download,
+    write_deterministic_rsyncable_tar_gz,
 };
 use crate::{CoreError, TOOLBOX_VERSION, unix_timestamp_secs, validate_version_str};
+
+static ZSYNC_SEED_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// Detected external package manager owning the running `xtoolbox` binary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -505,35 +512,114 @@ fn download_stage_and_commit(req: &StageRequest<'_>) -> Result<(), CoreError> {
     Ok(())
 }
 
+enum PreparedZsyncSeed {
+    Direct(PathBuf),
+    TemporaryTarball(PathBuf),
+}
+
+impl PreparedZsyncSeed {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Direct(path) | Self::TemporaryTarball(path) => path,
+        }
+    }
+}
+
+impl Drop for PreparedZsyncSeed {
+    fn drop(&mut self) {
+        if let Self::TemporaryTarball(path) = self {
+            remove_file_best_effort(path);
+        }
+    }
+}
+
+fn is_tar_gz_url(url: &str) -> bool {
+    let url_no_frag = url.split('#').next().unwrap_or(url);
+    let clean_url = url_no_frag.split('?').next().unwrap_or(url_no_frag);
+    let url_path = Path::new(clean_url);
+    let is_tgz = url_path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("tgz"));
+    clean_url.to_ascii_lowercase().ends_with(".tar.gz") || is_tgz
+}
+
+fn deterministic_tarball_entry_path(component: ComponentId) -> Option<&'static str> {
+    match component {
+        ComponentId::Xtoolbox => Some("bin/xtoolbox"),
+        ComponentId::Xsim => Some("bin/xsim"),
+        ComponentId::Xdev => Some("bin/xdev"),
+        ComponentId::Xtool | ComponentId::Swift => None,
+    }
+}
+
+fn resolve_active_zsync_seed(
+    req: &StageRequest<'_>,
+    downloads_dir: &Path,
+) -> Option<PreparedZsyncSeed> {
+    if req.component == ComponentId::Swift {
+        return None;
+    }
+    let active_version = req.store.active_version(req.component).ok().flatten()?;
+    let exec_path = req
+        .store
+        .executable_path_for_version(req.component, &active_version, &IsolatedSwiftlyProvider)
+        .ok()
+        .flatten()?;
+    if !is_safe_seed_file(&exec_path) {
+        return None;
+    }
+    if !is_tar_gz_url(&req.asset.url) {
+        return Some(PreparedZsyncSeed::Direct(exec_path));
+    }
+    let entry_path = deterministic_tarball_entry_path(req.component)?;
+    let nonce = ZSYNC_SEED_NONCE.fetch_add(1, Ordering::Relaxed);
+    let seed_tar = downloads_dir.join(format!(
+        ".{}-seed.{}.{nonce}.tar.gz",
+        req.component.as_str(),
+        std::process::id()
+    ));
+    let out_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&seed_tar)
+        .ok()?;
+    let guard = PreparedZsyncSeed::TemporaryTarball(seed_tar);
+    write_deterministic_rsyncable_tar_gz(
+        &exec_path,
+        entry_path,
+        out_file,
+        guard.path(),
+        ASSET_BYTES_MAX,
+    )
+    .ok()?;
+    Some(guard)
+}
+
 fn download_component_part(req: &StageRequest<'_>) -> Result<PathBuf, CoreError> {
-    if req.component == ComponentId::Xtool
-        && let Some(zsync_url) = req.asset.zsync.as_deref()
-        && let Ok(Some(seed_path)) = req
-            .store
-            .active_executable_path(ComponentId::Xtool, &IsolatedSwiftlyProvider)
-        && is_safe_seed_file(&seed_path)
-    {
+    if let Some(zsync_url) = req.asset.zsync.as_deref() {
         validate_version_str(req.version)?;
         let downloads_dir = req.paths.downloads_dir();
         ensure_dir(&downloads_dir)?;
-        let part_path =
-            downloads_dir.join(format!("{}-{}.part", req.component.as_str(), req.version));
-        let range_dl = NativeRangeDownloader::default();
-        let zsync_req = ZsyncDownloadRequest {
-            zsync_url,
-            fallback_asset_url: &req.asset.url,
-            seed_path: &seed_path,
-            part_path: &part_path,
-            expected_bytes: req.asset.bytes,
-            expected_sha256: &req.asset.sha256,
-            allow_loopback_http: req.downloader.allow_loopback_http(),
-        };
-        if let Ok(ZsyncAttemptOutcome::Completed { part_path, .. }) =
-            try_zsync_delta_download(req.downloader, &range_dl, &zsync_req)
-        {
-            return Ok(part_path);
+        if let Some(seed) = resolve_active_zsync_seed(req, &downloads_dir) {
+            let part_path =
+                downloads_dir.join(format!("{}-{}.part", req.component.as_str(), req.version));
+            let range_dl = NativeRangeDownloader::default();
+            let zsync_req = ZsyncDownloadRequest {
+                zsync_url,
+                fallback_asset_url: &req.asset.url,
+                seed_path: seed.path(),
+                part_path: &part_path,
+                expected_bytes: req.asset.bytes,
+                expected_sha256: &req.asset.sha256,
+                allow_loopback_http: req.downloader.allow_loopback_http(),
+            };
+            if let Ok(ZsyncAttemptOutcome::Completed { part_path, .. }) =
+                try_zsync_delta_download(req.downloader, &range_dl, &zsync_req)
+            {
+                return Ok(part_path);
+            }
+            remove_file_best_effort(&part_path);
         }
-        remove_file_best_effort(&part_path);
     }
 
     req.downloader
@@ -546,13 +632,7 @@ fn stage_asset(
     component: ComponentId,
     asset: &AssetSpec,
 ) -> Result<(), CoreError> {
-    let url_no_frag = asset.url.split('#').next().unwrap_or(asset.url.as_str());
-    let clean_url = url_no_frag.split('?').next().unwrap_or(url_no_frag);
-    let url_path = Path::new(clean_url);
-    let is_tgz = url_path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("tgz"));
-    if clean_url.to_ascii_lowercase().ends_with(".tar.gz") || is_tgz {
+    if is_tar_gz_url(&asset.url) {
         let _ = extract_tar_gz_safe(part_path, staging_dir)?;
         return Ok(());
     }
@@ -1550,77 +1630,115 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn build_multipart_test_response(
+        body: &[u8],
+        ranges: &[(usize, usize)],
+    ) -> (String, Vec<u8>, usize) {
+        let boundary = "XTOOLBOX_ZSYNC_TEST_B";
+        let mut mp = Vec::new();
+        let mut raw_bytes = 0usize;
+        for &(a, b) in ranges {
+            let end = b.min(body.len().saturating_sub(1));
+            let slice = &body[a..=end];
+            raw_bytes = raw_bytes.saturating_add(slice.len());
+            mp.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes {a}-{end}/{}\r\n\r\n",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+            mp.extend_from_slice(slice);
+            mp.extend_from_slice(b"\r\n");
+        }
+        mp.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        let hdr = format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Type: multipart/byteranges; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            mp.len()
+        );
+        (hdr, mp, raw_bytes)
+    }
+
+    #[cfg(unix)]
     fn serve_zsync_upgrade_request(
         stream: &mut std::net::TcpStream,
         routes: &[(&'static str, Vec<u8>)],
         range_hits: &std::sync::atomic::AtomicUsize,
-        bytes_on_v2: &std::sync::atomic::AtomicU64,
+        bytes_on_v2: &AtomicU64,
     ) {
-        use std::sync::atomic::Ordering;
-
         let mut reader = BufReader::new(stream.try_clone().unwrap());
         let mut req_line = String::new();
         if reader.read_line(&mut req_line).is_err() {
             return;
         }
         let path = req_line.split_whitespace().nth(1).unwrap_or("/").to_owned();
-        let range = parse_test_range_header(&mut reader);
+        let ranges = parse_test_range_headers(&mut reader);
         let Some((_, body)) = routes.iter().find(|(p, _)| *p == path) else {
             if let Err(_err) = stream.write_all(
                 b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             ) {}
             return;
         };
-        let (hdr, payload_slice): (String, &[u8]) = if let Some((a, b)) = range {
-            let end = b.min(body.len().saturating_sub(1));
-            range_hits.fetch_add(1, Ordering::SeqCst);
-            (
-                format!(
-                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {a}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len(),
-                    end - a + 1
-                ),
-                &body[a..=end],
-            )
-        } else {
-            (
+        let (hdr, payload_owned, payload_bytes) = match ranges.as_slice() {
+            [] => (
                 format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 ),
-                body.as_slice(),
-            )
+                body.clone(),
+                body.len(),
+            ),
+            &[(a, b)] => {
+                let end = b.min(body.len().saturating_sub(1));
+                range_hits.fetch_add(1, Ordering::SeqCst);
+                let slice = &body[a..=end];
+                (
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {a}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len(),
+                        slice.len()
+                    ),
+                    slice.to_vec(),
+                    slice.len(),
+                )
+            }
+            many => {
+                range_hits.fetch_add(1, Ordering::SeqCst);
+                build_multipart_test_response(body, many)
+            }
         };
-        if path == "/xtool-1.25.0.AppImage" || path == "/xtool-1.25.1.AppImage" {
-            bytes_on_v2.fetch_add(
-                u64::try_from(payload_slice.len()).unwrap_or(0),
-                Ordering::SeqCst,
-            );
+        if matches!(
+            path.as_str(),
+            "/xtool-1.25.0.AppImage" | "/xtool-1.25.1.AppImage" | "/xtoolbox-1.1.0.tar.gz"
+        ) {
+            bytes_on_v2.fetch_add(u64::try_from(payload_bytes).unwrap_or(0), Ordering::SeqCst);
         }
         if let Err(_err) = stream
             .write_all(hdr.as_bytes())
-            .and_then(|()| stream.write_all(payload_slice))
+            .and_then(|()| stream.write_all(&payload_owned))
         {}
     }
 
     #[cfg(unix)]
-    fn parse_test_range_header(
+    fn parse_test_range_headers(
         reader: &mut BufReader<std::net::TcpStream>,
-    ) -> Option<(usize, usize)> {
-        let mut range = None;
+    ) -> Vec<(usize, usize)> {
+        let mut spans = Vec::new();
         loop {
             let mut line = String::new();
             if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
                 break;
             }
-            if let Some(rest) = line.to_ascii_lowercase().strip_prefix("range: bytes=")
-                && let Some((s, e)) = rest.trim().split_once('-')
-                && let (Ok(a), Ok(b)) = (s.parse::<usize>(), e.parse::<usize>())
-            {
-                range = Some((a, b));
-            }
+            let lower = line.to_ascii_lowercase();
+            let Some(rest) = lower.strip_prefix("range: bytes=") else {
+                continue;
+            };
+            spans.extend(rest.trim().split(',').filter_map(|spec| {
+                let (s, e) = spec.trim().split_once('-')?;
+                Some((s.parse::<usize>().ok()?, e.parse::<usize>().ok()?))
+            }));
         }
-        range
+        spans
     }
 
     #[cfg(unix)]
@@ -1628,7 +1746,7 @@ mod tests {
         base_url: String,
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
         range_hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-        bytes_on_v2: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        bytes_on_v2: std::sync::Arc<AtomicU64>,
         handle: Option<thread::JoinHandle<()>>,
     }
 
@@ -1638,10 +1756,8 @@ mod tests {
         routes: &[(&'static str, Vec<u8>)],
         stop: &std::sync::atomic::AtomicBool,
         range_hits: &std::sync::atomic::AtomicUsize,
-        bytes_on_v2: &std::sync::atomic::AtomicU64,
+        bytes_on_v2: &AtomicU64,
     ) {
-        use std::sync::atomic::Ordering;
-
         while !stop.load(Ordering::SeqCst) {
             let Ok((mut stream, _)) = listener.accept() else {
                 thread::sleep(std::time::Duration::from_millis(5));
@@ -1656,7 +1772,7 @@ mod tests {
     impl ZsyncTestServer {
         fn start(routes: Vec<(&'static str, Vec<u8>)>) -> Self {
             use std::sync::Arc;
-            use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+            use std::sync::atomic::{AtomicBool, AtomicUsize};
 
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
@@ -1689,7 +1805,6 @@ mod tests {
     #[cfg(unix)]
     impl Drop for ZsyncTestServer {
         fn drop(&mut self) {
-            use std::sync::atomic::Ordering;
             self.stop.store(true, Ordering::SeqCst);
             if let Some(handle) = self.handle.take() {
                 drop(handle.join());
@@ -1742,8 +1857,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn xtool_upgrade_uses_zsync_delta_range_and_falls_back_on_missing_zsync() {
-        use std::sync::atomic::Ordering;
-
         let dir = TempDir::new().unwrap();
         let paths = ToolboxPaths::resolve(&EnvSnapshot {
             xtoolbox_home: Some(dir.path().to_path_buf()),
@@ -1803,5 +1916,171 @@ mod tests {
                 .unwrap();
         assert_eq!(out3.version, "1.25.1");
         assert_eq!(srv.bytes_on_v2.load(Ordering::SeqCst), 1_024 + 16_384);
+    }
+
+    #[cfg(unix)]
+    fn make_mock_xtoolbox_binary(version: &str, patch_mid: bool) -> Vec<u8> {
+        let mut out = format!("#!/bin/sh\necho 'xtoolbox {version}'\nexit 0\n#").into_bytes();
+        let header_len = out.len();
+        out.resize(256 * 1024, b'#');
+        let mut state: u32 = 0x51a7_29c3;
+        for (idx, byte) in out[header_len..].iter_mut().enumerate() {
+            if idx % 16 < 4 {
+                *byte = u8::try_from((idx / 16) % 251).unwrap();
+            } else {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *byte = u8::try_from((state >> 24) & 0xff).unwrap();
+            }
+        }
+        if patch_mid {
+            for byte in &mut out[128 * 1024..128 * 1024 + 256] {
+                *byte ^= 0x5a;
+            }
+        }
+        out
+    }
+
+    #[cfg(unix)]
+    fn build_rsyncable_xtoolbox_fixture(dir: &Path) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        use crate::zsync::{
+            ZSYNC_DEFAULT_BLOCKSIZE, ZsyncBuildOptions, ZsyncHashLengths, build_zsync_for_file,
+        };
+
+        let bin1_path = dir.join("xtoolbox-1.0.0.bin");
+        let bin2_path = dir.join("xtoolbox-1.1.0.bin");
+        fs::write(&bin1_path, make_mock_xtoolbox_binary("1.0.0", false)).unwrap();
+        fs::write(&bin2_path, make_mock_xtoolbox_binary("1.1.0", true)).unwrap();
+
+        let tar1_path = dir.join("xtoolbox-1.0.0.tar.gz");
+        let tar2_path = dir.join("xtoolbox-1.1.0.tar.gz");
+        write_deterministic_rsyncable_tar_gz(
+            &bin1_path,
+            "bin/xtoolbox",
+            fs::File::create(&tar1_path).unwrap(),
+            &tar1_path,
+            ASSET_BYTES_MAX,
+        )
+        .unwrap();
+        write_deterministic_rsyncable_tar_gz(
+            &bin2_path,
+            "bin/xtoolbox",
+            fs::File::create(&tar2_path).unwrap(),
+            &tar2_path,
+            ASSET_BYTES_MAX,
+        )
+        .unwrap();
+        let tar1 = fs::read(&tar1_path).unwrap();
+        let tar2 = fs::read(&tar2_path).unwrap();
+        let zsync2 = build_zsync_for_file(
+            &tar2_path,
+            &ZsyncBuildOptions {
+                filename: Some(String::from("xtoolbox-1.1.0.tar.gz")),
+                url: String::from("xtoolbox-1.1.0.tar.gz"),
+                blocksize: ZSYNC_DEFAULT_BLOCKSIZE,
+                hash_lengths: ZsyncHashLengths::default(),
+            },
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+        (tar1, tar2, zsync2)
+    }
+
+    #[cfg(unix)]
+    fn build_xtoolbox_zsync_manifests(
+        kp: &minisign::KeyPair,
+        key: &str,
+        base_url: &str,
+        tar1: &[u8],
+        tar2: &[u8],
+    ) -> (SignedManifest, SignedManifest) {
+        let m1 = build_signed_toolbox_manifest(
+            kp,
+            key,
+            base_url,
+            "1.0.0",
+            tar1,
+            "/xtoolbox-1.0.0.tar.gz",
+        );
+        let mut m2 = build_signed_toolbox_manifest(
+            kp,
+            key,
+            base_url,
+            "1.1.0",
+            tar2,
+            "/xtoolbox-1.1.0.tar.gz",
+        );
+        if let Some(asset) = m2.xtoolbox.assets.get_mut(key) {
+            asset.zsync = Some(format!("{base_url}/xtoolbox-1.1.0.tar.gz.zsync"));
+        }
+        (m1, m2)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn xtoolbox_self_upgrade_uses_rsyncable_zsync_delta_and_multirange() {
+        let dir = TempDir::new().unwrap();
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(dir.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        let (tar1, tar2, zsync2) = build_rsyncable_xtoolbox_fixture(dir.path());
+        let srv = ZsyncTestServer::start(vec![
+            ("/xtoolbox-1.0.0.tar.gz", tar1.clone()),
+            ("/xtoolbox-1.1.0.tar.gz", tar2.clone()),
+            ("/xtoolbox-1.1.0.tar.gz.zsync", zsync2),
+        ]);
+        let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let key = host_asset_key();
+        let (m1, m2) = build_xtoolbox_zsync_manifests(&kp, &key, &srv.base_url, &tar1, &tar2);
+        let cfg = ToolboxConfig::default();
+        let client = test_client();
+        let opts = InstallOptions {
+            allow_preview: false,
+            verify_smoke: true,
+            current_exe_path: Some(dir.path().join("bin/xtoolbox")),
+            current_toolbox_version: String::from("0.1.0-dev"),
+            asset_key_override: Some(key),
+        };
+        let out1 = install_from_manifest(
+            &paths,
+            &cfg,
+            &client,
+            &m1,
+            ComponentId::Xtoolbox,
+            None,
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(out1.version, "1.0.0");
+        let out2 = install_from_manifest(
+            &paths,
+            &cfg,
+            &client,
+            &m2,
+            ComponentId::Xtoolbox,
+            None,
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(out2.version, "1.1.0");
+        assert_eq!(out2.activation.previous_version.as_deref(), Some("1.0.0"));
+
+        let transferred = srv.bytes_on_v2.load(Ordering::SeqCst);
+        let tar2_len = tar2.len() as u64;
+        assert!(
+            transferred > 0 && transferred.saturating_mul(100) < tar2_len.saturating_mul(50),
+            "expected >50% real compressed delta savings, transferred {transferred}/{tar2_len} bytes"
+        );
+        assert_eq!(srv.range_hits.load(Ordering::SeqCst), 1);
+        assert!(
+            !fs::read_dir(paths.downloads_dir())
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|entry| entry.file_name().to_string_lossy().contains("seed"))
+        );
+        let rb = rollback_component(&paths, &cfg, ComponentId::Xtoolbox).unwrap();
+        assert_eq!(rb.restored_version, "1.0.0");
     }
 }

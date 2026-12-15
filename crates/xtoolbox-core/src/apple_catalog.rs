@@ -22,9 +22,9 @@ use crate::apple_store::{
     self, AppleArtifactKind, AppleArtifactRecord, DEFAULT_DISK_SPACE_FLOOR_BYTES, ImportOutcome,
 };
 use crate::artifact_downloader::{
-    ArtifactDownloadRequest, ArtifactDownloader, CHUNK_BYTES_MIN, CHUNK_RETRIES_MAX, DownloadEvent,
-    NativeRangeDownloader, PARALLEL_CONNECTIONS_DEFAULT, is_allowed_apple_cdn_url,
-    redact_url_for_diagnostics,
+    ArtifactDownloadRequest, CHUNK_BYTES_MIN, CHUNK_RETRIES_MAX, DownloadEvent,
+    PARALLEL_CONNECTIONS_DEFAULT, deduplicate_mirror_urls, is_allowed_apple_cdn_url,
+    redact_url_for_diagnostics, select_host_artifact_downloader,
 };
 use crate::atomic::{ensure_dir, remove_dir_best_effort};
 use crate::manifest::{ComponentId, is_valid_sha256_hex};
@@ -220,6 +220,13 @@ pub struct CatalogEntry {
     /// Direct transport URL, including any query parameters needed by the CDN.
     #[serde(serialize_with = "serialize_optional_public_url")]
     pub download_url: Option<String>,
+    /// Optional additional verified Apple CDN mirror URLs for latency probing.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "serialize_public_url_list"
+    )]
+    pub mirror_urls: Vec<String>,
     /// Advertised byte size, zero when unavailable for a `MobileAsset` entry.
     pub bytes: u64,
     /// Published SHA-256 digest, if present.
@@ -294,6 +301,17 @@ fn serialize_optional_public_url<'a, S: serde::Serializer>(
     url.into()
         .map(|url| redact_url_for_diagnostics(url))
         .serialize(serializer)
+}
+
+pub(crate) fn serialize_public_url_list<S: serde::Serializer>(
+    urls: &[String],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let redacted: Vec<String> = urls
+        .iter()
+        .map(|url| redact_url_for_diagnostics(url))
+        .collect();
+    redacted.serialize(serializer)
 }
 
 /// Successful catalog download and Apple Artifact Store commit.
@@ -560,7 +578,8 @@ fn parse_simulator_entry(item: &Value, allow_loopback_http: bool) -> Option<Cata
         .get("fileSize")
         .and_then(Value::as_unsigned_integer)
         .unwrap_or(0);
-    let (method, url, filename) = resolve_simulator_source(dict, bytes, allow_loopback_http)?;
+    let (method, url, mirror_urls, filename) =
+        resolve_simulator_source(dict, bytes, allow_loopback_http)?;
     let version = extract_simulator_version(dict)?;
     let name = text("name")?;
     let architectures = extract_simulator_architectures(dict);
@@ -590,6 +609,7 @@ fn parse_simulator_entry(item: &Value, allow_loopback_http: bool) -> Option<Cata
         filename,
         download_method: method,
         download_url: url,
+        mirror_urls,
         bytes,
         sha256: parse_digest(text("sha256")).ok()?,
         requires_auth: text("authentication")
@@ -603,10 +623,15 @@ fn resolve_simulator_source(
     dict: &plist::Dictionary,
     bytes: u64,
     allow_loopback_http: bool,
-) -> Option<(CatalogDownloadMethod, Option<String>, String)> {
+) -> Option<(CatalogDownloadMethod, Option<String>, Vec<String>, String)> {
     let text = |key| dict.get(key).and_then(Value::as_string);
     if text("downloadMethod") == Some("mobileAsset") {
-        return Some((CatalogDownloadMethod::MobileAsset, None, String::new()));
+        return Some((
+            CatalogDownloadMethod::MobileAsset,
+            None,
+            Vec::new(),
+            String::new(),
+        ));
     }
     let url = text("source")?;
     let uri = catalog_uri(url, allow_loopback_http).ok()?;
@@ -614,9 +639,21 @@ fn resolve_simulator_source(
     if bytes == 0 {
         return None;
     }
+    let mut alternates = Vec::new();
+    for key in ["alternateSources", "mirrorURLs"] {
+        if let Some(items) = dict.get(key).and_then(Value::as_array) {
+            for item in items.iter().filter_map(Value::as_string) {
+                if item != url && catalog_uri(item, allow_loopback_http).is_ok() {
+                    alternates.push(item.to_owned());
+                }
+            }
+        }
+    }
+    let mirror_urls = deduplicate_mirror_urls(&alternates);
     Some((
         CatalogDownloadMethod::DirectUrl,
         Some(url.to_owned()),
+        mirror_urls,
         filename.to_owned(),
     ))
 }
@@ -774,6 +811,7 @@ fn parse_xcode_entry(
         filename: filename.into(),
         download_method: CatalogDownloadMethod::DirectUrl,
         download_url: Some(url),
+        mirror_urls: Vec::new(),
         bytes,
         sha256: parse_digest(file.get("sha256").and_then(Json::as_str)).ok()?,
         requires_auth: true,
@@ -1037,7 +1075,16 @@ pub fn download_and_import_catalog_entry(
         .ok_or_else(|| catalog_error(
             "this runtime uses MobileAsset delivery; obtain the runtime DMG from Apple and run 'xtoolbox apple import <path>'"
         ))?;
-    let cookies = catalog_download_cookies(entry, cookies, download_url, allow_loopback_http)?;
+    let mut raw_mirrors = Vec::with_capacity(entry.mirror_urls.len().saturating_add(1));
+    raw_mirrors.push(download_url.to_owned());
+    raw_mirrors.extend(entry.mirror_urls.iter().cloned());
+    let mirror_urls = deduplicate_mirror_urls(&raw_mirrors);
+
+    let mut resolved_cookies = None;
+    for candidate in &mirror_urls {
+        resolved_cookies =
+            catalog_download_cookies(entry, cookies, candidate, allow_loopback_http)?;
+    }
 
     let fingerprint = format!(
         "{:x}",
@@ -1052,7 +1099,7 @@ pub fn download_and_import_catalog_entry(
     ensure_dir(&destination_dir)?;
     let lock = lock_catalog_download(&destination_dir.join("download.lock"))?;
     let request = ArtifactDownloadRequest {
-        mirror_urls: vec![download_url.into()],
+        mirror_urls,
         destination_dir,
         filename: entry.filename.clone(),
         expected_sha256: entry.sha256.clone(),
@@ -1062,9 +1109,10 @@ pub fn download_and_import_catalog_entry(
         disk_space_floor_bytes: DEFAULT_DISK_SPACE_FLOOR_BYTES,
         retries_max: CHUNK_RETRIES_MAX,
         allow_loopback_http,
-        cookies,
+        cookies: resolved_cookies,
     };
-    let download = NativeRangeDownloader::default().download_artifact(&request, on_event)?;
+    let downloader = select_host_artifact_downloader(&request);
+    let download = downloader.download_artifact(&request, on_event)?;
     let import = apple_store::commit_downloaded_artifact(
         paths,
         &download.part_path,
@@ -1753,5 +1801,96 @@ mod tests {
                 .iter()
                 .any(|e| e.architectures == ["arm64", "x86_64"])
         );
+    }
+
+    fn spawn_catalog_edge(
+        delay_ms: u64,
+        body: Vec<u8>,
+        stop_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::net::TcpListener;
+        use std::sync::atomic::Ordering;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            while !stop_flag.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                drop(stream.set_nonblocking(false));
+                if delay_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                }
+                let mut reader = BufReader::new(&stream);
+                let mut req = String::new();
+                if reader.read_line(&mut req).is_err() {
+                    continue;
+                }
+                drain_simulator_headers(&mut reader);
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                drop(stream.write_all(hdr.as_bytes()));
+                if !req.starts_with("HEAD ") {
+                    drop(stream.write_all(&body));
+                }
+            }
+        });
+        (format!("http://{addr}/iOS_18.3.dmg"), handle)
+    }
+
+    #[test]
+    fn simulator_catalog_parses_alternate_sources_and_probes_fastest_mirror() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dmg = fixture_dmg();
+        let sha = format!("{:x}", Sha256::digest(&dmg));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (slow_url, slow_h) = spawn_catalog_edge(120, dmg.clone(), Arc::clone(&stop));
+        let (fast_url, fast_h) = spawn_catalog_edge(0, dmg.clone(), Arc::clone(&stop));
+        let xml = format!(
+            "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>downloadables</key><array><dict>\
+            <key>identifier</key><string>sim-18.3</string><key>name</key><string>iOS 18.3 Simulator</string>\
+            <key>platform</key><string>com.apple.platform.iphonesimulator</string><key>version</key><string>18.3</string>\
+            <key>source</key><string>{slow_url}</string>\
+            <key>alternateSources</key><array><string>{slow_url}</string><string>{fast_url}</string><string>https://evil.example/a.dmg</string></array>\
+            <key>fileSize</key><integer>{}</integer><key>sha256</key><string>{sha}</string>\
+            </dict></array></dict></plist>",
+            dmg.len()
+        );
+        let entries = parse_simulator_catalog(xml.as_bytes(), true).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].mirror_urls, vec![fast_url.clone()]);
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let paths = fixture_paths(temp.path());
+        let mut selected = String::new();
+        let mut probed = 0usize;
+        let outcome = download_and_import_catalog_entry(
+            &paths,
+            &entries[0],
+            None,
+            Some(1),
+            true,
+            &mut |ev| match ev {
+                DownloadEvent::MirrorProbeStarted { candidate_count } => probed = *candidate_count,
+                DownloadEvent::MirrorSelected { url, .. } => selected.clone_from(url),
+                _ => {}
+            },
+        )
+        .unwrap();
+        stop.store(true, Ordering::Release);
+        slow_h.join().unwrap();
+        fast_h.join().unwrap();
+
+        assert_eq!(probed, 2);
+        assert_eq!(selected, fast_url);
+        assert_eq!(outcome.import.record.sha256, sha);
     }
 }

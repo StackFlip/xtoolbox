@@ -23,13 +23,13 @@ use crate::apple_catalog::{
     ArchFilter, CATALOG_RESPONSE_BYTES_MAX, CatalogArtifactKind, CatalogDownloadMethod,
     CatalogEntry, catalog_error, default_mobile_asset_type_for_platform, lock_catalog_download,
     matches_architectures, normalize_architectures, normalize_catalog_platform, safe_filename,
-    version_key,
+    serialize_public_url_list, version_key,
 };
 use crate::apple_store::{self, available_disk_space_bytes};
 use crate::artifact_downloader::{
-    ArtifactDownloadRequest, ArtifactDownloader as _, CHUNK_BYTES_MIN, CHUNK_RETRIES_MAX,
-    DownloadEvent, NativeRangeDownloader, PARALLEL_CONNECTIONS_DEFAULT, redact_url_for_diagnostics,
-    serialize_public_url,
+    ArtifactDownloadRequest, CHUNK_BYTES_MIN, CHUNK_RETRIES_MAX, DownloadEvent,
+    PARALLEL_CONNECTIONS_DEFAULT, deduplicate_mirror_urls, redact_url_for_diagnostics,
+    select_host_artifact_downloader, serialize_public_url,
 };
 use crate::atomic::{ensure_dir, remove_dir_best_effort, remove_file_best_effort};
 use crate::downloader::sha256_file_streaming;
@@ -187,6 +187,13 @@ pub struct ResolvedMobileAsset {
     /// Official Apple CDN URL (or loopback HTTP in tests), redacted when serialized.
     #[serde(serialize_with = "serialize_public_url")]
     pub download_url: String,
+    /// Optional additional verified Apple CDN mirror URLs for latency probing.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "serialize_public_url_list"
+    )]
+    pub mirror_urls: Vec<String>,
     /// Safe `.dmg` filename derived from the CDN path or asset metadata.
     pub filename: String,
     /// Exact byte size declared by Pallas.
@@ -503,6 +510,7 @@ pub fn parse_pallas_assets(
             "Pallas returned zero matching MobileAsset entries",
         ));
     }
+    merge_same_digest_mirrors(&mut resolved);
     resolved.sort_by(|left, right| {
         version_key(&right.version)
             .cmp(&version_key(&left.version))
@@ -513,6 +521,38 @@ pub fn parse_pallas_assets(
     Ok(resolved)
 }
 
+fn merge_same_digest_mirrors(assets: &mut [ResolvedMobileAsset]) {
+    let snapshot: Vec<(String, u64, String, Vec<String>)> = assets
+        .iter()
+        .map(|a| {
+            (
+                a.sha256.clone(),
+                a.bytes,
+                a.download_url.clone(),
+                a.mirror_urls.clone(),
+            )
+        })
+        .collect();
+    for asset in assets.iter_mut() {
+        let mut combined = asset.mirror_urls.clone();
+        for (sha, bytes, url, mirrors) in &snapshot {
+            if *sha != asset.sha256 || *bytes != asset.bytes {
+                continue;
+            }
+            if *url != asset.download_url {
+                combined.push(url.clone());
+            }
+            combined.extend(
+                mirrors
+                    .iter()
+                    .filter(|mirror| **mirror != asset.download_url)
+                    .cloned(),
+            );
+        }
+        asset.mirror_urls = deduplicate_mirror_urls(&combined);
+    }
+}
+
 fn parse_single_pallas_asset(
     item: &Json,
     default_asset_type: &str,
@@ -520,6 +560,7 @@ fn parse_single_pallas_asset(
     allow_loopback_http: bool,
 ) -> Result<ResolvedMobileAsset, CoreError> {
     let download_url = extract_pallas_asset_url(item, allow_loopback_http)?;
+    let mirror_urls = extract_pallas_mirror_urls(item, &download_url, allow_loopback_http);
     let bytes = extract_pallas_asset_bytes(item)?;
     let sha256 = extract_pallas_sha256(item)?;
     let platform = extract_pallas_platform(item, default_platform);
@@ -537,10 +578,61 @@ fn parse_single_pallas_asset(
         build,
         architectures,
         download_url,
+        mirror_urls,
         filename,
         bytes,
         sha256,
     })
+}
+
+fn extract_pallas_mirror_urls(
+    item: &Json,
+    primary_url: &str,
+    allow_loopback_http: bool,
+) -> Vec<String> {
+    let mut candidates = Vec::new();
+    collect_alternate_base_urls(item, primary_url, allow_loopback_http, &mut candidates);
+    for key in ["AlternateURLs", "mirror_urls"] {
+        let Some(urls) = item.get(key).and_then(Json::as_array) else {
+            continue;
+        };
+        for raw in urls.iter().filter_map(Json::as_str).map(str::trim) {
+            if raw != primary_url && is_allowed_mobile_asset_cdn_url(raw, allow_loopback_http) {
+                candidates.push(raw.to_owned());
+            }
+        }
+    }
+    deduplicate_mirror_urls(&candidates)
+}
+
+fn collect_alternate_base_urls(
+    item: &Json,
+    primary_url: &str,
+    allow_loopback_http: bool,
+    out: &mut Vec<String>,
+) {
+    let (Some(alt_bases), Some(rel)) = (
+        item.get("__AlternateBaseURLs").and_then(Json::as_array),
+        item.get("__RelativePath").and_then(Json::as_str),
+    ) else {
+        return;
+    };
+    let rel_trimmed = rel.trim().trim_start_matches('/');
+    if rel_trimmed.is_empty() {
+        return;
+    }
+    for base in alt_bases.iter().filter_map(Json::as_str) {
+        let base_trimmed = base.trim().trim_end_matches('/');
+        if base_trimmed.is_empty() {
+            continue;
+        }
+        let candidate = format!("{base_trimmed}/{rel_trimmed}");
+        if candidate != primary_url
+            && is_allowed_mobile_asset_cdn_url(&candidate, allow_loopback_http)
+        {
+            out.push(candidate);
+        }
+    }
 }
 
 fn extract_pallas_asset_url(item: &Json, allow_loopback_http: bool) -> Result<String, CoreError> {
@@ -992,8 +1084,13 @@ fn execute_verified_mobile_asset_transfer(
     inner_floor: u64,
     on_event: &mut dyn FnMut(&DownloadEvent),
 ) -> Result<crate::apple_catalog::CatalogDownloadOutcome, CoreError> {
+    let mut raw_mirrors = Vec::with_capacity(resolved.mirror_urls.len().saturating_add(1));
+    raw_mirrors.push(resolved.download_url.clone());
+    raw_mirrors.extend(resolved.mirror_urls.iter().cloned());
+    let mirror_urls = deduplicate_mirror_urls(&raw_mirrors);
+
     let request = ArtifactDownloadRequest {
-        mirror_urls: vec![resolved.download_url.clone()],
+        mirror_urls,
         destination_dir: destination_dir.to_path_buf(),
         filename: resolved.filename.clone(),
         expected_sha256: Some(resolved.sha256.clone()),
@@ -1005,7 +1102,8 @@ fn execute_verified_mobile_asset_transfer(
         allow_loopback_http: options.allow_loopback_http,
         cookies: None,
     };
-    let download = NativeRangeDownloader::default().download_artifact(&request, on_event)?;
+    let downloader = select_host_artifact_downloader(&request);
+    let download = downloader.download_artifact(&request, on_event)?;
     if let Err(err) = verify_part_fail_closed(&download.part_path, resolved) {
         remove_file_best_effort(&download.part_path);
         remove_file_best_effort(&PathBuf::from(format!(
@@ -1053,6 +1151,14 @@ fn validate_resolved_asset_preconditions(
             "refusing untrusted MobileAsset CDN URL: {}",
             redact_url_for_diagnostics(&resolved.download_url)
         )));
+    }
+    for mirror in &resolved.mirror_urls {
+        if !is_allowed_mobile_asset_cdn_url(mirror, allow_loopback_http) {
+            return Err(catalog_error(format!(
+                "refusing untrusted MobileAsset mirror URL: {}",
+                redact_url_for_diagnostics(mirror)
+            )));
+        }
     }
     if safe_filename(&resolved.filename, ".dmg").is_none() {
         return Err(catalog_error(
@@ -1120,6 +1226,7 @@ fn build_resolved_catalog_entry(
         filename: resolved.filename.clone(),
         download_method: CatalogDownloadMethod::MobileAsset,
         download_url: Some(resolved.download_url.clone()),
+        mirror_urls: resolved.mirror_urls.clone(),
         bytes: resolved.bytes,
         sha256: Some(resolved.sha256.clone()),
         requires_auth: false,
@@ -1218,6 +1325,7 @@ mod tests {
             filename: String::new(),
             download_method: CatalogDownloadMethod::MobileAsset,
             download_url: None,
+            mirror_urls: Vec::new(),
             bytes: 0,
             sha256: None,
             requires_auth: false,
@@ -1463,6 +1571,7 @@ mod tests {
             build: None,
             architectures: vec![String::from("arm64")],
             download_url: format!("{bad_url}/cdn/iOS_27.1.dmg"),
+            mirror_urls: Vec::new(),
             filename: String::from("iOS_27.1.dmg"),
             bytes: 14,
             sha256: "f".repeat(64),
@@ -1530,6 +1639,7 @@ mod tests {
             build: None,
             architectures: vec![String::from("x86_64")],
             download_url,
+            mirror_urls: Vec::new(),
             filename: String::from("iOS_26.5.dmg"),
             bytes: 2 * 1024 * 1024,
             sha256: "a".repeat(64),
@@ -1580,5 +1690,116 @@ mod tests {
             CoreError::InsufficientDiskSpace { required_bytes, .. }
                 if required_bytes == MOBILE_ASSET_DISK_FLOOR_BYTES
         ));
+    }
+
+    fn spawn_mobile_asset_edge(
+        delay_ms: u64,
+        body: Vec<u8>,
+        stop_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> (String, thread::JoinHandle<()>) {
+        use std::sync::atomic::Ordering;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            while !stop_flag.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                drop(stream.set_nonblocking(false));
+                if delay_ms > 0 {
+                    thread::sleep(Duration::from_millis(delay_ms));
+                }
+                let req = read_http_req(&mut stream);
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                drop(stream.write_all(hdr.as_bytes()));
+                if !req.starts_with("HEAD ") {
+                    drop(stream.write_all(&body));
+                }
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn merges_same_digest_pallas_mirrors_and_downloads_from_fastest_edge() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dmg = fixture_dmg("27.2", b"multi-mirror-mobile-asset-dmg");
+        let sha = format!("{:x}", Sha256::digest(&dmg));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (slow_base, slow_h) = spawn_mobile_asset_edge(120, dmg.clone(), Arc::clone(&stop));
+        let (fast_base, fast_h) = spawn_mobile_asset_edge(0, dmg.clone(), Arc::clone(&stop));
+        let payload = serde_json::json!({
+            "Assets": [
+                {
+                    "__BaseURL": format!("{slow_base}/cdn/"),
+                    "__RelativePath": "iOS_27.2_arm64.dmg",
+                    "__AlternateBaseURLs": [format!("{slow_base}/cdn/"), "https://evil.example/cdn/"],
+                    "_DownloadSize": dmg.len(),
+                    "sha256": sha,
+                    "SupportedArchitectures": ["arm64"],
+                    "SimulatorVersion": "27.2"
+                },
+                {
+                    "__BaseURL": format!("{fast_base}/cdn/"),
+                    "__RelativePath": "iOS_27.2_arm64.dmg",
+                    "_DownloadSize": dmg.len(),
+                    "sha256": sha,
+                    "SupportedArchitectures": ["arm64"],
+                    "SimulatorVersion": "27.2"
+                }
+            ]
+        });
+        let assets = parse_pallas_assets(
+            &payload,
+            "com.apple.MobileAsset.iOSSimulatorRuntime",
+            "iOS",
+            true,
+        )
+        .unwrap();
+        assert_eq!(assets.len(), 2);
+        let slow_entry = assets
+            .iter()
+            .find(|a| a.download_url.starts_with(&slow_base))
+            .unwrap();
+        let fast_url = format!("{fast_base}/cdn/iOS_27.2_arm64.dmg");
+        assert_eq!(slow_entry.mirror_urls, vec![fast_url.clone()]);
+
+        let dir = TempDir::new().unwrap();
+        let paths = fixture_paths(&dir);
+        let opts = MobileAssetDownloadOptions {
+            connections: Some(1),
+            allow_loopback_http: true,
+            ..MobileAssetDownloadOptions::default()
+        };
+        let mut probed = 0usize;
+        let mut selected = String::new();
+        let outcome = download_and_import_resolved_asset_with_probe(
+            &paths,
+            slow_entry,
+            &opts,
+            |_| Ok(25 * 1024 * 1024 * 1024),
+            false,
+            &mut |ev| match ev {
+                DownloadEvent::MirrorProbeStarted { candidate_count } => probed = *candidate_count,
+                DownloadEvent::MirrorSelected { url, .. } => selected.clone_from(url),
+                _ => {}
+            },
+        )
+        .unwrap();
+        stop.store(true, Ordering::Release);
+        slow_h.join().unwrap();
+        fast_h.join().unwrap();
+
+        assert_eq!(probed, 2);
+        assert_eq!(selected, fast_url);
+        assert_eq!(outcome.import.record.sha256, sha);
     }
 }
