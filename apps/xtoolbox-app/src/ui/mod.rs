@@ -2,6 +2,7 @@
 
 pub mod about_view;
 pub mod appearance_view;
+pub mod apple_store_view;
 pub mod cupertino_controls;
 pub mod cupertino_toast;
 pub mod nav;

@@ -501,6 +501,16 @@ fn validate_apple_account_operand(account: &str) -> Result<&str, CoreError> {
     Ok(trimmed)
 }
 
+fn validate_sha256_hex(sha256: &str) -> Result<String, CoreError> {
+    let trimmed = sha256.trim();
+    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(CoreError::ConfigInvalid {
+            message: String::from("artifact SHA-256 digest must be 64 hexadecimal characters"),
+        });
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
 /// Constructs an isolated `xtoolbox apple download latest --kind xip --account <account> --json` command.
 ///
 /// # Errors
@@ -1222,6 +1232,16 @@ impl DaemonClient {
         self.call_json("apple.import", serde_json::Value::Object(params))
     }
 
+    /// Removes an unreferenced Apple Artifact from `DATA/apple` via `apple.remove`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when `sha256` is not 64 hex chars or the daemon refuses removal.
+    pub fn apple_remove(&self, sha256: &str) -> Result<serde_json::Value, CoreError> {
+        let digest = validate_sha256_hex(sha256)?;
+        self.call_json("apple.remove", json!({ "sha256": digest }))
+    }
+
     /// Fetches the combined Milestone 1 shell snapshot (`status`, `components.list`,
     /// `doctor`, `apple.list`, `runtimes.list`).
     ///
@@ -1697,5 +1717,20 @@ mod tests {
         handle.join().unwrap();
         assert!(!outcome);
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn apple_remove_rejects_invalid_sha256_before_connecting() {
+        let client = DaemonClient::new(PathBuf::from("/nonexistent/rpc.sock"));
+        for bad in ["", "abc123", &"z".repeat(64), &"a".repeat(65)] {
+            assert!(matches!(
+                client.apple_remove(bad),
+                Err(CoreError::ConfigInvalid { .. })
+            ));
+        }
+        assert_eq!(
+            validate_sha256_hex(&"A".repeat(64)).unwrap(),
+            "a".repeat(64)
+        );
     }
 }
