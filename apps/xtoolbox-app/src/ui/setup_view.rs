@@ -14,7 +14,7 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::{
     AnyElement, ClipboardItem, Div, FontWeight, Hsla, KeyDownEvent, PathPromptOptions,
-    SharedString, Stateful, Window, div, prelude::*, px,
+    SharedString, Stateful, Window, div, prelude::*, px, relative,
 };
 use xtoolbox_core::completions::CompletionShell;
 use xtoolbox_core::doctor::CheckStatus;
@@ -33,14 +33,17 @@ use crate::prefs::{
     set_setup_dismissed,
 };
 use crate::setup_flow::{
-    AppleSignInStatus, CMD_COMPLETIONS, CMD_CORE, CMD_ENGINE, CMD_SHELL, CMD_SIMULATOR, CMD_XCODE,
-    CoreInstallItem, RootMode, SetupHostProbe, SetupPane, TaskStatus, all_completions_installed,
-    can_continue_core_components, completion_cli_command, component_active_version,
-    display_ios_runtime_short, effective_doctor, engine_cli_command, has_doctor_failure,
-    install_all_setup_completions, ios_download_arch_arg, ios_runtime_cli_command,
-    is_simulator_runtime_ready, is_usbmuxd_ready, is_xcode_ready, keyring_cli_command,
-    missing_core_install_items, pkexec_keyring_argv, pkexec_usbmuxd_argv,
-    poll_component_download_progress, shell_source_command, usbmuxd_cli_command,
+    AppleSignInStatus, AppleStorageTier, CMD_COMPLETIONS, CMD_CORE, CMD_ENGINE, CMD_SHELL,
+    CMD_SIMULATOR, CMD_XCODE, CoreInstallItem, IOS_RUNTIME_DOWNLOAD_REQUIRED_BYTES, RootMode,
+    SetupHostProbe, SetupPane, TaskStatus, XCODE_DOWNLOAD_REQUIRED_BYTES,
+    all_completions_installed, apple_storage_headroom_fraction, can_continue_core_components,
+    classify_apple_storage, completion_cli_command, component_active_version,
+    display_ios_runtime_short, effective_doctor, engine_cli_command, format_gigabytes,
+    has_doctor_failure, has_enough_disk_space, install_all_setup_completions,
+    ios_download_arch_arg, ios_runtime_cli_command, is_simulator_runtime_ready, is_usbmuxd_ready,
+    is_xcode_ready, keyring_cli_command, missing_core_install_items, pkexec_keyring_argv,
+    pkexec_usbmuxd_argv, poll_component_download_progress, shell_source_command,
+    usbmuxd_cli_command,
 };
 use crate::theme::cupertino::CupertinoTokens;
 use crate::theme::icons::AppIcon;
@@ -62,6 +65,14 @@ const LOG_POLL_INTERVAL: Duration = Duration::from_millis(80);
 const STAGE_MAX_WIDTH: f32 = 600.0;
 /// Maximum number of non-passing host checks listed under Host Readiness.
 const MAX_LISTED_HOST_ISSUES: usize = 4;
+
+/// Shared UI state for the iOS Simulator Runtime Setup row.
+struct IosRuntimeRowView<'a> {
+    short_label: &'a str,
+    ready: bool,
+    has_space: bool,
+    is_27: bool,
+}
 
 /// One entry of the unified Core Components checklist.
 struct CoreChecklistItem {
@@ -1939,6 +1950,7 @@ impl AppShellWindow {
             .flex()
             .flex_col()
             .gap_3()
+            .when_some(self.render_apple_storage_card(tokens, cx), ParentElement::child)
             .child(
                 cupertino_settings_group(tokens)
                     .child(self.render_xcode_required_row(tokens, cx))
@@ -1962,15 +1974,140 @@ impl AppShellWindow {
             })
     }
 
+    fn render_apple_storage_card(
+        &self,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<Div> {
+        let stats = self.setup_ui.host_probe.disk_space?;
+        let tier = classify_apple_storage(Some(stats));
+        let (pill_label, bar_color, guidance) =
+            apple_storage_meta(tier, self.launch.sandbox_root.is_some(), tokens);
+        let fill_ratio = apple_storage_headroom_fraction(stats).clamp(0.03, 1.0);
+
+        Some(
+            cupertino_settings_group(tokens).child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .px_4()
+                    .py(px(12.))
+                    .child(self.render_apple_storage_header(
+                        pill_label,
+                        bar_color,
+                        stats.available_bytes,
+                        tokens,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(6.))
+                            .rounded_full()
+                            .bg(tokens.control)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(fill_ratio))
+                                    .rounded_full()
+                                    .bg(bar_color),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_size(px(11.))
+                            .line_height(px(15.))
+                            .text_color(tokens.label_secondary)
+                            .child(guidance),
+                    ),
+            ),
+        )
+    }
+
+    fn render_apple_storage_header(
+        &self,
+        pill_label: &'static str,
+        bar_color: Hsla,
+        available_bytes: u64,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let refresh_hover = tokens.accent_pressed;
+        let title_group = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .min_w_0()
+            .child(
+                self.icons
+                    .icon(AppIcon::AppleStore, true)
+                    .size(px(15.))
+                    .text_color(bar_color),
+            )
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(tokens.label)
+                    .child("Available Space"),
+            )
+            .child(cupertino_pill(pill_label, bar_color, tokens));
+
+        let status_group = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .font(tabular_font(
+                        self.typography.mono_family.clone(),
+                        FontWeight::MEDIUM,
+                    ))
+                    .text_color(tokens.label_secondary)
+                    .child(format!("{} free", format_gigabytes(available_bytes))),
+            )
+            .child(
+                div()
+                    .id("setup-storage-refresh")
+                    .flex_none()
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(tokens.accent)
+                    .hover(move |style| style.text_color(refresh_hover))
+                    .child("Refresh")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.trigger_host_probe(cx);
+                    })),
+            );
+
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(title_group)
+            .child(status_group)
+    }
+
     fn render_xcode_required_row(
         &self,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
         let ready = is_xcode_ready(self.daemon_snapshot(), self.setup_ui.host_probe.is_macos);
+        let has_space = has_enough_disk_space(
+            self.setup_ui.host_probe.disk_space,
+            XCODE_DOWNLOAD_REQUIRED_BYTES,
+        );
         let drawer_open = self.setup_ui.is_command_open(CMD_XCODE);
-        let trailing = self.render_xcode_actions(ready, tokens, cx);
-        let label_col = self.render_xcode_label_col(ready, drawer_open, tokens, cx);
+        let trailing = self.render_xcode_actions(ready, has_space, tokens, cx);
+        let label_col = self.render_xcode_label_col(ready, has_space, drawer_open, tokens, cx);
 
         div()
             .flex()
@@ -2001,6 +2138,7 @@ impl AppShellWindow {
     fn render_xcode_label_col(
         &self,
         ready: bool,
+        has_space: bool,
         drawer_open: bool,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
@@ -2019,6 +2157,16 @@ impl AppShellWindow {
         let account_line = status
             .account()
             .map(|account| Self::render_apple_account_line(account, tokens, cx));
+        let space_note = (!ready && !has_space)
+            .then_some(self.setup_ui.host_probe.disk_space)
+            .flatten()
+            .map(|stats| {
+                render_low_space_note(
+                    XCODE_DOWNLOAD_REQUIRED_BYTES,
+                    stats.available_bytes,
+                    tokens.err,
+                )
+            });
 
         div()
             .flex()
@@ -2048,6 +2196,7 @@ impl AppShellWindow {
                     ))
                     .child(row_detail(subtitle, tokens))
                     .when_some(account_line, ParentElement::child)
+                    .when_some(space_note, ParentElement::child)
                     .child(Self::render_command_toggle_link(
                         CMD_XCODE,
                         drawer_open,
@@ -2095,6 +2244,7 @@ impl AppShellWindow {
     fn render_xcode_actions(
         &self,
         ready: bool,
+        has_space: bool,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
@@ -2121,14 +2271,19 @@ impl AppShellWindow {
         } else {
             row.child(import_btn)
                 .child(Self::render_xcode_download_button(
-                    signed_in, busy, tokens, cx,
+                    signed_in,
+                    busy || !has_space,
+                    has_space,
+                    tokens,
+                    cx,
                 ))
         }
     }
 
     fn render_xcode_download_button(
         signed_in: bool,
-        busy: bool,
+        disabled: bool,
+        has_space: bool,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Stateful<Div> {
@@ -2137,11 +2292,11 @@ impl AppShellWindow {
             CupertinoButtonLabel::Text("Download"),
             CupertinoButtonVariant::Filled,
             CupertinoButtonSize::Medium,
-            busy,
+            disabled,
             tokens,
         )
         .on_click(cx.listener(move |this, _, window, cx| {
-            if !matches!(this.setup_ui.task_status, TaskStatus::Running { .. }) {
+            if has_space && !matches!(this.setup_ui.task_status, TaskStatus::Running { .. }) {
                 if signed_in {
                     this.trigger_xcode_download(window, cx);
                 } else {
@@ -2157,15 +2312,20 @@ impl AppShellWindow {
         cx: &mut Context<'_, Self>,
     ) -> Div {
         let selected = &self.setup_ui.selected_ios_runtime;
-        let short_label = display_ios_runtime_short(selected);
-        let ready = is_simulator_runtime_ready(self.daemon_snapshot(), selected);
-        let drawer_open = self.setup_ui.is_command_open(CMD_SIMULATOR);
         let busy = matches!(self.setup_ui.task_status, TaskStatus::Running { .. });
-        let is_27 = selected.starts_with("27.");
+        let drawer_open = self.setup_ui.is_command_open(CMD_SIMULATOR);
+        let view = IosRuntimeRowView {
+            short_label: display_ios_runtime_short(selected),
+            ready: is_simulator_runtime_ready(self.daemon_snapshot(), selected),
+            has_space: has_enough_disk_space(
+                self.setup_ui.host_probe.disk_space,
+                IOS_RUNTIME_DOWNLOAD_REQUIRED_BYTES,
+            ),
+            is_27: selected.starts_with("27."),
+        };
 
-        let label_col =
-            self.render_ios_runtime_label_col(short_label, ready, is_27, drawer_open, tokens, cx);
-        let controls = Self::render_ios_runtime_controls(ready, is_27, busy, tokens, cx);
+        let label_col = self.render_ios_runtime_label_col(&view, drawer_open, tokens, cx);
+        let controls = Self::render_ios_runtime_controls(&view, busy, tokens, cx);
 
         div()
             .flex()
@@ -2195,26 +2355,30 @@ impl AppShellWindow {
 
     fn render_ios_runtime_label_col(
         &self,
-        short_label: &str,
-        ready: bool,
-        is_27: bool,
+        view: &IosRuntimeRowView<'_>,
         drawer_open: bool,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
         let is_arm64 = self.setup_ui.host_probe.is_arm64_host();
-        let subcopy = match (is_arm64, is_27) {
+        let subcopy = match (is_arm64, view.is_27) {
             (false, false) => "native x86_64 · direct Apple CDN",
             (true, true) => "native ARM64 · direct Apple CDN",
             (false, true) => "ARM64-only · runs via emulation",
             (true, false) => "legacy runtime · direct Apple CDN",
         };
-        let subcopy = format!("iOS {short_label} · {subcopy}");
-        let (glyph_icon, glyph_color) = if ready {
+        let subcopy = format!("iOS {} · {subcopy}", view.short_label);
+        let (glyph_icon, glyph_color) = if view.ready {
             (AppIcon::ReadyOk, tokens.ok)
         } else {
             (AppIcon::Download, tokens.label_tertiary)
         };
+        let space_note = ios_runtime_space_note(
+            &self.setup_ui.host_probe,
+            view.ready,
+            view.has_space,
+            tokens,
+        );
         let heading = div()
             .flex()
             .items_center()
@@ -2237,7 +2401,7 @@ impl AppShellWindow {
             .child(
                 div().flex_none().pt(px(2.)).child(
                     self.icons
-                        .icon(glyph_icon, ready)
+                        .icon(glyph_icon, view.ready)
                         .size(px(15.))
                         .text_color(glyph_color),
                 ),
@@ -2258,6 +2422,7 @@ impl AppShellWindow {
                             .text_color(tokens.label_secondary)
                             .child(subcopy),
                     )
+                    .when_some(space_note, ParentElement::child)
                     .child(Self::render_command_toggle_link(
                         CMD_SIMULATOR,
                         drawer_open,
@@ -2268,39 +2433,40 @@ impl AppShellWindow {
     }
 
     fn render_ios_runtime_controls(
-        ready: bool,
-        is_27: bool,
+        view: &IosRuntimeRowView<'_>,
         busy: bool,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
+        let can_download = view.has_space;
         let switcher = cupertino_segmented_bar(tokens)
             .child(
-                cupertino_segment_button("setup-ios-26", "26.5", !is_27, tokens).on_click(
+                cupertino_segment_button("setup-ios-26", "26.5", !view.is_27, tokens).on_click(
                     cx.listener(|this, _, window, cx| {
                         this.select_ios_runtime(RECOMMENDED_IOS_RUNTIME_X86_64, window, cx);
                     }),
                 ),
             )
             .child(
-                cupertino_segment_button("setup-ios-27", "27.x", is_27, tokens).on_click(
+                cupertino_segment_button("setup-ios-27", "27.x", view.is_27, tokens).on_click(
                     cx.listener(|this, _, window, cx| {
                         this.select_ios_runtime(RECOMMENDED_IOS_RUNTIME_ARM64, window, cx);
                     }),
                 ),
             );
-        let action_el = if ready {
+        let action_el = if view.ready {
             cupertino_pill("Ready", tokens.ok, tokens).into_any_element()
         } else {
             cupertino_tinted_button(
                 "setup-download-ios",
                 "Download",
                 tokens.accent,
-                busy,
+                busy || !view.has_space,
                 tokens,
             )
-            .on_click(cx.listener(|this, _, window, cx| {
-                if !matches!(this.setup_ui.task_status, TaskStatus::Running { .. }) {
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if can_download && !matches!(this.setup_ui.task_status, TaskStatus::Running { .. })
+                {
                     this.trigger_ios_runtime_download(window, cx);
                 }
             }))
@@ -2823,6 +2989,70 @@ fn xcode_cli_commands(status: &AppleSignInStatus) -> Vec<String> {
         first,
         String::from("xtoolbox apple import ~/Downloads/Xcode.xip"),
     ]
+}
+
+const fn apple_storage_meta(
+    tier: AppleStorageTier,
+    is_sandboxed: bool,
+    tokens: &CupertinoTokens,
+) -> (&'static str, Hsla, &'static str) {
+    match tier {
+        AppleStorageTier::Ready => (
+            "Ready",
+            tokens.ok,
+            "Enough free space for Xcode (5.0 GB) and iOS Simulator Runtime (20.0 GB).",
+        ),
+        AppleStorageTier::XcodeOnly => (
+            "Xcode Only",
+            tokens.warn,
+            "Ready for Xcode (5.0 GB). iOS Simulator Runtime needs 20.0 GB free.",
+        ),
+        AppleStorageTier::Low if is_sandboxed => (
+            "Low Space",
+            tokens.err,
+            "Sandbox uses /run/user tmpfs · Xcode needs 5.0 GB, Simulator needs 20.0 GB. Run without --sandbox for full disk space.",
+        ),
+        AppleStorageTier::Low => (
+            "Low Space",
+            tokens.err,
+            "Xcode needs 5.0 GB free and iOS Simulator needs 20.0 GB free. Free space, then click Refresh.",
+        ),
+    }
+}
+
+fn render_low_space_note(required_bytes: u64, available_bytes: u64, color: Hsla) -> Div {
+    div()
+        .min_w_0()
+        .text_size(px(11.))
+        .line_height(px(15.))
+        .text_color(color)
+        .child(format!(
+            "Needs {} free to download ({} available)",
+            format_gigabytes(required_bytes),
+            format_gigabytes(available_bytes)
+        ))
+}
+
+fn ios_runtime_space_note(
+    probe: &SetupHostProbe,
+    ready: bool,
+    has_space: bool,
+    tokens: &CupertinoTokens,
+) -> Option<Div> {
+    if ready || has_space {
+        return None;
+    }
+    let stats = probe.disk_space?;
+    let color = if has_enough_disk_space(Some(stats), XCODE_DOWNLOAD_REQUIRED_BYTES) {
+        tokens.warn
+    } else {
+        tokens.err
+    };
+    Some(render_low_space_note(
+        IOS_RUNTIME_DOWNLOAD_REQUIRED_BYTES,
+        stats.available_bytes,
+        color,
+    ))
 }
 
 #[cfg(test)]

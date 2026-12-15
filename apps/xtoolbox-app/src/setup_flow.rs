@@ -9,7 +9,7 @@ use std::process::Command;
 
 use xtoolbox_core::CoreError;
 use xtoolbox_core::apple_auth::{KeyringBackend as _, KeyringProbeEnv, OsKeyring};
-use xtoolbox_core::apple_store::AppleArtifactKind;
+use xtoolbox_core::apple_store::{AppleArtifactKind, DiskSpaceStats, disk_space_stats_bytes};
 use xtoolbox_core::completions::{
     CompletionInstallOutcome, CompletionShell, ShellDetectionEnv, detect_current_shell,
     install_all_completions, install_completion, is_completion_installed,
@@ -20,6 +20,7 @@ use xtoolbox_core::doctor::{CheckStatus, DoctorContext, DoctorReport, run_doctor
 use xtoolbox_core::manifest::{
     ComponentId, PRODUCTION_MINISIGN_PUBKEY, host_asset_key, load_cached_manifest,
 };
+use xtoolbox_core::mobile_asset::MOBILE_ASSET_DISK_FLOOR_BYTES;
 use xtoolbox_core::paths::ToolboxPaths;
 use xtoolbox_core::setup::{SetupState, SetupStep, StepStatus};
 use xtoolbox_core::xsim::{
@@ -59,7 +60,14 @@ pub const CMD_APPLE_LOGIN: &str = "apple_login";
 pub const CMD_SIMULATOR: &str = "simulator";
 
 const MB_DIVISOR: f64 = 1_048_576.0;
+const GIB_BYTES: u64 = 1_073_741_824;
 const DOWNLOAD_DIR_SCAN_MAX: usize = 64;
+/// Minimum free space required before enabling the `Xcode.xip` download
+/// (archive + `2 GiB` safety floor).
+pub const XCODE_DOWNLOAD_REQUIRED_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+/// Minimum free space required before enabling the iOS Simulator Runtime
+/// download (`MOBILE_ASSET_DISK_FLOOR_BYTES`).
+pub const IOS_RUNTIME_DOWNLOAD_REQUIRED_BYTES: u64 = MOBILE_ASSET_DISK_FLOOR_BYTES;
 /// Maximum number of sanitized terminal lines retained for the collapsible Install Output drawer.
 pub const MAX_INSTALL_LOG_LINES: usize = 200;
 /// Default non-secret keyring label used when signing in via the `WebView` modal without typing an email.
@@ -428,6 +436,8 @@ pub struct SetupHostProbe {
     pub installed_completions: BTreeSet<CompletionShell>,
     /// Whether the OS keyring (`secret-tool` / `security`) is usable for Apple sessions.
     pub keyring_ready: bool,
+    /// Tightest filesystem capacity readout covering `CACHE/downloads` and `DATA/apple`.
+    pub disk_space: Option<DiskSpaceStats>,
 }
 
 impl SetupHostProbe {
@@ -453,6 +463,7 @@ impl SetupHostProbe {
             detected_shell: detect_current_shell(&ShellDetectionEnv::from_process()),
             installed_completions: BTreeSet::new(),
             keyring_ready: is_macos,
+            disk_space: probe_download_disk_space(paths),
         }
     }
 
@@ -504,6 +515,75 @@ impl SetupHostProbe {
     pub fn is_arm64_host(&self) -> bool {
         matches!(self.host_arch.as_str(), "aarch64" | "arm64")
     }
+}
+
+/// Disk headroom tier for Apple downloads on `Setup -> Apple Development`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppleStorageTier {
+    /// Enough free space for both `Xcode.xip` (`>= 5 GiB`) and iOS runtimes (`>= 20 GiB`).
+    Ready,
+    /// Enough free space for `Xcode.xip` (`>= 5 GiB`) but below the `20 GiB` simulator floor.
+    XcodeOnly,
+    /// Below the `5 GiB` minimum required even for `Xcode.xip`.
+    Low,
+}
+
+/// Returns the tighter filesystem capacity readout across `CACHE/downloads` and
+/// `DATA/apple` so pre-download headroom checks cover split mounts.
+#[must_use]
+pub fn probe_download_disk_space(paths: &ToolboxPaths) -> Option<DiskSpaceStats> {
+    let downloads = disk_space_stats_bytes(&paths.downloads_dir()).ok();
+    let store = disk_space_stats_bytes(&paths.apple_store_dir()).ok();
+    match (downloads, store) {
+        (Some(dl), Some(st)) => Some(if dl.available_bytes <= st.available_bytes {
+            dl
+        } else {
+            st
+        }),
+        (Some(dl), None) => Some(dl),
+        (None, Some(st)) => Some(st),
+        (None, None) => None,
+    }
+}
+
+/// Returns `true` when `stats` is unknown (`None`) or meets `required_bytes`.
+#[must_use]
+pub const fn has_enough_disk_space(stats: Option<DiskSpaceStats>, required_bytes: u64) -> bool {
+    match stats {
+        Some(value) => value.available_bytes >= required_bytes,
+        None => true,
+    }
+}
+
+/// Classifies disk headroom against the Xcode (`5 GiB`) and iOS Simulator (`20 GiB`) floors.
+#[must_use]
+pub const fn classify_apple_storage(stats: Option<DiskSpaceStats>) -> AppleStorageTier {
+    let Some(value) = stats else {
+        return AppleStorageTier::Ready;
+    };
+    if value.available_bytes >= IOS_RUNTIME_DOWNLOAD_REQUIRED_BYTES {
+        AppleStorageTier::Ready
+    } else if value.available_bytes >= XCODE_DOWNLOAD_REQUIRED_BYTES {
+        AppleStorageTier::XcodeOnly
+    } else {
+        AppleStorageTier::Low
+    }
+}
+
+/// Formats `bytes` cleanly in binary `GB` (`GiB`) to one decimal place without float loss.
+#[must_use]
+pub fn format_gigabytes(bytes: u64) -> String {
+    let tenths = u128::from(bytes).saturating_mul(10) / u128::from(GIB_BYTES);
+    format!("{}.{} GB", tenths / 10, tenths % 10)
+}
+
+/// Maps free space relative to [`IOS_RUNTIME_DOWNLOAD_REQUIRED_BYTES`] onto `0.0..=1.0`.
+#[must_use]
+pub fn apple_storage_headroom_fraction(stats: DiskSpaceStats) -> f32 {
+    let scaled = u128::from(stats.available_bytes).saturating_mul(1_000)
+        / u128::from(IOS_RUNTIME_DOWNLOAD_REQUIRED_BYTES);
+    let clamped = u16::try_from(scaled.min(1_000)).unwrap_or(1_000);
+    f32::from(clamped) / 1_000.0
 }
 
 fn check_apple_sign_in_status(paths: &ToolboxPaths) -> AppleSignInStatus {
@@ -1492,5 +1572,65 @@ mod tests {
             probe.installed_completions.insert(shell);
         }
         assert!(all_completions_installed(&probe));
+    }
+
+    #[test]
+    fn apple_storage_thresholds_fraction_and_formatting_behave_deterministically() {
+        assert!(has_enough_disk_space(
+            None,
+            IOS_RUNTIME_DOWNLOAD_REQUIRED_BYTES
+        ));
+        assert_eq!(classify_apple_storage(None), AppleStorageTier::Ready);
+        assert_eq!(
+            format_gigabytes(XCODE_DOWNLOAD_REQUIRED_BYTES - 1),
+            "4.9 GB"
+        );
+
+        let cases = [
+            (
+                0_u64,
+                AppleStorageTier::Low,
+                false,
+                false,
+                "0.0 GB",
+                0.0_f32,
+            ),
+            (31, AppleStorageTier::Low, false, false, "3.1 GB", 0.155),
+            (50, AppleStorageTier::XcodeOnly, true, false, "5.0 GB", 0.25),
+            (
+                120,
+                AppleStorageTier::XcodeOnly,
+                true,
+                false,
+                "12.0 GB",
+                0.6,
+            ),
+            (200, AppleStorageTier::Ready, true, true, "20.0 GB", 1.0),
+            (5_000, AppleStorageTier::Ready, true, true, "500.0 GB", 1.0),
+        ];
+        for (tenths, tier, xcode_ok, sim_ok, text, frac) in cases {
+            let stats = DiskSpaceStats {
+                total_bytes: u64::MAX,
+                available_bytes: (tenths * GIB_BYTES).div_ceil(10),
+            };
+            assert_eq!(classify_apple_storage(Some(stats)), tier);
+            assert_eq!(
+                has_enough_disk_space(Some(stats), XCODE_DOWNLOAD_REQUIRED_BYTES),
+                xcode_ok
+            );
+            assert_eq!(
+                has_enough_disk_space(Some(stats), IOS_RUNTIME_DOWNLOAD_REQUIRED_BYTES),
+                sim_ok
+            );
+            assert_eq!(format_gigabytes(stats.available_bytes), text);
+            assert!((apple_storage_headroom_fraction(stats) - frac).abs() < 0.002);
+        }
+
+        let max = DiskSpaceStats {
+            total_bytes: u64::MAX,
+            available_bytes: u64::MAX,
+        };
+        assert_ne!(format_gigabytes(max.available_bytes), "");
+        assert!((apple_storage_headroom_fraction(max) - 1.0).abs() < f32::EPSILON);
     }
 }

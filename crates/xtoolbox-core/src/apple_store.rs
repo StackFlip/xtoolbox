@@ -229,6 +229,15 @@ pub struct ImportOutcome {
     pub source_deletion_pending: bool,
 }
 
+/// Filesystem total and unprivileged available capacities returned by `statvfs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskSpaceStats {
+    /// Total filesystem capacity in bytes (`f_blocks * unit`).
+    pub total_bytes: u64,
+    /// Available unprivileged space in bytes (`f_bavail * unit`).
+    pub available_bytes: u64,
+}
+
 /// Returns available unprivileged bytes on the filesystem containing `path`.
 ///
 /// Walks up to the nearest existing ancestor (bounded to 128 components) and
@@ -239,12 +248,25 @@ pub struct ImportOutcome {
 /// Returns [`CoreError::Io`] if no existing ancestor can be resolved, `path`
 /// contains an interior NUL byte, `statvfs` fails, or block arithmetic overflows.
 pub fn available_disk_space_bytes(path: &Path) -> Result<u64, CoreError> {
+    disk_space_stats_bytes(path).map(|stats| stats.available_bytes)
+}
+
+/// Returns total and available unprivileged bytes on the filesystem containing `path`.
+///
+/// Walks up to the nearest existing ancestor (bounded to 128 components) and
+/// queries `statvfs` safely via `rustix` using checked arithmetic.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Io`] if no existing ancestor can be resolved, `path`
+/// contains an interior NUL byte, `statvfs` fails, or block arithmetic overflows.
+pub fn disk_space_stats_bytes(path: &Path) -> Result<DiskSpaceStats, CoreError> {
     let existing = find_existing_ancestor(path)?;
-    statvfs_available_bytes(&existing)
+    statvfs_disk_space(&existing)
 }
 
 #[cfg(unix)]
-fn statvfs_available_bytes(existing: &Path) -> Result<u64, CoreError> {
+fn statvfs_disk_space(existing: &Path) -> Result<DiskSpaceStats, CoreError> {
     use std::os::unix::ffi::OsStrExt as _;
 
     let raw_bytes = existing.as_os_str().as_bytes();
@@ -262,17 +284,30 @@ fn statvfs_available_bytes(existing: &Path) -> Result<u64, CoreError> {
     } else {
         stat.f_bsize
     };
-    stat.f_bavail
+    let total_bytes = stat
+        .f_blocks
+        .checked_mul(unit)
+        .ok_or_else(|| CoreError::Io {
+            operation: "statvfs capacity",
+            path: existing.to_path_buf(),
+            message: String::from("filesystem total space exceeds u64 range"),
+        })?;
+    let available_bytes = stat
+        .f_bavail
         .checked_mul(unit)
         .ok_or_else(|| CoreError::Io {
             operation: "statvfs capacity",
             path: existing.to_path_buf(),
             message: String::from("filesystem available space exceeds u64 range"),
-        })
+        })?;
+    Ok(DiskSpaceStats {
+        total_bytes,
+        available_bytes,
+    })
 }
 
 #[cfg(not(unix))]
-fn statvfs_available_bytes(existing: &Path) -> Result<u64, CoreError> {
+fn statvfs_disk_space(existing: &Path) -> Result<DiskSpaceStats, CoreError> {
     Err(CoreError::Io {
         operation: "statvfs",
         path: existing.to_path_buf(),
@@ -1959,5 +1994,17 @@ mod tests {
         assert!(lock_file.try_lock().is_err());
         drop(lock);
         assert!(lock_file.try_lock().is_ok());
+    }
+
+    #[test]
+    fn disk_space_stats_matches_available_bytes_and_reports_total() {
+        let (dir, _paths) = make_paths();
+        let probe = dir.path().join("nonexistent-nested/subdir");
+        let stats = disk_space_stats_bytes(&probe).unwrap();
+        let avail = available_disk_space_bytes(&probe).unwrap();
+        assert!(stats.total_bytes > 0);
+        assert!(stats.total_bytes >= stats.available_bytes);
+        assert!(avail > 0);
+        assert!(stats.total_bytes >= avail);
     }
 }
