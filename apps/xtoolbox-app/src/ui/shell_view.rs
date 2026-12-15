@@ -28,7 +28,7 @@ use crate::theme::fonts::{
 };
 use crate::theme::icons::{IconRegistry, default_icon_svg_search_dirs};
 use crate::theme::phosphor_assets::AppAssets;
-use crate::ui::cupertino_controls::cupertino_pill;
+use crate::ui::cupertino_controls::{app_brand_icon, cupertino_pill};
 use crate::ui::cupertino_toast::{
     CupertinoToast, TOAST_EXIT_DURATION, ToastKind, mark_toast_closing, push_toast_bounded,
     render_toast_stack, ttl_for_kind,
@@ -495,6 +495,24 @@ impl AppShellWindow {
         .detach();
     }
 
+    fn render_sidebar_brand(tokens: &CupertinoTokens) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px_2()
+            .pt(px(2.))
+            .pb(px(2.))
+            .child(app_brand_icon(22.0, false))
+            .child(
+                div()
+                    .text_size(px(13.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(tokens.label)
+                    .child("xtoolbox"),
+            )
+    }
+
     fn render_sidebar(&self, tokens: &CupertinoTokens, cx: &mut Context<'_, Self>) -> Div {
         div()
             .w(px(216.))
@@ -507,6 +525,7 @@ impl AppShellWindow {
             .bg(tokens.sidebar)
             .border_r_1()
             .border_color(tokens.separator)
+            .child(Self::render_sidebar_brand(tokens))
             .child(self.render_nav_group(NavGroup::Workspace, tokens, cx))
             .child(self.render_nav_group(NavGroup::System, tokens, cx))
     }

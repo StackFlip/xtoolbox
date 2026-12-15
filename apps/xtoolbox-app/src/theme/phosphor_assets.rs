@@ -5,6 +5,11 @@ use std::borrow::Cow;
 
 use gpui_kit::{AssetSource, Result, SharedString};
 
+/// Virtual asset path for the full-color Toolcat application icon.
+pub const BRAND_ICON_ASSET_PATH: &str = "brand/xtoolbox.svg";
+
+const BRAND_ICON_SVG: &[u8] = include_bytes!("../../../../assets/brand/xtoolbox.svg");
+
 const PHOSPHOR_ASSETS: &[(&str, &[u8])] = &[
     (
         "icons/phosphor/arrow-circle-down.svg",
@@ -242,6 +247,9 @@ impl AssetSource for AppAssets {
         if path.is_empty() {
             return Ok(None);
         }
+        if path == BRAND_ICON_ASSET_PATH {
+            return Ok(Some(Cow::Borrowed(BRAND_ICON_SVG)));
+        }
         if let Some(bytes) = load_phosphor_svg(path) {
             return Ok(Some(Cow::Borrowed(bytes)));
         }
@@ -250,6 +258,9 @@ impl AssetSource for AppAssets {
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         let mut combined = list_phosphor_paths(path);
+        if BRAND_ICON_ASSET_PATH.starts_with(path) {
+            combined.push(SharedString::from(BRAND_ICON_ASSET_PATH));
+        }
         combined.extend(gpui_kit::assets::Assets.list(path)?);
         Ok(combined)
     }
@@ -272,5 +283,22 @@ mod tests {
         }
         assert_eq!(list_phosphor_paths("icons/phosphor/").len(), 51);
         assert!(AppAssets.load("").unwrap().is_none());
+    }
+
+    #[test]
+    fn brand_icon_loads_and_lists_via_app_assets() {
+        let loaded = AppAssets
+            .load(BRAND_ICON_ASSET_PATH)
+            .expect("brand asset load should succeed")
+            .expect("brand asset should exist");
+        let text = std::str::from_utf8(&loaded).unwrap();
+        assert!(text.contains("<svg"));
+        assert!(text.contains("viewBox=\"0 0 1024 1024\""));
+        assert!(text.contains("Toolcat"));
+
+        let listed = AppAssets
+            .list("brand/")
+            .expect("brand asset listing should succeed");
+        assert!(listed.contains(&SharedString::from(BRAND_ICON_ASSET_PATH)));
     }
 }

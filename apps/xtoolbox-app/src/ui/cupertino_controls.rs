@@ -5,14 +5,56 @@ use std::sync::Arc;
 
 use gpui_kit::component::Icon;
 use gpui_kit::{
-    AnyElement, Div, ElementId, Font, FontFeatures, FontStyle, FontWeight, Hsla, SharedString,
-    Stateful, div, hsla, prelude::*, px, relative,
+    AnyElement, BoxShadow, Div, ElementId, Font, FontFeatures, FontStyle, FontWeight, Hsla,
+    ObjectFit, SharedString, Stateful, div, hsla, img, point, prelude::*, px, relative,
 };
 
 use crate::theme::cupertino::{AccentColor, CupertinoTokens};
+use crate::theme::phosphor_assets::BRAND_ICON_ASSET_PATH;
 
 /// Fixed width of Cupertino modal cards (sign-in and import dialogs).
 pub const MODAL_CARD_WIDTH: f32 = 420.0;
+
+const BRAND_TILE_CORNER_RATIO: f32 = 230.0 / 1024.0;
+
+/// Renders the full-color Toolcat application icon at `size_px × size_px`.
+///
+/// Set `elevated` to `true` on hero placements (Welcome, About) to add a
+/// calibrated macOS icon drop shadow matching the tile's squircle radius.
+#[must_use]
+pub fn app_brand_icon(size_px: f32, elevated: bool) -> Div {
+    let corner = px(size_px * BRAND_TILE_CORNER_RATIO);
+    div()
+        .flex_none()
+        .size(px(size_px))
+        .rounded(corner)
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(elevated, |this| {
+            this.shadow(vec![
+                BoxShadow {
+                    color: hsla(0., 0., 0., 0.28),
+                    offset: point(px(0.), px(6.)),
+                    blur_radius: px(6.),
+                    spread_radius: px(-2.),
+                    inset: false,
+                },
+                BoxShadow {
+                    color: hsla(0., 0., 0., 0.14),
+                    offset: point(px(0.), px(2.)),
+                    blur_radius: px(2.5),
+                    spread_radius: px(-1.),
+                    inset: false,
+                },
+            ])
+        })
+        .child(
+            img(BRAND_ICON_ASSET_PATH)
+                .size(px(size_px))
+                .object_fit(ObjectFit::Contain),
+        )
+}
 
 /// Visual emphasis variants matching Cupertino UI buttons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

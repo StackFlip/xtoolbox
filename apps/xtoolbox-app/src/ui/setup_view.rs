@@ -45,10 +45,11 @@ use crate::setup_flow::{
 use crate::theme::cupertino::CupertinoTokens;
 use crate::theme::icons::AppIcon;
 use crate::ui::cupertino_controls::{
-    CupertinoButtonLabel, CupertinoButtonSize, CupertinoButtonVariant, command_drawer_well,
-    cupertino_button, cupertino_info_callout, cupertino_pill, cupertino_segment_button,
-    cupertino_segmented_bar, cupertino_settings_group, cupertino_tinted_button,
-    cupertino_warning_callout, inline_progress_bar, step_dots, tabular_font,
+    CupertinoButtonLabel, CupertinoButtonSize, CupertinoButtonVariant, app_brand_icon,
+    command_drawer_well, cupertino_button, cupertino_info_callout, cupertino_pill,
+    cupertino_segment_button, cupertino_segmented_bar, cupertino_settings_group,
+    cupertino_tinted_button, cupertino_warning_callout, inline_progress_bar, step_dots,
+    tabular_font,
 };
 use crate::ui::nav::NavSection;
 use crate::ui::shell_view::AppShellWindow;
@@ -781,7 +782,7 @@ impl AppShellWindow {
             .flex_col()
             .items_center()
             .justify_center()
-            .child(self.render_icon_badge(AppIcon::Setup, 64.0, 16.0, 28.0, tokens))
+            .child(app_brand_icon(80.0, true))
             .child(
                 div()
                     .mt(px(20.))

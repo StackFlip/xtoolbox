@@ -10,8 +10,8 @@ use xtoolbox_core::manifest::Channel;
 use crate::theme::bundled_fonts::{GEIST_MONO_OFL_TEXT, INTER_OFL_TEXT, PHOSPHOR_LICENSE_TEXT};
 use crate::theme::cupertino::CupertinoTokens;
 use crate::ui::cupertino_controls::{
-    CupertinoButtonLabel, CupertinoButtonSize, CupertinoButtonVariant, cupertino_button,
-    cupertino_segment_button, cupertino_segmented_bar, cupertino_settings_group,
+    CupertinoButtonLabel, CupertinoButtonSize, CupertinoButtonVariant, app_brand_icon,
+    cupertino_button, cupertino_segment_button, cupertino_segmented_bar, cupertino_settings_group,
     cupertino_settings_row, cupertino_settings_row_custom, mono_code_chip, section_heading,
 };
 use crate::ui::shell_view::AppShellWindow;
@@ -52,9 +52,57 @@ impl AppShellWindow {
             .flex()
             .flex_col()
             .gap_5()
+            .child(Self::render_about_identity_card(tokens))
             .child(self.render_about_app_section(tokens, cx))
             .child(self.render_about_shims_section(tokens, cx))
             .child(Self::render_about_legal_section(tokens, cx))
+    }
+
+    fn render_about_identity_card(tokens: &CupertinoTokens) -> Div {
+        div()
+            .rounded(px(10.))
+            .bg(tokens.panel)
+            .border_1()
+            .border_color(tokens.separator)
+            .p_4()
+            .flex()
+            .items_center()
+            .gap_4()
+            .child(app_brand_icon(56.0, true))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(tokens.label)
+                            .child("xtoolbox"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(17.))
+                            .text_color(tokens.label_secondary)
+                            .child(
+                                "Manage xtool, Swift toolchains, Apple SDKs, and iOS runtimes on \
+                                 Linux and macOS.",
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(tokens.label_tertiary)
+                            .child(format!(
+                                "Desktop v{} · Core CLI v{TOOLBOX_VERSION}",
+                                env!("CARGO_PKG_VERSION")
+                            )),
+                    ),
+            )
     }
 
     fn render_about_app_section(

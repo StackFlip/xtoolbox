@@ -6,6 +6,8 @@ root=$(CDPATH='' cd "$(dirname "$0")/.." && pwd)
 app="$root/apps/xtoolbox-desktop"
 entry=dev.stackflip.xtoolbox.desktop
 desktop="$root/packaging/linux/$entry"
+icon_name=dev.stackflip.xtoolbox.svg
+icon="$root/assets/brand/xtoolbox.svg"
 target=
 out=dist-desktop
 expected=
@@ -52,6 +54,7 @@ done
 
 # ADR-002 also applies to existing output directories during offline checks.
 [ -f "$desktop" ] && [ ! -L "$desktop" ] || die "missing or symlinked $entry"
+[ -f "$icon" ] && [ ! -L "$icon" ] || die "missing or symlinked $icon_name"
 [ ! -L "$out" ] || die "refusing symlinked output directory"
 if [ -d "$out" ]; then
     forbidden=$(find "$out" \( -name '*.[Xx][Ii][Pp]' -o -name '*.[Dd][Mm][Gg]' \) -print)
@@ -106,8 +109,9 @@ set -- xtoolbox-desktop
 case "$key" in
     linux-*)
         cp "$desktop" "$tmp/$entry"
-        chmod 644 "$tmp/$entry"
-        set -- "$@" "$entry" ;;
+        cp "$icon" "$tmp/$icon_name"
+        chmod 644 "$tmp/$entry" "$tmp/$icon_name"
+        set -- "$@" "$entry" "$icon_name" ;;
 esac
 (
     cd "$tmp"
