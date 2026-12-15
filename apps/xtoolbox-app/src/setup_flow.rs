@@ -1028,6 +1028,24 @@ pub fn resolve_initial_root_mode(
     }
 }
 
+/// Reconciles an automatic or `--from-installer` Setup pane once the first
+/// live daemon snapshot arrives, without overriding explicit user navigation
+/// or re-entry / workspace modes.
+#[must_use]
+pub fn reconcile_startup_root_mode(
+    current_mode: RootMode,
+    entry_mode: EntryMode,
+    prefs: &DesktopPrefs,
+    setup_state: &SetupState,
+    snapshot: &DaemonShellSnapshot,
+    probe: &SetupHostProbe,
+) -> RootMode {
+    if !matches!(current_mode, RootMode::Setup { reentry: false, .. }) {
+        return current_mode;
+    }
+    resolve_initial_root_mode(entry_mode, prefs, setup_state, Some(snapshot), probe)
+}
+
 /// Returns the earliest incomplete step pane (`CoreComponents..=Ready`) for resume / `--from-installer`.
 #[must_use]
 pub fn resume_pane_for_state(
@@ -2244,5 +2262,98 @@ mod tests {
             resume_pane_for_state(&persisted, Some(&snap), &macos_probe),
             SetupPane::Ready
         );
+    }
+
+    fn completed_apple_pending_verify_state() -> SetupState {
+        let mut persisted = SetupState::default();
+        for step in [
+            SetupStep::Doctor,
+            SetupStep::Components,
+            SetupStep::ContainerEngine,
+            SetupStep::Shell,
+            SetupStep::Apple,
+        ] {
+            persisted.steps.insert(
+                step,
+                StepRecord {
+                    status: StepStatus::Completed,
+                    updated_at_unix: 1,
+                    detail: String::from("ok"),
+                },
+            );
+        }
+        persisted.steps.insert(
+            SetupStep::Verify,
+            StepRecord {
+                status: StepStatus::ActionRequired,
+                updated_at_unix: 2,
+                detail: String::from("run xtoolbox apple install-sdk"),
+            },
+        );
+        persisted
+    }
+
+    #[test]
+    fn reconcile_startup_root_mode_moves_ready_to_apple_for_unconfigured_xip_and_respects_workspace()
+     {
+        use xtoolbox_core::apple_store::AppleArtifactRecord;
+
+        let mut linux_probe =
+            SetupHostProbe::probe_blocking_with_path(&temp_paths().1, Some(OsStr::new("")), true);
+        linux_probe.is_macos = false;
+        linux_probe.distro = DistroFamily::Unknown;
+        linux_probe.keyring_ready = true;
+        linux_probe.snippets_present = true;
+        linux_probe.configured_engine = Some(ContainerEngine::Podman);
+
+        let prefs = DesktopPrefs::default();
+        let persisted = completed_apple_pending_verify_state();
+        let initial_offline =
+            resolve_initial_root_mode(EntryMode::Auto, &prefs, &persisted, None, &linux_probe);
+        assert_eq!(
+            initial_offline,
+            RootMode::Setup {
+                pane: SetupPane::Ready,
+                reentry: false,
+            }
+        );
+
+        let mut snap = snapshot_with(
+            vec![AppleArtifactRecord {
+                sha256: "d".repeat(64),
+                kind: AppleArtifactKind::XcodeXip,
+                version: Some(String::from("16.3")),
+                original_filename: String::from("Xcode_16.3.xip"),
+                bytes: 100,
+                imported_at_unix: 1,
+                references: vec![],
+            }],
+            vec![],
+        );
+        snap.components.components = resume_test_tools();
+
+        let reconcile = |mode| {
+            reconcile_startup_root_mode(
+                mode,
+                EntryMode::Auto,
+                &prefs,
+                &persisted,
+                &snap,
+                &linux_probe,
+            )
+        };
+        assert_eq!(
+            reconcile(initial_offline),
+            RootMode::Setup {
+                pane: SetupPane::Apple,
+                reentry: false,
+            }
+        );
+        assert_eq!(reconcile(RootMode::Workspace), RootMode::Workspace);
+        let reentry = RootMode::Setup {
+            pane: SetupPane::Greeting,
+            reentry: true,
+        };
+        assert_eq!(reconcile(reentry), reentry);
     }
 }

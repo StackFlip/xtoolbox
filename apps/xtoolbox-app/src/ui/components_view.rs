@@ -17,7 +17,7 @@ use crate::daemon::{
     run_component_install_streaming,
 };
 use crate::setup_flow::{
-    SetupHostProbe, TaskStatus, XcodeReadiness, component_active_version,
+    ActiveAppleDownloadKind, SetupHostProbe, TaskStatus, XcodeReadiness, component_active_version,
     core_setup_needs_privileged_packages, missing_core_install_items, xcode_readiness_state,
 };
 use crate::theme::cupertino::CupertinoTokens;
@@ -28,7 +28,10 @@ use crate::ui::cupertino_controls::{
     tabular_font,
 };
 use crate::ui::nav::NavSection;
-use crate::ui::setup_view::{LOG_POLL_INTERVAL, drain_log_channel};
+use crate::ui::setup_view::{
+    LOG_POLL_INTERVAL, STREAMING_LOG_CHANNEL_CAPACITY, clear_finished_task_status,
+    drain_log_channel,
+};
 use crate::ui::shell_view::AppShellWindow;
 
 /// Upper bound on streaming lines kept in the per-component output log card.
@@ -627,6 +630,7 @@ impl AppShellWindow {
                                 move |this, _, _, cx| {
                                     if !clear_disabled {
                                         this.component_install_log.clear();
+                                        clear_finished_task_status(&mut this.setup_ui.task_status);
                                         cx.notify();
                                     }
                                 },
@@ -902,9 +906,16 @@ impl AppShellWindow {
     }
 
     pub(super) const fn is_component_action_locked(&self) -> bool {
-        self.busy_component.is_some()
-            || self.setup_ui.install_queue.is_active()
-            || matches!(self.setup_ui.task_status, TaskStatus::Running { .. })
+        component_action_locked(
+            self.busy_component.as_ref(),
+            self.setup_ui.install_queue.is_active(),
+            &self.setup_ui.task_status,
+            self.setup_ui.active_apple_download,
+        )
+    }
+
+    pub(super) const fn is_apple_action_locked(&self) -> bool {
+        self.is_component_action_locked() || self.setup_ui.active_apple_download.is_some()
     }
 
     pub(super) fn is_configuring_xcode_sdk(&self) -> bool {
@@ -928,7 +939,8 @@ impl AppShellWindow {
         });
         self.component_install_log.clear();
 
-        let (log_tx, log_rx) = std::sync::mpsc::sync_channel::<String>(256);
+        let (log_tx, log_rx) =
+            std::sync::mpsc::sync_channel::<String>(STREAMING_LOG_CHANNEL_CAPACITY);
         Self::start_component_log_drainer(log_rx, cx);
 
         let paths = self.launch.paths.clone();
@@ -1051,10 +1063,7 @@ impl AppShellWindow {
                         shell.trigger_daemon_connect(false, cx);
                     }
                     Ok(None) => {
-                        shell.update_check_generation =
-                            shell.update_check_generation.wrapping_add(1);
-                        shell.last_update_verified = false;
-                        shell.last_update_summary = None;
+                        shell.invalidate_update_summary_only();
                         Self::push_status_toast(
                             window,
                             cx,
@@ -1124,6 +1133,17 @@ impl AppShellWindow {
         .detach();
         cx.notify();
     }
+}
+
+pub(super) const fn component_action_locked(
+    busy_component: Option<&ActiveComponentOp>,
+    queue_active: bool,
+    task_status: &TaskStatus,
+    apple_download: Option<ActiveAppleDownloadKind>,
+) -> bool {
+    busy_component.is_some()
+        || queue_active
+        || (matches!(task_status, TaskStatus::Running { .. }) && apple_download.is_none())
 }
 
 pub(super) fn active_hero_install(
@@ -1213,7 +1233,7 @@ fn hero_copy(
         OverviewHeroState::Installing(HeroInstallKind::Component) => (
             AppIcon::Download,
             tokens.accent,
-            "Updating tools",
+            "Installing tool",
             String::from("Installing the selected tool in the background…"),
         ),
         OverviewHeroState::Installing(HeroInstallKind::XcodeSdk) => (
@@ -1976,12 +1996,55 @@ mod tests {
             &OverviewHeroState::Installing(HeroInstallKind::Component),
             &tokens,
         );
-        assert_eq!(comp_busy.2, "Updating tools");
+        assert_eq!(comp_busy.2, "Installing tool");
         let sdk_busy = hero_copy(
             &OverviewHeroState::Installing(HeroInstallKind::XcodeSdk),
             &tokens,
         );
         assert_eq!(sdk_busy.2, "Configuring Xcode SDK");
+    }
+
+    #[test]
+    fn component_action_lock_allows_apple_downloads_and_failed_sdk_recovers() {
+        let download_running = TaskStatus::Running {
+            label: String::from("Downloading Xcode…"),
+        };
+        assert!(!component_action_locked(
+            None,
+            false,
+            &download_running,
+            Some(ActiveAppleDownloadKind::Xcode),
+        ));
+        assert!(component_action_locked(
+            None,
+            false,
+            &download_running,
+            None
+        ));
+        let configure_op = ActiveComponentOp {
+            component: String::from("xcode"),
+            kind: ComponentOpKind::ConfigureSdk,
+        };
+        assert!(component_action_locked(
+            Some(&configure_op),
+            false,
+            &TaskStatus::Idle,
+            Some(ActiveAppleDownloadKind::Xcode),
+        ));
+
+        let probe = base_probe(false);
+        let downloaded = DaemonConnectionState::Connected(Box::new(base_snapshot(
+            vec![
+                entry("xtool", Some("1.9"), None, vec!["1.9"], None, false),
+                entry("swift", Some("6.1"), None, vec!["6.1"], None, false),
+            ],
+            vec![xip_artifact(vec![])],
+        )));
+        assert_eq!(
+            resolve_overview_hero_state(&downloaded, &probe, None, 0, false),
+            OverviewHeroState::XcodeArchiveSaved
+        );
+        assert!(!crate::ui::shell_view::should_apply_generation(5, 4));
     }
 
     #[test]

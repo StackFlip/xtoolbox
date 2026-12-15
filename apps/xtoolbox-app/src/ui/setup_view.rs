@@ -65,12 +65,13 @@ use crate::ui::cupertino_controls::{
     tabular_font,
 };
 use crate::ui::nav::NavSection;
-use crate::ui::shell_view::AppShellWindow;
+use crate::ui::shell_view::{AppShellWindow, StartupSetupSync};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(180);
 const APPLE_DOWNLOAD_POLL_INTERVAL: Duration = Duration::from_millis(300);
 pub(super) const LOG_POLL_INTERVAL: Duration = Duration::from_millis(80);
-const STREAMING_LOG_CHANNEL_CAPACITY: usize = 256;
+/// Bounded channel buffer for streaming CLI output lines before backpressure drops overflow.
+pub(super) const STREAMING_LOG_CHANNEL_CAPACITY: usize = 256;
 
 /// Visual transfer phase shared between the `Xcode` and `iOS Simulator Runtime` rows.
 #[derive(Clone, Copy)]
@@ -102,6 +103,15 @@ impl<'a> DownloadRowPhase<'a> {
     const fn is_paused(self) -> bool {
         matches!(self, Self::Paused(_))
     }
+}
+
+/// Shared UI state for the `Xcode SDK Archive` row.
+struct XcodeRowView<'a> {
+    readiness: XcodeReadiness,
+    has_space: bool,
+    xtool_installed: bool,
+    drawer_open: bool,
+    phase: DownloadRowPhase<'a>,
 }
 
 /// Shared UI state for the `iOS Simulator Runtime` row.
@@ -163,6 +173,7 @@ impl AppShellWindow {
     }
 
     pub(super) fn open_setup_stepper(&mut self, reentry: bool, cx: &mut Context<'_, Self>) {
+        self.startup_setup_sync = StartupSetupSync::Settled;
         clear_finished_task_status(&mut self.setup_ui.task_status);
         let pane = if reentry {
             SetupPane::Greeting
@@ -181,6 +192,7 @@ impl AppShellWindow {
     }
 
     pub(super) fn skip_or_finish_setup(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.startup_setup_sync = StartupSetupSync::Settled;
         let reentry = matches!(self.root_mode, RootMode::Setup { reentry: true, .. });
         if !reentry {
             match set_setup_dismissed(&self.launch.paths, true) {
@@ -196,6 +208,7 @@ impl AppShellWindow {
     }
 
     pub(super) fn close_setup_reentry(&mut self, cx: &mut Context<'_, Self>) {
+        self.startup_setup_sync = StartupSetupSync::Settled;
         if matches!(self.root_mode, RootMode::Setup { reentry: true, .. }) {
             self.root_mode = RootMode::Workspace;
             cx.notify();
@@ -223,6 +236,7 @@ impl AppShellWindow {
         if self.is_component_action_locked() {
             return;
         }
+        self.startup_setup_sync = StartupSetupSync::Settled;
         if let RootMode::Setup { pane, reentry } = self.root_mode
             && let Some(prev) = pane.prev()
         {
@@ -236,6 +250,7 @@ impl AppShellWindow {
     }
 
     pub(super) fn advance_setup_pane(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.startup_setup_sync = StartupSetupSync::Settled;
         let RootMode::Setup { pane, reentry } = self.root_mode else {
             return;
         };
@@ -391,9 +406,11 @@ impl AppShellWindow {
             .completed_count
             .saturating_add(1);
         let total = self.setup_ui.install_queue.total_items.max(1);
-        self.setup_ui.task_status = TaskStatus::Running {
-            label: format!("Installing {} ({step_num} of {total})…", item.label()),
-        };
+        if self.setup_ui.active_apple_download.is_none() {
+            self.setup_ui.task_status = TaskStatus::Running {
+                label: format!("Installing {} ({step_num} of {total})…", item.label()),
+            };
+        }
 
         let (log_tx, log_rx) =
             std::sync::mpsc::sync_channel::<String>(STREAMING_LOG_CHANNEL_CAPACITY);
@@ -482,9 +499,11 @@ impl AppShellWindow {
             self.setup_ui.install_queue.finish_batch();
             if failures.is_empty() {
                 let msg = String::from("Core component installation finished.");
-                self.setup_ui.task_status = TaskStatus::Succeeded {
-                    message: msg.clone(),
-                };
+                if self.setup_ui.active_apple_download.is_none() {
+                    self.setup_ui.task_status = TaskStatus::Succeeded {
+                        message: msg.clone(),
+                    };
+                }
                 Self::push_status_toast(window, cx, true, "Core Components", msg);
             } else {
                 let failed_items: Vec<&str> = failures
@@ -493,9 +512,11 @@ impl AppShellWindow {
                     .collect();
                 let summary = format!("Installation failed for {}.", failed_items.join(", "));
                 self.setup_ui.install_queue.log_expanded = true;
-                self.setup_ui.task_status = TaskStatus::Failed {
-                    message: format!("{summary} Inspect Install Output below for details."),
-                };
+                if self.setup_ui.active_apple_download.is_none() {
+                    self.setup_ui.task_status = TaskStatus::Failed {
+                        message: format!("{summary} Inspect Install Output below for details."),
+                    };
+                }
                 Self::push_status_toast(window, cx, false, "Setup Failed", summary);
             }
         }
@@ -661,9 +682,7 @@ impl AppShellWindow {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if self.setup_ui.active_apple_download.is_some()
-            || matches!(self.setup_ui.task_status, TaskStatus::Running { .. })
-        {
+        if self.is_apple_action_locked() {
             return;
         }
         let version = self.setup_ui.selected_ios_runtime.clone();
@@ -714,14 +733,18 @@ impl AppShellWindow {
         self.trigger_host_probe(cx);
         match outcome {
             Ok(CancellableDownloadOutcome::Completed(msg)) => {
-                self.setup_ui.task_status = TaskStatus::Succeeded {
-                    message: msg.clone(),
-                };
+                if !self.setup_ui.install_queue.is_active() {
+                    self.setup_ui.task_status = TaskStatus::Succeeded {
+                        message: msg.clone(),
+                    };
+                }
                 Self::push_status_toast(window, cx, true, toast_title, msg);
                 self.trigger_daemon_connect(false, cx);
             }
             Ok(CancellableDownloadOutcome::Paused) => {
-                self.setup_ui.task_status = TaskStatus::Idle;
+                if !self.setup_ui.install_queue.is_active() {
+                    self.setup_ui.task_status = TaskStatus::Idle;
+                }
                 Self::push_status_toast(
                     window,
                     cx,
@@ -731,7 +754,11 @@ impl AppShellWindow {
                 );
             }
             Err(err) => {
-                self.setup_ui.task_status = TaskStatus::Failed { message: err };
+                if self.setup_ui.install_queue.is_active() {
+                    Self::push_status_toast(window, cx, false, toast_title, err);
+                } else {
+                    self.setup_ui.task_status = TaskStatus::Failed { message: err };
+                }
             }
         }
         cx.notify();
@@ -743,7 +770,7 @@ impl AppShellWindow {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if self.is_component_action_locked() {
+        if self.is_apple_action_locked() {
             return;
         }
         if component_active_version(self.daemon_snapshot(), "xtool").is_none() {
@@ -793,8 +820,6 @@ impl AppShellWindow {
                             message: msg.clone(),
                         };
                         Self::push_status_toast(window, cx, true, "Xcode SDK", msg);
-                        shell.trigger_daemon_connect(false, cx);
-                        shell.trigger_host_probe(cx);
                     }
                     Err(err) => {
                         shell.setup_ui.task_status = TaskStatus::Failed {
@@ -803,6 +828,8 @@ impl AppShellWindow {
                         Self::push_status_toast(window, cx, false, "Xcode SDK Setup Failed", err);
                     }
                 }
+                shell.trigger_daemon_connect(false, cx);
+                shell.trigger_host_probe(cx);
                 cx.notify();
             }));
         })
@@ -819,14 +846,20 @@ impl AppShellWindow {
     ) {
         match outcome {
             Ok(msg) => {
-                self.setup_ui.task_status = TaskStatus::Succeeded {
-                    message: msg.clone(),
-                };
+                if !self.setup_ui.install_queue.is_active() {
+                    self.setup_ui.task_status = TaskStatus::Succeeded {
+                        message: msg.clone(),
+                    };
+                }
                 Self::push_status_toast(window, cx, true, toast_title, msg);
                 self.trigger_daemon_connect(false, cx);
             }
             Err(err) => {
-                self.setup_ui.task_status = TaskStatus::Failed { message: err };
+                if self.setup_ui.install_queue.is_active() {
+                    Self::push_status_toast(window, cx, false, toast_title, err);
+                } else {
+                    self.setup_ui.task_status = TaskStatus::Failed { message: err };
+                }
             }
         }
         cx.notify();
@@ -850,9 +883,7 @@ impl AppShellWindow {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if self.setup_ui.active_apple_download.is_some()
-            || matches!(self.setup_ui.task_status, TaskStatus::Running { .. })
-        {
+        if self.is_apple_action_locked() {
             return;
         }
         let Some(account) = self
@@ -1728,6 +1759,7 @@ impl AppShellWindow {
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let installing = self.setup_ui.install_queue.is_active();
+        let locked = self.is_component_action_locked();
         let missing = missing_core_install_items(snap, &self.setup_ui.host_probe);
         if installing || !missing.is_empty() {
             let label = if installing {
@@ -1740,12 +1772,14 @@ impl AppShellWindow {
                 CupertinoButtonLabel::Text(label),
                 CupertinoButtonVariant::Filled,
                 CupertinoButtonSize::Medium,
-                installing,
+                locked,
                 tokens,
             )
             .min_w(px(72.))
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.start_core_install_batch(window, cx);
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if !locked {
+                    this.start_core_install_batch(window, cx);
+                }
             }))
             .into_any_element();
         }
@@ -1971,7 +2005,7 @@ impl AppShellWindow {
             && !install_plan_for_distro(probe.distro)
                 .gpui_pkexec_argv
                 .is_empty();
-        let busy = matches!(self.setup_ui.task_status, TaskStatus::Running { .. });
+        let busy = self.is_component_action_locked();
 
         let seg = cupertino_segmented_bar(tokens)
             .child(
@@ -2402,31 +2436,26 @@ impl AppShellWindow {
         } else {
             xcode_readiness_state(self.daemon_snapshot(), self.setup_ui.host_probe.is_macos)
         };
-        let xtool_installed = component_active_version(self.daemon_snapshot(), "xtool").is_some();
         let partial = self.setup_ui.resumable_downloads.xcode.as_ref();
         let phase = DownloadRowPhase::from_slot(
             self.setup_ui.active_apple_download,
             ActiveAppleDownloadKind::Xcode,
             partial,
         );
-        let has_space = apple_download_has_enough_space(
-            self.setup_ui.host_probe.disk_space,
-            XCODE_DOWNLOAD_REQUIRED_BYTES,
-            DEFAULT_DISK_SPACE_FLOOR_BYTES,
-            partial,
-        );
-        let drawer_open = self.setup_ui.is_command_open(CMD_XCODE);
-        let trailing =
-            self.render_xcode_actions(readiness, has_space, xtool_installed, phase, tokens, cx);
-        let label_col = self.render_xcode_label_col(
+        let view = XcodeRowView {
             readiness,
-            has_space,
-            drawer_open,
-            xtool_installed,
+            has_space: apple_download_has_enough_space(
+                self.setup_ui.host_probe.disk_space,
+                XCODE_DOWNLOAD_REQUIRED_BYTES,
+                DEFAULT_DISK_SPACE_FLOOR_BYTES,
+                partial,
+            ),
+            xtool_installed: component_active_version(self.daemon_snapshot(), "xtool").is_some(),
+            drawer_open: self.setup_ui.is_command_open(CMD_XCODE),
             phase,
-            tokens,
-            cx,
-        );
+        };
+        let trailing = self.render_xcode_actions(&view, tokens, cx);
+        let label_col = self.render_xcode_label_col(&view, tokens, cx);
 
         div()
             .flex()
@@ -2444,9 +2473,9 @@ impl AppShellWindow {
                     .child(label_col)
                     .child(trailing),
             )
-            .when(drawer_open, |this| {
+            .when(view.drawer_open, |this| {
                 let mut commands = xcode_cli_commands(&self.setup_ui.host_probe.apple_status);
-                if readiness == XcodeReadiness::Downloaded {
+                if view.readiness == XcodeReadiness::Downloaded {
                     commands.push(String::from("xtoolbox apple install-sdk"));
                 }
                 this.child(
@@ -2457,31 +2486,23 @@ impl AppShellWindow {
             })
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "private GPUI row column splits label args cleanly without boxing a view struct"
-    )]
     fn render_xcode_label_col(
         &self,
-        readiness: XcodeReadiness,
-        has_space: bool,
-        drawer_open: bool,
-        xtool_installed: bool,
-        phase: DownloadRowPhase<'_>,
+        view: &XcodeRowView<'_>,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
-        let configured = readiness == XcodeReadiness::Configured;
-        let needs_download = readiness == XcodeReadiness::NotInstalled;
+        let configured = view.readiness == XcodeReadiness::Configured;
+        let needs_download = view.readiness == XcodeReadiness::NotInstalled;
         let (glyph_icon, glyph_color, subtitle) =
-            xcode_readiness_presentation(readiness, xtool_installed, tokens);
+            xcode_readiness_presentation(view.readiness, view.xtool_installed, tokens);
         let account_line = self
             .setup_ui
             .host_probe
             .apple_status
             .account()
             .map(|account| Self::render_apple_account_line(account, tokens, cx));
-        let space_note = (needs_download && !has_space && !phase.is_active())
+        let space_note = (needs_download && !view.has_space && !view.phase.is_active())
             .then_some(self.setup_ui.host_probe.disk_space)
             .flatten()
             .map(|stats| {
@@ -2492,7 +2513,7 @@ impl AppShellWindow {
                 )
             });
         let progress_block = needs_download
-            .then(|| self.render_apple_download_progress("xcode", phase, tokens, cx))
+            .then(|| self.render_apple_download_progress("xcode", view.phase, tokens, cx))
             .flatten();
 
         div()
@@ -2527,7 +2548,7 @@ impl AppShellWindow {
                     .when_some(space_note, ParentElement::child)
                     .child(Self::render_command_toggle_link(
                         CMD_XCODE,
-                        drawer_open,
+                        view.drawer_open,
                         tokens,
                         cx,
                     )),
@@ -2571,14 +2592,11 @@ impl AppShellWindow {
 
     fn render_xcode_actions(
         &self,
-        readiness: XcodeReadiness,
-        has_space: bool,
-        xtool_installed: bool,
-        phase: DownloadRowPhase<'_>,
+        view: &XcodeRowView<'_>,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
-        let busy = self.is_component_action_locked();
+        let busy = self.is_apple_action_locked();
         let configuring_sdk = self.is_configuring_xcode_sdk();
         let signed_in = self.setup_ui.host_probe.apple_status.is_signed_in();
         let import_btn = cupertino_button(
@@ -2590,26 +2608,26 @@ impl AppShellWindow {
             tokens,
         )
         .on_click(cx.listener(|this, _, _, cx| {
-            if !this.is_component_action_locked() {
+            if !this.is_apple_action_locked() {
                 this.open_xcode_import_overlay(cx);
             }
         }));
 
         let row = div().flex().flex_none().items_center().gap(px(6.));
-        match readiness {
+        match view.readiness {
             XcodeReadiness::Configured => row
                 .child(cupertino_pill("Ready", tokens.ok, tokens))
                 .child(import_btn),
             XcodeReadiness::Downloaded => {
                 row.child(import_btn)
                     .child(Self::render_xcode_configure_sdk_button(
-                        busy || !xtool_installed,
+                        busy || !view.xtool_installed,
                         configuring_sdk,
                         tokens,
                         cx,
                     ))
             }
-            XcodeReadiness::NotInstalled if phase.is_active() => row.child(import_btn).child(
+            XcodeReadiness::NotInstalled if view.phase.is_active() => row.child(import_btn).child(
                 cupertino_button(
                     "setup-xcode-pause",
                     CupertinoButtonLabel::Text("Pause"),
@@ -2623,7 +2641,7 @@ impl AppShellWindow {
                 })),
             ),
             XcodeReadiness::NotInstalled => {
-                let label = if phase.is_paused() {
+                let label = if view.phase.is_paused() {
                     "Resume"
                 } else {
                     "Download"
@@ -2632,8 +2650,8 @@ impl AppShellWindow {
                     .child(Self::render_xcode_download_button(
                         label,
                         signed_in,
-                        busy || !has_space,
-                        has_space,
+                        busy || !view.has_space,
+                        view.has_space,
                         tokens,
                         cx,
                     ))
@@ -2684,7 +2702,7 @@ impl AppShellWindow {
             tokens,
         )
         .on_click(cx.listener(move |this, _, window, cx| {
-            if has_space && !this.is_component_action_locked() {
+            if has_space && !this.is_apple_action_locked() {
                 if signed_in {
                     this.trigger_xcode_download(window, cx);
                 } else {
@@ -2700,7 +2718,7 @@ impl AppShellWindow {
         cx: &mut Context<'_, Self>,
     ) -> Div {
         let selected = &self.setup_ui.selected_ios_runtime;
-        let busy = self.is_component_action_locked();
+        let busy = self.is_apple_action_locked();
         let is_macos = self.setup_ui.host_probe.is_macos;
         let drawer_open = self.setup_ui.is_command_open(CMD_SIMULATOR);
         let partial = self.setup_ui.resumable_downloads.simulator.as_ref();
@@ -2759,11 +2777,14 @@ impl AppShellWindow {
         cx: &mut Context<'_, Self>,
     ) -> Div {
         let is_macos = self.setup_ui.host_probe.is_macos;
-        let is_arm64 = self.setup_ui.host_probe.is_arm64_host();
         let subcopy = format!(
             "iOS {} · {}",
             view.short_label,
-            ios_runtime_subcopy(is_macos, is_arm64, view.is_27)
+            ios_runtime_subcopy(
+                is_macos,
+                &self.setup_ui.host_probe.host_arch,
+                &self.setup_ui.selected_ios_runtime,
+            )
         );
         let (glyph_icon, glyph_color, icon_active) = if view.ready && is_macos {
             (AppIcon::ReadyOk, tokens.ok, true)
@@ -2894,7 +2915,7 @@ impl AppShellWindow {
                 tokens,
             )
             .on_click(cx.listener(move |this, _, window, cx| {
-                if can_download && !this.is_component_action_locked() {
+                if can_download && !this.is_apple_action_locked() {
                     this.trigger_ios_runtime_download(window, cx);
                 }
             }))
@@ -3376,21 +3397,28 @@ fn host_doctor_status(
 }
 
 /// Clears finished/failed status banners while preserving in-flight [`TaskStatus::Running`].
-fn clear_finished_task_status(status: &mut TaskStatus) {
+pub(super) fn clear_finished_task_status(status: &mut TaskStatus) {
     if !matches!(status, TaskStatus::Running { .. }) {
         *status = TaskStatus::Idle;
     }
 }
 
 /// Platform-honest iOS runtime row subtitle avoiding Stage 3 execution claims on Linux.
-const fn ios_runtime_subcopy(is_macos: bool, is_arm64: bool, is_27: bool) -> &'static str {
-    match (is_macos, is_arm64, is_27) {
-        (true, false, false) => "native x86_64 · direct Apple CDN",
-        (true, true, true) => "native ARM64 · direct Apple CDN",
-        (true, false, true) => "ARM64-only · runs via emulation",
-        (true, true, false) => "legacy runtime · direct Apple CDN",
-        (false, _, false) => "x86_64 archive · direct Apple CDN",
-        (false, _, true) => "ARM64 archive · direct Apple CDN",
+fn ios_runtime_subcopy(is_macos: bool, host_arch: &str, selected_runtime: &str) -> &'static str {
+    if !is_macos {
+        return if ios_download_arch_arg(selected_runtime, host_arch) == "arm64" {
+            "ARM64 archive · direct Apple CDN"
+        } else {
+            "x86_64 archive · direct Apple CDN"
+        };
+    }
+    let is_arm64 = matches!(host_arch, "aarch64" | "arm64");
+    let is_27 = selected_runtime.starts_with("27.");
+    match (is_arm64, is_27) {
+        (false, false) => "native x86_64 · direct Apple CDN",
+        (true, true) => "native ARM64 · direct Apple CDN",
+        (false, true) => "ARM64-only · runs via emulation",
+        (true, false) => "legacy runtime · direct Apple CDN",
     }
 }
 
@@ -3682,9 +3710,17 @@ mod tests {
 
     #[test]
     fn ios_runtime_subcopy_and_xcode_presentation_respect_platform_and_xtool() {
-        assert!(!ios_runtime_subcopy(false, false, true).contains("emulation"));
-        assert!(!ios_runtime_subcopy(false, false, false).contains("native"));
-        assert!(ios_runtime_subcopy(true, false, true).contains("emulation"));
+        assert_eq!(
+            ios_runtime_subcopy(false, "aarch64", "26.5"),
+            "ARM64 archive · direct Apple CDN"
+        );
+        assert_eq!(
+            ios_runtime_subcopy(false, "x86_64", "26.5"),
+            "x86_64 archive · direct Apple CDN"
+        );
+        assert!(!ios_runtime_subcopy(false, "x86_64", "27.0").contains("emulation"));
+        assert!(!ios_runtime_subcopy(false, "x86_64", "26.5").contains("native"));
+        assert!(ios_runtime_subcopy(true, "x86_64", "27.0").contains("emulation"));
 
         let tokens = CupertinoTokens::dark(crate::theme::cupertino::AccentColor::Blue);
         let (_, _, missing_xtool) =

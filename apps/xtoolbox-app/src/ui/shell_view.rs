@@ -20,7 +20,9 @@ use crate::prefs::{
     DesktopPrefs, ShimInventory, inspect_shims, set_bare_shims_preserving_named, set_named_shim,
     set_update_channel,
 };
-use crate::setup_flow::{RootMode, SetupUiState, resolve_initial_root_mode};
+use crate::setup_flow::{
+    RootMode, SetupUiState, reconcile_startup_root_mode, resolve_initial_root_mode,
+};
 use crate::theme::cupertino::{
     AccentPalette, AccentPreference, AppearancePreference, CupertinoTokens, SystemAccent,
     detect_system_accent, hsla_to_rgb_hex, sync_component_theme,
@@ -50,7 +52,16 @@ pub const MIN_WINDOW_WIDTH: f32 = 820.0;
 /// Minimum window height in logical pixels.
 pub const MIN_WINDOW_HEIGHT: f32 = 540.0;
 
-/// Interactive Milestone 1 desktop shell.
+/// Tracks whether startup Setup Assistant auto-reconciliation is still pending.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StartupSetupSync {
+    /// Waiting for the initial live daemon snapshot before explicit user navigation.
+    Pending,
+    /// Reconciled against the initial snapshot or superseded by explicit user navigation.
+    Settled,
+}
+
+/// Interactive desktop shell owning daemon polling, navigation, and shared UI state.
 #[derive(Debug)]
 pub struct AppShellWindow {
     pub(super) launch: ResolvedLaunch,
@@ -62,6 +73,8 @@ pub struct AppShellWindow {
     pub(super) shims: ShimInventory,
     pub(super) daemon_client: DaemonClient,
     pub(super) daemon_state: DaemonConnectionState,
+    pub(super) startup_setup_sync: StartupSetupSync,
+    pub(super) daemon_connect_generation: u64,
     pub(super) root_mode: RootMode,
     pub(super) setup_ui: SetupUiState,
     pub(super) active_section: NavSection,
@@ -138,6 +151,8 @@ impl AppShellWindow {
             shims,
             daemon_client,
             daemon_state: DaemonConnectionState::Connecting,
+            startup_setup_sync: StartupSetupSync::Pending,
+            daemon_connect_generation: 0,
             root_mode,
             setup_ui,
             active_section: NavSection::Components,
@@ -388,10 +403,14 @@ impl AppShellWindow {
         cx.notify();
     }
 
-    pub(super) fn invalidate_update_state(&mut self, component: Option<&str>) {
+    pub(super) fn invalidate_update_summary_only(&mut self) {
         self.update_check_generation = self.update_check_generation.wrapping_add(1);
         self.last_update_verified = false;
         self.last_update_summary = None;
+    }
+
+    pub(super) fn invalidate_update_state(&mut self, component: Option<&str>) {
+        self.invalidate_update_summary_only();
         match component {
             Some(id) => {
                 self.updatable_components.remove(id);
@@ -488,6 +507,8 @@ impl AppShellWindow {
         cx: &mut Context<'_, Self>,
     ) {
         self.daemon_state = DaemonConnectionState::Connecting;
+        let request_gen = self.daemon_connect_generation.wrapping_add(1);
+        self.daemon_connect_generation = request_gen;
         let client = self.daemon_client.clone();
         let sandbox_home = self.launch.sandbox_root.clone();
         let current_exe = self.launch.current_exe.clone();
@@ -510,6 +531,23 @@ impl AppShellWindow {
                 })
                 .await;
             drop(this.update(cx, |shell, cx| {
+                if !should_apply_generation(shell.daemon_connect_generation, request_gen) {
+                    return;
+                }
+                if let DaemonConnectionState::Connected(ref snap) = next_state
+                    && shell.startup_setup_sync == StartupSetupSync::Pending
+                {
+                    shell.startup_setup_sync = StartupSetupSync::Settled;
+                    let setup_state = load_setup_state(&shell.launch.paths).unwrap_or_default();
+                    shell.root_mode = reconcile_startup_root_mode(
+                        shell.root_mode,
+                        shell.launch.entry_mode,
+                        &shell.prefs,
+                        &setup_state,
+                        snap.as_ref(),
+                        &shell.setup_ui.host_probe,
+                    );
+                }
                 shell.daemon_state = next_state;
                 cx.notify();
             }));
@@ -524,6 +562,7 @@ impl AppShellWindow {
         self.checking_updates = true;
         let request_gen = self.update_check_generation.wrapping_add(1);
         self.update_check_generation = request_gen;
+        cx.notify();
         let client = self.daemon_client.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
@@ -532,7 +571,7 @@ impl AppShellWindow {
                 .await;
             drop(this.update_in(cx, |shell, window, cx| {
                 shell.checking_updates = false;
-                if !should_apply_update_check(shell.update_check_generation, request_gen) {
+                if !should_apply_generation(shell.update_check_generation, request_gen) {
                     cx.notify();
                     return;
                 }
@@ -927,7 +966,7 @@ pub fn run_app(launch: ResolvedLaunch) {
         });
 }
 
-const fn should_apply_update_check(current_gen: u64, request_gen: u64) -> bool {
+pub(super) const fn should_apply_generation(current_gen: u64, request_gen: u64) -> bool {
     current_gen == request_gen
 }
 
@@ -1047,8 +1086,8 @@ mod tests {
     }
 
     #[test]
-    fn should_apply_update_check_rejects_stale_generation_after_channel_switch() {
-        assert!(should_apply_update_check(3, 3));
-        assert!(!should_apply_update_check(4, 3));
+    fn should_apply_generation_rejects_stale_update_and_daemon_snapshots() {
+        assert!(should_apply_generation(3, 3));
+        assert!(!should_apply_generation(4, 3));
     }
 }

@@ -148,10 +148,11 @@ impl AppShellWindow {
             .clone()
             .unwrap_or_else(|| format!("Desktop {app_ver} · Core CLI {TOOLBOX_VERSION}"));
         let btn_label = if self.checking_updates {
-            "Checking..."
+            "Checking…"
         } else {
             "Check Updates"
         };
+        let check_disabled = self.checking_updates || self.is_component_action_locked();
         let trailing = div()
             .flex()
             .flex_none()
@@ -168,10 +169,10 @@ impl AppShellWindow {
                     CupertinoButtonLabel::Text(btn_label),
                     CupertinoButtonVariant::Bordered,
                     CupertinoButtonSize::Medium,
-                    self.checking_updates,
+                    check_disabled,
                     tokens,
                 )
-                .when(!self.checking_updates, |btn| {
+                .when(!check_disabled, |btn| {
                     btn.on_click(cx.listener(|this, _, window, cx| {
                         this.trigger_update_check(window, cx);
                     }))
