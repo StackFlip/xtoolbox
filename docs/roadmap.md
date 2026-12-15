@@ -203,6 +203,19 @@ All formerly deferred `Post-v1` tracks are promoted into the `v1.0` baseline (ze
 
 ---
 
+## Post-v1 Backlog
+
+Items explicitly deferred until after v1.0 ships:
+
+- **Website analytics & desktop error tracking (PostHog):**
+  - **Projects:** Prefer two separate PostHog projects (`xtoolbox-web` and `xtoolbox-desktop` on Pay-as-you-go with a billing cap) to isolate API keys and Error Tracking queues; if staying on the 1-project Free plan, tag every event with `surface` (`web` / `desktop`) and `env` (`prod` / `dev`) and keep browser JS exception autocapture off.
+  - **Website (`xtoolbox.dev`):** Cookieless mode (`persistence: 'memory'`, `person_profiles: 'identified_only'`) routed through a reverse-proxy path on the Cloudflare Worker (for example `/e/*`).
+  - **Desktop app (`apps/xtoolbox-app`):** Opt-out by default on interactive installs, automatically disabled in CI, always disabled when `DO_NOT_TRACK=1`, overridable via `XTOOLBOX_TELEMETRY_ENABLED=0` and a Settings toggle, using hashed anonymous IDs. Keep the CLI (`xtoolbox`) telemetry-free.
+  - **Privacy & scrubbing (ADR-002 / secret hygiene):** Keep full diagnostic logs strictly local under `STATE/logs/` (do not stream raw logs via OTLP). Send only structured, scrubbed Rust `Result` errors and panics (version, channel, OS/distro/arch, error kind, redacted message/frames) — never Apple credentials, `myacinfo`/`itctx`/`ADCDownloadAuth` cookies, `.p8` keys, presigned URLs, or raw local paths.
+  - **Rust SDK & symbolication pipeline:** Use the blocking `posthog` crate (`default-features = false, features = ["error-tracking", "tls"]`, no Tokio requirement) with `capture_panics(true)`. In release CI, build with `debug = "line-tables-only"` (Linux `strip = "none"`, macOS `split-debuginfo = "packed"`), upload ELF/DWARF or `.dSYM` symbols via PostHog's `hog` CLI, and then `strip` the release binary before packaging. (Native C/GPU/WebKitGTK `SIGSEGV` minidump reporting remains outside PostHog desktop coverage if needed later.)
+
+---
+
 ## Current Verification Baseline
 
 On Linux, `just check` passed **461 offline and loopback tests** across the
