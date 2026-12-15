@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Pear Code · balanced study</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1024" gradientUnits="userSpaceOnUse"><stop stop-color="#1a1d20"/><stop offset="1" stop-color="#111315"/></linearGradient>
+    <radialGradient id="glow" cx="512" cy="600" r="420" gradientUnits="userSpaceOnUse"><stop stop-color="#3fae62" stop-opacity="0.22"/><stop offset="1" stop-color="#3fae62" stop-opacity="0"/></radialGradient>
+    <clipPath id="bounds"><rect width="1024" height="1024" rx="230"/></clipPath>
+    <linearGradient id="pear" x1="360" y1="250" x2="660" y2="880" gradientUnits="userSpaceOnUse"><stop stop-color="#b4e27a"/><stop offset="1" stop-color="#3fae62"/></linearGradient>
+    <linearGradient id="leaf" x1="540" y1="186" x2="690" y2="122" gradientUnits="userSpaceOnUse"><stop stop-color="#f3ecd2"/><stop offset="1" stop-color="#cfe7a6"/></linearGradient>
+  </defs>
+  <g id="tile">
+  <rect width="1024" height="1024" rx="230" fill="url(#bg)"/><g clip-path="url(#bounds)"><rect width="1024" height="1024" fill="url(#glow)"/></g><rect x="2" y="2" width="1020" height="1020" rx="228" fill="none" stroke="#ffffff" stroke-opacity="0.07" stroke-width="4"/>
+  </g>
+  <g id="mark">
+    <path d="M511 253C511 221 517 199 532 172" fill="none" stroke="#f3ecd2" stroke-width="24" stroke-linecap="round"/>
+    <path d="M538 211C565 165 620 143 688 152C669 201 615 231 538 211Z" fill="url(#leaf)"/>
+    <path d="M559 204Q609 178 657 166" fill="none" stroke="#111315" stroke-opacity=".35" stroke-width="6" stroke-linecap="round"/>
+    <path d="M512 234C579 234 622 279 628 342C634 400 657 426 695 469C728 507 744 554 744 603C744 734 645 832 512 832C379 832 280 734 280 603C280 554 296 507 329 469C367 426 390 400 396 342C402 279 445 234 512 234Z" fill="url(#pear)"/>
+    <path d="M340 568C346 510 375 475 416 431" fill="none" stroke="#fff" stroke-opacity=".22" stroke-width="18" stroke-linecap="round"/>
+    <g transform="translate(0 -34)">
+      <circle cx="428" cy="626" r="34" fill="#111315"/>
+      <circle cx="596" cy="626" r="34" fill="#111315"/>
+      <path d="M458 686C458 724 512 724 512 690C512 724 566 724 566 686" fill="none" stroke="#111315" stroke-linecap="round" stroke-linejoin="round" stroke-width="30"/>
+      <path d="M328 664L380 676" fill="none" stroke="#111315" stroke-linecap="round" stroke-linejoin="round" stroke-width="20"/>
+      <path d="M333 716L380 704" fill="none" stroke="#111315" stroke-linecap="round" stroke-linejoin="round" stroke-width="20"/>
+      <path d="M696 664L644 676" fill="none" stroke="#111315" stroke-linecap="round" stroke-linejoin="round" stroke-width="20"/>
+      <path d="M691 716L644 704" fill="none" stroke="#111315" stroke-linecap="round" stroke-linejoin="round" stroke-width="20"/>
+    </g>
+  </g>
+</svg>

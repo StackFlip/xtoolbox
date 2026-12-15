@@ -5,3 +5,6 @@ spikes/*/target/
 tools/*/target/
 *.part
 *.tmp
+site/node_modules/
+site/.vitepress/cache/
+site/.vitepress/dist/

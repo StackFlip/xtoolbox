@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img">
+  <title>xtoolbox · D1 · Toolcat</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#1a1d20"/><stop offset="1" stop-color="#111315"/></linearGradient>
+    <radialGradient id="glow" cx="512" cy="600" r="420" gradientUnits="userSpaceOnUse"><stop stop-color="#ff453a" stop-opacity=".20"/><stop offset="1" stop-color="#ff453a" stop-opacity="0"/></radialGradient>
+    <linearGradient id="red" x1="0.25" y1="0" x2="0.72" y2="1">
+      <stop stop-color="#ff9571"/><stop offset=".48" stop-color="#ff5145"/><stop offset="1" stop-color="#dc2333"/>
+    </linearGradient>
+    <linearGradient id="steel" x1="0.25" y1="0" x2="0.72" y2="1">
+      <stop stop-color="#fff9e9"/><stop offset=".48" stop-color="#e2e4ec"/><stop offset="1" stop-color="#989fb4"/>
+    </linearGradient>
+    <linearGradient id="ink" x1="0.25" y1="0" x2="0.72" y2="1">
+      <stop stop-color="#3c4049"/><stop offset=".48" stop-color="#24262e"/><stop offset="1" stop-color="#101217"/>
+    </linearGradient>
+    <linearGradient id="orange" x1="0.25" y1="0" x2="0.72" y2="1">
+      <stop stop-color="#ffcb82"/><stop offset=".48" stop-color="#ff7954"/><stop offset="1" stop-color="#fc4944"/>
+    </linearGradient>
+  </defs>
+  <g id="tile">
+    <rect width="1024" height="1024" rx="230" fill="url(#bg)"/>
+    <rect width="1024" height="1024" rx="230" fill="url(#glow)"/>
+    <rect x="2" y="2" width="1020" height="1020" rx="228" fill="none" stroke="#fff" stroke-opacity=".07" stroke-width="4"/>
+  </g>
+  <g id="mark" transform="scale(4)" fill="none" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M92 76V64Q92 45 111 45H145Q164 45 164 64V76" stroke="url(#steel)" stroke-width="15"/>
+    <path d="M42 110L46 61Q47 51 56 57L88 79H168L200 57Q209 51 210 61L214 110L128 148Z" fill="url(#orange)"/>
+    <rect x="35" y="76" width="186" height="132" rx="43" fill="url(#red)"/>
+    <path d="M39 141H217" stroke="#8f1d28" stroke-width="8"/>
+    <rect x="51" y="100" width="154" height="80" rx="35" fill="#8f1d28"/>
+    <rect x="51" y="96" width="154" height="80" rx="35" fill="url(#ink)"/>
+    <circle cx="92" cy="131" r="10" fill="#fff2d3"/>
+    <circle cx="164" cy="131" r="10" fill="#fff2d3"/>
+    <path d="M111 144C111 155 128 155 128 145C128 155 145 155 145 144" stroke="#fff2d3" stroke-width="6"/>
+    <path d="M66 143L82 146M68 156L82 153M190 143L174 146M188 156L174 153" stroke="#f9a172" stroke-width="4.5"/>
+    <path d="M65 91Q72 85 89 85" stroke="#fff" opacity=".55" stroke-width="4"/>
+  </g>
+</svg>
