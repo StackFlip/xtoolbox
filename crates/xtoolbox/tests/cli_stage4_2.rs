@@ -107,7 +107,8 @@ mod stage4_2_cli_tests {
         out.extend_from_slice(&seg_size.to_le_bytes());
         out.extend_from_slice(b"__TEXT\0\0\0\0\0\0\0\0\0\0");
         out.extend_from_slice(&0x1_0000_0000u64.to_le_bytes());
-        out.extend_from_slice(&[0u8; 32]);
+        out.extend_from_slice(&0x1_0000u64.to_le_bytes());
+        out.extend_from_slice(&[0u8; 24]);
         out.extend_from_slice(&1u32.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
         out.extend_from_slice(b"__text\0\0\0\0\0\0\0\0\0\0");
@@ -354,7 +355,7 @@ mod stage4_2_cli_tests {
             (
                 "opensuse",
                 "ID=opensuse-tumbleweed\nID_LIKE=\"opensuse suse\"\n",
-                "open-suse",
+                "opensuse",
                 false,
             ),
         ];
@@ -416,5 +417,235 @@ mod stage4_2_cli_tests {
         assert!(!bad.status.success());
         assert_eq!(bad.stdout.len(), 0);
         assert!(String::from_utf8_lossy(&bad.stderr).contains("arch"));
+    }
+
+    #[test]
+    fn cli_lldb_setup_prints_commands_discovers_swiftly_proxy_and_links_soname() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let tc_usr = home.join("data/tools/swift/home/toolchains/6.1.2/usr");
+        write_exec(&tc_usr.join("bin/lldb"), "#!/bin/sh\necho lldb\n");
+        fs::create_dir_all(tc_usr.join("lib/swift/linux")).unwrap();
+        fs::write(tc_usr.join("lib/liblldb.so.21.0.0"), b"elf").unwrap();
+        let swiftly = home.join("data/tools/swift/bin/swiftly");
+        write_exec(&swiftly, "#!/bin/sh\nexit 1\n");
+        std::os::unix::fs::symlink(&swiftly, home.join("data/tools/swift/bin/swift")).unwrap();
+        fs::write(
+            home.join("data/tools/swift/home/config.json"),
+            r#"{"inUse":"6.1.2"}"#,
+        )
+        .unwrap();
+
+        let sdk = dir.path().join("sdk");
+        fs::create_dir_all(sdk.join("usr/lib/swift")).unwrap();
+
+        let text_out = run_cli(&home, &["lldb-setup", "--sdk", sdk.to_str().unwrap()]);
+        assert!(
+            text_out.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&text_out.stderr)
+        );
+        let stdout = String::from_utf8(text_out.stdout).unwrap();
+        assert!(stdout.contains("lldb_command: settings set target.sdk-path"));
+
+        let json = assert_json_ok(
+            &home,
+            &["lldb-setup", "--sdk", sdk.to_str().unwrap(), "--json"],
+        );
+        let usr_dir = Path::new(json["usr_dir"].as_str().unwrap());
+        assert_eq!(
+            fs::read_link(usr_dir.join("lib/liblldb.so.21")).unwrap(),
+            std::path::PathBuf::from("liblldb.so.21.0.0")
+        );
+        assert_eq!(
+            fs::read_link(usr_dir.join("lib/liblldb.so.21.0")).unwrap(),
+            std::path::PathBuf::from("liblldb.so.21.0.0")
+        );
+    }
+
+    #[test]
+    fn cli_symbolicate_supports_all_threads_and_managed_demangler() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let demangler = home.join("data/tools/swift/home/toolchains/6.1.2/usr/bin/swift-demangle");
+        write_exec(
+            &demangler,
+            "#!/bin/sh\nfor s in \"$@\"; do echo \"$s ---> SwiftDemo($s)\"; done\n",
+        );
+        fs::write(
+            home.join("data/tools/swift/home/config.json"),
+            r#"{"inUse":"6.1.2"}"#,
+        )
+        .unwrap();
+
+        let bin = dir.path().join("DemoBin");
+        fs::write(
+            &bin,
+            build_macho_64_fixture([0x55; 16], "_$s4Demo3runyyF", 0x1_0000_1000),
+        )
+        .unwrap();
+        let ips = dir.path().join("threads.ips");
+        let body = serde_json::json!({
+            "faultingThread": 0,
+            "usedImages": [{ "name": "Demo", "uuid": "55555555-5555-5555-5555-555555555555" }],
+            "threads": [
+                { "triggered": true, "frames": [{ "imageIndex": 0, "imageOffset": 0x1010 }] },
+                { "name": "bg", "frames": [{ "imageIndex": 0, "imageOffset": 0x1020 }] }
+            ]
+        });
+        fs::write(&ips, format!("{{\"app_name\":\"Demo\"}}\n{body}")).unwrap();
+
+        let default_text = run_cli(
+            &home,
+            &[
+                "symbolicate",
+                ips.to_str().unwrap(),
+                "--binary",
+                bin.to_str().unwrap(),
+            ],
+        );
+        assert!(default_text.status.success());
+        let def_stdout = String::from_utf8(default_text.stdout).unwrap();
+        assert!(def_stdout.contains("SwiftDemo($s4Demo3runyyF)"));
+        assert!(def_stdout.contains("non-faulting thread(s) omitted"));
+
+        let all_json = assert_json_ok(
+            &home,
+            &[
+                "symbolicate",
+                ips.to_str().unwrap(),
+                "--binary",
+                bin.to_str().unwrap(),
+                "--all-threads",
+                "--json",
+            ],
+        );
+        assert_eq!(all_json["thread_scope"], "all_threads");
+        assert_eq!(all_json["threads"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            all_json["threads"][1]["frames"][0]["symbol"],
+            "SwiftDemo($s4Demo3runyyF)"
+        );
+    }
+
+    #[test]
+    fn cli_symbolicate_help_and_dsym_diagnostic_scope_post_v1() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let help = String::from_utf8(run_cli(&home, &["symbolicate", "--help"]).stdout).unwrap();
+        assert!(help.contains("--all-threads"));
+        assert!(help.contains("post-v1"));
+
+        let ips = dir.path().join("sample.ips");
+        fs::write(
+            &ips,
+            "{\"app_name\":\"Demo\"}\n{\"usedImages\":[],\"threads\":[]}",
+        )
+        .unwrap();
+        let dsym = dir.path().join("Demo.app.dSYM");
+        fs::create_dir_all(&dsym).unwrap();
+        let dsym_out = run_cli(
+            &home,
+            &[
+                "symbolicate",
+                ips.to_str().unwrap(),
+                "--binary",
+                dsym.to_str().unwrap(),
+            ],
+        );
+        assert!(!dsym_out.status.success());
+        assert!(String::from_utf8_lossy(&dsym_out.stderr).contains("post-v1"));
+    }
+
+    #[test]
+    fn cli_device_is_plan_only_fixes_tailnet_steps_and_handles_usb_flags() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let help = String::from_utf8(run_cli(&home, &["device", "--help"]).stdout).unwrap();
+        assert!(help.contains("plan-only"));
+
+        let tailnet = assert_json_ok(
+            &home,
+            &[
+                "device",
+                "tailnet",
+                "100.64.2.3",
+                "--bundle-id",
+                "com.test.App",
+                "--json",
+            ],
+        );
+        assert_eq!(tailnet["mode"], "plan_only");
+        let steps = tailnet["steps"].as_array().unwrap();
+        let tunnel = steps.iter().find(|s| s["step"] == "tunnel").unwrap();
+        assert!(
+            !tunnel["argv"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "xtoolbox")
+        );
+        let launch = steps.iter().find(|s| s["step"] == "launch").unwrap();
+        assert!(
+            launch["argv"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|v| !v.as_str().unwrap().is_empty())
+        );
+
+        let usb = assert_json_ok(
+            &home,
+            &[
+                "device",
+                "usb",
+                "--udid",
+                "U-1",
+                "--ios-version",
+                "26.4",
+                "--package",
+                "Demo.app",
+                "--bundle-id",
+                "com.test.Usb",
+                "--symbolicate",
+                "crashes",
+                "--json",
+            ],
+        );
+        assert_eq!(usb["mode"], "plan_only");
+        assert_eq!(usb["steps"].as_array().unwrap().len(), 4);
+
+        let usb_text = run_cli(&home, &["device", "usb", "--ios-version", "26.4"]);
+        assert!(usb_text.status.success());
+        let usb_stdout = String::from_utf8(usb_text.stdout).unwrap();
+        assert!(usb_stdout.contains("mode=plan_only"));
+        assert!(usb_stdout.contains("iOS version: 26.4"));
+
+        for bad_flag in ["--port=49152", "--rsd-host=fd00::1", "--rsd-port=9000"] {
+            let err = run_cli(&home, &["device", "usb", bad_flag]);
+            assert!(
+                !err.status.success(),
+                "{bad_flag} should fail on device usb"
+            );
+        }
+    }
+
+    #[test]
+    fn cli_distro_text_prints_packages_usbmuxd_install_and_opensuse_family() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let suse = dir.path().join("suse.os-release");
+        fs::write(
+            &suse,
+            "ID=opensuse-tumbleweed\nPRETTY_NAME=\"openSUSE Tumbleweed\"\n",
+        )
+        .unwrap();
+
+        let text_out = run_cli(&home, &["distro", "--os-release", suse.to_str().unwrap()]);
+        assert!(text_out.status.success());
+        let stdout = String::from_utf8(text_out.stdout).unwrap();
+        assert!(stdout.contains("family=opensuse"));
+        assert!(stdout.contains("packages: "));
+        assert!(stdout.contains("usbmuxd_install: sudo zypper --non-interactive install usbmuxd"));
     }
 }

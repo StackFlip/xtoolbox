@@ -14,8 +14,8 @@ use xtoolbox_core::PRODUCT_NAME;
 use xtoolbox_core::dev_onboarding::{
     DeviceWorkflowOptions, DeviceWorkflowReport, DistroOnboardingReport, IpsSymbolicationReport,
     LldbShadowOptions, LldbShadowSetup, OnboardingEnvSnapshot, SdkMode, SdkModeReport,
-    configure_sdk_mode, inspect_distro_file, inspect_usb_readiness, plan_tailnet_workflow,
-    prepare_lldb_shadow, symbolicate_ips_report,
+    SymbolicateOptions, configure_sdk_mode, inspect_distro_file, inspect_usb_readiness,
+    plan_tailnet_workflow, prepare_lldb_shadow, symbolicate_ips_report_with_options,
 };
 use xtoolbox_core::paths::ToolboxPaths;
 
@@ -52,10 +52,10 @@ pub fn cmd_lldb_setup(
     }
 }
 
-/// Executes `xtoolbox symbolicate <report.ips> [--binary <path>]... [--demangler <path>] [--json]`.
+/// Executes `xtoolbox symbolicate <report.ips> [--binary <path>]... [--demangler <path>] [--all-threads] [--json]`.
 pub fn cmd_symbolicate(
     args: &[String],
-    _paths: &ToolboxPaths,
+    paths: &ToolboxPaths,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> ExitCode {
@@ -70,16 +70,17 @@ pub fn cmd_symbolicate(
     let Some(report_path) = flags.report.as_deref() else {
         return fail_msg(
             stderr,
-            "usage: xtoolbox symbolicate <report.ips> [--binary <path>]... [--json]",
+            "usage: xtoolbox symbolicate <report.ips> [--binary <path>]... [--all-threads] [--json]",
         );
     };
     let env = OnboardingEnvSnapshot::from_process();
-    match symbolicate_ips_report(
-        report_path,
-        &flags.binaries,
-        flags.demangler.as_deref(),
-        env.path.as_deref(),
-    ) {
+    let opts = SymbolicateOptions {
+        demangler_bin: flags.demangler.as_deref(),
+        path_env: env.path.as_deref(),
+        paths: Some(paths),
+        all_threads: flags.all_threads,
+    };
+    match symbolicate_ips_report_with_options(report_path, &flags.binaries, &opts) {
         Ok(report) => emit_symbolication(&report, flags.json, stdout, stderr),
         Err(err) => fail_msg(stderr, &err.to_string()),
     }
@@ -200,13 +201,17 @@ usage: xtoolbox lldb-setup [--toolchain <dir>] [--sdk <dir>] [--python-home <dir
 ";
 
 const SYMBOLICATE_HELP: &str = "\
-usage: xtoolbox symbolicate <report.ips> [--binary <path>]... [--demangler <path>] [--json]
+usage: xtoolbox symbolicate <report.ips> [--binary <path>]... [--demangler <path>] [--all-threads] [--json]
+Symbolicates modern JSON .ips crash reports against local Mach-O LC_SYMTAB symbols.
+Defaults to faulting thread and lastExceptionBacktrace; pass --all-threads for every thread.
+Note: .dSYM bundle traversal and DWARF source file:line resolution are post-v1.
 ";
 
 const DEVICE_HELP: &str = "\
 usage: xtoolbox device <usb|tailnet> [options] [--json]
-  usb [--udid <id>] [--ios-version <ver>] [--package <path>] [--bundle-id <id>]
-  tailnet <tailnet-ip> [--port <49152..=49167>] [--udid <id>] [--ios-version <ver>] [--package <path>] [--bundle-id <id>] [--rsd-host <host>] [--rsd-port <port>] [--console [SECS]] [--symbolicate [DIR]]
+Checks local host readiness and prints a plan-only workflow (does not execute device commands).
+  usb [--udid <id>] [--ios-version <ver>] [--package <path>] [--bundle-id <id>] [--console [SECS]] [--symbolicate [DIR]] [--json]
+  tailnet <tailnet-ip> [--port <49152..=49167>] [--udid <id>] [--ios-version <ver>] [--package <path>] [--bundle-id <id>] [--rsd-host <host>] [--rsd-port <port>] [--console [SECS]] [--symbolicate [DIR]] [--json]
 ";
 
 const DISTRO_HELP: &str = "\
@@ -261,6 +266,7 @@ struct SymbolicateFlags {
     report: Option<PathBuf>,
     binaries: Vec<PathBuf>,
     demangler: Option<PathBuf>,
+    all_threads: bool,
     json: bool,
 }
 
@@ -271,6 +277,7 @@ fn parse_symbolicate_args(args: &[String]) -> Result<Option<SymbolicateFlags>, S
         match arg {
             "-h" | "--help" => return Ok(None),
             "--json" => flags.json = true,
+            "--all-threads" => flags.all_threads = true,
             "--binary" => flags
                 .binaries
                 .push(PathBuf::from(req_val(arg, iter.next())?)),
@@ -538,6 +545,9 @@ fn emit_lldb_setup(
     for (k, v) in &setup.env_vars {
         write_line(stdout, format_args!("{k}={v}"));
     }
+    for cmd in &setup.lldb_commands {
+        write_line(stdout, format_args!("lldb_command: {cmd}"));
+    }
     ExitCode::SUCCESS
 }
 
@@ -567,6 +577,40 @@ fn emit_symbolication(
     if let Some(exc) = &report.exception {
         write_line(stdout, format_args!("Exception: {}", exc.exception_type));
     }
+    emit_symbolication_threads(report, stdout);
+    if !report.last_exception_backtrace.is_empty() {
+        write_line(stdout, format_args!("Last exception backtrace:"));
+        for fr in &report.last_exception_backtrace {
+            write_line(
+                stdout,
+                format_args!("  {}  {}", fr.frame_index, fr.rendered),
+            );
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn emit_symbolication_threads(report: &IpsSymbolicationReport, stdout: &mut dyn Write) {
+    if report.thread_scope == "all_threads" {
+        for thread in &report.threads {
+            let triggered_tag = if thread.triggered { " (triggered)" } else { "" };
+            let name_tag = thread
+                .name
+                .as_deref()
+                .map_or_else(String::new, |n| format!(" [{n}]"));
+            write_line(
+                stdout,
+                format_args!("Thread {}{triggered_tag}{name_tag}:", thread.thread_index),
+            );
+            for fr in &thread.frames {
+                write_line(
+                    stdout,
+                    format_args!("  {}  {}", fr.frame_index, fr.rendered),
+                );
+            }
+        }
+        return;
+    }
     if let Some(idx) = report.faulting_thread_index {
         write_line(
             stdout,
@@ -578,17 +622,24 @@ fn emit_symbolication(
                 format_args!("  {}  {}", fr.frame_index, fr.rendered),
             );
         }
-    }
-    if !report.last_exception_backtrace.is_empty() {
-        write_line(stdout, format_args!("Last exception backtrace:"));
-        for fr in &report.last_exception_backtrace {
+        if report.thread_count > 1 {
+            let omitted = report.thread_count.saturating_sub(1);
             write_line(
                 stdout,
-                format_args!("  {}  {}", fr.frame_index, fr.rendered),
+                format_args!(
+                    "Note: {omitted} non-faulting thread(s) omitted (pass --all-threads to symbolicate all threads)."
+                ),
             );
         }
+    } else if report.thread_count > 0 {
+        write_line(
+            stdout,
+            format_args!(
+                "Threads: {} (no faulting thread identified; pass --all-threads to symbolicate all threads)",
+                report.thread_count
+            ),
+        );
     }
-    ExitCode::SUCCESS
 }
 
 fn emit_device_report(
@@ -603,10 +654,13 @@ fn emit_device_report(
     write_line(
         stdout,
         format_args!(
-            "Device workflow: {} (ready={}, usbmuxd_ready={})",
-            report.transport, report.ready, report.usbmuxd_ready
+            "Device workflow plan (mode={}, no device commands executed): {} (ready={}, usbmuxd_ready={})",
+            report.mode, report.transport, report.ready, report.usbmuxd_ready
         ),
     );
+    if let Some(ver) = &report.ios_version {
+        write_line(stdout, format_args!("iOS version: {ver}"));
+    }
     if let Some(ip) = &report.tailnet_ip {
         write_line(
             stdout,
@@ -620,6 +674,7 @@ fn emit_device_report(
         stdout,
         format_args!("iOS 26 limit: {}", report.ios26_wireless_limitation),
     );
+    write_line(stdout, format_args!("Planned steps (run manually):"));
     for step in &report.steps {
         write_line(
             stdout,
@@ -656,7 +711,19 @@ fn emit_distro_report(
             report.package_manager
         ),
     );
+    if !report.packages.is_empty() {
+        write_line(
+            stdout,
+            format_args!("packages: {}", report.packages.join(" ")),
+        );
+    }
     write_line(stdout, format_args!("usbmuxd: {}", report.usbmuxd_guidance));
+    if !report.usbmuxd_install_argv.is_empty() {
+        write_line(
+            stdout,
+            format_args!("usbmuxd_install: {}", report.usbmuxd_install_argv.join(" ")),
+        );
+    }
     if !report.engine_install_plan.cli_sudo_argv.is_empty() {
         write_line(
             stdout,

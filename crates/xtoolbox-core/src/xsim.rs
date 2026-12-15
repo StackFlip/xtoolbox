@@ -312,6 +312,7 @@ pub enum DistroFamily {
     #[serde(rename = "nixos")]
     NixOs,
     /// openSUSE or SUSE Linux Enterprise using `zypper`.
+    #[serde(rename = "opensuse")]
     OpenSuse,
     /// Unrecognized distribution requiring manual container engine installation.
     Unknown,
@@ -952,6 +953,26 @@ mod tests {
             usbmuxd_install_argv_for_distro(DistroFamily::NixOs).len(),
             0
         );
+    }
+
+    #[test]
+    fn distro_family_serde_matches_as_str_for_all_variants() {
+        let variants = [
+            (DistroFamily::DebianUbuntu, "debian-ubuntu"),
+            (DistroFamily::FedoraRhel, "fedora-rhel"),
+            (DistroFamily::Arch, "arch"),
+            (DistroFamily::NixOs, "nixos"),
+            (DistroFamily::OpenSuse, "opensuse"),
+            (DistroFamily::Unknown, "unknown"),
+        ];
+        for (variant, expected) in variants {
+            assert_eq!(variant.as_str(), expected);
+            let encoded = serde_json::to_string(&variant).unwrap();
+            assert_eq!(encoded, format!("\"{expected}\""));
+            let decoded: DistroFamily = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, variant);
+        }
+        assert!(serde_json::from_str::<DistroFamily>("\"open-suse\"").is_err());
     }
 
     #[test]
