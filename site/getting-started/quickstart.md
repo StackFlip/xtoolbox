@@ -58,7 +58,7 @@ xtoolbox setup --dry-run --xcode 26.6 --ios-runtime 26.5 --json
 Pass `--allow-unverified` alongside `--dry-run` to preview an uncataloged Xcode or runtime pair while still enforcing hard macOS minimum/maximum constraints. Dry runs never contact the network, skip background update notices, and leave the host untouched.
 
 ::: info Current macOS provisioning scope
-Host discovery (`macos_host`, `rosetta`, `xcode_installation`, `macos_sim_runtimes`, `macos_compat_plan`) and offline planning via `xtoolbox setup --dry-run` work today, and `xtoolbox simctl` passes straight through to Apple's installed `xcrun simctl`. Automated macOS Xcode expansion and runtime installation during live `xtoolbox setup` remain gated on Mac verification—see [Release Gates](/reference/security-and-updates#release-gates-verification-transparency).
+Host discovery (`macos_host`, `rosetta`, `xcode_installation`, `macos_sim_runtimes`, `macos_compat_plan`) and offline planning via `xtoolbox setup --dry-run` work today, and `xtoolbox simctl` passes straight through to Apple's installed `xcrun simctl`. Automated macOS Xcode expansion and runtime installation during live `xtoolbox setup` remain gated on Mac verification; see [Release Gates](/reference/security-and-updates#release-gates-verification-transparency).
 :::
 
 ## 2. Inspect Host Health (`xtoolbox doctor`)

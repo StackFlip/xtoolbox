@@ -24,7 +24,7 @@ import ScreenshotPlaceholder from './ScreenshotPlaceholder.vue'
 
       <p class="xt-hero-tagline">
         One static Rust binary that sets up Swift, SDKs, simulator runtimes, signing, and App Store
-        Connect uploads—with native Xcode passthrough on macOS.
+        Connect uploads, with native Xcode passthrough on macOS.
       </p>
 
       <InstallCommand />
@@ -122,7 +122,7 @@ import ScreenshotPlaceholder from './ScreenshotPlaceholder.vue'
             aspect="16/10"
             :intrinsic-width="1600"
             :intrinsic-height="1000"
-            window-title="http://127.0.0.1:7878 — xtoolbox hub"
+            window-title="http://127.0.0.1:7878 · xtoolbox hub"
             capture-spec="800×500 @2x"
             alt="Loopback Browser Hub showing prepared iOS runtimes and booted simulator controls"
             caption-title="Loopback Browser Hub"

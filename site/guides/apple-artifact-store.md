@@ -8,7 +8,7 @@ description: Store unmodified Xcode.xip and iOS simulator runtime DMGs content-a
 The **Apple Artifact Store** (`DATA/apple/blobs/sha256/<sha256>` plus `DATA/apple/index.json`) stores official Apple archives once by SHA-256 content hash and shares them safely across `xtool`, `xsim`, and `xtoolbox`.
 
 ::: important Zero redistribution (ADR-002)
-`xtoolbox` **never** hosts, mirrors, patches, re-signs, or modifies Apple files (`Xcode.xip` or iOS simulator runtime `.dmg` archives). Blobs are user data—acquired directly from Apple's official CDN or imported locally—and are never silently evicted.
+`xtoolbox` **never** hosts, mirrors, patches, re-signs, or modifies Apple files (`Xcode.xip` or iOS simulator runtime `.dmg` archives). Blobs are user data, acquired directly from Apple's official CDN or imported locally, and are never silently evicted.
 :::
 
 ## Apple Account Authentication (`apple login` / `logout` / `status`)

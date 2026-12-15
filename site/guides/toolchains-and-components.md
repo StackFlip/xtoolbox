@@ -72,7 +72,7 @@ xtoolbox which simctl
 xtoolbox which xdev --json
 ```
 
-For all `install` and `update` flags—including `--channel`, `--offline`, `--preview`, `--no-smoke`, and `--manifest-url`—see [CLI & Schema Reference](/reference/cli-commands#lifecycle-inspection).
+For all `install` and `update` flags (including `--channel`, `--offline`, `--preview`, `--no-smoke`, and `--manifest-url`), see [CLI & Schema Reference](/reference/cli-commands#lifecycle-inspection).
 
 ## Pinning & Unpinning Versions
 

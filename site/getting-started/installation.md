@@ -5,7 +5,7 @@ description: Install xtoolbox on Linux (x86_64, aarch64) or macOS (Apple Silicon
 
 # Installation
 
-`xtoolbox` distributes as a single static musl binary on Linux (`x86_64` and `aarch64`—no FUSE or glibc pinning) and native binaries on macOS (Apple Silicon and Intel).
+`xtoolbox` distributes as a single static musl binary on Linux (`x86_64` and `aarch64`, with no FUSE or glibc pinning) and native binaries on macOS (Apple Silicon and Intel).
 
 ## Quick Install
 
@@ -54,7 +54,7 @@ curl -fsSL https://xtoolbox.dev/install.sh | \
   sh
 ```
 
-Common options include `XTOOLBOX_CHANNEL`, `XTOOLBOX_VERSION`, `XTOOLBOX_REQUIRE_SIGNATURE`, `XTOOLBOX_HOME`, `XTOOLBOX_DATA_DIR`, `XTOOLBOX_INSTALL_BIN_DIR`, and `XTOOLBOX_SKIP_SETUP`—see the full list in [Configuration & Environment](/reference/configuration-and-env#xtoolbox-env).
+Common options include `XTOOLBOX_CHANNEL`, `XTOOLBOX_VERSION`, `XTOOLBOX_REQUIRE_SIGNATURE`, `XTOOLBOX_HOME`, `XTOOLBOX_DATA_DIR`, `XTOOLBOX_INSTALL_BIN_DIR`, and `XTOOLBOX_SKIP_SETUP`. See the full list in [Configuration & Environment](/reference/configuration-and-env#xtoolbox-env).
 
 ## Verify the Installation
 
@@ -73,7 +73,7 @@ Remove all `xtoolbox`-owned directories (`DATA`, `CACHE`, `CONFIG`, and `STATE`)
 xtoolbox implode
 ```
 
-For non-interactive removal—optionally stripping fenced `# >>> xtoolbox env >>>` blocks from your shell profiles (repeatable up to 16 times):
+For non-interactive removal, optionally stripping fenced `# >>> xtoolbox env >>>` blocks from your shell profiles (repeatable up to 16 times):
 
 ```sh
 xtoolbox implode --yes --profile ~/.zshrc --profile ~/.bashrc

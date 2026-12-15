@@ -5,7 +5,7 @@ description: Automate xtoolbox via its unified 48-command schema, local 0600 RPC
 
 # Automation & Interfaces
 
-`xtoolbox` exposes one declarative 48-command schema across five surfaces—CLI, local Unix socket RPC, stdio MCP, loopback Browser Hub, and the GPUI Desktop client—with zero duplicated business logic.
+`xtoolbox` exposes one declarative 48-command schema across five surfaces (CLI, local Unix socket RPC, stdio MCP, loopback Browser Hub, and the GPUI Desktop client) with zero duplicated business logic.
 
 ## Schema Discovery (`xtoolbox schema`)
 

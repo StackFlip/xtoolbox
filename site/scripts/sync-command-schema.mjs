@@ -36,7 +36,7 @@ function formatParams(schema) {
   const required = new Set(schema?.required ?? [])
   const names = Object.keys(props)
   if (names.length === 0) {
-    return '—'
+    return '-'
   }
   return names
     .map((name) => {

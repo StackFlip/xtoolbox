@@ -5,7 +5,7 @@ description: Sign iOS .app/.ipa bundles in pure Rust with xtoolbox sign and uplo
 
 # Signing & App Store Connect
 
-`xtoolbox` includes both clean-room pure-Rust App Store distribution signing (`xtoolbox sign`) and native App Store Connect `.ipa` uploads (`xtoolbox upload`)—requiring zero JVM, zero Ruby, and zero macOS `Transporter.app`.
+`xtoolbox` includes both clean-room pure-Rust App Store distribution signing (`xtoolbox sign`) and native App Store Connect `.ipa` uploads (`xtoolbox upload`), requiring zero JVM, zero Ruby, and zero macOS `Transporter.app`.
 
 ## Distribution Codesigning (`xtoolbox sign`)
 
@@ -69,7 +69,7 @@ Both positional (`xtoolbox upload MyApp.ipa`) and flag (`xtoolbox upload --ipa M
 
 `xtoolbox upload` supports three credential paths without Anisette hardware spoofing:
 
-#### 1. Team API Key (Public API v1 — Recommended for CI)
+#### 1. Team API Key (Public API v1, Recommended for CI)
 
 Set `ASC_KEY_ID`, `ASC_PRIVATE_KEY_PATH`, and `ASC_ISSUER_ID` (or pass `--key-id`, `--private-key`, and `--issuer-id`):
 
@@ -107,9 +107,9 @@ xtoolbox upload ./build/MyApp.ipa --mode iris --myacinfo-file ./myacinfo.txt --w
 
 ### Common Upload Options
 
-- `--wait` (`--poll-max 60`, `--poll-interval-secs 5`) — poll App Store Connect until processing finishes or fails.
-- `--concurrency <1..=8>` (default `4`) — parallel presigned chunk `PUT` workers.
-- `--checksum-algo <sha256|md5>` (default `sha256`) — checksum algorithm committed in `sourceFileChecksums`.
-- `--dry-run` / `--allow-unsigned` — validate IPA metadata and local credentials without network requests.
+- `--wait` (`--poll-max 60`, `--poll-interval-secs 5`): poll App Store Connect until processing finishes or fails.
+- `--concurrency <1..=8>` (default `4`): parallel presigned chunk `PUT` workers.
+- `--checksum-algo <sha256|md5>` (default `sha256`): checksum algorithm committed in `sourceFileChecksums`.
+- `--dry-run` / `--allow-unsigned`: validate IPA metadata and local credentials without network requests.
 
 See [CLI & Schema Reference](/reference/cli-commands#signing-app-store-connect) and [ASC Environment Variables](/reference/configuration-and-env#asc-env) for the complete flag and env-var reference. *(Automatic API key minting and `AppStoreInfo.plist` generation are outside the current CLI; live Apple endpoint verification is tracked under [Release Gates](/reference/security-and-updates#release-gates-verification-transparency).)*

@@ -9,7 +9,7 @@ Beyond toolchain management and simulator execution, `xtoolbox` includes native 
 
 ## Linux Swift/LLDB Shadow Setup (`xtoolbox lldb-setup`)
 
-Debugging iOS binaries with Swift LLDB on Linux requires pairing the Swift toolchain's `lldb` and `liblldb.so` with the Darwin Swift resource tree (`iPhoneOS.sdk`) and—where needed—an isolated Python runtime. `xtoolbox lldb-setup` prepares an idempotent shadow tree under `CACHE/lldb-ios/<hash>/usr` stamped with `.stamp`:
+Debugging iOS binaries with Swift LLDB on Linux requires pairing the Swift toolchain's `lldb` and `liblldb.so` with the Darwin Swift resource tree (`iPhoneOS.sdk`) and, where needed, an isolated Python runtime. `xtoolbox lldb-setup` prepares an idempotent shadow tree under `CACHE/lldb-ios/<hash>/usr` stamped with `.stamp`:
 
 ```sh
 xtoolbox lldb-setup

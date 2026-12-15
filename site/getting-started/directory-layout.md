@@ -87,8 +87,8 @@ STATE   ($XTOOLBOX_STATE_DIR | ~/.local/state/xtoolbox/)
 
 `xtoolbox` never relocates, overwrites, or deletes directories owned by upstream tools:
 
-- `~/.config/xtool` — owned by `xtool`. `xtoolbox doctor` inspects it read-only; `xtoolbox implode` explicitly refuses to touch it.
-- `~/.swiftpm` — owned by Swift Package Manager (including `~/.swiftpm/swift-sdks/darwin.artifactbundle`). `xtoolbox doctor` inspects it read-only and `xtoolbox xdev` / `lldb-setup` discover it automatically unless `XTOOLBOX_DARWIN_SDK` is set.
+- `~/.config/xtool`: owned by `xtool`. `xtoolbox doctor` inspects it read-only; `xtoolbox implode` explicitly refuses to touch it.
+- `~/.swiftpm`: owned by Swift Package Manager (including `~/.swiftpm/swift-sdks/darwin.artifactbundle`). `xtoolbox doctor` inspects it read-only and `xtoolbox xdev` / `lldb-setup` discover it automatically unless `XTOOLBOX_DARWIN_SDK` is set.
 
 ## Putting Large Artifacts on a Secondary Drive
 

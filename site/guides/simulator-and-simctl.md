@@ -102,7 +102,7 @@ xtoolbox xsim pool release <lease-id> --json
 
 ## One-Command App Launch (`xtoolbox run`)
 
-`xtoolbox run` orchestrates the complete simulator loop—device selection, boot + `bootstatus`, optional app termination, install, launch (with automatic cold-boot retry), URL opening, and screenshot capture—in a single command:
+`xtoolbox run` orchestrates the complete simulator loop (device selection, boot + `bootstatus`, optional app termination, install, launch with automatic cold-boot retry, URL opening, and screenshot capture) in a single command:
 
 ```sh
 xtoolbox run --app ./build/MyApp.app

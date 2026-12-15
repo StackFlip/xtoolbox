@@ -48,7 +48,7 @@ See [Toolchains & Components](/guides/toolchains-and-components#per-project-xtoo
 
 ## Environment Variables
 
-### `XTOOLBOX_*` — Paths, Installer & Runtime Behavior {#xtoolbox-env}
+### `XTOOLBOX_*`: Paths, Installer & Runtime Behavior {#xtoolbox-env}
 
 | Variable | Used By | Description |
 | --- | --- | --- |
@@ -75,7 +75,7 @@ See [Toolchains & Components](/guides/toolchains-and-components#per-project-xtoo
 
 When running `xtoolbox xdev` (or the `xdev` Shim), `xtoolbox` exports `XTOOLBOX_DATA_DIR`, `XTOOLBOX_CACHE_DIR`, `XTOOLBOX_XTOOL`, `XTOOLBOX_SWIFT`, `XTOOLBOX_SIMCTL`, and (when present) `XTOOLBOX_DARWIN_SDK` into the child process environment.
 
-### `XSIM_*` — Linux Simulator Contract {#xsim-env}
+### `XSIM_*`: Linux Simulator Contract {#xsim-env}
 
 | Variable | Direction | Description |
 | --- | --- | --- |
@@ -86,7 +86,7 @@ When running `xtoolbox xdev` (or the `xdev` Shim), `xtoolbox` exports `XTOOLBOX_
 | `XSIM_ENGINE` | Input / Exported | Selects or overrides Linux OCI engine (`podman` or `docker`). Overrides `CONFIG/config.toml` when set by caller. |
 | `XSIM_BIN` | Input override | Override path for the `xsim` executable when `XTOOLBOX_XSIM_BIN` is unset. |
 
-### `ASC_*` — App Store Connect Upload (`xtoolbox upload`) {#asc-env}
+### `ASC_*`: App Store Connect Upload (`xtoolbox upload`) {#asc-env}
 
 | Variable | Mode | Description |
 | --- | --- | --- |

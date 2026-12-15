@@ -10,8 +10,8 @@ The composite GitHub Action **`stackflip/setup-xsim`** (`actions/setup-xsim/`) p
 ## Supported Runners & Design Guarantees
 
 - **Supported platforms:**
-  - `linux-x86_64` (`ubuntu-latest`) — installs `xtoolbox`, configures `podman` (default) or `docker`, enables the `simctl` Shim, installs `xsim`, and optionally resolves/stages an iOS runtime.
-  - `macos-aarch64` (`macos-latest`) and `macos-x86_64` — installs `xtoolbox` and configures native `/usr/bin/xcrun simctl` passthrough with zero Linux containers.
+  - `linux-x86_64` (`ubuntu-latest`): installs `xtoolbox`, configures `podman` (default) or `docker`, enables the `simctl` Shim, installs `xsim`, and optionally resolves/stages an iOS runtime.
+  - `macos-aarch64` (`macos-latest`) and `macos-x86_64`: installs `xtoolbox` and configures native `/usr/bin/xcrun simctl` passthrough with zero Linux containers.
   - **`linux-aarch64` is explicitly rejected** (even in `dry-run` mode) because the release template currently pins Linux `x86_64` `xsim` assets only.
 - **No unpacking 45 GB DMGs (`read-only-dmg: "true"`):** Refuses `read-only-dmg: "false"`. Imports runtime DMGs read-only (`--copy`) into `DATA/apple/blobs/sha256/<sha256>` and stages a reference via `xtoolbox apple stage-runtime`.
 - **Zero `Xcode.xip` & zero interactive login (`no-xcode-touch: "true"`):** Refuses `no-xcode-touch: "false"` and `.xip` paths in `runtime-dmg-path`. Runs with `CI=true` and `XTOOLBOX_NO_UPDATE_CHECK=1`, using unauthenticated MobileAsset/Pallas downloads or a pre-staged `.dmg`.

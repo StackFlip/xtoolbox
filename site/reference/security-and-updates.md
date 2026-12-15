@@ -26,7 +26,7 @@ Every release artifact and Manifest is authenticated with Ed25519 **minisign** s
 
 ## 10-Step Atomic Install & Offline Rollback
 
-Every Component—including `xtoolbox` itself—uses the same crash-safe 10-step pipeline:
+Every Component, including `xtoolbox` itself, uses the same crash-safe 10-step pipeline:
 
 1. Acquire per-Component advisory lock (`STATE/locks/<component>.lock`).
 2. Download via resumable HTTP Range requests (or `.zsync` delta) into `.part` staging with streaming SHA-256 and strict byte-length ceiling from the signed Manifest.
