@@ -83,3 +83,23 @@ Communicates exclusively with `xtoolbox serve` over `0600 STATE/rpc.sock`.
 | `toml` `=1.1.2` | `xtoolbox-app` | Reading and atomically writing `<CONFIG>/desktop.toml` preferences. |
 | `xtoolbox-core` (workspace path) | `xtoolbox-app` | Shared RPC transport (`send_rpc_request`), `ToolboxPaths`, shim installation, and `config.toml` persistence. |
 | `tempfile` `=3.27.0` (dev-only) | `xtoolbox-app` | Isolated temporary `XTOOLBOX_HOME` and `0600` UNIX socket tests. |
+
+## `apps/xtoolbox-apple-auth` (excluded cross-platform Apple WebView sign-in helper)
+
+Excluded from root workspace `members` (`apps/*`) and isolated as a separate
+subprocess binary so neither the `xtoolbox` CLI nor `apps/xtoolbox-app` links
+GTK or `WebKit`. Linux uses ephemeral `WebKitGTK` (`webkit2gtk-4.0`), and macOS
+uses Apple's native Safari `WKWebView` (`WebKit.framework` + `AppKit` via
+`macos/AppleAuthWebView.swift`, requiring zero extra Rust crates), keeping GPUI's
+event loop and static-musl CLI builds clean.
+
+| Crate | Pulled in by | Why |
+| --- | --- | --- |
+| `webkit2gtk` `=0.18.2` (`v2_20`, Linux-only target dep) | `xtoolbox-apple-auth` | Ephemeral WebKitGTK (`webkit2gtk-4.0`) view and `CookieManager` (`HttpOnly` cookie capture for `myacinfo` / `ADCDownloadAuth`). |
+| `gtk` `=0.15.5` (Linux-only target dep) | `xtoolbox-apple-auth` | Native floating sign-in window hosting WebKitGTK on Linux. |
+| `gio` `=0.15.12` (Linux-only target dep) | `xtoolbox-apple-auth` | `Cancellable` handle for async `WebKitCookieManager` queries. |
+| `glib` `=0.15.12` (Linux-only target dep) | `xtoolbox-apple-auth` | Main-loop timeout and callback integration for GTK / WebKitGTK. |
+| `soup2` `=0.2.0` (Linux-only target dep) | `xtoolbox-apple-auth` | Reading `SoupCookie` names and values from `WebKitCookieManager` (`webkit2gtk-4.0` / `libsoup-2.4`). |
+| `serde` `=1.0.229` (`derive`) | `xtoolbox-apple-auth` | Non-secret JSON result serialization. |
+| `serde_json` `=1.0.154` | `xtoolbox-apple-auth` | Machine-readable stdout handoff to `apps/xtoolbox-app`. |
+| `xtoolbox-core` (workspace path) | `xtoolbox-apple-auth` | Shared `AppleSessionCookies`, `SecretString`, `OsKeyring`, `persist_session_if_supported`, and `fetch_xcode_catalog_with_session`. |

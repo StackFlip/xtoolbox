@@ -27,6 +27,21 @@ use crate::setup_flow::build_validated_pkexec_command;
 /// Default wait timeout when auto-starting `xtoolbox serve` for the GUI shell.
 pub const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(4);
 
+/// Isolated `WebView` sign-in helper binary name shipped beside `xtoolbox-app`.
+pub const APPLE_AUTH_HELPER_NAME: &str = "xtoolbox-apple-auth";
+
+/// Non-secret outcome returned by running `xtoolbox-apple-auth`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppleWebViewAuthOutcome {
+    /// `WebView` sign-in completed and cookies were persisted to OS keyring under `account`.
+    SignedIn {
+        /// Non-secret Apple Account label saved in OS keyring and `<CONFIG>/desktop.toml`.
+        account: String,
+    },
+    /// User closed the `WebView` window before sign-in finished.
+    Cancelled,
+}
+
 /// Status payload returned by `xtoolbox serve`'s `status` RPC method.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonStatusPayload {
@@ -191,6 +206,139 @@ fn find_workspace_xtoolbox_binary(exe: &Path) -> Option<PathBuf> {
         cursor = dir.parent();
     }
     None
+}
+
+/// Resolves the isolated `xtoolbox-apple-auth` `WebView` helper executable, checking
+/// sibling binary, workspace `apps/xtoolbox-apple-auth/target/{debug,release}`,
+/// and `DATA/bin/xtoolbox-apple-auth` (non-symlinks only).
+#[must_use]
+pub fn resolve_apple_auth_helper(
+    current_exe: Option<&Path>,
+    paths: Option<&ToolboxPaths>,
+) -> PathBuf {
+    if let Some(exe) = current_exe {
+        if let Some(parent) = exe.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+            let sibling = parent.join(APPLE_AUTH_HELPER_NAME);
+            if is_regular_file(&sibling) {
+                return sibling;
+            }
+        }
+        if let Some(found) = find_workspace_apple_auth_helper(exe) {
+            return found;
+        }
+    }
+    if let Some(bin_path) = paths.map(|p| p.bin_dir().join(APPLE_AUTH_HELPER_NAME))
+        && is_regular_file(&bin_path)
+    {
+        return bin_path;
+    }
+    PathBuf::from(APPLE_AUTH_HELPER_NAME)
+}
+
+fn find_workspace_apple_auth_helper(exe: &Path) -> Option<PathBuf> {
+    let prefer_release = exe
+        .components()
+        .any(|part| part.as_os_str() == std::ffi::OsStr::new("release"));
+    let profiles = if prefer_release {
+        ["release", "debug"]
+    } else {
+        ["debug", "release"]
+    };
+    let mut cursor = exe.parent();
+    for _ in 0..6 {
+        let dir = cursor?;
+        for profile in profiles {
+            let candidate = dir
+                .join("apps")
+                .join(APPLE_AUTH_HELPER_NAME)
+                .join("target")
+                .join(profile)
+                .join(APPLE_AUTH_HELPER_NAME);
+            if is_regular_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+        cursor = dir.parent();
+    }
+    None
+}
+
+#[derive(Deserialize)]
+struct AppleAuthHelperJson {
+    #[serde(default)]
+    ok: bool,
+    #[serde(default)]
+    cancelled: bool,
+    #[serde(default)]
+    account: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+/// Parses JSON output from `xtoolbox-apple-auth` without exposing raw secret tokens.
+///
+/// # Errors
+///
+/// Returns a redacted [`CoreError`] when the helper failed or emitted unusable output.
+pub fn parse_apple_webview_auth_output(
+    stdout: &[u8],
+    stderr: &[u8],
+    status_code: Option<i32>,
+) -> Result<AppleWebViewAuthOutcome, CoreError> {
+    let text = std::str::from_utf8(stdout).unwrap_or_default();
+    if let Some(last_line) = text.lines().rev().map(str::trim).find(|l| !l.is_empty())
+        && let Ok(parsed) = serde_json::from_str::<AppleAuthHelperJson>(last_line)
+    {
+        if parsed.ok
+            && let Some(account) = parsed.account.filter(|a| !a.trim().is_empty())
+        {
+            return Ok(AppleWebViewAuthOutcome::SignedIn { account });
+        }
+        if parsed.cancelled {
+            return Ok(AppleWebViewAuthOutcome::Cancelled);
+        }
+        if let Some(error) = parsed.error.filter(|msg| !msg.trim().is_empty()) {
+            return Err(CoreError::ConfigInvalid { message: error });
+        }
+    }
+    if status_code == Some(2) {
+        return Ok(AppleWebViewAuthOutcome::Cancelled);
+    }
+    let fallback = || match status_code {
+        Some(code) => format!("Apple WebView sign-in helper exited with status {code}"),
+        None => String::from("Apple WebView sign-in helper terminated unexpectedly"),
+    };
+    let message = sanitize_cli_stderr(stderr).unwrap_or_else(fallback);
+    Err(CoreError::ConfigInvalid { message })
+}
+
+/// Launches the isolated `xtoolbox-apple-auth` `WebView` helper in `paths` / `sandbox_home`
+/// and waits for session capture or user cancellation.
+///
+/// # Errors
+///
+/// Returns [`CoreError`] if `account` fails validation, the helper binary cannot spawn,
+/// or sign-in / keyring persistence fails.
+pub fn run_apple_webview_sign_in(
+    paths: &ToolboxPaths,
+    sandbox_home: Option<&Path>,
+    current_exe: Option<&Path>,
+    account: &str,
+) -> Result<AppleWebViewAuthOutcome, CoreError> {
+    let clean_account = validate_apple_account_operand(account)?;
+    let binary = resolve_apple_auth_helper(current_exe, Some(paths));
+    let mut command = Command::new(&binary);
+    command
+        .args(["--account", clean_account])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    isolate_toolbox_env(&mut command, paths, sandbox_home);
+    strip_asc_secrets(&mut command);
+    let output = command
+        .output()
+        .map_err(|err| CoreError::io("run xtoolbox-apple-auth", &binary, &err))?;
+    parse_apple_webview_auth_output(&output.stdout, &output.stderr, output.status.code())
 }
 
 fn strip_asc_secrets(command: &mut Command) {
@@ -368,13 +516,15 @@ pub fn run_xcode_download(
         .output()
         .map_err(|err| CoreError::io("run xtoolbox apple download", &binary, &err))?;
     if !output.status.success() {
-        let code = output
-            .status
-            .code()
-            .map_or_else(|| String::from("signal"), |c| c.to_string());
-        return Err(CoreError::ConfigInvalid {
-            message: format!("Xcode SDK download exited with status {code}"),
-        });
+        let fallback = || {
+            let code = output
+                .status
+                .code()
+                .map_or_else(|| String::from("signal"), |c| c.to_string());
+            format!("Xcode SDK download exited with status {code}")
+        };
+        let message = sanitize_cli_stderr(&output.stderr).unwrap_or_else(fallback);
+        return Err(CoreError::ConfigInvalid { message });
     }
     Ok(String::from(
         "Xcode SDK downloaded and verified in DATA/apple.",
@@ -1357,5 +1507,46 @@ mod tests {
         .unwrap_err();
         assert_eq!(fail_lines, vec![String::from("xtoolbox: offline failure")]);
         assert!(err.to_string().contains("xtoolbox: offline failure"));
+    }
+
+    #[test]
+    fn apple_auth_helper_resolution_and_output_parsing_behave_deterministically() {
+        let dir = TempDir::new().unwrap();
+        let sibling_dir = dir.path().join("bin");
+        fs::create_dir_all(&sibling_dir).unwrap();
+        let fake_app = sibling_dir.join("xtoolbox-app");
+        let helper = sibling_dir.join(APPLE_AUTH_HELPER_NAME);
+        fs::write(&fake_app, b"").unwrap();
+        fs::write(&helper, b"").unwrap();
+        assert_eq!(resolve_apple_auth_helper(Some(&fake_app), None), helper);
+
+        let ok = parse_apple_webview_auth_output(
+            br#"{"ok":true,"cancelled":false,"account":"dev@example.com","cookies":{"myacinfo":true,"itctx":false,"adc_download_auth":true},"error":null}"#,
+            b"",
+            Some(0),
+        )
+        .unwrap();
+        assert_eq!(
+            ok,
+            AppleWebViewAuthOutcome::SignedIn {
+                account: String::from("dev@example.com")
+            }
+        );
+
+        let cancelled = parse_apple_webview_auth_output(
+            br#"{"ok":false,"cancelled":true,"account":null,"cookies":null,"error":null}"#,
+            b"",
+            Some(2),
+        )
+        .unwrap();
+        assert_eq!(cancelled, AppleWebViewAuthOutcome::Cancelled);
+
+        let failed = parse_apple_webview_auth_output(
+            br#"{"ok":false,"cancelled":false,"account":null,"cookies":null,"error":"OS keyring unavailable"}"#,
+            b"",
+            Some(1),
+        )
+        .unwrap_err();
+        assert!(failed.to_string().contains("OS keyring unavailable"));
     }
 }

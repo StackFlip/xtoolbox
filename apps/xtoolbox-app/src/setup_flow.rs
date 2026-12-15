@@ -3,16 +3,12 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::ffi::OsStr;
-use std::fmt;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
 
 use xtoolbox_core::CoreError;
-use xtoolbox_core::apple_auth::{
-    AppleCredentials, IdmsaAuthState, IdmsaClient, IdmsaConfig, KeyringBackend as _,
-    KeyringProbeEnv, OsKeyring, SecretString, persist_session_if_supported,
-};
+use xtoolbox_core::apple_auth::{KeyringBackend as _, KeyringProbeEnv, OsKeyring};
 use xtoolbox_core::apple_store::AppleArtifactKind;
 use xtoolbox_core::completions::{
     CompletionInstallOutcome, CompletionShell, ShellDetectionEnv, detect_current_shell,
@@ -66,6 +62,8 @@ const MB_DIVISOR: f64 = 1_048_576.0;
 const DOWNLOAD_DIR_SCAN_MAX: usize = 64;
 /// Maximum number of sanitized terminal lines retained for the collapsible Install Output drawer.
 pub const MAX_INSTALL_LOG_LINES: usize = 200;
+/// Default non-secret keyring label used when signing in via the `WebView` modal without typing an email.
+pub const DEFAULT_APPLE_ACCOUNT_LABEL: &str = "apple-developer";
 
 /// Five user-facing Setup Assistant panes mapped over the core 7 `SetupStep`s.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
@@ -388,83 +386,19 @@ impl AppleSignInStatus {
     }
 }
 
-/// Active step inside the native Cupertino Apple Sign-In modal.
-#[derive(Clone)]
-pub enum AppleSignInStep {
-    /// Entering Apple Account email and password.
-    Credentials {
-        /// Redacted non-secret error message from the last attempt, if any.
-        error: Option<String>,
-    },
-    /// Entering the trusted-device 2FA verification code.
-    TwoFactor {
-        /// Apple Account identifier currently authenticating.
-        account: String,
-        /// Active IDMSA challenge tokens retained in memory until submission/cancel.
-        state: Box<IdmsaAuthState>,
-        /// Redacted error message if code verification failed.
-        error: Option<String>,
-    },
-}
-
-impl fmt::Debug for AppleSignInStep {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Credentials { error } => {
-                f.debug_struct("Credentials").field("error", error).finish()
-            }
-            Self::TwoFactor { account, error, .. } => f
-                .debug_struct("TwoFactor")
-                .field("account", account)
-                .field("state", &"<redacted>")
-                .field("error", error)
-                .finish(),
-        }
-    }
-}
-
 /// Modal overlay presented on top of the Setup Assistant window.
 #[derive(Debug, Default, Clone)]
 pub enum SetupOverlay {
     /// No modal overlay is open.
     #[default]
     None,
-    /// Native Apple IDMSA authentication dialog.
-    AppleSignIn(AppleSignInStep),
+    /// Native ephemeral `WebKit` Apple Developer sign-in dialog.
+    AppleSignIn {
+        /// Redacted non-secret error message from the last attempt, if any.
+        error: Option<String>,
+    },
     /// Guided `Xcode.xip` download & local file import dialog.
     XcodeImport,
-}
-
-/// Result returned after submitting email/password credentials to Apple IDMSA.
-#[derive(Clone)]
-pub enum AppleSignInOutcome {
-    /// Sign-in completed cleanly without 2FA; session cookies persisted to OS keyring.
-    Authenticated {
-        /// Authenticated Apple Account email.
-        account: String,
-    },
-    /// Password accepted; trusted-device 2FA security code required.
-    TwoFactorRequired {
-        /// Apple Account email.
-        account: String,
-        /// Challenge state needed by [`execute_apple_two_factor`].
-        state: Box<IdmsaAuthState>,
-    },
-}
-
-impl fmt::Debug for AppleSignInOutcome {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Authenticated { account } => f
-                .debug_struct("Authenticated")
-                .field("account", account)
-                .finish(),
-            Self::TwoFactorRequired { account, .. } => f
-                .debug_struct("TwoFactorRequired")
-                .field("account", account)
-                .finish(),
-        }
-    }
 }
 
 /// Non-blocking host facts cached for Setup UI rendering and refreshed asynchronously.
@@ -897,93 +831,39 @@ pub fn can_continue_core_components(
     !has_doctor_failure(snapshot, probe)
 }
 
-/// Authenticates directly with Apple IDMSA (`email` + `password`) and stores cookies
-/// in the OS keyring if completed without 2FA, saving non-secret email in `desktop.toml`.
+/// Validates an optional Apple Account label entered before launching `WebView` sign-in,
+/// falling back to [`DEFAULT_APPLE_ACCOUNT_LABEL`] when left blank.
 ///
 /// # Errors
 ///
-/// Returns a redacted non-secret error message on invalid input, missing keyring, or auth failure.
-pub fn execute_apple_sign_in(
-    paths: &ToolboxPaths,
-    raw_account: &str,
-    password: SecretString,
-) -> Result<AppleSignInOutcome, String> {
-    let account = raw_account.trim().to_owned();
-    if account.is_empty() || account.contains(char::is_whitespace) || password.is_empty() {
+/// Returns an error if the non-empty label exceeds 256 bytes or contains whitespace,
+/// double quotes, or backslashes.
+pub fn resolve_apple_account_label(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::from(DEFAULT_APPLE_ACCOUNT_LABEL));
+    }
+    if trimmed.len() > 256 || trimmed.contains(['"', '\\']) || trimmed.contains(char::is_whitespace)
+    {
         return Err(String::from(
-            "Enter a valid Apple Account email and password.",
+            "Enter a single-token Apple Account label without spaces.",
         ));
     }
-    let keyring = OsKeyring::from_process();
-    let availability = keyring.availability();
-    if !availability.available {
-        return Err(availability.reason);
-    }
-    let client = IdmsaClient::new(IdmsaConfig::default()).map_err(|err| err.to_string())?;
-    let creds = AppleCredentials {
-        account_name: account.clone(),
-        password,
-    };
-    let state = client.sign_in(&creds).map_err(|err| err.to_string())?;
-    drop(creds);
-
-    match state {
-        IdmsaAuthState::Authenticated {
-            account_name,
-            cookies,
-        } => {
-            persist_session_if_supported(&keyring, &account_name, &cookies)
-                .map_err(|err| err.to_string())?;
-            drop(cookies);
-            set_apple_account(paths, Some(account_name.clone())).map_err(|err| err.to_string())?;
-            Ok(AppleSignInOutcome::Authenticated {
-                account: account_name,
-            })
-        }
-        state @ IdmsaAuthState::AwaitingTwoFactor { .. } => {
-            Ok(AppleSignInOutcome::TwoFactorRequired {
-                account,
-                state: Box::new(state),
-            })
-        }
-        IdmsaAuthState::Failed { message, .. } => Err(message),
-        IdmsaAuthState::Unauthenticated => {
-            Err(String::from("Apple Account sign-in did not complete."))
-        }
-    }
+    Ok(trimmed.to_owned())
 }
 
-/// Submits a 6-digit 2FA verification code, persists cookies to the OS keyring,
-/// and records the non-secret Apple Account label in `desktop.toml`.
+/// Saves the non-secret Apple Account label in `<CONFIG>/desktop.toml` once the
+/// isolated `WebView` helper has persisted cookies in the OS keyring.
 ///
 /// # Errors
 ///
-/// Returns a redacted error message if code validation, 2FA submission, or keyring storage fails.
-pub fn execute_apple_two_factor(
+/// Returns a non-secret error message if updating `<CONFIG>/desktop.toml` fails.
+pub fn persist_webview_apple_account(
     paths: &ToolboxPaths,
-    state: &IdmsaAuthState,
-    code: SecretString,
+    account: &str,
 ) -> Result<String, String> {
-    let keyring = OsKeyring::from_process();
-    let client = IdmsaClient::new(IdmsaConfig::default()).map_err(|err| err.to_string())?;
-    let next = client
-        .submit_two_factor_code(state, &code)
-        .map_err(|err| err.to_string())?;
-    drop(code);
-    match next {
-        IdmsaAuthState::Authenticated {
-            account_name,
-            cookies,
-        } => {
-            persist_session_if_supported(&keyring, &account_name, &cookies)
-                .map_err(|err| err.to_string())?;
-            drop(cookies);
-            set_apple_account(paths, Some(account_name.clone())).map_err(|err| err.to_string())?;
-            Ok(account_name)
-        }
-        IdmsaAuthState::Failed { message, .. } => Err(message),
-        _ => Err(String::from("Two-factor verification did not complete.")),
-    }
+    set_apple_account(paths, Some(account.to_owned())).map_err(|err| err.to_string())?;
+    Ok(account.to_owned())
 }
 
 /// Signs out by clearing the Apple Account session from OS keyring and `desktop.toml`.

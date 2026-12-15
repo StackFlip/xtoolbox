@@ -1,19 +1,13 @@
 //! Native Cupertino modal dialogs layered over the Setup Assistant: the Apple
-//! Account sign-in flow (credentials, then two-factor) and the guided
-//! `Xcode.xip` import dialog.
-//!
-//! Secret hygiene: the password and verification-code inputs are cleared the
-//! moment they are read, cancelled, or dismissed with `Escape`. Secrets are
-//! moved straight into `SecretString` and never reach toasts, logs, or
-//! view state.
+//! Developer `WebView` sign-in launcher and the guided `Xcode.xip` import dialog.
 
 use gpui_kit::component::input::Input;
 use gpui_kit::{AnyElement, Div, FontWeight, Stateful, Window, div, prelude::*, px};
-use xtoolbox_core::apple_auth::SecretString;
 
+use crate::daemon::{AppleWebViewAuthOutcome, run_apple_webview_sign_in};
 use crate::setup_flow::{
-    APPLE_DOWNLOADS_URL, AppleSignInOutcome, AppleSignInStatus, AppleSignInStep, SetupOverlay,
-    execute_apple_sign_in, execute_apple_sign_out, execute_apple_two_factor,
+    APPLE_DOWNLOADS_URL, AppleSignInStatus, SetupOverlay, execute_apple_sign_out,
+    persist_webview_apple_account, resolve_apple_account_label,
 };
 use crate::theme::cupertino::CupertinoTokens;
 use crate::theme::icons::AppIcon;
@@ -23,41 +17,14 @@ use crate::ui::cupertino_controls::{
 };
 use crate::ui::shell_view::AppShellWindow;
 
-/// Number of digits in an Apple trusted-device verification code.
-const TWO_FACTOR_CODE_LEN: usize = 6;
-
-const TRUST_NOTE: &str = "Credentials authenticate directly with Apple. Session tokens are \
-    stored only in your OS keyring and are never logged or saved to plaintext.";
-
-/// Strips whitespace from a typed verification code and returns it only when it
-/// is exactly [`TWO_FACTOR_CODE_LEN`] ASCII digits.
-fn normalize_two_factor_code(raw: &str) -> Option<String> {
-    let code: String = raw.chars().filter(|ch| !ch.is_whitespace()).collect();
-    (code.len() == TWO_FACTOR_CODE_LEN && code.chars().all(|ch| ch.is_ascii_digit()))
-        .then_some(code)
-}
-
-fn is_apple_signin_http_503(message: &str) -> bool {
-    message.contains("HTTP 503") || (message.contains("503") && message.contains("IDMSA"))
-}
-
-fn format_apple_sign_in_error(raw: &str) -> String {
-    if is_apple_signin_http_503(raw) {
-        return String::from(
-            "Apple rejected legacy direct sign-in (HTTP 503 — Apple now requires browser \
-             sign-in / anti-bot verification). Use Import… → Open Apple Downloads to download \
-             Xcode.xip in your browser.",
-        );
-    }
-    raw.to_owned()
-}
+const TRUST_NOTE: &str = "Opens Apple's official Developer sign-in page in an ephemeral \
+    WebKit window (passkeys and 2FA supported). Session cookies are stored only in your \
+    OS keyring.";
 
 impl AppShellWindow {
-    /// Opens the Apple Account sign-in dialog on the credentials step.
+    /// Opens the Apple Account sign-in modal.
     pub(super) fn open_apple_sign_in(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        self.clear_apple_secret_inputs(window, cx);
-        self.setup_ui.overlay =
-            SetupOverlay::AppleSignIn(AppleSignInStep::Credentials { error: None });
+        self.setup_ui.overlay = SetupOverlay::AppleSignIn { error: None };
         self.apple_email_input
             .update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
@@ -74,186 +41,100 @@ impl AppShellWindow {
         !matches!(self.setup_ui.overlay, SetupOverlay::None)
     }
 
-    /// Closes the active modal, wiping the password and verification-code
-    /// inputs and returning keyboard focus to the window root.
+    /// Closes the active modal and returns keyboard focus to the window root.
     pub(super) fn close_setup_overlay(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        self.clear_apple_secret_inputs(window, cx);
         self.setup_ui.overlay = SetupOverlay::None;
         self.focus_handle.focus(window, cx);
         cx.notify();
     }
 
-    fn clear_apple_secret_inputs(&self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        self.apple_password_input
-            .update(cx, |input, cx| input.set_value("", window, cx));
-        self.apple_2fa_input
-            .update(cx, |input, cx| input.set_value("", window, cx));
-    }
-
-    /// Submits whichever sign-in step is currently presented (bound to `Enter`).
+    /// Starts ephemeral `WebView` sign-in when the sign-in dialog is active.
     pub(super) fn submit_active_apple_step(
         &mut self,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        match &self.setup_ui.overlay {
-            SetupOverlay::AppleSignIn(AppleSignInStep::Credentials { .. }) => {
-                self.submit_apple_credentials(window, cx);
-            }
-            SetupOverlay::AppleSignIn(AppleSignInStep::TwoFactor { .. }) => {
-                self.submit_apple_two_factor(window, cx);
-            }
-            SetupOverlay::None | SetupOverlay::XcodeImport => {}
+        if !matches!(self.setup_ui.overlay, SetupOverlay::AppleSignIn { .. }) {
+            return;
         }
-    }
-
-    fn submit_apple_credentials(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         if self.setup_ui.auth_busy {
             return;
         }
-        let email = self.apple_email_input.read(cx).value().to_string();
-        let password = SecretString::new(self.apple_password_input.read(cx).value().to_string());
-        self.clear_apple_secret_inputs(window, cx);
+        let raw_label = self.apple_email_input.read(cx).value().to_string();
+        let account = match resolve_apple_account_label(&raw_label) {
+            Ok(valid) => valid,
+            Err(error) => {
+                self.setup_ui.overlay = SetupOverlay::AppleSignIn { error: Some(error) };
+                cx.notify();
+                return;
+            }
+        };
         self.setup_ui.auth_busy = true;
-        self.setup_ui.overlay =
-            SetupOverlay::AppleSignIn(AppleSignInStep::Credentials { error: None });
+        self.setup_ui.overlay = SetupOverlay::AppleSignIn { error: None };
         let paths = self.launch.paths.clone();
+        let sandbox_home = self.launch.sandbox_root.clone();
+        let current_exe = self.launch.current_exe.clone();
         cx.spawn_in(window, async move |this, cx| {
             let outcome = cx
                 .background_executor()
-                .spawn(async move { execute_apple_sign_in(&paths, &email, password) })
+                .spawn(async move {
+                    run_apple_webview_sign_in(
+                        &paths,
+                        sandbox_home.as_deref(),
+                        current_exe.as_deref(),
+                        &account,
+                    )
+                    .map_err(|err| err.to_string())
+                })
                 .await;
             drop(this.update_in(cx, |shell, window, cx| {
-                shell.finish_apple_credentials(outcome, window, cx);
+                shell.finish_apple_webview_sign_in(outcome, window, cx);
             }));
         })
         .detach();
         cx.notify();
     }
 
-    fn finish_apple_credentials(
+    fn finish_apple_webview_sign_in(
         &mut self,
-        outcome: Result<AppleSignInOutcome, String>,
+        outcome: Result<AppleWebViewAuthOutcome, String>,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
         self.setup_ui.auth_busy = false;
-        let dialog_open = matches!(self.setup_ui.overlay, SetupOverlay::AppleSignIn(_));
+        let dialog_open = matches!(self.setup_ui.overlay, SetupOverlay::AppleSignIn { .. });
         match outcome {
-            Ok(AppleSignInOutcome::Authenticated { account }) => {
-                self.complete_apple_sign_in(account, dialog_open, window, cx);
+            Ok(AppleWebViewAuthOutcome::SignedIn { account }) => {
+                if let Err(err) = persist_webview_apple_account(&self.launch.paths, &account) {
+                    Self::push_status_toast(window, cx, false, "Apple Account", err);
+                }
+                if dialog_open {
+                    self.close_setup_overlay(window, cx);
+                }
+                self.apple_email_input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                Self::push_status_toast(
+                    window,
+                    cx,
+                    true,
+                    "Apple Account",
+                    format!("Signed in as {account}. Starting Xcode download…"),
+                );
+                self.setup_ui.host_probe.apple_status = AppleSignInStatus::SignedIn { account };
+                self.trigger_host_probe(cx);
+                self.trigger_xcode_download(window, cx);
             }
-            Ok(AppleSignInOutcome::TwoFactorRequired { account, state }) if dialog_open => {
-                self.setup_ui.overlay = SetupOverlay::AppleSignIn(AppleSignInStep::TwoFactor {
-                    account,
-                    state,
-                    error: None,
-                });
-                self.apple_2fa_input
-                    .update(cx, |input, cx| input.focus(window, cx));
+            Ok(AppleWebViewAuthOutcome::Cancelled) if dialog_open => {
+                self.setup_ui.overlay = SetupOverlay::AppleSignIn {
+                    error: Some(String::from("Sign-in window was closed before completing.")),
+                };
             }
             Err(error) if dialog_open => {
-                let message = format_apple_sign_in_error(&error);
-                self.setup_ui.overlay = SetupOverlay::AppleSignIn(AppleSignInStep::Credentials {
-                    error: Some(message),
-                });
+                self.setup_ui.overlay = SetupOverlay::AppleSignIn { error: Some(error) };
             }
-            // The dialog was cancelled mid-request: discard the challenge state
-            // or error instead of reopening it.
-            Ok(AppleSignInOutcome::TwoFactorRequired { .. }) | Err(_) => {}
+            Ok(AppleWebViewAuthOutcome::Cancelled) | Err(_) => {}
         }
         cx.notify();
-    }
-
-    fn submit_apple_two_factor(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        if self.setup_ui.auth_busy {
-            return;
-        }
-        let SetupOverlay::AppleSignIn(AppleSignInStep::TwoFactor { account, state, .. }) =
-            &self.setup_ui.overlay
-        else {
-            return;
-        };
-        let (account, state) = (account.clone(), state.clone());
-        let typed = self.apple_2fa_input.read(cx).value().to_string();
-        self.clear_apple_secret_inputs(window, cx);
-        let Some(code) = normalize_two_factor_code(&typed).map(SecretString::new) else {
-            self.setup_ui.overlay = SetupOverlay::AppleSignIn(AppleSignInStep::TwoFactor {
-                account,
-                state,
-                error: Some(String::from("Enter the 6-digit verification code.")),
-            });
-            cx.notify();
-            return;
-        };
-        self.setup_ui.auth_busy = true;
-        self.setup_ui.overlay = SetupOverlay::AppleSignIn(AppleSignInStep::TwoFactor {
-            account: account.clone(),
-            state: state.clone(),
-            error: None,
-        });
-        let paths = self.launch.paths.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let challenge = state.clone();
-            let outcome = cx
-                .background_executor()
-                .spawn(async move { execute_apple_two_factor(&paths, &challenge, code) })
-                .await;
-            drop(this.update_in(cx, |shell, window, cx| {
-                shell.finish_apple_two_factor(account, state, outcome, window, cx);
-            }));
-        })
-        .detach();
-        cx.notify();
-    }
-
-    fn finish_apple_two_factor(
-        &mut self,
-        account: String,
-        state: Box<xtoolbox_core::apple_auth::IdmsaAuthState>,
-        outcome: Result<String, String>,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        self.setup_ui.auth_busy = false;
-        let dialog_open = matches!(self.setup_ui.overlay, SetupOverlay::AppleSignIn(_));
-        match outcome {
-            Ok(signed_in) => self.complete_apple_sign_in(signed_in, dialog_open, window, cx),
-            Err(error) if dialog_open => {
-                self.setup_ui.overlay = SetupOverlay::AppleSignIn(AppleSignInStep::TwoFactor {
-                    account,
-                    state,
-                    error: Some(error),
-                });
-                self.apple_2fa_input
-                    .update(cx, |input, cx| input.focus(window, cx));
-            }
-            Err(_) => {}
-        }
-        cx.notify();
-    }
-
-    fn complete_apple_sign_in(
-        &mut self,
-        account: String,
-        dialog_open: bool,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        if dialog_open {
-            self.close_setup_overlay(window, cx);
-        }
-        self.apple_email_input
-            .update(cx, |input, cx| input.set_value("", window, cx));
-        Self::push_status_toast(
-            window,
-            cx,
-            true,
-            "Apple Account",
-            format!("Signed in as {account}. Click Download to fetch Xcode."),
-        );
-        self.setup_ui.host_probe.apple_status = AppleSignInStatus::SignedIn { account };
-        self.trigger_host_probe(cx);
     }
 
     /// Clears the Apple Account keyring session on the background executor.
@@ -308,11 +189,8 @@ impl AppShellWindow {
     ) -> Option<Stateful<Div>> {
         let card = match &self.setup_ui.overlay {
             SetupOverlay::None => return None,
-            SetupOverlay::AppleSignIn(AppleSignInStep::Credentials { error }) => {
-                self.render_credentials_card(error.as_deref(), tokens, cx)
-            }
-            SetupOverlay::AppleSignIn(AppleSignInStep::TwoFactor { account, error, .. }) => {
-                self.render_two_factor_card(account, error.as_deref(), tokens, cx)
+            SetupOverlay::AppleSignIn { error } => {
+                self.render_apple_sign_in_card(error.as_deref(), tokens, cx)
             }
             SetupOverlay::XcodeImport => self.render_xcode_import_card(tokens, cx),
         };
@@ -375,15 +253,18 @@ impl AppShellWindow {
         })
     }
 
-    fn render_credentials_card(
+    fn render_apple_sign_in_card(
         &self,
         error: Option<&str>,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
         let busy = self.setup_ui.auth_busy;
-        let submit_label = if busy { "Signing in…" } else { "Sign In" };
-        let show_import_fallback = error.is_some_and(is_apple_signin_http_503);
+        let submit_label = if busy {
+            "Waiting for Sign-In…"
+        } else {
+            "Sign in with Apple…"
+        };
         cupertino_modal_card(tokens)
             .child(self.render_modal_header(
                 AppIcon::AppleKeyring,
@@ -391,102 +272,39 @@ impl AppShellWindow {
                 tokens,
             ))
             .child(modal_body_text(TRUST_NOTE, tokens))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(Input::new(&self.apple_email_input).disabled(busy))
-                    .child(
-                        Input::new(&self.apple_password_input)
-                            .mask_toggle()
-                            .disabled(busy),
-                    ),
-            )
+            .child(Input::new(&self.apple_email_input).disabled(busy))
             .when_some(self.render_modal_error(error, tokens), ParentElement::child)
-            .child(Self::render_auth_footer(
-                "setup-signin-submit",
-                submit_label,
-                busy,
-                show_import_fallback,
-                tokens,
-                cx,
-            ))
-    }
-
-    fn render_two_factor_card(
-        &self,
-        account: &str,
-        error: Option<&str>,
-        tokens: &CupertinoTokens,
-        cx: &mut Context<'_, Self>,
-    ) -> Div {
-        let busy = self.setup_ui.auth_busy;
-        let submit_label = if busy { "Verifying…" } else { "Verify" };
-        cupertino_modal_card(tokens)
-            .child(self.render_modal_header(
-                AppIcon::AppleKeyring,
-                "Two-Factor Authentication",
-                tokens,
-            ))
-            .child(
-                div()
-                    .min_w_0()
-                    .text_center()
-                    .text_size(px(12.))
-                    .line_height(px(16.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(tokens.label)
-                    .child(account.to_owned()),
-            )
-            .child(modal_body_text(
-                "Enter the 6-digit verification code sent to your trusted Apple devices.",
-                tokens,
-            ))
-            .child(Input::new(&self.apple_2fa_input).disabled(busy))
-            .when_some(self.render_modal_error(error, tokens), ParentElement::child)
-            .child(Self::render_auth_footer(
-                "setup-2fa-submit",
-                submit_label,
-                busy,
-                false,
-                tokens,
-                cx,
-            ))
+            .child(Self::render_auth_footer(submit_label, busy, tokens, cx))
     }
 
     fn render_auth_footer(
-        submit_id: &'static str,
         submit_label: &'static str,
         busy: bool,
-        show_import_fallback: bool,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
         let submit = cupertino_button(
-            submit_id,
+            "setup-signin-submit",
             CupertinoButtonLabel::Text(submit_label),
             CupertinoButtonVariant::Filled,
             CupertinoButtonSize::Large,
             busy,
             tokens,
         )
-        .min_w(px(96.))
         .on_click(cx.listener(|shell, _, window, cx| {
             shell.submit_active_apple_step(window, cx);
         }));
-        let switch_import = show_import_fallback.then(|| {
-            cupertino_button(
-                "setup-signin-switch-import",
-                CupertinoButtonLabel::Text("Switch to Import…"),
-                CupertinoButtonVariant::Borderless,
-                CupertinoButtonSize::Large,
-                false,
-                tokens,
-            )
-            .text_color(tokens.accent)
-            .on_click(cx.listener(|shell, _, window, cx| {
-                shell.clear_apple_secret_inputs(window, cx);
+        let switch_import = cupertino_button(
+            "setup-signin-switch-import",
+            CupertinoButtonLabel::Text("Switch to Import…"),
+            CupertinoButtonVariant::Borderless,
+            CupertinoButtonSize::Large,
+            busy,
+            tokens,
+        )
+        .text_color(tokens.accent)
+        .when(!busy, |btn| {
+            btn.on_click(cx.listener(|shell, _, _, cx| {
                 shell.open_xcode_import_overlay(cx);
             }))
         });
@@ -496,11 +314,7 @@ impl AppShellWindow {
             .items_center()
             .justify_between()
             .gap_2()
-            .child(
-                div()
-                    .flex_none()
-                    .when_some(switch_import, ParentElement::child),
-            )
+            .child(switch_import)
             .child(
                 div()
                     .flex()
@@ -632,37 +446,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn two_factor_code_accepts_exactly_six_digits_ignoring_whitespace() {
+    fn apple_account_label_defaults_when_blank_and_validates_non_empty_inputs() {
         assert_eq!(
-            normalize_two_factor_code("123456").as_deref(),
-            Some("123456")
+            resolve_apple_account_label("   "),
+            Ok(String::from(crate::setup_flow::DEFAULT_APPLE_ACCOUNT_LABEL))
         );
         assert_eq!(
-            normalize_two_factor_code(" 123 456\n").as_deref(),
-            Some("123456")
+            resolve_apple_account_label(" dev@example.com "),
+            Ok(String::from("dev@example.com"))
         );
-    }
-
-    #[test]
-    fn two_factor_code_rejects_wrong_length_and_non_digits() {
-        for bad in ["", "12345", "1234567", "12345a", "١٢٣٤٥٦", "12-456"] {
-            assert_eq!(normalize_two_factor_code(bad), None, "input: {bad:?}");
-        }
-    }
-
-    #[test]
-    fn apple_http_503_error_gets_import_guidance_and_preserves_other_errors() {
-        let raw_503 =
-            "Apple authentication failed at signin: IDMSA sign-in returned unexpected HTTP 503";
-        let formatted = format_apple_sign_in_error(raw_503);
-        assert!(formatted.contains("HTTP 503"));
-        assert!(formatted.contains("Import…"));
-        assert!(formatted.contains("Open Apple Downloads"));
-        assert!(is_apple_signin_http_503(raw_503));
-        assert!(is_apple_signin_http_503(&formatted));
-
-        let other = "Apple authentication failed: Invalid Apple Account or password.";
-        assert_eq!(format_apple_sign_in_error(other), other);
-        assert!(!is_apple_signin_http_503(other));
+        assert!(resolve_apple_account_label("bad account").is_err());
+        assert!(resolve_apple_account_label("bad\"quote").is_err());
     }
 }

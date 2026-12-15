@@ -1,0 +1,275 @@
+//! Linux `WebKitGTK` ephemeral sign-in window (`webkit2gtk-4.0` + `gtk+-3.0`).
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+
+use gtk::prelude::*;
+use webkit2gtk::traits::{
+    CookieManagerExt, NavigationPolicyDecisionExt, PolicyDecisionExt, SettingsExt, URIRequestExt,
+    WebContextExt, WebViewExt,
+};
+use webkit2gtk::{
+    CookieManager, LoadEvent, NavigationPolicyDecision, PolicyDecision, PolicyDecisionType,
+    WebContext, WebView,
+};
+use xtoolbox_core::apple_auth::{AppleSessionCookies, KeyringBackend as _, OsKeyring};
+
+use crate::{
+    APPLE_SIGN_IN_URL, COOKIE_PROBE_URLS, WebViewAuthResult, extract_apple_cookies,
+    is_allowed_apple_webview_url, is_post_login_download_url, merge_apple_cookies,
+    persist_captured_cookies,
+};
+
+const AUTH_WINDOW_WIDTH: i32 = 520;
+const AUTH_WINDOW_HEIGHT: i32 = 680;
+const COOKIE_POLL_INTERVAL: Duration = Duration::from_millis(750);
+
+struct ProbeState {
+    in_flight: bool,
+    finished: bool,
+    outcome: Option<WebViewAuthResult>,
+}
+
+impl ProbeState {
+    const fn new() -> Self {
+        Self {
+            in_flight: false,
+            finished: false,
+            outcome: None,
+        }
+    }
+}
+
+/// Opens an ephemeral `WebKitGTK` window pointed at Apple Developer Downloads,
+/// captures official session cookies into [`OsKeyring`] once authenticated, and
+/// returns a non-secret [`WebViewAuthResult`].
+#[must_use]
+pub fn run_apple_webview_sign_in(account: &str) -> WebViewAuthResult {
+    let availability = OsKeyring::from_process().availability();
+    if !availability.available {
+        return WebViewAuthResult::failure(availability.reason);
+    }
+    if let Err(err) = gtk::init() {
+        return WebViewAuthResult::failure(format!("Failed to initialize GTK: {err}"));
+    }
+
+    let window = build_auth_window();
+    let context = WebContext::new_ephemeral();
+    let web_view = WebView::with_context(&context);
+    configure_webview_settings(&web_view);
+
+    let state = Rc::new(RefCell::new(ProbeState::new()));
+    let account_owned = account.to_owned();
+    attach_policy_guard(&web_view);
+    wire_session_probes(
+        &window,
+        &web_view,
+        context.cookie_manager(),
+        &account_owned,
+        &state,
+    );
+    attach_close_handler(&window, &state);
+
+    web_view.load_uri(APPLE_SIGN_IN_URL);
+    window.add(&web_view);
+    window.show_all();
+    gtk::main();
+
+    state
+        .borrow_mut()
+        .outcome
+        .take()
+        .unwrap_or_else(WebViewAuthResult::cancelled)
+}
+
+fn build_auth_window() -> gtk::Window {
+    let window = gtk::Window::new(gtk::WindowType::Toplevel);
+    window.set_title("Sign in with Apple \u{2014} xtoolbox");
+    window.set_default_size(AUTH_WINDOW_WIDTH, AUTH_WINDOW_HEIGHT);
+    window.set_position(gtk::WindowPosition::Center);
+    window.set_wmclass("float.xtoolbox", "float.xtoolbox");
+    window
+}
+
+fn configure_webview_settings(web_view: &WebView) {
+    if let Some(settings) = WebViewExt::settings(web_view) {
+        settings.set_enable_javascript(true);
+        settings.set_enable_developer_extras(false);
+        settings.set_enable_write_console_messages_to_stdout(false);
+    }
+}
+
+fn attach_policy_guard(web_view: &WebView) {
+    web_view.connect_decide_policy(|view, decision, kind| {
+        if !matches!(
+            kind,
+            PolicyDecisionType::NavigationAction | PolicyDecisionType::NewWindowAction
+        ) {
+            return false;
+        }
+        let target_uri = navigation_target_uri(decision);
+        let Some(uri) = target_uri else {
+            decision.ignore();
+            return true;
+        };
+        if !is_allowed_apple_webview_url(&uri) {
+            decision.ignore();
+            return true;
+        }
+        if kind == PolicyDecisionType::NewWindowAction {
+            decision.ignore();
+            view.load_uri(&uri);
+            return true;
+        }
+        false
+    });
+}
+
+fn navigation_target_uri(decision: &PolicyDecision) -> Option<String> {
+    let nav = decision.downcast_ref::<NavigationPolicyDecision>()?;
+    let action = nav.navigation_action()?;
+    let request = action.request()?;
+    request.uri().map(|uri| uri.to_string())
+}
+
+fn attach_close_handler(window: &gtk::Window, state: &Rc<RefCell<ProbeState>>) {
+    let state_ref = Rc::clone(state);
+    window.connect_delete_event(move |_, _| {
+        let mut guard = state_ref.borrow_mut();
+        if !guard.finished {
+            guard.finished = true;
+            guard.outcome = Some(WebViewAuthResult::cancelled());
+        }
+        drop(guard);
+        gtk::main_quit();
+        Inhibit(false)
+    });
+}
+
+fn wire_session_probes(
+    window: &gtk::Window,
+    web_view: &WebView,
+    cookie_manager: Option<CookieManager>,
+    account: &str,
+    state: &Rc<RefCell<ProbeState>>,
+) {
+    let Some(manager) = cookie_manager else {
+        return;
+    };
+
+    let trigger_load = make_probe_trigger(window, web_view, &manager, account, state);
+    web_view.connect_load_changed(move |_, event| {
+        if event == LoadEvent::Finished {
+            trigger_load();
+        }
+    });
+
+    let trigger_cookie = make_probe_trigger(window, web_view, &manager, account, state);
+    manager.connect_changed(move |_| {
+        trigger_cookie();
+    });
+
+    let trigger_poll = make_probe_trigger(window, web_view, &manager, account, state);
+    let poll_state = Rc::clone(state);
+    glib::timeout_add_local(COOKIE_POLL_INTERVAL, move || {
+        if poll_state.borrow().finished {
+            return Continue(false);
+        }
+        trigger_poll();
+        Continue(!poll_state.borrow().finished)
+    });
+}
+
+fn make_probe_trigger(
+    window: &gtk::Window,
+    web_view: &WebView,
+    manager: &CookieManager,
+    account: &str,
+    state: &Rc<RefCell<ProbeState>>,
+) -> Rc<dyn Fn()> {
+    let window = window.clone();
+    let web_view = web_view.clone();
+    let manager = manager.clone();
+    let account = account.to_owned();
+    let state = Rc::clone(state);
+    Rc::new(move || {
+        probe_and_finish_if_ready(&window, &web_view, &manager, &account, &state);
+    })
+}
+
+fn probe_and_finish_if_ready(
+    window: &gtk::Window,
+    web_view: &WebView,
+    manager: &CookieManager,
+    account: &str,
+    state: &Rc<RefCell<ProbeState>>,
+) {
+    {
+        let mut guard = state.borrow_mut();
+        if guard.finished || guard.in_flight {
+            return;
+        }
+        let landed = web_view
+            .uri()
+            .is_some_and(|uri| is_post_login_download_url(uri.as_str()));
+        if !landed {
+            return;
+        }
+        guard.in_flight = true;
+    }
+
+    let window = window.clone();
+    let manager = manager.clone();
+    let account = account.to_owned();
+    let state_ref = Rc::clone(state);
+    glib::MainContext::default().spawn_local(async move {
+        let cookies = collect_cookies_async(&manager).await;
+        finish_probe_collection(&window, &account, &state_ref, cookies);
+    });
+}
+
+async fn collect_cookies_async(manager: &CookieManager) -> AppleSessionCookies {
+    let mut acc = AppleSessionCookies::default();
+    for url in COOKIE_PROBE_URLS {
+        let Ok(list) = manager.cookies_future(url).await else {
+            continue;
+        };
+        let owned_pairs: Vec<(String, String)> = list
+            .into_iter()
+            .filter_map(|mut cookie| {
+                let name = cookie.name()?.to_string();
+                let value = cookie.value()?.to_string();
+                Some((name, value))
+            })
+            .collect();
+        let refs = owned_pairs
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()));
+        merge_apple_cookies(&mut acc, extract_apple_cookies(refs));
+    }
+    acc
+}
+
+fn finish_probe_collection(
+    window: &gtk::Window,
+    account: &str,
+    state: &Rc<RefCell<ProbeState>>,
+    mut cookies: AppleSessionCookies,
+) {
+    let mut guard = state.borrow_mut();
+    guard.in_flight = false;
+    if guard.finished || !cookies.has_download_auth() {
+        return;
+    }
+    guard.finished = true;
+    let result = match persist_captured_cookies(account, &mut cookies) {
+        Ok(presence) => WebViewAuthResult::success(account.to_owned(), presence),
+        Err(error) => WebViewAuthResult::failure(error),
+    };
+    drop(cookies);
+    guard.outcome = Some(result);
+    drop(guard);
+    window.close();
+    gtk::main_quit();
+}

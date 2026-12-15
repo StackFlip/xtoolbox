@@ -67,31 +67,21 @@ pub struct AppShellWindow {
     pub(super) next_toast_id: u64,
     pub(super) focus_handle: FocusHandle,
     pub(super) apple_email_input: Entity<InputState>,
-    /// Masked; cleared immediately on submit, cancel, and `Escape`.
-    pub(super) apple_password_input: Entity<InputState>,
-    /// Cleared immediately on submit, cancel, and `Escape`.
-    pub(super) apple_2fa_input: Entity<InputState>,
     pub(super) accent_picker_state: Entity<ColorPickerState>,
 }
 
 /// Text inputs owned by the Apple Account sign-in dialog.
 struct AppleSignInInputs {
     email: Entity<InputState>,
-    password: Entity<InputState>,
-    two_factor: Entity<InputState>,
 }
 
 impl AppleSignInInputs {
     fn new(window: &mut Window, cx: &mut Context<'_, AppShellWindow>) -> Self {
         Self {
-            email: cx.new(|cx| InputState::new(window, cx).placeholder("Apple Account email")),
-            password: cx.new(|cx| {
+            email: cx.new(|cx| {
                 InputState::new(window, cx)
-                    .masked(true)
-                    .placeholder("Password")
+                    .placeholder("Account label (optional, default: apple-developer)")
             }),
-            two_factor: cx
-                .new(|cx| InputState::new(window, cx).placeholder("6-digit verification code")),
         }
     }
 }
@@ -146,8 +136,6 @@ impl AppShellWindow {
             next_toast_id: 0,
             focus_handle: cx.focus_handle(),
             apple_email_input: inputs.email,
-            apple_password_input: inputs.password,
-            apple_2fa_input: inputs.two_factor,
             accent_picker_state,
         };
         shell.sync_theme(window, cx);
@@ -179,18 +167,16 @@ impl AppShellWindow {
             },
         )
         .detach();
-        for input in [
+        cx.subscribe_in(
             &self.apple_email_input,
-            &self.apple_password_input,
-            &self.apple_2fa_input,
-        ] {
-            cx.subscribe_in(input, window, |this, _, event: &InputEvent, window, cx| {
+            window,
+            |this, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     this.submit_active_apple_step(window, cx);
                 }
-            })
-            .detach();
-        }
+            },
+        )
+        .detach();
     }
 
     /// Points the custom color picker at the currently effective accent color
