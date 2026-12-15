@@ -44,6 +44,7 @@ use crate::setup_flow::{
 };
 use crate::theme::cupertino::CupertinoTokens;
 use crate::theme::icons::AppIcon;
+use crate::theme::phosphor_assets::BrandIconSize;
 use crate::ui::cupertino_controls::{
     CupertinoButtonLabel, CupertinoButtonSize, CupertinoButtonVariant, app_brand_icon,
     command_drawer_well, cupertino_button, cupertino_info_callout, cupertino_pill,
@@ -732,6 +733,7 @@ impl AppShellWindow {
 
     pub(super) fn render_setup_root(
         &self,
+        window: &Window,
         pane: SetupPane,
         reentry: bool,
         tokens: &CupertinoTokens,
@@ -760,7 +762,12 @@ impl AppShellWindow {
             });
 
         if pane == SetupPane::Greeting {
-            return root.child(self.render_greeting_pane(reentry, tokens, cx));
+            return root.child(self.render_greeting_pane(
+                window.scale_factor(),
+                reentry,
+                tokens,
+                cx,
+            ));
         }
 
         root.child(self.render_stepper_stage(pane, tokens, cx))
@@ -769,6 +776,7 @@ impl AppShellWindow {
 
     fn render_greeting_pane(
         &self,
+        scale_factor: f32,
         reentry: bool,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
@@ -782,7 +790,12 @@ impl AppShellWindow {
             .flex_col()
             .items_center()
             .justify_center()
-            .child(app_brand_icon(80.0, true, self.brand_icon.as_ref()))
+            .child(app_brand_icon(
+                BrandIconSize::Welcome80,
+                true,
+                scale_factor,
+                self.brand_icon.as_ref(),
+            ))
             .child(
                 div()
                     .mt(px(20.))

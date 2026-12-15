@@ -27,7 +27,7 @@ use crate::theme::fonts::{
     TypographyOptions, TypographyResolution, default_font_search_dirs, load_typography,
 };
 use crate::theme::icons::{IconRegistry, default_icon_svg_search_dirs};
-use crate::theme::phosphor_assets::{AppAssets, PreloadedBrandIcon};
+use crate::theme::phosphor_assets::{AppAssets, BrandIconSize, PreloadedBrandIcon};
 use crate::ui::cupertino_controls::{app_brand_icon, cupertino_pill};
 use crate::ui::cupertino_toast::{
     CupertinoToast, TOAST_EXIT_DURATION, ToastKind, mark_toast_closing, push_toast_bounded,
@@ -484,7 +484,7 @@ impl AppShellWindow {
         .detach();
     }
 
-    fn render_sidebar_brand(&self, tokens: &CupertinoTokens) -> Div {
+    fn render_sidebar_brand(&self, scale_factor: f32, tokens: &CupertinoTokens) -> Div {
         div()
             .flex()
             .items_center()
@@ -492,7 +492,12 @@ impl AppShellWindow {
             .px_2()
             .pt(px(2.))
             .pb(px(2.))
-            .child(app_brand_icon(22.0, false, self.brand_icon.as_ref()))
+            .child(app_brand_icon(
+                BrandIconSize::Sidebar22,
+                false,
+                scale_factor,
+                self.brand_icon.as_ref(),
+            ))
             .child(
                 div()
                     .text_size(px(13.5))
@@ -502,7 +507,12 @@ impl AppShellWindow {
             )
     }
 
-    fn render_sidebar(&self, tokens: &CupertinoTokens, cx: &mut Context<'_, Self>) -> Div {
+    fn render_sidebar(
+        &self,
+        window: &Window,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
         div()
             .w(px(216.))
             .flex_none()
@@ -514,7 +524,7 @@ impl AppShellWindow {
             .bg(tokens.sidebar)
             .border_r_1()
             .border_color(tokens.separator)
-            .child(self.render_sidebar_brand(tokens))
+            .child(self.render_sidebar_brand(window.scale_factor(), tokens))
             .child(self.render_nav_group(NavGroup::Workspace, tokens, cx))
             .child(self.render_nav_group(NavGroup::System, tokens, cx))
     }
@@ -682,7 +692,7 @@ impl AppShellWindow {
     ) -> impl IntoElement {
         let body = match self.active_section {
             NavSection::Appearance => self.render_appearance_page(window, tokens, cx),
-            NavSection::About => self.render_about_page(tokens, cx),
+            NavSection::About => self.render_about_page(window, tokens, cx),
             other => self.render_workspace_overview_page(other, tokens, cx),
         };
 
@@ -744,9 +754,9 @@ impl Render for AppShellWindow {
 
         let content = match self.root_mode {
             RootMode::Setup { pane, reentry } => {
-                root.child(self.render_setup_root(pane, reentry, &tokens, cx))
+                root.child(self.render_setup_root(window, pane, reentry, &tokens, cx))
             }
-            RootMode::Workspace => root.child(self.render_sidebar(&tokens, cx)).child(
+            RootMode::Workspace => root.child(self.render_sidebar(window, &tokens, cx)).child(
                 div()
                     .flex_1()
                     .min_w_0()

@@ -11,25 +11,32 @@ use gpui_kit::{
 };
 
 use crate::theme::cupertino::{AccentColor, CupertinoTokens};
-use crate::theme::phosphor_assets::{BRAND_ICON_ASSET_PATH, PreloadedBrandIcon};
+use crate::theme::phosphor_assets::{BRAND_ICON_ASSET_PATH, BrandIconSize, PreloadedBrandIcon};
 
 /// Fixed width of Cupertino modal cards (sign-in and import dialogs).
 pub const MODAL_CARD_WIDTH: f32 = 420.0;
 
 const BRAND_TILE_CORNER_RATIO: f32 = 230.0 / 1024.0;
 
-/// Renders the full-color Toolcat application icon at `size_px × size_px`.
+/// Renders the full-color Toolcat application icon at `size`.
 ///
 /// Set `elevated` to `true` on hero placements (Welcome, About) to add a
 /// calibrated macOS icon drop shadow matching the tile's squircle radius.
-/// Pass the pre-decoded [`PreloadedBrandIcon`] handle so the artwork paints
-/// synchronously on frame 0 rather than waiting on async SVG decoding.
+/// Pass `scale_factor` from the active window and the pre-decoded
+/// [`PreloadedBrandIcon`] handle so the exact `1×` or `2×` bitmap paints
+/// synchronously on frame 0 without downscale aliasing.
 #[must_use]
-pub fn app_brand_icon(size_px: f32, elevated: bool, preloaded: Option<&PreloadedBrandIcon>) -> Div {
+pub fn app_brand_icon(
+    size: BrandIconSize,
+    elevated: bool,
+    scale_factor: f32,
+    preloaded: Option<&PreloadedBrandIcon>,
+) -> Div {
+    let size_px = size.logical_px();
     let corner = px(size_px * BRAND_TILE_CORNER_RATIO);
     let source = preloaded.map_or_else(
         || ImageSource::from(BRAND_ICON_ASSET_PATH),
-        PreloadedBrandIcon::image_source,
+        |icon| icon.image_source(size, scale_factor),
     );
     div()
         .flex_none()

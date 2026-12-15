@@ -12,40 +12,123 @@ use gpui_kit::{
 /// Virtual asset path for the full-color Toolcat application icon.
 pub const BRAND_ICON_ASSET_PATH: &str = "brand/xtoolbox.svg";
 
-/// Optimized `256×256` RGBA PNG pre-rendered from `assets/brand/xtoolbox.svg`
-/// for instant frame-0 desktop rendering (16× fewer pixels than `1024×1024`
-/// and zero runtime `resvg` CPU rasterization).
-pub const BRAND_ICON_PNG_256: &[u8] = include_bytes!("../../assets/brand/xtoolbox-256.png");
+const HIDPI_SCALE_THRESHOLD: f32 = 1.15;
+
+const BRAND_ICON_PNG_22: &[u8] = include_bytes!("../../assets/brand/xtoolbox-22.png");
+const BRAND_ICON_PNG_44: &[u8] = include_bytes!("../../assets/brand/xtoolbox-44.png");
+const BRAND_ICON_PNG_56: &[u8] = include_bytes!("../../assets/brand/xtoolbox-56.png");
+const BRAND_ICON_PNG_112: &[u8] = include_bytes!("../../assets/brand/xtoolbox-112.png");
+const BRAND_ICON_PNG_80: &[u8] = include_bytes!("../../assets/brand/xtoolbox-80.png");
+const BRAND_ICON_PNG_160: &[u8] = include_bytes!("../../assets/brand/xtoolbox-160.png");
 
 const BRAND_ICON_SVG: &[u8] = include_bytes!("../../../../assets/brand/xtoolbox.svg");
 
-/// Pre-decoded Toolcat [`RenderImage`] ready for synchronous `img(...)` painting.
-#[derive(Clone)]
-pub struct PreloadedBrandIcon(Arc<RenderImage>);
+/// Exact Toolcat icon placement sizes rendered with `1×` and `2×` pre-scaled
+/// `PNG`s so `gpui` draws 1:1 texels without un-mipmapped downscale aliasing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrandIconSize {
+    /// `22×22` logical sidebar header mark (`22px` @ 1×, `44px` @ 2×).
+    Sidebar22,
+    /// `56×56` logical About identity mark (`56px` @ 1×, `112px` @ 2×).
+    About56,
+    /// `80×80` logical Welcome hero mark (`80px` @ 1×, `160px` @ 2×).
+    Welcome80,
+}
 
-impl PreloadedBrandIcon {
-    /// Synchronously decodes [`BRAND_ICON_PNG_256`] once at window startup so
-    /// `img(...)` paints on frame 0 without async background loading lag.
+impl BrandIconSize {
+    /// Logical display size in CSS pixels.
     #[must_use]
-    pub fn preload(cx: &App) -> Option<Self> {
-        Image::from_bytes(ImageFormat::Png, BRAND_ICON_PNG_256.to_vec())
-            .to_image_data(cx.svg_renderer())
-            .ok()
-            .map(Self)
+    pub const fn logical_px(self) -> f32 {
+        match self {
+            Self::Sidebar22 => 22.0,
+            Self::About56 => 56.0,
+            Self::Welcome80 => 80.0,
+        }
     }
 
-    /// Returns a synchronous [`ImageSource::Render`] handle backed by the decoded bitmap.
+    /// Exact physical bitmap width/height for `1×` or `2×` display scale.
     #[must_use]
-    pub fn image_source(&self) -> ImageSource {
-        ImageSource::Render(Arc::clone(&self.0))
+    pub const fn pixel_size(self, hidpi: bool) -> u32 {
+        match (self, hidpi) {
+            (Self::Sidebar22, false) => 22,
+            (Self::Sidebar22, true) => 44,
+            (Self::About56, false) => 56,
+            (Self::About56, true) => 112,
+            (Self::Welcome80, false) => 80,
+            (Self::Welcome80, true) => 160,
+        }
+    }
+
+    /// Embedded pre-rendered `PNG` bytes for `1×` or `2×` display scale.
+    #[must_use]
+    pub const fn png_bytes(self, hidpi: bool) -> &'static [u8] {
+        match (self, hidpi) {
+            (Self::Sidebar22, false) => BRAND_ICON_PNG_22,
+            (Self::Sidebar22, true) => BRAND_ICON_PNG_44,
+            (Self::About56, false) => BRAND_ICON_PNG_56,
+            (Self::About56, true) => BRAND_ICON_PNG_112,
+            (Self::Welcome80, false) => BRAND_ICON_PNG_80,
+            (Self::Welcome80, true) => BRAND_ICON_PNG_160,
+        }
+    }
+}
+
+/// Pre-decoded `1×` and `2×` Toolcat [`RenderImage`] textures ready for
+/// synchronous frame-0 `img(...)` painting without downscale aliasing.
+#[derive(Clone)]
+pub struct PreloadedBrandIcon {
+    sidebar_1x: Arc<RenderImage>,
+    sidebar_2x: Arc<RenderImage>,
+    about_1x: Arc<RenderImage>,
+    about_2x: Arc<RenderImage>,
+    welcome_1x: Arc<RenderImage>,
+    welcome_2x: Arc<RenderImage>,
+}
+
+fn decode_brand_png(bytes: &[u8], cx: &App) -> Option<Arc<RenderImage>> {
+    Image::from_bytes(ImageFormat::Png, bytes.to_vec())
+        .to_image_data(cx.svg_renderer())
+        .ok()
+}
+
+impl PreloadedBrandIcon {
+    /// Synchronously decodes all `1×` and `2×` brand `PNG` textures once at
+    /// window startup so `img(...)` paints crisp 1:1 texels on frame 0.
+    #[must_use]
+    pub fn preload(cx: &App) -> Option<Self> {
+        Some(Self {
+            sidebar_1x: decode_brand_png(BRAND_ICON_PNG_22, cx)?,
+            sidebar_2x: decode_brand_png(BRAND_ICON_PNG_44, cx)?,
+            about_1x: decode_brand_png(BRAND_ICON_PNG_56, cx)?,
+            about_2x: decode_brand_png(BRAND_ICON_PNG_112, cx)?,
+            welcome_1x: decode_brand_png(BRAND_ICON_PNG_80, cx)?,
+            welcome_2x: decode_brand_png(BRAND_ICON_PNG_160, cx)?,
+        })
+    }
+
+    /// Returns a synchronous [`ImageSource::Render`] handle matched to `size`
+    /// and the active display `scale_factor`.
+    #[must_use]
+    pub fn image_source(&self, size: BrandIconSize, scale_factor: f32) -> ImageSource {
+        let hidpi = scale_factor > HIDPI_SCALE_THRESHOLD;
+        let image = match (size, hidpi) {
+            (BrandIconSize::Sidebar22, false) => &self.sidebar_1x,
+            (BrandIconSize::Sidebar22, true) => &self.sidebar_2x,
+            (BrandIconSize::About56, false) => &self.about_1x,
+            (BrandIconSize::About56, true) => &self.about_2x,
+            (BrandIconSize::Welcome80, false) => &self.welcome_1x,
+            (BrandIconSize::Welcome80, true) => &self.welcome_2x,
+        };
+        ImageSource::Render(Arc::clone(image))
     }
 }
 
 impl fmt::Debug for PreloadedBrandIcon {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("PreloadedBrandIcon")
-            .field(&self.0.id)
-            .finish()
+        f.debug_struct("PreloadedBrandIcon")
+            .field("welcome_1x", &self.welcome_1x.id)
+            .field("welcome_2x", &self.welcome_2x.id)
+            .finish_non_exhaustive()
     }
 }
 
@@ -342,22 +425,35 @@ mod tests {
     }
 
     #[test]
-    fn bundled_brand_png_is_compact_256x256_png() {
-        assert!(BRAND_ICON_PNG_256.len() < 64 * 1024);
-        assert_eq!(
-            BRAND_ICON_PNG_256.get(..8),
-            Some(&[0x89_u8, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a][..])
-        );
-        assert_eq!(BRAND_ICON_PNG_256.get(12..16), Some(&b"IHDR"[..]));
-        let width = BRAND_ICON_PNG_256
-            .get(16..20)
-            .and_then(|slice| <[u8; 4]>::try_from(slice).ok())
-            .map(u32::from_be_bytes);
-        let height = BRAND_ICON_PNG_256
-            .get(20..24)
-            .and_then(|slice| <[u8; 4]>::try_from(slice).ok())
-            .map(u32::from_be_bytes);
-        assert_eq!(width, Some(256));
-        assert_eq!(height, Some(256));
+    fn bundled_brand_pngs_match_exact_1x_and_2x_dimensions() {
+        for size in [
+            BrandIconSize::Sidebar22,
+            BrandIconSize::About56,
+            BrandIconSize::Welcome80,
+        ] {
+            for hidpi in [false, true] {
+                let bytes = size.png_bytes(hidpi);
+                let expected = size.pixel_size(hidpi);
+                assert!(
+                    bytes.len() < 32 * 1024,
+                    "{size:?} (hidpi={hidpi}) exceeded 32 KiB"
+                );
+                assert_eq!(
+                    bytes.get(..8),
+                    Some(&[0x89_u8, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a][..])
+                );
+                assert_eq!(bytes.get(12..16), Some(&b"IHDR"[..]));
+                let width = bytes
+                    .get(16..20)
+                    .and_then(|slice| <[u8; 4]>::try_from(slice).ok())
+                    .map(u32::from_be_bytes);
+                let height = bytes
+                    .get(20..24)
+                    .and_then(|slice| <[u8; 4]>::try_from(slice).ok())
+                    .map(u32::from_be_bytes);
+                assert_eq!(width, Some(expected));
+                assert_eq!(height, Some(expected));
+            }
+        }
     }
 }

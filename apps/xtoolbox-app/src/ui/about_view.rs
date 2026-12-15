@@ -9,6 +9,7 @@ use xtoolbox_core::manifest::Channel;
 
 use crate::theme::bundled_fonts::{GEIST_MONO_OFL_TEXT, INTER_OFL_TEXT, PHOSPHOR_LICENSE_TEXT};
 use crate::theme::cupertino::CupertinoTokens;
+use crate::theme::phosphor_assets::BrandIconSize;
 use crate::ui::cupertino_controls::{
     CupertinoButtonLabel, CupertinoButtonSize, CupertinoButtonVariant, app_brand_icon,
     cupertino_button, cupertino_segment_button, cupertino_segmented_bar, cupertino_settings_group,
@@ -45,6 +46,7 @@ impl AppShellWindow {
     /// Renders the Settings / About page.
     pub(super) fn render_about_page(
         &self,
+        window: &Window,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
@@ -52,13 +54,13 @@ impl AppShellWindow {
             .flex()
             .flex_col()
             .gap_5()
-            .child(self.render_about_identity_card(tokens))
+            .child(self.render_about_identity_card(window.scale_factor(), tokens))
             .child(self.render_about_app_section(tokens, cx))
             .child(self.render_about_shims_section(tokens, cx))
             .child(Self::render_about_legal_section(tokens, cx))
     }
 
-    fn render_about_identity_card(&self, tokens: &CupertinoTokens) -> Div {
+    fn render_about_identity_card(&self, scale_factor: f32, tokens: &CupertinoTokens) -> Div {
         div()
             .rounded(px(10.))
             .bg(tokens.panel)
@@ -68,7 +70,12 @@ impl AppShellWindow {
             .flex()
             .items_center()
             .gap_4()
-            .child(app_brand_icon(56.0, true, self.brand_icon.as_ref()))
+            .child(app_brand_icon(
+                BrandIconSize::About56,
+                true,
+                scale_factor,
+                self.brand_icon.as_ref(),
+            ))
             .child(
                 div()
                     .flex_1()
