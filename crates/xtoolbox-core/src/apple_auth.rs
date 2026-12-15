@@ -5,6 +5,21 @@
 //! headers, zeroizes secrets (`SecretString`) in memory on drop, never logs or
 //! serializes secret fields, and refuses cookie persistence on headless hosts
 //! without an active Secret Service / Keychain backend.
+//!
+//! # Current Protocol Status and Verification Boundary
+//!
+//! - [`IdmsaClient`] currently implements legacy plaintext `POST /signin`
+//!   (`accountName`/`password`), trusted-device 2FA only
+//!   (`POST /verify/trusteddevice/securitycode`), and `GET /2sv/trust` cookie
+//!   capture.
+//! - It does **not** yet implement SRP-6a password authentication, Hashcash
+//!   challenges, SMS/phone 2FA, or the App Store Connect Olympus `/v1/session`
+//!   exchange that mints `itctx` cookies.
+//! - Verified offline: request/response framing, cookie parsing, redaction and
+//!   zeroization, headless keyring refusal, and [`OsKeyring`] session storage
+//!   and reuse against local loopback fixtures and mock keyring CLIs.
+//! - Requires SRP-6a and live Apple verification: live Apple Account IDMSA
+//!   sign-in and live App Store Connect `iris` uploads.
 
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -148,6 +163,13 @@ impl AppleSessionCookies {
     #[must_use]
     pub const fn has_download_auth(&self) -> bool {
         self.adc_download_auth.is_some() || self.myacinfo.is_some()
+    }
+
+    /// Returns `true` when the `myacinfo` cookie required for App Store Connect
+    /// `iris` uploads is held.
+    #[must_use]
+    pub const fn has_iris_auth(&self) -> bool {
+        self.myacinfo.is_some()
     }
 
     /// Returns safe non-secret cookie presence flags.
@@ -431,6 +453,11 @@ impl Default for IdmsaConfig {
 }
 
 /// Pure-Rust Apple Account web IDMSA authentication client (zero Anisette spoofing).
+///
+/// Currently implements legacy plaintext `POST /signin` with trusted-device 2FA only
+/// (no SRP-6a, no Hashcash, and no Olympus `/v1/session` exchange for `itctx`).
+/// Offline tests verify HTTP framing, cookie capture, and redaction against loopback
+/// fixtures; live Apple IDMSA authentication still requires SRP-6a and live verification.
 #[derive(Debug, Clone)]
 pub struct IdmsaClient {
     agent: ureq::Agent,
@@ -500,8 +527,11 @@ impl IdmsaClient {
         })
     }
 
-    /// Initiates IDMSA web sign-in (`POST /signin`), returning either `Authenticated`
-    /// (HTTP 200) or `AwaitingTwoFactor` (HTTP 409).
+    /// Initiates legacy plaintext IDMSA web sign-in (`POST /signin`), returning either
+    /// `Authenticated` (HTTP 200) or `AwaitingTwoFactor` (HTTP 409).
+    ///
+    /// Does not yet implement SRP-6a or Hashcash challenges; verified offline against
+    /// loopback HTTP fixtures and still requires SRP-6a and live Apple verification.
     ///
     /// # Errors
     ///
@@ -543,7 +573,12 @@ impl IdmsaClient {
         parse_signin_response(account, response)
     }
 
-    /// Submits a 2FA security code and completes `/2sv/trust` to capture session cookies.
+    /// Submits a trusted-device 2FA security code and completes `/2sv/trust` to capture
+    /// session cookies.
+    ///
+    /// Supports trusted-device codes only (no SMS/phone fallback) and does not call
+    /// Olympus `/v1/session` to mint `itctx` unless returned in `Set-Cookie`. Verified
+    /// offline against loopback fixtures; live Apple 2FA requires SRP-6a and live verification.
     ///
     /// # Errors
     ///
@@ -1214,7 +1249,7 @@ fn keyring_error(reason: impl Into<String>) -> CoreError {
     }
 }
 
-fn validate_keyring_account(account: &str) -> Result<(), CoreError> {
+pub(crate) fn validate_keyring_account(account: &str) -> Result<(), CoreError> {
     const ACCOUNT_BYTES_MAX: usize = 256;
     if account.is_empty()
         || account.len() > ACCOUNT_BYTES_MAX
@@ -1223,7 +1258,7 @@ fn validate_keyring_account(account: &str) -> Result<(), CoreError> {
             .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '"' | '\\'))
     {
         return Err(keyring_error(
-            "account must contain 1–256 bytes without quotes, backslashes, whitespace or control characters",
+            "account must contain 1-256 bytes without quotes, backslashes, whitespace or control characters",
         ));
     }
     Ok(())
@@ -2088,5 +2123,72 @@ esac"#,
         let load_err = backend.load_session("developer@example.test").unwrap_err();
         assert!(matches!(load_err, CoreError::KeyringUnavailable { .. }));
         assert!(!load_err.to_string().contains("keychain-private-detail"));
+    }
+
+    #[test]
+    fn iris_auth_presence_distinguishes_myacinfo_from_partial_cookies() {
+        let empty = AppleSessionCookies::default();
+        assert!(!empty.has_iris_auth());
+
+        let adc_only = AppleSessionCookies {
+            adc_download_auth: Some(SecretString::new("adc-tok")),
+            ..AppleSessionCookies::default()
+        };
+        assert!(adc_only.has_download_auth());
+        assert!(!adc_only.has_iris_auth());
+
+        let itctx_only = AppleSessionCookies {
+            itctx: Some(SecretString::new("itctx-tok")),
+            ..AppleSessionCookies::default()
+        };
+        assert!(!itctx_only.has_iris_auth());
+
+        let with_myacinfo = AppleSessionCookies {
+            myacinfo: Some(SecretString::new("myac-tok")),
+            ..AppleSessionCookies::default()
+        };
+        assert!(with_myacinfo.has_iris_auth());
+    }
+
+    #[test]
+    fn corrupt_keyring_payloads_fail_without_leaking_secret_bytes() {
+        let secret_marker = "secret_corrupt_cookie_marker_98765";
+        let (_dir, _listener, backend) = mock_keyring(
+            "linux",
+            "secret-tool",
+            &format!(
+                r#"
+case "$1:$5" in
+  lookup:__xtoolbox_probe__) exit 1 ;;
+  lookup:bad-json) printf '{{"myacinfo":"%s"' '{secret_marker}' ;;
+  lookup:empty-body) ;;
+  lookup:empty-json) printf '{{}}' ;;
+  lookup:bad-cookie) printf '{{"myacinfo":"%s;injected=1"}}' '{secret_marker}' ;;
+  *) exit 1 ;;
+esac"#
+            ),
+        );
+        for account in ["bad-json", "empty-body", "empty-json", "bad-cookie"] {
+            let err = backend.load_session(account).unwrap_err();
+            assert!(matches!(err, CoreError::KeyringUnavailable { .. }));
+            assert!(!err.to_string().contains(secret_marker), "{account}: {err}");
+        }
+
+        let (_mac_dir, _mac_listener, mac_backend) = mock_keyring(
+            "macos",
+            "security",
+            &format!(
+                r#"
+case "$1" in
+  show-keychain-info) exit 0 ;;
+  find-generic-password) printf 'not-valid-hex-%s\n' '{secret_marker}' ;;
+esac"#
+            ),
+        );
+        let mac_err = mac_backend
+            .load_session("developer@example.test")
+            .unwrap_err();
+        assert!(matches!(mac_err, CoreError::KeyringUnavailable { .. }));
+        assert!(!mac_err.to_string().contains(secret_marker));
     }
 }

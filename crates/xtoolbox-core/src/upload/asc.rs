@@ -1157,25 +1157,60 @@ fn parse_api_response(
     }
 
     if (300..400).contains(&status) {
+        let detail = match auth {
+            AuthMode::Iris(session) => iris_expired_redirect_detail(session.account_name()),
+            AuthMode::PublicV1(_) => String::from(
+                "unexpected HTTP redirect (check endpoint URL or expired iris session)",
+            ),
+        };
         return Err(ApiAttemptError::Fatal(AscError::ApiRejected {
             operation,
             status,
-            detail: String::from(
-                "unexpected HTTP redirect (check endpoint URL or expired iris session)",
-            ),
+            detail,
         }));
     }
 
     let secrets = auth.secret_fragments();
+    let mut detail = format_api_error(bytes, &secrets);
+    if matches!(status, 401 | 403)
+        && let AuthMode::Iris(session) = auth
+    {
+        detail.push_str(&iris_expired_auth_hint(session.account_name()));
+    }
     let err = AscError::ApiRejected {
         operation,
         status,
-        detail: format_api_error(bytes, &secrets),
+        detail,
     };
     if method.is_idempotent() && is_retryable_status(status) {
         Err(ApiAttemptError::Retryable(err))
     } else {
         Err(ApiAttemptError::Fatal(err))
+    }
+}
+
+fn iris_expired_redirect_detail(account_name: Option<&str>) -> String {
+    match account_name {
+        Some(account) => format!(
+            "unexpected HTTP redirect (iris session for '{account}' may be expired; \
+             re-run 'xtoolbox apple login --account {account}' or check endpoint URL)"
+        ),
+        None => {
+            String::from("unexpected HTTP redirect (check endpoint URL or expired iris session)")
+        }
+    }
+}
+
+fn iris_expired_auth_hint(account_name: Option<&str>) -> String {
+    match account_name {
+        Some(account) => format!(
+            " (iris session for '{account}' may be expired or missing itctx; \
+             re-run 'xtoolbox apple login --account {account}' or supply fresh cookies)"
+        ),
+        None => String::from(
+            " (iris session may be expired or missing itctx; \
+             re-run 'xtoolbox apple login' or supply fresh cookies)",
+        ),
     }
 }
 
@@ -2945,5 +2980,81 @@ mod tests {
         assert!(message.contains("BAD"));
         assert!(!message.contains("private-"));
         assert!(!message.contains("unknown"));
+    }
+
+    #[test]
+    fn expired_keyring_iris_session_surfaces_relogin_hint_without_leaking_cookies() {
+        use crate::apple_auth::AppleSessionCookies;
+
+        let dir = TempDir::new().unwrap();
+        let ipa_path = build_large_test_ipa(&dir);
+        let ipa = inspect_ipa(&ipa_path, SignaturePolicy::RequireSigned).unwrap();
+        let cookies = AppleSessionCookies {
+            myacinfo: Some(SecretString::new("expired_myac_secret_99")),
+            itctx: Some(SecretString::new("expired_itctx_secret_99")),
+            adc_download_auth: None,
+        };
+
+        for (status, body) in [
+            (
+                401,
+                serde_json::json!({
+                    "errors": [{
+                        "code": "NOT_AUTHORIZED",
+                        "title": "Session expired for expired_myac_secret_99",
+                        "detail": "Token expired_itctx_secret_99 invalid"
+                    }]
+                })
+                .to_string()
+                .into_bytes(),
+            ),
+            (
+                403,
+                serde_json::json!({
+                    "errors": [{
+                        "code": "FORBIDDEN",
+                        "detail": "Missing context"
+                    }]
+                })
+                .to_string()
+                .into_bytes(),
+            ),
+            (302, Vec::new()),
+        ] {
+            let (base_url, rec, handle) = spawn_loopback_server(1, move |_| MockResponse {
+                status,
+                headers: vec![(
+                    String::from("Location"),
+                    String::from("https://idmsa.apple.com/auth"),
+                )],
+                body: body.clone(),
+            });
+            let client = AscClient::new(AscClientConfig {
+                base_url: format!("{base_url}/iris/v1"),
+                ..AscClientConfig::default()
+            })
+            .unwrap();
+            let session =
+                IrisSession::from_apple_session("dev@example.test", &cookies, None).unwrap();
+            let mut auth = AuthMode::Iris(session);
+            let opts = UploadOptions {
+                app_id_override: Some(String::from("123")),
+                checksum_algo: ChecksumAlgorithm::Sha256,
+                poll: PollMode::Disabled,
+                execution: ExecutionMode::Live,
+            };
+            let err = client
+                .upload_ipa(&ipa_path, &ipa, &mut auth, &opts, &mut Vec::new())
+                .unwrap_err();
+            handle.join().unwrap();
+            assert_eq!(rec.lock().unwrap().len(), 1);
+            let msg = err.to_string();
+            assert!(
+                msg.contains("xtoolbox apple login --account dev@example.test"),
+                "status {status}: {msg}"
+            );
+            assert!(!msg.contains("expired_myac_secret_99"));
+            assert!(!msg.contains("expired_itctx_secret_99"));
+        }
     }
 }

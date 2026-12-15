@@ -13,6 +13,10 @@ mod tests {
 
     const COOKIE: &str = "synthetic_session_secret";
     const CONTEXT: &str = "synthetic_context_secret";
+    const KEYRING_COOKIE: &str = "synthetic_keyring_myac_secret";
+    const KEYRING_CONTEXT: &str = "synthetic_keyring_itctx_secret";
+    const KEYRING_ADC: &str = "synthetic_keyring_adc_secret";
+    const CORRUPT_SECRET: &str = "synthetic_corrupt_keyring_secret";
     const KEY_ARGS: [&str; 4] = ["--key-id", "TEST123456", "--private-key", "key.p8"];
 
     // The PKCS#8 prefix and suffix enclose a synthetic 32-byte scalar of 0x42.
@@ -107,6 +111,10 @@ mod tests {
                 "eyJ",
                 COOKIE,
                 CONTEXT,
+                KEYRING_COOKIE,
+                KEYRING_CONTEXT,
+                KEYRING_ADC,
+                CORRUPT_SECRET,
                 "signed-url-token",
                 "upload-token",
             ] {
@@ -141,7 +149,19 @@ mod tests {
             }
         }
         let output = checked_output(cli(&home).args(["upload", "--help", "--json"]), true);
-        assert!(serde_json::from_slice::<Value>(&output.stdout).is_ok());
+        let parsed: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let help = parsed["help"].as_str().unwrap();
+        for term in [
+            "--account",
+            "XTOOLBOX_APPLE_ACCOUNT",
+            "xtoolbox apple login",
+            "POST /signin",
+            "SRP-6a",
+            "Hashcash",
+            "Olympus /v1/session",
+        ] {
+            assert!(help.contains(term), "missing {term}");
+        }
     }
 
     #[test]
@@ -416,6 +436,490 @@ mod tests {
             if args.len() == 2 && args[0] != "--mode" {
                 assert!(error["error"].as_str().unwrap().contains("v1 requires"));
             }
+        }
+    }
+
+    #[cfg(unix)]
+    struct MockKeyringFixture {
+        home: TempDir,
+        _bus: std::os::unix::net::UnixListener,
+        keyring: xtoolbox_core::apple_auth::OsKeyring,
+    }
+
+    #[cfg(unix)]
+    impl MockKeyringFixture {
+        fn new() -> Self {
+            use std::os::unix::{fs::PermissionsExt as _, net::UnixListener};
+            use xtoolbox_core::apple_auth::{KeyringProbeEnv, OsKeyring};
+
+            let home = fixture();
+            let sessions_dir = home.path().join("sessions");
+            fs::create_dir_all(&sessions_dir).unwrap();
+            let bus = UnixListener::bind(home.path().join("bus")).unwrap();
+            let binary = if cfg!(target_os = "macos") {
+                "security"
+            } else {
+                "secret-tool"
+            };
+            let script = if cfg!(target_os = "macos") {
+                format!(
+                    "#!/bin/sh\ncd -- '{}'\ncase \"$1\" in\n\
+                     show-keychain-info) exit 0 ;;\n\
+                     -i) read -r line\n\
+                         acc=$(printf '%s' \"$line\" | sed -n 's/.*-a \"\\([^\"]*\\)\".*/\\1/p')\n\
+                         printf '%s\\n' \"${{line##* }}\" > \"sessions/$acc\" ;;\n\
+                     find-generic-password) test -f \"sessions/$5\" && /bin/cat \"sessions/$5\" || exit 44 ;;\n\
+                     delete-generic-password) /bin/rm -f \"sessions/$4\" ;;\n\
+                     esac\n",
+                    home.path().display()
+                )
+            } else {
+                format!(
+                    "#!/bin/sh\ncd -- '{}'\ncase \"$1\" in\n\
+                     store) /bin/cat > \"sessions/$6\" ;;\n\
+                     lookup) test -f \"sessions/$5\" && /bin/cat \"sessions/$5\" || exit 1 ;;\n\
+                     clear) /bin/rm -f \"sessions/$5\" ;;\n\
+                     esac\n",
+                    home.path().display()
+                )
+            };
+            let bin_path = home.path().join(binary);
+            fs::write(&bin_path, script).unwrap();
+            fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o700)).unwrap();
+
+            let keyring = OsKeyring::new(
+                KeyringProbeEnv {
+                    os: std::env::consts::OS.to_owned(),
+                    dbus_session_bus_address: None,
+                    xdg_runtime_dir: Some(home.path().to_path_buf()),
+                },
+                Some(home.path().as_os_str().to_owned()),
+            );
+            Self {
+                home,
+                _bus: bus,
+                keyring,
+            }
+        }
+
+        fn store_cookies(
+            &self,
+            account: &str,
+            myacinfo: Option<&str>,
+            itctx: Option<&str>,
+            adc_download_auth: Option<&str>,
+        ) {
+            use xtoolbox_core::apple_auth::{AppleSessionCookies, KeyringBackend, SecretString};
+
+            let cookies = AppleSessionCookies {
+                myacinfo: myacinfo.map(SecretString::new),
+                itctx: itctx.map(SecretString::new),
+                adc_download_auth: adc_download_auth.map(SecretString::new),
+            };
+            self.keyring.store_session(account, &cookies).unwrap();
+        }
+
+        fn write_raw_session(&self, account: &str, raw: &str) {
+            fs::write(self.home.path().join("sessions").join(account), raw).unwrap();
+        }
+
+        fn cli(&self) -> Command {
+            let mut cmd = cli(&self.home);
+            cmd.env("XDG_RUNTIME_DIR", self.home.path())
+                .env("PATH", self.home.path());
+            cmd
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn iris_reuses_os_keyring_session_via_account_flag_and_env() {
+        let env_fixture = MockKeyringFixture::new();
+        env_fixture.store_cookies(
+            "dev@example.test",
+            Some(KEYRING_COOKIE),
+            Some(KEYRING_CONTEXT),
+            None,
+        );
+        env_fixture.store_cookies("myac-only@example.test", Some(KEYRING_COOKIE), None, None);
+
+        let report_flag =
+            dry_run(
+                env_fixture
+                    .cli()
+                    .args(["upload", "App.ipa", "--account", "dev@example.test"]),
+            );
+        assert_eq!(report_flag["mode"], "iris");
+        assert_eq!(report_flag["auth"]["session_source"], "keyring");
+        assert_eq!(report_flag["auth"]["account_name"], "dev@example.test");
+        assert_eq!(
+            report_flag["auth"]["header_preview"],
+            "myacinfo=[REDACTED]; itctx=[REDACTED]"
+        );
+
+        let report_env = dry_run(
+            env_fixture
+                .cli()
+                .args(["upload", "App.ipa"])
+                .env("XTOOLBOX_APPLE_ACCOUNT", "myac-only@example.test"),
+        );
+        assert_eq!(report_env["mode"], "iris");
+        assert_eq!(report_env["auth"]["session_source"], "keyring");
+        assert_eq!(report_env["auth"]["account_name"], "myac-only@example.test");
+        assert_eq!(report_env["auth"]["header_preview"], "myacinfo=[REDACTED]");
+
+        let report_supplemented = dry_run(
+            env_fixture
+                .cli()
+                .args(["upload", "App.ipa"])
+                .env("XTOOLBOX_APPLE_ACCOUNT", "myac-only@example.test")
+                .env("ASC_ITCTX", CONTEXT),
+        );
+        assert_eq!(report_supplemented["auth"]["session_source"], "keyring");
+        assert_eq!(
+            report_supplemented["auth"]["header_preview"],
+            "myacinfo=[REDACTED]; itctx=[REDACTED]"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_flags_and_env_override_keyring_sessions() {
+        let env_fixture = MockKeyringFixture::new();
+        env_fixture.store_cookies(
+            "cli@example.test",
+            Some(KEYRING_COOKIE),
+            Some(KEYRING_CONTEXT),
+            None,
+        );
+        env_fixture.write_raw_session(
+            "corrupt@example.test",
+            &format!("{{\"myacinfo\":\"{CORRUPT_SECRET}\""),
+        );
+
+        // --myacinfo-file wins over ASC_MYACINFO and a corrupt keyring session.
+        let file_report = dry_run(
+            env_fixture
+                .cli()
+                .args([
+                    "upload",
+                    "App.ipa",
+                    "--myacinfo-file",
+                    "cookie",
+                    "--account",
+                    "corrupt@example.test",
+                ])
+                .env("ASC_MYACINFO", KEYRING_COOKIE),
+        );
+        assert_eq!(file_report["auth"]["session_source"], "file");
+        assert_eq!(file_report["auth"].get("account_name"), None);
+
+        // ASC_MYACINFO wins over a corrupt keyring session.
+        let env_report = dry_run(
+            env_fixture
+                .cli()
+                .args(["upload", "App.ipa", "--account", "corrupt@example.test"])
+                .env("ASC_MYACINFO", COOKIE),
+        );
+        assert_eq!(env_report["auth"]["session_source"], "explicit");
+        assert_eq!(env_report["auth"].get("account_name"), None);
+
+        // --account wins over XTOOLBOX_APPLE_ACCOUNT.
+        let account_report = dry_run(
+            env_fixture
+                .cli()
+                .args(["upload", "App.ipa", "--account", "cli@example.test"])
+                .env("XTOOLBOX_APPLE_ACCOUNT", "corrupt@example.test"),
+        );
+        assert_eq!(account_report["auth"]["session_source"], "keyring");
+        assert_eq!(account_report["auth"]["account_name"], "cli@example.test");
+
+        // API key credentials win over --account unless --mode iris is explicit.
+        let v1_report = dry_run(
+            env_fixture
+                .cli()
+                .args(["upload", "App.ipa", "--account", "corrupt@example.test"])
+                .args(KEY_ARGS),
+        );
+        assert_eq!(v1_report["mode"], "v1");
+        assert_eq!(v1_report["auth"]["key_kind"], "individual");
+
+        // Explicit --mode iris overrides inherited API key environment variables.
+        let forced_iris = dry_run(
+            env_fixture
+                .cli()
+                .args([
+                    "upload",
+                    "App.ipa",
+                    "--mode",
+                    "iris",
+                    "--account",
+                    "cli@example.test",
+                ])
+                .env("ASC_KEY_ID", "TEST123456")
+                .env("ASC_PRIVATE_KEY_PATH", "key.p8"),
+        );
+        assert_eq!(forced_iris["mode"], "iris");
+        assert_eq!(forced_iris["auth"]["session_source"], "keyring");
+    }
+
+    #[cfg(unix)]
+    fn read_iris_request(
+        stream: &TcpStream,
+        put: bool,
+        expected_cookie: &str,
+    ) -> (String, Vec<u8>) {
+        let mut reader = BufReader::new(stream);
+        let mut request = String::new();
+        reader.read_line(&mut request).unwrap();
+        let mut length = 0;
+        let mut cookie_ok = false;
+        let mut token = false;
+        for _ in 0..64 {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line.trim().is_empty() {
+                break;
+            }
+            let (name, value) = line.trim().split_once(':').unwrap();
+            match name.to_ascii_lowercase().as_str() {
+                "content-length" => length = value.trim().parse().unwrap(),
+                "cookie" => cookie_ok = value.trim() == expected_cookie,
+                "x-upload" => token = value.trim() == "upload-token",
+                "authorization" => panic!("unexpected authorization header in iris mode"),
+                _ => {}
+            }
+        }
+        assert_eq!(cookie_ok, !put, "cookie header mismatch on {request}");
+        assert_eq!(token, put);
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+        (request, body)
+    }
+
+    #[cfg(unix)]
+    fn spawn_iris_upload_server(
+        ipa: Vec<u8>,
+        expected_cookie: String,
+    ) -> (std::net::SocketAddr, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for (prefix, response) in [
+                (
+                    "GET /iris/v1/apps?",
+                    json!({"data":[{"id":"42","attributes":{"bundleId":"dev.stackflip.Fixture"}}]}),
+                ),
+                (
+                    "POST /iris/v1/buildUploads ",
+                    json!({"data":{"id":"build"}}),
+                ),
+                (
+                    "POST /iris/v1/buildUploadFiles ",
+                    json!({"data":{"id":"file","attributes":{"uploadOperations":[{
+                        "method":"PUT","url":format!("http://{addr}/put?sig=signed-url-token"),
+                        "offset":0,"length":ipa.len(),"requestHeaders":[{"name":"X-Upload","value":"upload-token"}]
+                    }]}}}),
+                ),
+                ("PUT /put?", json!({})),
+                (
+                    "PATCH /iris/v1/buildUploadFiles/file ",
+                    json!({"data":{"id":"file"}}),
+                ),
+                (
+                    "GET /iris/v1/buildUploads/build ",
+                    json!({"data":{"attributes":{"state":"COMPLETE","errors":[]}}}),
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let put = prefix.starts_with("PUT");
+                let (request, body) = read_iris_request(&stream, put, &expected_cookie);
+                assert!(request.starts_with(prefix), "{request}");
+                if put {
+                    assert_eq!(body, ipa);
+                }
+                let data = response.to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",
+                    data.len()
+                )
+                .unwrap();
+            }
+        });
+        (addr, server)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keyring_iris_upload_sends_cookies_over_loopback_and_honors_itctx_override() {
+        let env_fixture = MockKeyringFixture::new();
+        env_fixture.store_cookies(
+            "dev@example.test",
+            Some(KEYRING_COOKIE),
+            Some(KEYRING_CONTEXT),
+            None,
+        );
+        let expected_cookie = format!("myacinfo={KEYRING_COOKIE}; itctx={CONTEXT}");
+        let (addr, server) = spawn_iris_upload_server(fixture_zip(true), expected_cookie);
+
+        let output = checked_output(
+            env_fixture
+                .cli()
+                .args([
+                    "upload",
+                    "App.ipa",
+                    "--account",
+                    "dev@example.test",
+                    "--base-url",
+                    &format!("http://{addr}/iris/v1"),
+                    "--wait",
+                    "--poll-max",
+                    "1",
+                    "--poll-interval-secs",
+                    "0",
+                    "--json",
+                ])
+                .env("ASC_ITCTX", CONTEXT),
+            true,
+        );
+        server.join().unwrap();
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["mode"], "iris");
+        assert_eq!(report["auth"]["session_source"], "keyring");
+        assert_eq!(report["auth"]["account_name"], "dev@example.test");
+        assert_eq!(report["final_status"]["state"], "COMPLETE");
+        assert!(
+            String::from_utf8(output.stderr)
+                .unwrap()
+                .contains("reusing saved OS keyring iris session for dev@example.test")
+        );
+    }
+
+    #[cfg(unix)]
+    fn drain_http_headers(stream: &TcpStream) {
+        let mut reader = BufReader::new(stream);
+        for _ in 0..64 {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line.trim().is_empty() {
+                break;
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn spawn_single_status_server(
+        status_line: &'static str,
+        body: String,
+    ) -> (std::net::SocketAddr, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            drain_http_headers(&stream);
+            write!(
+                stream,
+                "{status_line}\r\nLocation: https://idmsa.apple.com/auth\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        (addr, server)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keyring_negative_space_missing_partial_corrupt_and_headless_sessions() {
+        let env_fixture = MockKeyringFixture::new();
+        env_fixture.store_cookies("adc-only@example.test", None, None, Some(KEYRING_ADC));
+        env_fixture.write_raw_session(
+            "corrupt@example.test",
+            &format!("{{\"myacinfo\":\"{CORRUPT_SECRET}\""),
+        );
+
+        for (account, expected_hint) in [
+            ("missing@example.test", "no saved Apple Account session"),
+            ("adc-only@example.test", "missing required 'myacinfo'"),
+            (
+                "corrupt@example.test",
+                "failed to load iris session from OS keyring",
+            ),
+        ] {
+            let output = checked_output(
+                env_fixture.cli().args([
+                    "upload",
+                    "App.ipa",
+                    "--account",
+                    account,
+                    "--dry-run",
+                    "--json",
+                ]),
+                false,
+            );
+            let error: Value = serde_json::from_slice(&output.stdout).unwrap();
+            let msg = error["error"].as_str().unwrap();
+            assert!(msg.contains(expected_hint), "{account}: {msg}");
+        }
+
+        if cfg!(target_os = "linux") {
+            let headless = fixture();
+            let output = checked_output(
+                cli(&headless).args([
+                    "upload",
+                    "App.ipa",
+                    "--account",
+                    "dev@example.test",
+                    "--dry-run",
+                    "--json",
+                ]),
+                false,
+            );
+            let error: Value = serde_json::from_slice(&output.stdout).unwrap();
+            let msg = error["error"].as_str().unwrap();
+            assert!(msg.contains("headless"), "{msg}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn expired_keyring_session_returns_relogin_hint_without_leaks() {
+        let env_fixture = MockKeyringFixture::new();
+        env_fixture.store_cookies(
+            "expired@example.test",
+            Some(KEYRING_COOKIE),
+            Some(KEYRING_CONTEXT),
+            None,
+        );
+
+        for (status_line, body) in [
+            (
+                "HTTP/1.1 401 Unauthorized",
+                json!({"errors":[{"code":"UNAUTHORIZED","detail":format!("bad {KEYRING_COOKIE}")}]})
+                    .to_string(),
+            ),
+            ("HTTP/1.1 302 Found", String::new()),
+        ] {
+            let (addr, server) = spawn_single_status_server(status_line, body);
+            let output = checked_output(
+                env_fixture.cli().args([
+                    "upload",
+                    "App.ipa",
+                    "--account",
+                    "expired@example.test",
+                    "--base-url",
+                    &format!("http://{addr}/iris/v1"),
+                    "--json",
+                ]),
+                false,
+            );
+            server.join().unwrap();
+            let error: Value = serde_json::from_slice(&output.stdout).unwrap();
+            let msg = error["error"].as_str().unwrap();
+            assert!(
+                msg.contains("xtoolbox apple login --account expired@example.test"),
+                "{status_line}: {msg}"
+            );
         }
     }
 }
