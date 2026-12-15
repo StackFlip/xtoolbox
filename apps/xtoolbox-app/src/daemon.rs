@@ -4,8 +4,8 @@
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::SyncSender;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
@@ -423,6 +423,40 @@ pub fn build_ios_runtime_download_command(
     Ok(command)
 }
 
+/// Outcome of a cancellable `xtoolbox apple download` child invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CancellableDownloadOutcome {
+    /// Transfer and SHA-256 verification completed cleanly.
+    Completed(String),
+    /// User paused or cancelled the transfer while preserving chunks on disk.
+    Paused,
+}
+
+/// Runs `xtoolbox apple download` for a simulator runtime with cooperative pause/cancel.
+///
+/// # Errors
+///
+/// Returns [`CoreError`] when input operands are invalid or the child invocation fails.
+pub fn run_ios_runtime_download_cancellable(
+    paths: &ToolboxPaths,
+    sandbox_home: Option<&Path>,
+    current_exe: Option<&Path>,
+    version: &str,
+    arch: &str,
+    cancel: &AtomicBool,
+) -> Result<CancellableDownloadOutcome, CoreError> {
+    let binary = resolve_xtoolbox_binary(current_exe, Some(paths));
+    let command = build_ios_runtime_download_command(&binary, paths, sandbox_home, version, arch)?;
+    let completed =
+        run_cancellable_command(command, "run xtoolbox apple download", &binary, cancel)?;
+    if !completed {
+        return Ok(CancellableDownloadOutcome::Paused);
+    }
+    Ok(CancellableDownloadOutcome::Completed(format!(
+        "iOS {version} ({arch}) runtime downloaded."
+    )))
+}
+
 /// Runs `xtoolbox apple download` for a Pallas/MobileAsset simulator runtime in an isolated env.
 ///
 /// # Errors
@@ -497,6 +531,30 @@ pub fn build_xcode_download_command(
     isolate_toolbox_env(&mut command, paths, sandbox_home);
     strip_asc_secrets(&mut command);
     Ok(command)
+}
+
+/// Downloads the latest `Xcode.xip` via `xtoolbox apple download` with cooperative pause/cancel.
+///
+/// # Errors
+///
+/// Returns [`CoreError`] when `account` is invalid or `xtoolbox apple download` exits non-zero.
+pub fn run_xcode_download_cancellable(
+    paths: &ToolboxPaths,
+    sandbox_home: Option<&Path>,
+    current_exe: Option<&Path>,
+    account: &str,
+    cancel: &AtomicBool,
+) -> Result<CancellableDownloadOutcome, CoreError> {
+    let binary = resolve_xtoolbox_binary(current_exe, Some(paths));
+    let command = build_xcode_download_command(&binary, paths, sandbox_home, account)?;
+    let completed =
+        run_cancellable_command(command, "run xtoolbox apple download", &binary, cancel)?;
+    if !completed {
+        return Ok(CancellableDownloadOutcome::Paused);
+    }
+    Ok(CancellableDownloadOutcome::Completed(String::from(
+        "Xcode SDK downloaded and verified in DATA/apple.",
+    )))
 }
 
 /// Downloads the latest `Xcode.xip` via `xtoolbox apple download` using an active OS keyring session.
@@ -672,6 +730,77 @@ fn spawn_stream_pump<R: std::io::Read + Send + 'static>(
     std::thread::Builder::new()
         .spawn(move || pump_stream(reader, is_stderr, &sender))
         .ok()
+}
+
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(80);
+
+pub(crate) fn run_cancellable_command(
+    mut command: Command,
+    context: &'static str,
+    binary: &Path,
+    cancel: &AtomicBool,
+) -> Result<bool, CoreError> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|err| CoreError::io(context, binary, &err))?;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(bool, String)>(256);
+    let out_handle = spawn_stream_pump(child.stdout.take(), false, &tx);
+    let err_handle = spawn_stream_pump(child.stderr.take(), true, &tx);
+    drop(tx);
+
+    let mut last_stderr: Option<String> = None;
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            drop(child.kill());
+            drop(child.wait());
+            // Detach pump handles on cancel so any grandchild holding stdio
+            // open never stalls Pause/Resume in the UI.
+            drop((rx, out_handle, err_handle));
+            return Ok(false);
+        }
+        match rx.recv_timeout(CANCEL_POLL_INTERVAL) {
+            Ok((is_stderr, line)) => {
+                if is_stderr {
+                    last_stderr = Some(line);
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    join_stream_handles(out_handle, err_handle);
+    let status = child
+        .wait()
+        .map_err(|err| CoreError::io(context, binary, &err))?;
+    if cancel.load(Ordering::Acquire) {
+        return Ok(false);
+    }
+    if !status.success() {
+        let message = last_stderr.unwrap_or_else(|| {
+            let code = status
+                .code()
+                .map_or_else(|| String::from("signal"), |c| c.to_string());
+            format!("{context} exited with status {code}")
+        });
+        return Err(CoreError::ConfigInvalid { message });
+    }
+    Ok(true)
+}
+
+fn join_stream_handles(
+    out_handle: Option<std::thread::JoinHandle<()>>,
+    err_handle: Option<std::thread::JoinHandle<()>>,
+) {
+    if let Some(handle) = out_handle {
+        drop(handle.join());
+    }
+    if let Some(handle) = err_handle {
+        drop(handle.join());
+    }
 }
 
 pub(crate) fn run_streaming_command<F>(
@@ -1229,6 +1358,7 @@ fn summarize_update_check(raw: &serde_json::Value) -> UpdateCheckSummary {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::sync::Arc;
     use std::thread;
 
     use tempfile::TempDir;
@@ -1548,5 +1678,24 @@ mod tests {
         )
         .unwrap_err();
         assert!(failed.to_string().contains("OS keyring unavailable"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancellable_command_terminates_promptly_when_paused() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "exec sleep 5"]);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::clone(&cancel);
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(120));
+            trigger.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let outcome =
+            run_cancellable_command(command, "sleep test", Path::new("sh"), &cancel).unwrap();
+        handle.join().unwrap();
+        assert!(!outcome);
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 }

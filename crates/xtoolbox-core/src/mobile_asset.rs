@@ -9,7 +9,8 @@
 //! `DATA/apple/blobs/sha256/<sha256>`.
 
 use std::fmt;
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -940,19 +941,21 @@ where
     F: FnOnce(&Path) -> Result<u64, CoreError>,
 {
     validate_resolved_asset_preconditions(resolved, options.allow_loopback_http)?;
-    let blobs_dir = paths.apple_blobs_dir();
-    ensure_mobile_asset_disk_space(
-        &blobs_dir,
-        resolved.bytes,
-        options.disk_space_floor_bytes,
-        available_probe,
-    )?;
-
     let fingerprint = format!(
         "{:x}",
         Sha256::digest(redact_url_for_diagnostics(&resolved.download_url).as_bytes())
     );
     let destination_dir = paths.downloads_dir().join(&fingerprint);
+    let part_path = destination_dir.join(&resolved.filename);
+    let already_on_disk = fs::metadata(&part_path).map_or(0, |meta| meta.len().min(resolved.bytes));
+    let blobs_dir = paths.apple_blobs_dir();
+    ensure_mobile_asset_disk_space(
+        &blobs_dir,
+        resolved.bytes.saturating_sub(already_on_disk),
+        options.disk_space_floor_bytes,
+        available_probe,
+    )?;
+
     let locks_dir = paths.locks_dir().join("catalog");
     ensure_dir(&locks_dir)?;
     let _cleanup_lock = lock_catalog_download(&locks_dir.join(fingerprint))?;
@@ -974,7 +977,9 @@ where
         on_event,
     );
     drop(lock);
-    remove_dir_best_effort(&destination_dir);
+    if outcome.is_ok() {
+        remove_dir_best_effort(&destination_dir);
+    }
     outcome
 }
 
@@ -1003,6 +1008,10 @@ fn execute_verified_mobile_asset_transfer(
     let download = NativeRangeDownloader::default().download_artifact(&request, on_event)?;
     if let Err(err) = verify_part_fail_closed(&download.part_path, resolved) {
         remove_file_best_effort(&download.part_path);
+        remove_file_best_effort(&PathBuf::from(format!(
+            "{}.chunks.json",
+            download.part_path.display()
+        )));
         return Err(err);
     }
     let import = apple_store::commit_downloaded_artifact(
@@ -1475,5 +1484,101 @@ mod tests {
         bad_srv.join().unwrap();
         assert!(matches!(bad_err, CoreError::ChecksumMismatch { .. }));
         assert_eq!(list_artifacts(&paths).unwrap().len(), 0);
+    }
+
+    fn spawn_failing_cdn_server() -> (
+        String,
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        thread::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_flag = std::sync::Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                if stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+                    break;
+                }
+                let req = read_http_req(&mut stream);
+                let reply = if req.starts_with("HEAD ") {
+                    b"HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: 2097152\r\nConnection: close\r\n\r\n".as_slice()
+                } else {
+                    b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n".as_slice()
+                };
+                drop(stream.write_all(reply));
+            }
+        });
+        (
+            format!("http://{addr}/cdn/iOS_26.5.dmg"),
+            addr,
+            stop,
+            handle,
+        )
+    }
+
+    #[test]
+    fn preserves_partial_staging_on_interruption_and_credits_on_disk_bytes() {
+        let dir = TempDir::new().unwrap();
+        let paths = fixture_paths(&dir);
+        let (download_url, addr, stop, handle) = spawn_failing_cdn_server();
+        let resolved = ResolvedMobileAsset {
+            asset_type: String::from("com.apple.MobileAsset.iOSSimulatorRuntime"),
+            platform: String::from("iOS"),
+            version: String::from("26.5"),
+            build: None,
+            architectures: vec![String::from("x86_64")],
+            download_url,
+            filename: String::from("iOS_26.5.dmg"),
+            bytes: 2 * 1024 * 1024,
+            sha256: "a".repeat(64),
+        };
+        let opts = MobileAssetDownloadOptions {
+            connections: Some(2),
+            disk_space_floor_bytes: MOBILE_ASSET_DISK_FLOOR_BYTES,
+            allow_loopback_http: true,
+            ..MobileAssetDownloadOptions::default()
+        };
+        let err = download_and_import_resolved_asset_with_probe(
+            &paths,
+            &resolved,
+            &opts,
+            |_| Ok(25 * 1024 * 1024 * 1024),
+            false,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        drop(std::net::TcpStream::connect(addr));
+        handle.join().unwrap();
+        assert!(!matches!(err, CoreError::InsufficientDiskSpace { .. }));
+
+        let fp = format!(
+            "{:x}",
+            Sha256::digest(redact_url_for_diagnostics(&resolved.download_url).as_bytes())
+        );
+        let staged_dir = paths.downloads_dir().join(fp);
+        let part_path = staged_dir.join("iOS_26.5.dmg");
+        let chunks_path = staged_dir.join("iOS_26.5.dmg.chunks.json");
+        assert!(staged_dir.is_dir());
+        assert!(chunks_path.is_file());
+        assert_eq!(fs::metadata(&part_path).unwrap().len(), 2 * 1024 * 1024);
+
+        // Resuming an already-preallocated .part checks only the floor (20 GiB).
+        let floor_err = download_and_import_resolved_asset_with_probe(
+            &paths,
+            &resolved,
+            &opts,
+            |_| Ok(MOBILE_ASSET_DISK_FLOOR_BYTES - 1),
+            false,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(matches!(
+            floor_err,
+            CoreError::InsufficientDiskSpace { required_bytes, .. }
+                if required_bytes == MOBILE_ASSET_DISK_FLOOR_BYTES
+        ));
     }
 }

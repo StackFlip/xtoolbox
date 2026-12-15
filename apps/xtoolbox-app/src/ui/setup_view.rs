@@ -6,6 +6,8 @@
 //! so copy wraps inside its card, and trailing controls are `flex_none` so they
 //! are never crushed or pushed out at the `820x540` minimum window size.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
@@ -16,6 +18,7 @@ use gpui_kit::{
     AnyElement, ClipboardItem, Div, FontWeight, Hsla, KeyDownEvent, PathPromptOptions,
     SharedString, Stateful, Window, div, prelude::*, px, relative,
 };
+use xtoolbox_core::apple_store::DEFAULT_DISK_SPACE_FLOOR_BYTES;
 use xtoolbox_core::completions::CompletionShell;
 use xtoolbox_core::doctor::CheckStatus;
 use xtoolbox_core::xsim::{
@@ -24,26 +27,28 @@ use xtoolbox_core::xsim::{
 };
 
 use crate::daemon::{
-    DaemonShellSnapshot, connect_or_start_daemon, run_component_install_streaming,
-    run_ios_runtime_download, run_validated_pkexec_argv, run_validated_pkexec_argv_streaming,
-    run_xcode_download,
+    CancellableDownloadOutcome, DaemonShellSnapshot, connect_or_start_daemon,
+    run_component_install_streaming, run_ios_runtime_download_cancellable,
+    run_validated_pkexec_argv, run_validated_pkexec_argv_streaming, run_xcode_download_cancellable,
 };
 use crate::prefs::{
     generate_shell_snippets, set_preferred_container_engine, set_preferred_ios_runtime,
     set_setup_dismissed,
 };
 use crate::setup_flow::{
-    AppleSignInStatus, AppleStorageTier, CMD_COMPLETIONS, CMD_CORE, CMD_ENGINE, CMD_SHELL,
-    CMD_SIMULATOR, CMD_XCODE, CoreInstallItem, IOS_RUNTIME_DOWNLOAD_REQUIRED_BYTES, RootMode,
+    ActiveAppleDownloadKind, AppleSignInStatus, AppleStorageTier, CMD_COMPLETIONS, CMD_CORE,
+    CMD_ENGINE, CMD_SHELL, CMD_SIMULATOR, CMD_XCODE, CoreInstallItem,
+    IOS_RUNTIME_DOWNLOAD_REQUIRED_BYTES, ResumableAppleDownload, ResumableAppleDownloads, RootMode,
     SetupHostProbe, SetupPane, TaskStatus, XCODE_DOWNLOAD_REQUIRED_BYTES,
-    all_completions_installed, apple_storage_headroom_fraction, can_continue_core_components,
-    classify_apple_storage, completion_cli_command, component_active_version,
-    display_ios_runtime_short, effective_doctor, engine_cli_command, format_gigabytes,
+    all_completions_installed, apple_download_has_enough_space, apple_storage_headroom_fraction,
+    can_continue_core_components, classify_apple_storage, completion_cli_command,
+    component_active_version, discard_resumable_apple_download, display_ios_runtime_short,
+    effective_doctor, engine_cli_command, format_gigabytes, format_resumable_progress,
     has_doctor_failure, has_enough_disk_space, install_all_setup_completions,
     ios_download_arch_arg, ios_runtime_cli_command, is_simulator_runtime_ready, is_usbmuxd_ready,
     is_xcode_ready, keyring_cli_command, missing_core_install_items, pkexec_keyring_argv,
-    pkexec_usbmuxd_argv, poll_component_download_progress, shell_source_command,
-    usbmuxd_cli_command,
+    pkexec_usbmuxd_argv, poll_component_download_progress, resumable_download_fraction,
+    scan_resumable_apple_downloads, shell_source_command, usbmuxd_cli_command,
 };
 use crate::theme::cupertino::CupertinoTokens;
 use crate::theme::icons::AppIcon;
@@ -59,20 +64,53 @@ use crate::ui::nav::NavSection;
 use crate::ui::shell_view::AppShellWindow;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(180);
+const APPLE_DOWNLOAD_POLL_INTERVAL: Duration = Duration::from_millis(300);
 const LOG_POLL_INTERVAL: Duration = Duration::from_millis(80);
 
-/// Maximum width of the centered stepper column (responsive below this).
-const STAGE_MAX_WIDTH: f32 = 600.0;
-/// Maximum number of non-passing host checks listed under Host Readiness.
-const MAX_LISTED_HOST_ISSUES: usize = 4;
+/// Visual transfer phase shared between the `Xcode` and `iOS Simulator Runtime` rows.
+#[derive(Clone, Copy)]
+enum DownloadRowPhase<'a> {
+    Fresh,
+    Active(Option<&'a ResumableAppleDownload>),
+    Paused(&'a ResumableAppleDownload),
+}
 
-/// Shared UI state for the iOS Simulator Runtime Setup row.
+impl<'a> DownloadRowPhase<'a> {
+    fn from_slot(
+        active_kind: Option<ActiveAppleDownloadKind>,
+        slot_kind: ActiveAppleDownloadKind,
+        partial: Option<&'a ResumableAppleDownload>,
+    ) -> Self {
+        if active_kind == Some(slot_kind) {
+            Self::Active(partial)
+        } else if let Some(saved) = partial {
+            Self::Paused(saved)
+        } else {
+            Self::Fresh
+        }
+    }
+
+    const fn is_active(self) -> bool {
+        matches!(self, Self::Active(_))
+    }
+
+    const fn is_paused(self) -> bool {
+        matches!(self, Self::Paused(_))
+    }
+}
+
+/// Shared UI state for the `iOS Simulator Runtime` row.
 struct IosRuntimeRowView<'a> {
     short_label: &'a str,
     ready: bool,
     has_space: bool,
     is_27: bool,
+    phase: DownloadRowPhase<'a>,
 }
+/// Maximum width of the centered stepper column (responsive below this).
+const STAGE_MAX_WIDTH: f32 = 600.0;
+/// Maximum number of non-passing host checks listed under Host Readiness.
+const MAX_LISTED_HOST_ISSUES: usize = 4;
 
 /// One entry of the unified Core Components checklist.
 struct CoreChecklistItem {
@@ -102,12 +140,17 @@ impl AppShellWindow {
         let paths = self.launch.paths.clone();
         let is_sandboxed = self.launch.sandbox_root.is_some();
         cx.spawn(async move |this, cx| {
-            let probe = cx
+            let (probe, partials) = cx
                 .background_executor()
-                .spawn(async move { SetupHostProbe::probe_blocking(&paths, is_sandboxed) })
+                .spawn(async move {
+                    let probe = SetupHostProbe::probe_blocking(&paths, is_sandboxed);
+                    let partials = scan_resumable_apple_downloads(&paths);
+                    (probe, partials)
+                })
                 .await;
             drop(this.update(cx, |shell, cx| {
                 shell.setup_ui.apply_host_probe(probe);
+                shell.setup_ui.resumable_downloads = partials;
                 cx.notify();
             }));
         })
@@ -594,11 +637,20 @@ impl AppShellWindow {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if self.setup_ui.active_apple_download.is_some()
+            || matches!(self.setup_ui.task_status, TaskStatus::Running { .. })
+        {
+            return;
+        }
         let version = self.setup_ui.selected_ios_runtime.clone();
         let arch = ios_download_arch_arg(&version, &self.setup_ui.host_probe.host_arch);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.setup_ui.active_apple_download = Some(ActiveAppleDownloadKind::IosRuntime);
+        self.setup_ui.active_download_cancel = Some(Arc::clone(&cancel));
         self.setup_ui.task_status = TaskStatus::Running {
             label: format!("Downloading iOS {version} ({arch}) runtime from Apple CDN…"),
         };
+        self.spawn_apple_download_poller(window, cx);
         let paths = self.launch.paths.clone();
         let sandbox_home = self.launch.sandbox_root.clone();
         let current_exe = self.launch.current_exe.clone();
@@ -606,21 +658,58 @@ impl AppShellWindow {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    run_ios_runtime_download(
+                    run_ios_runtime_download_cancellable(
                         &paths,
                         sandbox_home.as_deref(),
                         current_exe.as_deref(),
                         &version,
                         arch,
+                        &cancel,
                     )
                     .map_err(|err| err.to_string())
                 })
                 .await;
             drop(this.update_in(cx, |shell, window, cx| {
-                shell.apply_apple_task_outcome("iOS Simulator Runtime", result, window, cx);
+                shell.finish_apple_download("iOS Simulator Runtime", result, window, cx);
             }));
         })
         .detach();
+        cx.notify();
+    }
+
+    fn finish_apple_download(
+        &mut self,
+        toast_title: &'static str,
+        outcome: Result<CancellableDownloadOutcome, String>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.setup_ui.active_apple_download = None;
+        self.setup_ui.active_download_cancel = None;
+        self.setup_ui.resumable_downloads = scan_resumable_apple_downloads(&self.launch.paths);
+        self.trigger_host_probe(cx);
+        match outcome {
+            Ok(CancellableDownloadOutcome::Completed(msg)) => {
+                self.setup_ui.task_status = TaskStatus::Succeeded {
+                    message: msg.clone(),
+                };
+                Self::push_status_toast(window, cx, true, toast_title, msg);
+                self.trigger_daemon_connect(false, cx);
+            }
+            Ok(CancellableDownloadOutcome::Paused) => {
+                self.setup_ui.task_status = TaskStatus::Idle;
+                Self::push_status_toast(
+                    window,
+                    cx,
+                    true,
+                    "Download Paused",
+                    String::from("Progress saved on disk. Click Resume anytime to continue."),
+                );
+            }
+            Err(err) => {
+                self.setup_ui.task_status = TaskStatus::Failed { message: err };
+            }
+        }
         cx.notify();
     }
 
@@ -664,6 +753,11 @@ impl AppShellWindow {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if self.setup_ui.active_apple_download.is_some()
+            || matches!(self.setup_ui.task_status, TaskStatus::Running { .. })
+        {
+            return;
+        }
         let Some(account) = self
             .setup_ui
             .host_probe
@@ -673,9 +767,13 @@ impl AppShellWindow {
         else {
             return;
         };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.setup_ui.active_apple_download = Some(ActiveAppleDownloadKind::Xcode);
+        self.setup_ui.active_download_cancel = Some(Arc::clone(&cancel));
         self.setup_ui.task_status = TaskStatus::Running {
             label: format!("Downloading Xcode from Apple as {account}…"),
         };
+        self.spawn_apple_download_poller(window, cx);
         let paths = self.launch.paths.clone();
         let sandbox_home = self.launch.sandbox_root.clone();
         let current_exe = self.launch.current_exe.clone();
@@ -683,21 +781,100 @@ impl AppShellWindow {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    run_xcode_download(
+                    run_xcode_download_cancellable(
                         &paths,
                         sandbox_home.as_deref(),
                         current_exe.as_deref(),
                         &account,
+                        &cancel,
                     )
                     .map_err(|err| err.to_string())
                 })
                 .await;
             drop(this.update_in(cx, |shell, window, cx| {
-                shell.apply_apple_task_outcome("Xcode Download", result, window, cx);
+                shell.finish_apple_download("Xcode Download", result, window, cx);
             }));
         })
         .detach();
         cx.notify();
+    }
+
+    pub(super) fn pause_active_apple_download(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(cancel) = self.setup_ui.active_download_cancel.as_ref() else {
+            return;
+        };
+        cancel.store(true, Ordering::Release);
+        self.setup_ui.task_status = TaskStatus::Running {
+            label: String::from("Pausing download and keeping completed chunks on disk…"),
+        };
+        cx.notify();
+    }
+
+    pub(super) fn discard_partial_apple_download(
+        &mut self,
+        dir_name: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.setup_ui.active_apple_download.is_some() {
+            return;
+        }
+        match discard_resumable_apple_download(&self.launch.paths, dir_name) {
+            Ok(()) => {
+                self.setup_ui.resumable_downloads =
+                    scan_resumable_apple_downloads(&self.launch.paths);
+                self.trigger_host_probe(cx);
+                Self::push_status_toast(
+                    window,
+                    cx,
+                    true,
+                    "Partial Download Removed",
+                    String::from("Removed staged chunks from CACHE/downloads."),
+                );
+            }
+            Err(err) => {
+                Self::push_status_toast(window, cx, false, "Discard Download", err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    fn apply_resumable_download_poll(
+        &mut self,
+        partials: ResumableAppleDownloads,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        let keep_polling = self.setup_ui.active_apple_download.is_some();
+        if keep_polling {
+            self.setup_ui.resumable_downloads = partials;
+            cx.notify();
+        }
+        keep_polling
+    }
+
+    fn spawn_apple_download_poller(&self, window: &Window, cx: &mut Context<'_, Self>) {
+        let paths = self.launch.paths.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(APPLE_DOWNLOAD_POLL_INTERVAL)
+                    .await;
+                let scan_paths = paths.clone();
+                let partials = cx
+                    .background_executor()
+                    .spawn(async move { scan_resumable_apple_downloads(&scan_paths) })
+                    .await;
+                let keep_polling = this
+                    .update(cx, |shell, cx| {
+                        shell.apply_resumable_download_poll(partials, cx)
+                    })
+                    .unwrap_or(false);
+                if !keep_polling {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     /// Installs tab completions for all supported shells (`Bash`, `Zsh`, `Fish`,
@@ -965,7 +1142,7 @@ impl AppShellWindow {
             )
     }
 
-    fn render_task_banner(&self, tokens: &CupertinoTokens) -> Option<Div> {
+    pub(super) fn render_task_banner(&self, tokens: &CupertinoTokens) -> Option<Div> {
         let (icon, color, message) = match &self.setup_ui.task_status {
             TaskStatus::Idle => return None,
             TaskStatus::Running { label } => (AppIcon::Refresh, tokens.accent, label.clone()),
@@ -1974,7 +2151,7 @@ impl AppShellWindow {
             })
     }
 
-    fn render_apple_storage_card(
+    pub(super) fn render_apple_storage_card(
         &self,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
@@ -2095,19 +2272,28 @@ impl AppShellWindow {
             .child(status_group)
     }
 
-    fn render_xcode_required_row(
+    pub(super) fn render_xcode_required_row(
         &self,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
         let ready = is_xcode_ready(self.daemon_snapshot(), self.setup_ui.host_probe.is_macos);
-        let has_space = has_enough_disk_space(
+        let partial = self.setup_ui.resumable_downloads.xcode.as_ref();
+        let phase = DownloadRowPhase::from_slot(
+            self.setup_ui.active_apple_download,
+            ActiveAppleDownloadKind::Xcode,
+            partial,
+        );
+        let has_space = apple_download_has_enough_space(
             self.setup_ui.host_probe.disk_space,
             XCODE_DOWNLOAD_REQUIRED_BYTES,
+            DEFAULT_DISK_SPACE_FLOOR_BYTES,
+            partial,
         );
         let drawer_open = self.setup_ui.is_command_open(CMD_XCODE);
-        let trailing = self.render_xcode_actions(ready, has_space, tokens, cx);
-        let label_col = self.render_xcode_label_col(ready, has_space, drawer_open, tokens, cx);
+        let trailing = self.render_xcode_actions(ready, has_space, phase, tokens, cx);
+        let label_col =
+            self.render_xcode_label_col(ready, has_space, drawer_open, phase, tokens, cx);
 
         div()
             .flex()
@@ -2140,6 +2326,7 @@ impl AppShellWindow {
         ready: bool,
         has_space: bool,
         drawer_open: bool,
+        phase: DownloadRowPhase<'_>,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
@@ -2157,7 +2344,7 @@ impl AppShellWindow {
         let account_line = status
             .account()
             .map(|account| Self::render_apple_account_line(account, tokens, cx));
-        let space_note = (!ready && !has_space)
+        let space_note = (!ready && !has_space && !phase.is_active())
             .then_some(self.setup_ui.host_probe.disk_space)
             .flatten()
             .map(|stats| {
@@ -2167,6 +2354,9 @@ impl AppShellWindow {
                     tokens.err,
                 )
             });
+        let progress_block = (!ready)
+            .then(|| self.render_apple_download_progress("xcode", phase, tokens, cx))
+            .flatten();
 
         div()
             .flex()
@@ -2196,6 +2386,7 @@ impl AppShellWindow {
                     ))
                     .child(row_detail(subtitle, tokens))
                     .when_some(account_line, ParentElement::child)
+                    .when_some(progress_block, ParentElement::child)
                     .when_some(space_note, ParentElement::child)
                     .child(Self::render_command_toggle_link(
                         CMD_XCODE,
@@ -2245,6 +2436,7 @@ impl AppShellWindow {
         &self,
         ready: bool,
         has_space: bool,
+        phase: DownloadRowPhase<'_>,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
@@ -2266,21 +2458,43 @@ impl AppShellWindow {
 
         let row = div().flex().flex_none().items_center().gap(px(6.));
         if ready {
-            row.child(cupertino_pill("Ready", tokens.ok, tokens))
-                .child(import_btn)
-        } else {
-            row.child(import_btn)
-                .child(Self::render_xcode_download_button(
-                    signed_in,
-                    busy || !has_space,
-                    has_space,
-                    tokens,
-                    cx,
-                ))
+            return row
+                .child(cupertino_pill("Ready", tokens.ok, tokens))
+                .child(import_btn);
         }
+        if phase.is_active() {
+            return row.child(import_btn).child(
+                cupertino_button(
+                    "setup-xcode-pause",
+                    CupertinoButtonLabel::Text("Pause"),
+                    CupertinoButtonVariant::Bordered,
+                    CupertinoButtonSize::Medium,
+                    false,
+                    tokens,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.pause_active_apple_download(cx);
+                })),
+            );
+        }
+        let label = if phase.is_paused() {
+            "Resume"
+        } else {
+            "Download"
+        };
+        row.child(import_btn)
+            .child(Self::render_xcode_download_button(
+                label,
+                signed_in,
+                busy || !has_space,
+                has_space,
+                tokens,
+                cx,
+            ))
     }
 
     fn render_xcode_download_button(
+        label: &'static str,
         signed_in: bool,
         disabled: bool,
         has_space: bool,
@@ -2289,7 +2503,7 @@ impl AppShellWindow {
     ) -> Stateful<Div> {
         cupertino_button(
             "setup-xcode-download",
-            CupertinoButtonLabel::Text("Download"),
+            CupertinoButtonLabel::Text(label),
             CupertinoButtonVariant::Filled,
             CupertinoButtonSize::Medium,
             disabled,
@@ -2306,7 +2520,7 @@ impl AppShellWindow {
         }))
     }
 
-    fn render_ios_runtime_optional_row(
+    pub(super) fn render_ios_runtime_optional_row(
         &self,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
@@ -2314,14 +2528,23 @@ impl AppShellWindow {
         let selected = &self.setup_ui.selected_ios_runtime;
         let busy = matches!(self.setup_ui.task_status, TaskStatus::Running { .. });
         let drawer_open = self.setup_ui.is_command_open(CMD_SIMULATOR);
+        let partial = self.setup_ui.resumable_downloads.simulator.as_ref();
+        let phase = DownloadRowPhase::from_slot(
+            self.setup_ui.active_apple_download,
+            ActiveAppleDownloadKind::IosRuntime,
+            partial,
+        );
         let view = IosRuntimeRowView {
             short_label: display_ios_runtime_short(selected),
             ready: is_simulator_runtime_ready(self.daemon_snapshot(), selected),
-            has_space: has_enough_disk_space(
+            has_space: apple_download_has_enough_space(
                 self.setup_ui.host_probe.disk_space,
                 IOS_RUNTIME_DOWNLOAD_REQUIRED_BYTES,
+                IOS_RUNTIME_DOWNLOAD_REQUIRED_BYTES,
+                partial,
             ),
             is_27: selected.starts_with("27."),
+            phase,
         };
 
         let label_col = self.render_ios_runtime_label_col(&view, drawer_open, tokens, cx);
@@ -2376,21 +2599,12 @@ impl AppShellWindow {
         let space_note = ios_runtime_space_note(
             &self.setup_ui.host_probe,
             view.ready,
-            view.has_space,
+            view.has_space || view.phase.is_active(),
             tokens,
         );
-        let heading = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(tokens.label)
-                    .child("iOS Simulator Runtime"),
-            )
-            .child(cupertino_pill("Optional", tokens.label_secondary, tokens));
+        let progress_block = (!view.ready)
+            .then(|| self.render_apple_download_progress("ios-runtime", view.phase, tokens, cx))
+            .flatten();
 
         div()
             .flex()
@@ -2413,15 +2627,13 @@ impl AppShellWindow {
                     .gap(px(3.))
                     .min_w_0()
                     .flex_1()
-                    .child(heading)
-                    .child(
-                        div()
-                            .min_w_0()
-                            .text_size(px(11.))
-                            .line_height(px(15.))
-                            .text_color(tokens.label_secondary)
-                            .child(subcopy),
-                    )
+                    .child(row_heading(
+                        "iOS Simulator Runtime",
+                        cupertino_pill("Optional", tokens.label_secondary, tokens),
+                        tokens,
+                    ))
+                    .child(row_detail(subcopy, tokens))
+                    .when_some(progress_block, ParentElement::child)
                     .when_some(space_note, ParentElement::child)
                     .child(Self::render_command_toggle_link(
                         CMD_SIMULATOR,
@@ -2456,10 +2668,28 @@ impl AppShellWindow {
             );
         let action_el = if view.ready {
             cupertino_pill("Ready", tokens.ok, tokens).into_any_element()
+        } else if view.phase.is_active() {
+            cupertino_button(
+                "setup-pause-ios",
+                CupertinoButtonLabel::Text("Pause"),
+                CupertinoButtonVariant::Bordered,
+                CupertinoButtonSize::Medium,
+                false,
+                tokens,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.pause_active_apple_download(cx);
+            }))
+            .into_any_element()
         } else {
+            let label = if view.phase.is_paused() {
+                "Resume"
+            } else {
+                "Download"
+            };
             cupertino_tinted_button(
                 "setup-download-ios",
-                "Download",
+                label,
                 tokens.accent,
                 busy || !view.has_space,
                 tokens,
@@ -2479,6 +2709,57 @@ impl AppShellWindow {
             .gap_2()
             .child(switcher)
             .child(action_el)
+    }
+
+    fn render_apple_download_progress(
+        &self,
+        id_prefix: &'static str,
+        phase: DownloadRowPhase<'_>,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<Div> {
+        let mono = self.typography.mono_family.clone();
+        match phase {
+            DownloadRowPhase::Fresh => None,
+            DownloadRowPhase::Active(None) => Some(inline_progress_bar(
+                None,
+                "Connecting to Apple CDN (8 parallel streams)…",
+                mono,
+                tokens,
+            )),
+            DownloadRowPhase::Active(Some(partial)) => Some(inline_progress_bar(
+                Some(resumable_download_fraction(partial)),
+                format_resumable_progress(partial, true),
+                mono,
+                tokens,
+            )),
+            DownloadRowPhase::Paused(partial) => {
+                let dir_name = partial.dir_name.clone();
+                let hover_err = tokens.err;
+                let bar = inline_progress_bar(
+                    Some(resumable_download_fraction(partial)),
+                    format_resumable_progress(partial, false),
+                    mono,
+                    tokens,
+                );
+                Some(
+                    div().flex().flex_col().gap(px(2.)).child(bar).child(
+                        div()
+                            .id(SharedString::from(format!("setup-discard-{id_prefix}")))
+                            .self_start()
+                            .cursor_pointer()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(tokens.label_tertiary)
+                            .hover(move |style| style.text_color(hover_err))
+                            .child("Discard partial download")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.discard_partial_apple_download(&dir_name, window, cx);
+                            })),
+                    ),
+                )
+            }
+        }
     }
 
     fn render_intel_27_warning_callout(

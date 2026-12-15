@@ -6,10 +6,15 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
+use serde::Deserialize;
 use xtoolbox_core::CoreError;
 use xtoolbox_core::apple_auth::{KeyringBackend as _, KeyringProbeEnv, OsKeyring};
 use xtoolbox_core::apple_store::{AppleArtifactKind, DiskSpaceStats, disk_space_stats_bytes};
+use xtoolbox_core::artifact_downloader::CHUNK_STATE_BYTES_MAX;
+use xtoolbox_core::atomic::read_bounded;
 use xtoolbox_core::completions::{
     CompletionInstallOutcome, CompletionShell, ShellDetectionEnv, detect_current_shell,
     install_all_completions, install_completion, is_completion_installed,
@@ -586,6 +591,289 @@ pub fn apple_storage_headroom_fraction(stats: DiskSpaceStats) -> f32 {
     f32::from(clamped) / 1_000.0
 }
 
+const SUBDIR_ENTRY_SCAN_MAX: usize = 16;
+const DOWNLOAD_DIR_NAME_MAX: usize = 128;
+
+/// Category of an interrupted Apple download staged in `CACHE/downloads`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResumableDownloadKind {
+    /// Resumable `Xcode.xip` transfer staged from `download.developer.apple.com`.
+    XcodeXip,
+    /// Resumable iOS Simulator runtime `.dmg` staged from Apple's CDN.
+    IosSimulatorDmg,
+}
+
+/// Active pausable Apple download slot currently running in `Setup` / `Apple Store`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveAppleDownloadKind {
+    /// Downloading `Xcode.xip`.
+    Xcode,
+    /// Downloading an iOS Simulator Runtime `.dmg`.
+    IosRuntime,
+}
+
+/// Metadata parsed safely from `<CACHE>/downloads/<fingerprint>/*.chunks.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumableAppleDownload {
+    /// Bounded subdirectory name under `CACHE/downloads`.
+    pub dir_name: String,
+    /// Target filename without `.chunks.json` (for example `"Xcode_16.3.xip"`).
+    pub filename: String,
+    /// Classified artifact type based on target extension.
+    pub kind: ResumableDownloadKind,
+    /// Cumulative bytes committed by completed HTTP Range chunks.
+    pub completed_bytes: u64,
+    /// Expected total byte size from the verified server response / manifest.
+    pub total_bytes: u64,
+    /// Count of completed Range chunks on disk.
+    pub completed_chunks: usize,
+    /// Total Range chunk count in the plan.
+    pub total_chunks: usize,
+    /// Allocated byte size of the paired `.part` file currently on disk.
+    pub part_allocated_bytes: u64,
+}
+
+/// Latest resumable partial Apple downloads detected in `CACHE/downloads`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ResumableAppleDownloads {
+    /// Latest partial `Xcode.xip` download on disk, if any.
+    pub xcode: Option<ResumableAppleDownload>,
+    /// Latest partial iOS Simulator Runtime `.dmg` download on disk, if any.
+    pub simulator: Option<ResumableAppleDownload>,
+}
+
+#[derive(Deserialize)]
+struct ChunkStateFile {
+    expected_bytes: u64,
+    chunks: Vec<ChunkStateEntry>,
+}
+
+#[derive(Deserialize)]
+struct ChunkStateEntry {
+    start: u64,
+    end_inclusive: u64,
+    completed: bool,
+}
+
+/// Scans `CACHE/downloads` (bounded, ignoring symlinks) for resumable `.chunks.json`
+/// state files written by the pure-Rust parallel Range downloader.
+#[must_use]
+pub fn scan_resumable_apple_downloads(paths: &ToolboxPaths) -> ResumableAppleDownloads {
+    let mut result = ResumableAppleDownloads::default();
+    let downloads_dir = paths.downloads_dir();
+    let Ok(entries) = fs::read_dir(&downloads_dir) else {
+        return result;
+    };
+    for entry in entries.take(DOWNLOAD_DIR_SCAN_MAX).flatten() {
+        let Ok(meta) = entry.path().symlink_metadata() else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let Some(dir_name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !is_safe_download_dir_name(&dir_name) {
+            continue;
+        }
+        for found in scan_resumable_subdir(&entry.path(), &dir_name) {
+            let slot = match found.kind {
+                ResumableDownloadKind::XcodeXip => &mut result.xcode,
+                ResumableDownloadKind::IosSimulatorDmg => &mut result.simulator,
+            };
+            if slot
+                .as_ref()
+                .is_none_or(|prev| found.completed_bytes > prev.completed_bytes)
+            {
+                *slot = Some(found);
+            }
+        }
+    }
+    result
+}
+
+fn is_safe_download_dir_name(dir_name: &str) -> bool {
+    !dir_name.is_empty()
+        && dir_name.len() <= DOWNLOAD_DIR_NAME_MAX
+        && dir_name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn scan_resumable_subdir(subdir: &Path, dir_name: &str) -> Vec<ResumableAppleDownload> {
+    let Ok(entries) = fs::read_dir(subdir) else {
+        return Vec::new();
+    };
+    entries
+        .take(SUBDIR_ENTRY_SCAN_MAX)
+        .flatten()
+        .filter_map(|entry| parse_resumable_chunk_file(dir_name, &entry.path()))
+        .collect()
+}
+
+fn parse_resumable_chunk_file(dir_name: &str, state_path: &Path) -> Option<ResumableAppleDownload> {
+    let raw_name = state_path.file_name()?.to_str()?;
+    let staged_name = raw_name.strip_suffix(".chunks.json")?;
+    let filename = staged_name
+        .strip_suffix(".part")
+        .unwrap_or(staged_name)
+        .to_owned();
+    let lower_name = filename.to_ascii_lowercase();
+    let kind = if Path::new(&lower_name)
+        .extension()
+        .is_some_and(|ext| ext == "xip")
+    {
+        ResumableDownloadKind::XcodeXip
+    } else if Path::new(&lower_name)
+        .extension()
+        .is_some_and(|ext| ext == "dmg")
+    {
+        ResumableDownloadKind::IosSimulatorDmg
+    } else {
+        return None;
+    };
+
+    let state_meta = state_path.symlink_metadata().ok()?;
+    if state_meta.file_type().is_symlink()
+        || !state_meta.is_file()
+        || state_meta.len() > CHUNK_STATE_BYTES_MAX
+    {
+        return None;
+    }
+    let part_path = state_path.with_file_name(staged_name);
+    let part_meta = part_path.symlink_metadata().ok()?;
+    if part_meta.file_type().is_symlink() || !part_meta.is_file() {
+        return None;
+    }
+
+    let bytes = read_bounded(state_path, CHUNK_STATE_BYTES_MAX).ok()?;
+    let plan: ChunkStateFile = serde_json::from_slice(&bytes).ok()?;
+    if plan.expected_bytes == 0 || plan.chunks.is_empty() {
+        return None;
+    }
+    let mut completed_bytes: u64 = 0;
+    let mut completed_chunks: usize = 0;
+    for chunk in &plan.chunks {
+        if chunk.completed
+            && chunk.end_inclusive >= chunk.start
+            && chunk.end_inclusive < plan.expected_bytes
+        {
+            let len = chunk
+                .end_inclusive
+                .saturating_sub(chunk.start)
+                .saturating_add(1);
+            completed_bytes = completed_bytes.saturating_add(len);
+            completed_chunks = completed_chunks.saturating_add(1);
+        }
+    }
+    Some(ResumableAppleDownload {
+        dir_name: dir_name.to_owned(),
+        filename,
+        kind,
+        completed_bytes: completed_bytes.min(plan.expected_bytes),
+        total_bytes: plan.expected_bytes,
+        completed_chunks,
+        total_chunks: plan.chunks.len(),
+        part_allocated_bytes: part_meta.len(),
+    })
+}
+
+/// Deletes a single validated staging subdirectory under `CACHE/downloads`.
+///
+/// # Errors
+///
+/// Returns [`CoreError`] if `dir_name` fails validation, points through a
+/// symlink, or removal fails.
+pub fn discard_resumable_apple_download(
+    paths: &ToolboxPaths,
+    dir_name: &str,
+) -> Result<(), CoreError> {
+    if !is_safe_download_dir_name(dir_name) {
+        return Err(CoreError::ConfigInvalid {
+            message: format!("invalid staged download identifier '{dir_name}'"),
+        });
+    }
+    let target = paths.downloads_dir().join(dir_name);
+    match target.symlink_metadata() {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(CoreError::ConfigInvalid {
+                    message: String::from(
+                        "refusing to remove non-directory or symlink staging entry",
+                    ),
+                });
+            }
+            fs::remove_dir_all(&target)
+                .map_err(|err| CoreError::io("discard staged download", &target, &err))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(CoreError::io("inspect staged download", &target, &err)),
+    }
+}
+
+/// Returns `true` when disk space suffices to start or resume a transfer
+/// (crediting bytes already preallocated in `resumable.part`).
+#[must_use]
+pub const fn apple_download_has_enough_space(
+    disk: Option<DiskSpaceStats>,
+    required_bytes: u64,
+    floor_bytes: u64,
+    resumable: Option<&ResumableAppleDownload>,
+) -> bool {
+    let needed = match resumable {
+        Some(partial) if partial.total_bytes > 0 => {
+            let on_disk = if partial.part_allocated_bytes < partial.total_bytes {
+                partial.part_allocated_bytes
+            } else {
+                partial.total_bytes
+            };
+            partial
+                .total_bytes
+                .saturating_sub(on_disk)
+                .saturating_add(floor_bytes)
+        }
+        _ => required_bytes,
+    };
+    has_enough_disk_space(disk, needed)
+}
+
+/// Computes `0.0..=1.0` completion progress for a staged resumable Apple download.
+#[must_use]
+pub fn resumable_download_fraction(item: &ResumableAppleDownload) -> f32 {
+    if item.total_bytes == 0 {
+        return 0.0;
+    }
+    let scaled =
+        u128::from(item.completed_bytes).saturating_mul(1_000) / u128::from(item.total_bytes);
+    let clamped = u16::try_from(scaled.min(1_000)).unwrap_or(1_000);
+    f32::from(clamped) / 1_000.0
+}
+
+/// Formats human-readable progress text for a running or paused resumable transfer.
+#[must_use]
+pub fn format_resumable_progress(item: &ResumableAppleDownload, active: bool) -> String {
+    let pct = if item.total_bytes == 0 {
+        0
+    } else {
+        (u128::from(item.completed_bytes).saturating_mul(100) / u128::from(item.total_bytes))
+            .min(100)
+    };
+    let done = format_gigabytes(item.completed_bytes);
+    let total = format_gigabytes(item.total_bytes);
+    if active {
+        format!(
+            "{pct}% · {done} / {total} · {}/{} chunks · 8 streams",
+            item.completed_chunks, item.total_chunks
+        )
+    } else {
+        format!(
+            "Paused at {pct}% · {done} / {total} saved ({}/{} chunks)",
+            item.completed_chunks, item.total_chunks
+        )
+    }
+}
+
 fn check_apple_sign_in_status(paths: &ToolboxPaths) -> AppleSignInStatus {
     let Ok(prefs) = DesktopPrefs::load(paths) else {
         return AppleSignInStatus::SignedOut;
@@ -625,6 +913,12 @@ pub struct SetupUiState {
     pub banner_dismissed: bool,
     /// True while an Apple IDMSA sign-in or 2FA submission is in flight.
     pub auth_busy: bool,
+    /// Latest staged `.chunks.json` downloads discovered in `CACHE/downloads`.
+    pub resumable_downloads: ResumableAppleDownloads,
+    /// Which Apple download slot is actively streaming right now, if any.
+    pub active_apple_download: Option<ActiveAppleDownloadKind>,
+    /// Cooperative cancel/pause flag signalled when clicking `Pause`.
+    pub active_download_cancel: Option<Arc<AtomicBool>>,
 }
 
 impl SetupUiState {
@@ -632,6 +926,7 @@ impl SetupUiState {
     #[must_use]
     pub fn from_paths(paths: &ToolboxPaths) -> Self {
         let host_probe = SetupHostProbe::fast_local(paths);
+        let resumable_downloads = scan_resumable_apple_downloads(paths);
         let selected_engine = host_probe
             .configured_engine
             .unwrap_or(ContainerEngine::Podman);
@@ -655,6 +950,9 @@ impl SetupUiState {
             overlay: SetupOverlay::None,
             banner_dismissed: false,
             auth_busy: false,
+            resumable_downloads,
+            active_apple_download: None,
+            active_download_cancel: None,
         }
     }
 
@@ -1301,6 +1599,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use tempfile::TempDir;
+    use xtoolbox_core::apple_store::DEFAULT_DISK_SPACE_FLOOR_BYTES;
     use xtoolbox_core::atomic::ensure_dir;
     use xtoolbox_core::paths::EnvSnapshot;
     use xtoolbox_core::setup::StepRecord;
@@ -1632,5 +1931,73 @@ mod tests {
         };
         assert_ne!(format_gigabytes(max.available_bytes), "");
         assert!((apple_storage_headroom_fraction(max) - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn resumable_apple_downloads_scan_credit_and_discard_safely() {
+        let (_dir, paths) = temp_paths();
+        let xip_dir = paths.downloads_dir().join("abc123_xip");
+        let dmg_dir = paths.downloads_dir().join("def456_dmg");
+        fs::create_dir_all(&xip_dir).unwrap();
+        fs::create_dir_all(&dmg_dir).unwrap();
+
+        let total = 4_u64 * GIB_BYTES;
+        let xip_part = xip_dir.join("Xcode_16.3.xip");
+        fs::write(&xip_part, vec![0_u8; 64]).unwrap();
+        fs::write(
+            xip_dir.join("Xcode_16.3.xip.chunks.json"),
+            serde_json::json!({
+                "expected_bytes": total,
+                "chunks": [
+                    { "start": 0, "end_inclusive": 2 * GIB_BYTES - 1, "completed": true },
+                    { "start": 2 * GIB_BYTES, "end_inclusive": total - 1, "completed": false }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        fs::write(dmg_dir.join("iOS_26.5.dmg"), vec![0_u8; 64]).unwrap();
+        fs::write(
+            dmg_dir.join("iOS_26.5.dmg.chunks.json"),
+            serde_json::json!({
+                "expected_bytes": 1000_u64,
+                "chunks": [{ "start": 0, "end_inclusive": 499, "completed": true }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let scanned = scan_resumable_apple_downloads(&paths);
+        let xcode = scanned.xcode.expect("xcode partial should scan");
+        assert_eq!(xcode.filename, "Xcode_16.3.xip");
+        assert_eq!(xcode.completed_chunks, 1);
+        assert_eq!(xcode.total_chunks, 2);
+        assert!((resumable_download_fraction(&xcode) - 0.5).abs() < 0.002);
+        assert!(format_resumable_progress(&xcode, false).starts_with("Paused at 50%"));
+        assert!(format_resumable_progress(&xcode, true).contains("8 streams"));
+
+        let sim = scanned.simulator.expect("simulator partial should scan");
+        assert_eq!(sim.filename, "iOS_26.5.dmg");
+        assert_eq!(sim.completed_bytes, 500);
+
+        // Preallocated partial already consumes disk space, so only remaining + floor counts.
+        let low_disk = DiskSpaceStats {
+            total_bytes: 50 * GIB_BYTES,
+            available_bytes: DEFAULT_DISK_SPACE_FLOOR_BYTES + total,
+        };
+        assert!(apple_download_has_enough_space(
+            Some(low_disk),
+            XCODE_DOWNLOAD_REQUIRED_BYTES,
+            DEFAULT_DISK_SPACE_FLOOR_BYTES,
+            Some(&xcode),
+        ));
+
+        assert!(discard_resumable_apple_download(&paths, "../escape").is_err());
+        discard_resumable_apple_download(&paths, "abc123_xip").unwrap();
+        assert!(!xip_dir.exists());
+        let after = scan_resumable_apple_downloads(&paths);
+        assert!(after.xcode.is_none());
+        assert!(after.simulator.is_some());
     }
 }
