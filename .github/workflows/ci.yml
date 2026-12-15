@@ -81,6 +81,26 @@ jobs:
           cargo test --locked
           RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items --locked
 
+      - name: Check apps/xtoolbox-app (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: apps/xtoolbox-app
+        run: |
+          cargo fmt --check
+          cargo check --all-targets --locked
+          CLIPPY_CONF_DIR=../.. cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
+          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items --locked
+
+      - name: Check apps/xtoolbox-apple-auth (macOS)
+        if: matrix.os == 'macos-latest'
+        working-directory: apps/xtoolbox-apple-auth
+        run: |
+          cargo fmt --check
+          cargo check --all-targets --locked
+          CLIPPY_CONF_DIR=../.. cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
+          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items --locked
+
       - name: Check actions/setup-xsim tests
         run: node --test actions/setup-xsim/scripts/setup-xsim.test.mjs
 
@@ -88,8 +108,44 @@ jobs:
         run: |
           sh -n install.sh
           sh -n scripts/build-release.sh
+          sh -n scripts/build-desktop-release.sh
           sh -n spikes/macos-setup-spike/probe.sh
-          ! grep -rn '#\[allow(' crates/ apps/xtoolbox-desktop/src/ spikes/asc-upload-spike/src/ tools/xtoolbox-release/src/
+          ! grep -rn '#\[allow(' crates/ apps/xtoolbox-desktop/src/ apps/xtoolbox-app/src/ apps/xtoolbox-apple-auth/src/ spikes/asc-upload-spike/src/ tools/xtoolbox-release/src/
+
+  apple-auth-linux:
+    # webkit2gtk 0.18 / soup2 0.2 bind webkit2gtk-4.0, which Ubuntu 24.04 dropped
+    # in favor of webkit2gtk-4.1; check the Linux helper on Ubuntu 22.04 until upgraded.
+    name: Check apps/xtoolbox-apple-auth (Linux)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Linux WebKitGTK 4.0 dev libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libgtk-3-dev \
+            libsoup2.4-dev \
+            libwebkit2gtk-4.0-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+
+      - name: Check apps/xtoolbox-apple-auth
+        working-directory: apps/xtoolbox-apple-auth
+        run: |
+          cargo fmt --check
+          cargo check --all-targets --locked
+          CLIPPY_CONF_DIR=../.. cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
+          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items --locked
 
   musl-static:
     name: Static Linux musl build

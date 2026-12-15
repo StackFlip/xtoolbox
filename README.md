@@ -23,8 +23,11 @@ isolated bundles and simulated host operations. Live provisioning awaits the
 
 The joint release still needs the final `xsim` and `xdev` sync, a production
 signing key, hosted CI, live action runs and signed builds.
-The main CLI now includes `xtoolbox upload`. Offline and loopback tests pass.
-An authenticated upload of a signed test IPA to Apple remains unverified.
+The main CLI includes `xtoolbox upload` and `xtoolbox sign`. Offline and
+loopback tests pass (with synthetic ECDSA P-256 fixtures for `xtoolbox sign`),
+while an authenticated upload of a signed test IPA to Apple and real-world
+Apple distribution certificate, provisioning profile, and App Store acceptance
+testing for `xtoolbox sign` remain unverified.
 
 ## Goal
 
@@ -88,7 +91,8 @@ An authenticated upload of a signed test IPA to Apple remains unverified.
   and `XSIM_ENGINE` exported.
 - **CLI first, unified interfaces second.** A shared 48-command
   `COMMAND_TABLE` drives `xtoolbox schema`, local RPC over `0600 STATE/rpc.sock`,
-  MCP and the Browser Hub. The GPUI desktop app uses the same RPC methods.
+  MCP and the Browser Hub. The GPUI desktop apps (`xtoolbox-desktop` and
+  `xtoolbox-app`) use the same RPC methods.
 
 ## Wave 3 interfaces
 
@@ -101,13 +105,31 @@ An authenticated upload of a signed test IPA to Apple remains unverified.
   MCP at `/mcp`. Destructive actions require inline confirmation. The Hub
   checks browser origins and JSON media types, requires a Bearer token
   outside loopback and keeps the browser token in memory only.
-- `xtoolbox-desktop` is the daily-driver GPUI app. Interactive launch can
-  start the local daemon automatically. Four scrollable tabs provide RPC
-  controls for Tools, Onboarding, the Apple Artifact Store and Simulators,
-  with inline confirmation for destructive actions.
-  [Desktop packaging](scripts/build-desktop-release.sh) runs separately
-  from the static CLI build. Native macOS and Linux ARM64 desktop builds
-  still need live verification.
+- `apps/xtoolbox-desktop` (`xtoolbox-desktop`) is the GPUI 0.2.2 four-tab
+  desktop client over `0600 STATE/rpc.sock`. Interactive launch can start the
+  local daemon automatically. Four scrollable tabs provide RPC controls for
+  Tools, Onboarding, the Apple Artifact Store and Simulators, with inline
+  confirmation for destructive actions.
+  [Desktop packaging](scripts/build-desktop-release.sh) packages
+  `xtoolbox-desktop` separately from the static CLI build. Native macOS and
+  Linux ARM64 desktop builds still need live verification.
+- `apps/xtoolbox-app` (`xtoolbox-app`) is the standalone `gpui-kit` 1.0.0
+  desktop shell over `0600 STATE/rpc.sock` with Cupertino Light/Dark theming,
+  bundled `Inter` + `Geist Mono` Linux typography (native `SF Pro` + `SF Mono`
+  on macOS), Setup Assistant, interactive Components and Apple Store views,
+  and 7 sidebar sections. It is verified offline by `just app-check` and Linux
+  CI (`ubuntu-latest`); release packaging remains separate from
+  `scripts/build-desktop-release.sh`, and interactive GUI launch awaits live
+  verification.
+- `apps/xtoolbox-apple-auth` (`xtoolbox-apple-auth`) is the isolated
+  out-of-process native Apple Account `WebView` sign-in helper (`WebKitGTK 4.0`
+  with a private `0700` temporary profile wiped on exit on Linux; Safari
+  `WKWebView` on macOS). It persists captured `myacinfo`, `itctx`, and
+  `ADCDownloadAuth` cookies exclusively into `OsKeyring` and emits only
+  non-secret status JSON on stdout. It is verified offline by
+  `just apple-auth-check` and CI (`macos-latest` plus `ubuntu-22.04` while
+  Linux binds `webkit2gtk-4.0` / `libsoup2.4`); live Apple Account sign-in
+  awaits real-account verification.
 
 ## Wave 2 and 3 hardening
 
@@ -116,7 +138,10 @@ An authenticated upload of a signed test IPA to Apple remains unverified.
   After a channel change, run `xtoolbox update --check` to refresh the cache.
   Until then, `doctor` warns and `setup` marks the step as requiring action.
 - `xtoolbox sign` verifies the profile signature against its embedded signer
-  and stages app changes privately before replacing the bundle. Release checks
+  (not an Apple root trust chain) and stages app changes privately before
+  replacing the bundle. It is verified offline with synthetic ECDSA P-256
+  fixtures and still needs real-world Apple distribution certificate,
+  provisioning profile, and App Store acceptance testing. Release checks
   compare each packaged archive with the length and SHA-1 in its advertised
   `.zsync` file. `xtoolbox-release` also signs and verifies `SHA256SUMS.minisig`,
   published alongside `SHA256SUMS` so `install.sh` authenticates checksums
@@ -128,15 +153,23 @@ An authenticated upload of a signed test IPA to Apple remains unverified.
 
 ## Hard Boundary with `xsim`
 
-During Stages 0–2, `xtoolbox` keeps a strict **Hard Boundary** against `xsim-linux`:
+Stage 3 shipped under [ADR-004](docs/adr/0004-xsim-oci-release-contract-and-linux-simctl.md)
+and promoted `xsim` to `"status": "stable"` with signed `OciRuntimePin`
+release metadata, while `xtoolbox` preserves a strict architectural **Hard
+Boundary** against `xsim` internals:
 
-- Zero code, container, Darling prefix, or `/mnt/DATA` SMR disk coupling.
-- Reserved seams only:
-  1. The `simctl` shim interface (`argv[0] = simctl` and `xtoolbox simctl`).
+- Zero coupling in `xtoolbox` code, tests, scripts, or config to container
+  internals, Darling prefixes, Vulkan/GPU stacks, or host `/mnt/DATA` SMR disk
+  paths.
+- All `xsim` integration stays strictly on documented interfaces:
+  1. The `simctl` shim and `xsim` CLI dispatch (`argv[0] = simctl`,
+     `xtoolbox simctl`, `xtoolbox xsim`), with native `xcrun simctl`
+     passthrough on macOS.
   2. The environment variable contract (`XSIM_APPLE_STORE`, `XSIM_RUNTIMES_DIR`,
-     `XSIM_STATE_DIR`).
-  3. A hidden `"status": "preview"` `xsim` slot in the manifest schema until `xsim`
-     Metal Step 2+ locks the host/container release contract.
+     `XSIM_STATE_DIR`, `XSIM_CONFIG_DIR`, `XSIM_ENGINE`).
+  3. The signed `"status": "stable"` `xsim` manifest slot with digest-pinned
+     `OciRuntimePin` metadata, host `Podman`/`Docker` onboarding, and prepared
+     runtime DMG reference staging (`xtoolbox apple stage-runtime`).
 
 ## Workspace layout
 
@@ -159,6 +192,8 @@ xtoolbox/
   actions/
     setup-xsim/           Composite GitHub Action (offline ESM driver + tests)
   apps/
+    xtoolbox-app/         Standalone gpui-kit 1.0.0 desktop shell over rpc.sock (excluded)
+    xtoolbox-apple-auth/  Standalone native Apple WebView sign-in helper (excluded)
     xtoolbox-desktop/     Standalone GPUI 0.2.2 desktop client over rpc.sock (excluded)
   release/                Component pin spec template for releases
   scripts/
@@ -181,16 +216,16 @@ See [docs/roadmap.md](docs/roadmap.md) for per-substage details, operator checkl
 | Stage | Status | Scope | Gate |
 | --- | --- | --- | --- |
 | **Stage 0** | **Done** | Repo bootstrap, `docs/STYLE.md`, ADR-001..003, minimal Rust workspace | Complete |
-| **Stage 1 (1.1–1.4)** | **Done (locally validated)** | Static core, XDG/`XTOOLBOX_HOME` layout, atomic swaps/rollback, signed manifests, `xtool` + isolated `swiftly`, `tools/xtoolbox-release`, CI/release workflows | Production signing key and hosted CI before the first tag |
-| **Stage 2.1** | **Done (fixture-tested)** | Apple Artifact Store, OS keyring, shared IDMSA auth, parallel downloader, catalogs/SDK install, non-`xsim` `doctor`/`setup` | Live Apple IDMSA/SRP, real OS keyrings & `mobileAsset` runtimes await live Apple Account verification |
+| **Stage 1 (1.1-1.4)** | **Done (locally validated)** | Static core, XDG/`XTOOLBOX_HOME` layout, atomic swaps/rollback, signed manifests, `xtool` + isolated `swiftly`, `tools/xtoolbox-release`, CI/release workflows | Production signing key and hosted CI before the first tag |
+| **Stage 2.1** | **Done (fixture-tested)** | Apple Artifact Store, OS keyring, shared IDMSA auth (`apple_auth.rs`), parallel downloader, catalogs/SDK install, non-`xsim` `doctor`/`setup` | `apple_auth.rs` currently uses legacy plaintext `POST /signin` (no SRP-6a/Hashcash/Olympus); live Apple auth, real OS keyrings, and live `mobileAsset` runtimes await live Apple Account verification |
 | **Stage 2.2** | **Spike ready** | Standalone ASC `ASSET`-only upload spike (`spikes/asc-upload-spike/`) | Apple Developer account + throwaway `.ipa` |
 | **Stage 2.3** | **CLI available (offline/loopback)** | Native `xtoolbox upload` with IPA preflight, Team and Individual API Keys, `iris` cookies, chunked upload and polling | Authenticated live IPA upload to Apple |
-| **Stage 3 (3.1–3.2)** | **Done** | Signed `xsim` OCI release contract ([ADR-004](docs/adr/0004-xsim-oci-release-contract-and-linux-simctl.md)), `Podman`/`Docker` + arch-aware runtime onboarding (`setup --engine` / `--ios-runtime`), `doctor` checks, Linux `simctl`/`xsim` dispatch, `apple stage-runtime` | Passed offline checks + live Joint v1.0 iOS 26.5 rehearsal |
+| **Stage 3 (3.1-3.2)** | **Done** | Signed `"status": "stable"` `xsim` OCI release contract ([ADR-004](docs/adr/0004-xsim-oci-release-contract-and-linux-simctl.md)), `Podman`/`Docker` + arch-aware runtime onboarding (`setup --engine` / `--ios-runtime`), `doctor` checks, Linux `simctl`/`xsim` dispatch, `apple stage-runtime` | Passed offline checks + live Joint v1.0 iOS 26.5 rehearsal; final joint pin sync awaits Stage 4.5 |
 | **Stage 4.1** | **Done** | `xdev` sibling integration (`install xdev`, `xtoolbox xdev`, optional `doctor`, `usbmuxd`-only setup), `.xtool-version` pins, `xtoolbox run`, `serve`/`rpc`, `promote`, [ADR-005](docs/adr/0005-project-pins-run-and-rpc-daemon.md) | Locally rehearsed |
 | **Stage 4.2** | **Done (offline/loopback)** | Unauthenticated MobileAsset/Pallas resolver with fail-closed SHA-256 + `--arch`, Linux Swift/LLDB shadow (`lldb-setup`), pure-Rust `.ips` symbolication (`symbolicate`), USB/iOS 27 Tailnet (`device`), multi-distro onboarding (`distro`), experimental `no-xcode` mode | Live Apple CDN / LLDB / iOS 27 device runs |
-| **Stage 4.3** | **Wave 3 complete (offline/loopback)** | [48-command schema, stdio MCP, Browser Hub and GPUI desktop](#wave-3-interfaces) | Interactive GPUI verification, native macOS and Linux ARM64 desktop builds, tagged `xsim`/`xdev` release sync |
-| **Stage 4.4** | **Done (offline/loopback)** | Pure-Rust `.zsync` rolling delta upgrades (`zsync.rs`, `xtoolbox-release build-zsync`) + clean-room App Store distribution codesign (`codesign.rs`, `xtoolbox sign`) | Live CDN `.zsync` & real Apple Dev cert |
-| **Stage 4.5** | **Local prep done · Release gate** | `actions/setup-xsim` composite action + 4-target `--emit-zsync` release prep (`scripts/build-release.sh`, `.github/workflows/release.yml`) | `xsim`/`xdev` re-sync, `PRODUCTION_MINISIGN_PUBKEY`, live hosted CI / `setup-xsim` / 4-target releases, live App Store Connect upload |
+| **Stage 4.3** | **Wave 3 complete (offline/loopback)** | [48-command schema, stdio MCP, Browser Hub, `xtoolbox-desktop`, `xtoolbox-app`, and `xtoolbox-apple-auth`](#wave-3-interfaces) | Interactive GUI verification (`xtoolbox-desktop`, `xtoolbox-app`, `xtoolbox-apple-auth`), native macOS and Linux ARM64 desktop builds, tagged `xsim`/`xdev` release sync |
+| **Stage 4.4** | **Done (offline/loopback)** | Pure-Rust `.zsync` rolling delta upgrades (`zsync.rs`, `xtoolbox-release build-zsync`) + clean-room App Store distribution codesign (`codesign.rs`, `xtoolbox sign`, verified offline with synthetic ECDSA P-256 fixtures) | Live CDN `.zsync` upgrades; real-world Apple distribution certificate, provisioning profile, and App Store acceptance testing for `xtoolbox sign` |
+| **Stage 4.5** | **Local prep done - Release gate** | `actions/setup-xsim` composite action + 4-target `--emit-zsync` release prep (`scripts/build-release.sh`, `.github/workflows/release.yml`) | `xsim`/`xdev` re-sync, `PRODUCTION_MINISIGN_PUBKEY`, live hosted CI / `setup-xsim` / 4-target releases, live App Store Connect upload |
 
 ## Development
 
@@ -198,11 +233,12 @@ See [docs/roadmap.md](docs/roadmap.md) for per-substage details, operator checkl
 just check
 ```
 
-On Linux, `just check` passed **461 offline and loopback tests** across the
-workspace (367), release tool (39), upload spike (27), headless desktop
-client (18) and setup action (10). An earlier live Wave F rehearsal covered
-`xtoolbox`, `xtoolbox-desktop --dry-run --json`, `xdev`, and `xsim`
-on Podman iOS 26.5 (`10.4 ms` standby resume, `0/0/0` strict audit). See the
+On Linux, `just check` passed **536 offline and loopback tests** across the
+workspace (374), release tool (39), upload spike (27), `xtoolbox-desktop` (18),
+`xtoolbox-app` (62), `xtoolbox-apple-auth` (6), and setup action (10). An
+earlier live Wave F rehearsal covered `xtoolbox`,
+`xtoolbox-desktop --dry-run --json`, `xdev`, and `xsim` on Podman iOS 26.5
+(`10.4 ms` standby resume, `0/0/0` strict audit). See the
 [verification baseline](docs/roadmap.md#current-verification-baseline)
 for the scope of each suite.
 

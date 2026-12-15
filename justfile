@@ -35,6 +35,22 @@ desktop-check:
     cd apps/xtoolbox-desktop && RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items --offline
     cd apps/xtoolbox-desktop && cargo test --offline
 
+# Check standalone gpui-kit desktop app offline
+app-check:
+    cd apps/xtoolbox-app && cargo fmt --check
+    cd apps/xtoolbox-app && cargo check --all-targets --offline
+    cd apps/xtoolbox-app && CLIPPY_CONF_DIR=../.. cargo clippy --all-targets --offline -- -D warnings
+    cd apps/xtoolbox-app && RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items --offline
+    cd apps/xtoolbox-app && cargo test --offline
+
+# Check standalone Apple WebView sign-in helper offline
+apple-auth-check:
+    cd apps/xtoolbox-apple-auth && cargo fmt --check
+    cd apps/xtoolbox-apple-auth && cargo check --all-targets --offline
+    cd apps/xtoolbox-apple-auth && CLIPPY_CONF_DIR=../.. cargo clippy --all-targets --offline -- -D warnings
+    cd apps/xtoolbox-apple-auth && RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items --offline
+    cd apps/xtoolbox-apple-auth && cargo test --offline
+
 # Check setup-xsim GitHub Action tests offline
 actions-check:
     node --test actions/setup-xsim/scripts/setup-xsim.test.mjs
@@ -45,7 +61,7 @@ scripts-check:
     sh -n scripts/build-release.sh
     sh -n scripts/build-desktop-release.sh
     sh -n spikes/macos-setup-spike/probe.sh
-    ! grep -rn '#\[allow(' crates/ apps/xtoolbox-desktop/src/ spikes/asc-upload-spike/src/ tools/xtoolbox-release/src/
+    ! grep -rn '#\[allow(' crates/ apps/xtoolbox-desktop/src/ apps/xtoolbox-app/src/ apps/xtoolbox-apple-auth/src/ spikes/asc-upload-spike/src/ tools/xtoolbox-release/src/
 
 # Run full offline verification suite
-check: rust-check tools-check spike-check desktop-check actions-check scripts-check
+check: rust-check tools-check spike-check desktop-check app-check apple-auth-check actions-check scripts-check

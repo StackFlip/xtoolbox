@@ -11,8 +11,8 @@ The `xtoolbox` CLI executable and core library as a whole.
 _Avoid_: launcher, wrapper, installer (when the ongoing manager is meant)
 
 **Component**:
-A versioned unit managed by the Toolbox: `xtoolbox` itself, `xtool`, `swift`, and
-(once Stage 3 unlocks) `xsim`.
+A versioned unit managed by the Toolbox: `xtoolbox` itself, `xtool`, `swift`,
+`xsim`, and `xdev`.
 _Avoid_: plugin, module, package (when a managed toolchain unit is meant)
 
 **Manifest**:
@@ -31,11 +31,11 @@ version instead of following the Channel's Manifest.
 _Avoid_: lock, freeze, override
 
 **Shim**:
-An optional symlink inside `DATA/bin` pointing to the active `xtoolbox` binary
-that dispatches behavior by inspecting `argv[0]` (`xtool`, `swift`, `simctl`).
-In v1, default `PATH` setup installs only `xtoolbox` and runs tools prefixed
-(`xtoolbox xtool`, `xtoolbox swift`, `xtoolbox simctl`), while `argv[0]` Shim
-dispatch stays supported in core.
+A symlink inside `DATA/bin` pointing to the active `xtoolbox` binary that
+dispatches behavior by inspecting `argv[0]` (`xdev`, `xsim`, `xtool`, `swift`,
+`simctl`). Default `DATA/bin` setup exposes `xtoolbox`, `xdev`, and `xsim`,
+while `xtool`, `swift`, and `simctl` remain prefixed (`xtoolbox xtool`,
+`xtoolbox swift`, `xtoolbox simctl`) unless opted in via `xtoolbox env on`.
 _Avoid_: proxy, alias, stub (when the active dispatcher is meant)
 
 **Activation**:
@@ -49,10 +49,10 @@ downloading anything.
 _Avoid_: downgrade, revert, undo
 
 **Apple Artifact**:
-An official Apple archive—specifically `Xcode.xip` or an iOS simulator runtime
-DMG—acquired either via user-authenticated direct download from Apple's official
-CDN (`xcodes` model) or manual `apple import`. Never hosted/redistributed by
-`xtoolbox`, never modified.
+An official Apple archive -- specifically `Xcode.xip` or an iOS simulator
+runtime DMG -- acquired either via direct download from Apple's official CDN
+(`xcodes` / `MobileAsset` models) or manual `apple import`. Never
+hosted/redistributed by `xtoolbox`, never modified.
 _Avoid_: SDK bundle, hosted Apple mirror, image (when ambiguous with OCI images)
 
 **Apple Artifact Store**:
@@ -78,6 +78,8 @@ EC P-256 private key PEM) used to sign short-lived ES256 JWTs, compatible with
 _Avoid_: Apple token, API secret
 
 **Hard Boundary**:
-The architectural rule prohibiting any code, container, Darling prefix, or
-`/mnt/DATA` SMR disk coupling between `xtoolbox` and `xsim-linux` prior to Stage 3.
+The architectural rule prohibiting any coupling between `xtoolbox` and `xsim`
+container internals, Darling prefixes, Vulkan/GPU stacks, or host `/mnt/DATA`
+SMR disk paths outside the documented manifest, CLI dispatch (`simctl`/`xsim`),
+and `XSIM_*` environment contract (ADR-001, ADR-004).
 _Avoid_: soft separation, temporary split

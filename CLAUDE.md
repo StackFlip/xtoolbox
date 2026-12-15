@@ -3,27 +3,33 @@
 `xtoolbox` (`xtoolbox.dev`) is StackFlip's single-binary Rust manager for Linux iOS
 development (with macOS passthrough). It owns `xtool`, the Swift toolchain, the
 content-addressed Apple Artifact Store, native App Store Connect uploads, its own
-updates and rollback, and—once Stage 3 unlocks—`xsim` orchestration behind Apple's
-`simctl` interface.
+updates and rollback, sibling `xdev` dispatch, and `xsim` release management and
+Linux dispatch behind Apple's `simctl` interface.
 
 ## Read first
 
 1. [README.md](README.md): product goal, workspace layout, and staged roadmap.
 2. [GLOSSARY.md](GLOSSARY.md): canonical terms and banned synonyms (`Avoid`).
 3. [docs/STYLE.md](docs/STYLE.md): TigerStyle engineering rules enforced by tools and review.
-4. [docs/adr/README.md](docs/adr/README.md): Architecture Decision Records (`0001`–`0003`).
+4. [docs/adr/README.md](docs/adr/README.md): Architecture Decision Records (`0001`-`0006`).
 5. [docs/dependencies.md](docs/dependencies.md): dependency allowlist; every new crate needs a row.
 
 ## Hard rules
 
-1. **Hard Boundary with `xsim-linux`.** Never couple `xtoolbox` code, tests, scripts,
-   or config to `xsim-linux` containers, Darling prefixes, or the `/mnt/DATA` SMR disk.
-   Only three seams are reserved before Stage 3:
-   - The `simctl` shim interface (`argv[0] = simctl` and `xtoolbox simctl`).
-   - The environment contract: `XSIM_APPLE_STORE`, `XSIM_RUNTIMES_DIR`, `XSIM_STATE_DIR`.
-   - A hidden `"status": "preview"` `xsim` slot in the manifest schema.
-   Do not implement Linux `xsim` runtime orchestration or container checks until
-   `xsim` Metal Step 2+ locks the refreshed release contract (ADR-001).
+1. **Hard Boundary with `xsim` internals.** Never couple `xtoolbox` code, tests,
+   scripts, or config to `xsim` container internals, Darling prefixes, Vulkan/GPU
+   stacks, or host `/mnt/DATA` SMR disk paths. Stage 3 (ADR-004) promoted `xsim`
+   to `"status": "stable"` with a digest-pinned `OciRuntimePin`, host
+   `Podman`/`Docker` onboarding, and runtime DMG reference staging strictly
+   across these documented interfaces:
+   - The `simctl` shim and `xsim` CLI dispatch (`argv[0] = simctl`, `xtoolbox simctl`,
+     `xtoolbox xsim`; macOS `xcrun simctl` passthrough).
+   - The environment contract: `XSIM_APPLE_STORE`, `XSIM_RUNTIMES_DIR`,
+     `XSIM_STATE_DIR`, `XSIM_CONFIG_DIR`, `XSIM_ENGINE`.
+   - The signed `"status": "stable"` `xsim` manifest slot with `OciRuntimePin`
+     metadata and prepared-runtime reference protection.
+   Keep container execution, Darling runtime details, and graphics internals
+   inside `xsim`.
 2. **Never push.** This repository stays local and private until the owner pushes.
    Never run `git push`, create remote branches, or publish artifacts without an
    explicit request from the owner.
@@ -54,8 +60,8 @@ updates and rollback, and—once Stage 3 unlocks—`xsim` orchestration behind A
 
 Run the unified verification recipe before committing (runs formatting, check,
 Clippy with root `clippy.toml`, tests, private-item rustdoc, POSIX script checks,
-and the `#[allow(` guard across the workspace, `tools/xtoolbox-release`, and
-`spikes/asc-upload-spike`):
+`actions/setup-xsim` tests, and the `#[allow(` guard across the workspace,
+`apps/`, `tools/xtoolbox-release`, and `spikes/asc-upload-spike`):
 
 ```bash
 just check
