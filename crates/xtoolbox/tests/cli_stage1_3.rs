@@ -1069,4 +1069,42 @@ exec /bin/mv "$@"
         handle.join().unwrap();
         Ok(())
     }
+
+    #[test]
+    fn completions_print_and_install_support_all_shells_without_touching_real_home() {
+        let dir = TempDir::new().unwrap();
+        let fake_home = dir.path().join("fake-home");
+        fs::create_dir_all(&fake_home).unwrap();
+
+        for (shell, marker) in [
+            ("bash", "_xtoolbox_completions"),
+            ("zsh", "#compdef xtoolbox"),
+            ("fish", "complete -c xtoolbox"),
+            ("nushell", "export extern \"xtoolbox\""),
+        ] {
+            let out = run_cli(dir.path(), &["completions", shell]);
+            assert!(
+                out.status.success(),
+                "{shell}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert!(text.contains(marker), "{shell}: {text}");
+        }
+
+        let install = Command::new(bin_path())
+            .env_clear()
+            .env("HOME", &fake_home)
+            .env("SHELL", "/usr/bin/zsh")
+            .env("XTOOLBOX_HOME", dir.path())
+            .args(["completions", "install", "--json"])
+            .output()
+            .unwrap();
+        assert!(install.status.success());
+        let json: serde_json::Value = serde_json::from_slice(&install.stdout).unwrap();
+        assert_eq!(json["shell"], "zsh");
+        let zsh_path = fake_home.join(".local/share/zsh/site-functions/_xtoolbox");
+        assert!(zsh_path.is_file());
+        assert!(dir.path().join("config/completions/_xtoolbox").is_file());
+    }
 }

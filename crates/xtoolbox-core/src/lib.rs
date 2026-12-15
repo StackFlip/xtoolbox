@@ -15,6 +15,7 @@ pub mod artifact_downloader;
 pub mod atomic;
 pub mod codesign;
 pub mod command_schema;
+pub mod completions;
 pub mod config;
 pub mod dev_onboarding;
 pub mod doctor;

@@ -747,7 +747,13 @@ fn is_allowed_root_entry(name: &str, kinds: &[RootKind]) -> bool {
         "runtimes",
         ".install-complete.json",
     ];
-    const CONFIG_ENTRIES: &[&str] = &["config.toml", "env", "env.fish"];
+    const CONFIG_ENTRIES: &[&str] = &[
+        "completions",
+        "config.toml",
+        "desktop.toml",
+        "env",
+        "env.fish",
+    ];
     const CACHE_ENTRIES: &[&str] = &[
         "manifest.json",
         "manifest.json.minisig",

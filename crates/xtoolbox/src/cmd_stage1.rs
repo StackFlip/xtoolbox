@@ -7,6 +7,10 @@ use std::process::ExitCode;
 use serde::Serialize;
 
 use xtoolbox_core::PRODUCT_NAME;
+use xtoolbox_core::completions::{
+    CompletionInstallOutcome, CompletionShell, ShellDetectionEnv, detect_current_shell,
+    install_completion, render_completion_script,
+};
 use xtoolbox_core::env_setup::{
     EnvSetupOptions, EnvSetupOutcome, EnvShimOutcome, ImplodeOptions, ImplodeOutcome, ShellKind,
     implode, set_bare_shims, setup_env,
@@ -38,6 +42,125 @@ pub fn cmd_env(
             &format!("unknown env subcommand '{other}'; expected setup, on, or off"),
         ),
     }
+}
+
+/// Executes `xtoolbox completions <bash|zsh|fish|nushell|install>`.
+pub fn cmd_completions(
+    args: &[String],
+    paths: &ToolboxPaths,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return fail_msg(
+            stderr,
+            "usage: xtoolbox completions <bash|zsh|fish|nushell|install [--shell <name>] [--json]>",
+        );
+    };
+    if sub == "install" {
+        let tail = args.get(1..).unwrap_or(&[]);
+        return cmd_completions_install(tail, paths, stdout, stderr);
+    }
+    if args.len() > 1 {
+        return fail_msg(
+            stderr,
+            "usage: xtoolbox completions <bash|zsh|fish|nushell|install [--shell <name>] [--json]>",
+        );
+    }
+    let Some(shell) = CompletionShell::parse(sub) else {
+        return fail_msg(
+            stderr,
+            &format!("unsupported shell '{sub}' (expected bash, zsh, fish, or nushell)"),
+        );
+    };
+    write_raw(stdout, format_args!("{}", render_completion_script(shell)));
+    ExitCode::SUCCESS
+}
+
+fn cmd_completions_install(
+    args: &[String],
+    paths: &ToolboxPaths,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let parsed = match parse_completions_install_args(args) {
+        Ok(opts) => opts,
+        Err(msg) => return fail_msg(stderr, &msg),
+    };
+    let Some(shell) = parsed
+        .shell
+        .or_else(|| detect_current_shell(&ShellDetectionEnv::from_process()))
+    else {
+        return fail_msg(
+            stderr,
+            "could not detect current shell; pass --shell bash|zsh|fish|nushell",
+        );
+    };
+    let env_snap = EnvSnapshot::from_process();
+    match install_completion(shell, paths, env_snap.home.as_deref(), parsed.config_only) {
+        Ok(outcome) => emit_completions_install(&outcome, parsed.json, stdout, stderr),
+        Err(err) => fail_msg(stderr, &err.to_string()),
+    }
+}
+
+struct ParsedCompletionsInstall {
+    shell: Option<CompletionShell>,
+    config_only: bool,
+    json: bool,
+}
+
+fn parse_completions_install_args(args: &[String]) -> Result<ParsedCompletionsInstall, String> {
+    let mut shell = None;
+    let mut config_only = false;
+    let mut json = false;
+    let mut idx = 0_usize;
+    while let Some(arg) = args.get(idx).map(String::as_str) {
+        match arg {
+            "--json" => json = true,
+            "--config-only" => config_only = true,
+            "--shell" => {
+                idx = idx.saturating_add(1);
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| String::from("--shell requires bash, zsh, fish, or nushell"))?;
+                shell = Some(CompletionShell::parse(val).ok_or_else(|| {
+                    format!("unsupported shell '{val}' (expected bash, zsh, fish, or nushell)")
+                })?);
+            }
+            other => {
+                return Err(format!(
+                    "unknown argument '{other}' for completions install"
+                ));
+            }
+        }
+        idx = idx.saturating_add(1);
+    }
+    Ok(ParsedCompletionsInstall {
+        shell,
+        config_only,
+        json,
+    })
+}
+
+fn emit_completions_install(
+    outcome: &CompletionInstallOutcome,
+    json: bool,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    if json {
+        return emit_json(outcome, stdout, stderr);
+    }
+    write_line(
+        stdout,
+        format_args!(
+            "Installed {} completions: {}",
+            outcome.shell.as_str(),
+            outcome.installed_path.display()
+        ),
+    );
+    write_line(stdout, format_args!("{}", outcome.activation_hint));
+    ExitCode::SUCCESS
 }
 
 /// Executes `xtoolbox implode [-y|--yes] [--profile <path>...] [--json]`.
