@@ -5,9 +5,13 @@ description: Sign iOS .app/.ipa bundles in pure Rust with xtoolbox sign and uplo
 
 # Signing & App Store Connect
 
-`xtoolbox` includes both clean-room pure-Rust App Store distribution signing (`xtoolbox sign`) and native App Store Connect `.ipa` uploads (`xtoolbox upload`), requiring zero JVM, zero Ruby, and zero macOS `Transporter.app`.
+`xtoolbox` includes experimental clean-room pure-Rust App Store distribution signing (`xtoolbox sign`, needs real-world testing) and native App Store Connect `.ipa` uploads (`xtoolbox upload`), requiring zero JVM, zero Ruby, and zero macOS `Transporter.app`.
 
 ## Distribution Codesigning (`xtoolbox sign`)
+
+::: warning Needs real-world testing
+`xtoolbox sign` is currently verified only against synthetic ECDSA P-256 test fixtures and needs real-world testing before production App Store submissions. Real Apple RSA-2048 distribution certificates and `.mobileprovision` profiles, certificate chains, Apple CDHash signed attributes, RFC 3161 timestamps, universal Mach-O binaries, and nested frameworks or extensions are not yet tested or verified. Profile verification checks integrity against the profile's embedded P-256 signer before evaluating policy and does not establish Apple root CA trust.
+:::
 
 `xtoolbox sign` signs and verifies `.app` bundles on Linux or macOS without Apple's proprietary `codesign` binary:
 
@@ -28,10 +32,6 @@ xtoolbox sign \
 3. **64-bit Mach-O `LC_CODE_SIGNATURE` SuperBlob:** Writes `CodeDirectory` (version `0x20400`, 4 KiB SHA-256 page hashes and special slots), XML + DER entitlements, `Requirements`, and RFC 5652 ECDSA P-256 CMS `SignedData`.
 4. **Private staging & atomic swap:** Stages and verifies the signed bundle in a private directory before replacing the target atomically, keeping private key material in zeroized memory (`SecretPem`).
 5. **Optional `.ipa` packaging:** When `--output-ipa <out.ipa>` is set, builds a deterministic `Payload/<App>.app` `.ipa` archive.
-
-::: info Signature trust scope
-Profile verification checks integrity against the profile's embedded P-256 signer before evaluating policy; it does not establish Apple root CA trust. Live signing with a real Apple Developer distribution certificate remains an external verification gate.
-:::
 
 ### Verify or Dry-Run
 

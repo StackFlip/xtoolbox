@@ -20,12 +20,12 @@ By default, `lldb-setup` discovers the active Swift toolchain and Darwin SDK (`X
 
 ## Pure-Rust `.ips` Crash Symbolication (`xtoolbox symbolicate`)
 
-Symbolicate Apple JSON `.ips` crash reports directly on Linux or macOS without Xcode or `atos`, using pure-Rust thin and fat 64-bit Mach-O parsing:
+Symbolicate Apple JSON `.ips` crash reports directly on Linux or macOS without Xcode or `atos`. In v1, `xtoolbox symbolicate` takes thin and fat 64-bit Mach-O binaries directly (`LC_SYMTAB` symbol lookup) with optional `swift-demangle`:
 
 ```sh
 xtoolbox symbolicate ./MyApp-2026-12-14.ips --binary ./build/MyApp.app/MyApp
 
-# Supply multiple binaries/dSYMs and an explicit Swift demangler
+# Supply multiple 64-bit Mach-O binaries and an explicit Swift demangler
 xtoolbox symbolicate ./crash.ips \
   --binary ./MyApp \
   --binary ./Frameworks/CoreKit.framework/CoreKit \
@@ -35,6 +35,7 @@ xtoolbox symbolicate ./crash.ips \
 
 - Supports bounded inputs (`16 MiB` max `.ips` report, `256 MiB` max Mach-O binary).
 - Outputs app metadata, OS version, incident ID, exception type, symbolicated faulting thread frames, and `lastExceptionBacktrace` in text or `--json` mode.
+- **Post-v1 roadmap:** `.dSYM` bundle traversal and DWARF `file:line` symbolication are planned for after v1. In v1, pass 64-bit Mach-O binaries directly via `--binary`.
 
 ## Physical Devices (`xtoolbox device`)
 

@@ -39,7 +39,7 @@ const highlights: HighlightItem[] = [
     icon: 'upload',
     title: 'Signing & App Store Connect',
     description:
-      'Pure-Rust App Store distribution signing and chunked IPA uploads with API keys or web session cookies.',
+      'Chunked App Store Connect IPA uploads with API keys or web cookies, plus experimental pure-Rust signing (needs real-world testing).',
     link: '/guides/signing-and-upload',
   },
   {

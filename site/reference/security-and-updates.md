@@ -73,5 +73,6 @@ Before the first public `v1.0` tag is cut, the following external gates remain t
 
 - Production minisign keypair generation (`PRODUCTION_MINISIGN_PUBKEY` / `XTOOLBOX_MINISIGN_SECRET_KEY`).
 - Final `xsim` and `xdev` release sync and live hosted GitHub Actions CI / 4-target release runs.
-- Live Apple Developer account verification for IDMSA/SRP sign-in, live CDN downloads, real distribution signing certs, and authenticated App Store Connect IPA upload.
+- Live Apple Developer account verification for IDMSA/SRP sign-in, live CDN downloads, and authenticated App Store Connect IPA upload.
+- Real-world testing of `xtoolbox sign` beyond synthetic ECDSA P-256 test fixtures, including real Apple RSA-2048 distribution certificates and `.mobileprovision` profiles, certificate chains, Apple CDHash signed attributes, RFC 3161 timestamps, universal Mach-O binaries, and nested frameworks or extensions for production App Store submissions.
 - Rented-Mac spike before enabling live automated macOS Xcode/runtime provisioning in `xtoolbox setup`.
