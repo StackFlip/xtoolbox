@@ -5,13 +5,14 @@ runtimes (`Podman` or `Docker`), or macOS `xcrun simctl` passthrough in CI.
 
 ## Design Guarantees
 
-- **4-Target Coverage:** Supports `linux-x86_64` (`ubuntu-latest`),
-  `linux-aarch64` (`ubuntu-24.04-arm`), `macos-aarch64`, and `macos-x86_64`
-  passthrough.
+- **Supported Targets:** Supports `linux-x86_64` (`ubuntu-latest`),
+  `macos-aarch64`, and `macos-x86_64` passthrough. `linux-aarch64`
+  (`ubuntu-24.04-arm`) is currently rejected because the release template has
+  no matching Linux ARM64 `xsim` asset.
 - **Read-Only DMG Reference (`read-only-dmg: true`):** Simulator runtime DMGs
   are stored content-addressed under `DATA/apple/blobs/sha256/<sha256>` and
   referenced with `xtoolbox apple stage-runtime`. The 45 GB DMG is never unpacked
-  on runners.
+  on runners, and Apple Artifacts are never saved to hosted GitHub Actions caches.
 - **Zero `Xcode.xip` & Zero Interactive Auth (`no-xcode-touch: true`):** Runs
   with `CI=true` and `XTOOLBOX_NO_UPDATE_CHECK=1`, using either unauthenticated
   MobileAsset/Pallas simulator runtime downloads (`xtoolbox apple download`) or
@@ -27,18 +28,6 @@ runtimes (`Podman` or `Docker`), or macOS `xcrun simctl` passthrough in CI.
     engine: podman
     ios-runtime: "26.5"
     runtime-arch: universal
-    read-only-dmg: "true"
-    no-xcode-touch: "true"
-```
-
-### Linux ARM64 (`ubuntu-24.04-arm`)
-
-```yaml
-- uses: stackflip/setup-xsim@v1
-  with:
-    engine: podman
-    ios-runtime: "26.5"
-    runtime-arch: arm64
     read-only-dmg: "true"
     no-xcode-touch: "true"
 ```
@@ -65,7 +54,7 @@ runtimes (`Podman` or `Docker`), or macOS `xcrun simctl` passthrough in CI.
 | `read-only-dmg` | `true` | Must remain `true` (refuses 45 GB DMG unpacking). |
 | `no-xcode-touch` | `true` | Must remain `true` (refuses `Xcode.xip` or interactive Apple ID login). |
 | `xtoolbox-home` | `""` | Override `XTOOLBOX_HOME` root. |
-| `cache-runtimes` | `true` | Cache `DATA/apple/blobs/sha256` and `DATA/runtimes`. |
+| `cache-runtimes` | `false` | Deprecated and ignored. Apple Artifacts are never saved to hosted caches. |
 | `dry-run` | `false` | Emit JSON plan without network calls or container launches. |
 
 ## Outputs
@@ -75,7 +64,7 @@ runtimes (`Podman` or `Docker`), or macOS `xcrun simctl` passthrough in CI.
 | `xtoolbox-path` | Resolved `xtoolbox` binary path. |
 | `simctl-path` | `DATA/bin/simctl` on Linux or `/usr/bin/xcrun` on macOS. |
 | `engine` | `podman`, `docker`, or `macos-passthrough`. |
-| `runtime-path` | Staged `DATA/runtimes/ios/<version>` path (when requested). |
-| `platform` | `linux-x86_64`, `linux-aarch64`, `macos-aarch64`, or `macos-x86_64`. |
-| `read-only-dmg-mount` | Always `"true"`. |
+| `runtime-path` | Linux staging directory (`DATA/runtimes/ios/<version>`), empty when no runtime is requested or on macOS. |
+| `platform` | `linux-x86_64`, `macos-aarch64`, or `macos-x86_64`. |
+| `read-only-dmg-mount` | `"true"` only for a verified read-only kernel DMG mount; staging a reference alone returns `"false"`. |
 | `zero-xcode-input` | Always `"true"`. |
