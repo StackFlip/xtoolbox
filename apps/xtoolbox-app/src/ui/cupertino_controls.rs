@@ -28,9 +28,9 @@ pub enum CupertinoButtonVariant {
 /// Standard macOS control dimensions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CupertinoButtonSize {
-    /// 24px rounded rectangle (`rounded-[6px]`).
+    /// 26px Sequoia push button (`rounded-[6px]`).
     Medium,
-    /// 28px capsule (`rounded-full`).
+    /// 28px prominent Sequoia push button (`rounded-[7px]`).
     Large,
 }
 
@@ -104,7 +104,7 @@ pub fn cupertino_button(
 
     let sized = match size {
         CupertinoButtonSize::Medium => base.h(px(26.)).rounded(px(6.)),
-        CupertinoButtonSize::Large => base.h(px(28.)).min_w(px(48.)).px_4().rounded_full(),
+        CupertinoButtonSize::Large => base.h(px(28.)).min_w(px(48.)).px_4().rounded(px(7.)),
     };
 
     style_cupertino_button(sized, variant, disabled, tokens)
@@ -745,6 +745,42 @@ pub fn cupertino_warning_callout(
                 .text_size(px(12.))
                 .line_height(px(16.))
                 .text_color(tokens.label)
+                .child(message.into()),
+        )
+        .child(div().flex_none().child(action))
+}
+
+/// Renders a calm neutral info callout with a muted icon, wrapping message text,
+/// and a fixed-size trailing action.
+#[must_use]
+pub fn cupertino_info_callout(
+    message: impl Into<SharedString>,
+    icon: Icon,
+    action: AnyElement,
+    tokens: &CupertinoTokens,
+) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .px_4()
+        .py(px(10.))
+        .rounded(px(8.))
+        .bg(tokens.inset)
+        .border_1()
+        .border_color(tokens.separator)
+        .child(
+            div()
+                .flex_none()
+                .child(icon.size(px(15.)).text_color(tokens.label_secondary)),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .text_color(tokens.label_secondary)
                 .child(message.into()),
         )
         .child(div().flex_none().child(action))

@@ -5,7 +5,7 @@
 use std::process::{Command, Stdio};
 
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{App, Hsla, Rgba, SharedString, WindowAppearance, px, rgb};
+use gpui_kit::{Anchor, App, Hsla, Rgba, SharedString, WindowAppearance, px, rgb};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// User-selected window appearance preference.
@@ -672,6 +672,13 @@ fn apply_tokens_to_theme(
     theme.radius = px(6.);
     theme.radius_lg = px(10.);
     theme.focus_ring = true;
+    theme.notification.placement = Anchor::TopRight;
+    theme.notification.margins.top = px(40.);
+    theme.notification.margins.right = px(16.);
+    theme.notification.margins.bottom = px(72.);
+    theme.notification.margins.left = px(16.);
+    theme.notification.width = px(320.);
+    theme.notification.max_items = 3;
 
     apply_surface_colors(theme, tokens);
     apply_control_colors(theme, tokens);

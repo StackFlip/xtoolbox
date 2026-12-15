@@ -10,13 +10,13 @@ use std::process::Command;
 
 use xtoolbox_core::CoreError;
 use xtoolbox_core::apple_auth::{
-    AppleCredentials, IdmsaAuthState, IdmsaClient, IdmsaConfig, KeyringBackend as _, OsKeyring,
-    SecretString, persist_session_if_supported,
+    AppleCredentials, IdmsaAuthState, IdmsaClient, IdmsaConfig, KeyringBackend as _,
+    KeyringProbeEnv, OsKeyring, SecretString, persist_session_if_supported,
 };
 use xtoolbox_core::apple_store::AppleArtifactKind;
 use xtoolbox_core::completions::{
     CompletionInstallOutcome, CompletionShell, ShellDetectionEnv, detect_current_shell,
-    install_completion, is_completion_installed,
+    install_all_completions, install_completion, is_completion_installed,
 };
 use xtoolbox_core::config::ToolboxConfig;
 use xtoolbox_core::dev_onboarding::OnboardingEnvSnapshot;
@@ -29,7 +29,8 @@ use xtoolbox_core::setup::{SetupState, SetupStep, StepStatus};
 use xtoolbox_core::xsim::{
     ContainerEngine, DistroFamily, EngineProbe, RECOMMENDED_IOS_RUNTIME_ARM64,
     RECOMMENDED_IOS_RUNTIME_X86_64, detect_host_distro, install_plan_for_distro,
-    probe_host_engines, recommended_ios_runtime_for_arch, usbmuxd_install_argv_for_distro,
+    probe_host_engines, recommended_ios_runtime_for_arch, secret_tool_install_argv_for_distro,
+    usbmuxd_install_argv_for_distro,
 };
 
 use crate::daemon::DaemonShellSnapshot;
@@ -216,22 +217,25 @@ pub enum TaskStatus {
 /// Individual step items supported by the sequential Core Components installer queue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CoreInstallItem {
+    /// Linux `usbmuxd` system daemon installed via validated `pkexec`.
+    Usbmuxd,
+    /// Linux `secret-tool` (`libsecret`) package installed via validated `pkexec`.
+    Keyring,
     /// Managed `xtool` `AppImage` / binary.
     Xtool,
     /// Managed Swift toolchain (`swiftly` / pinned Swift).
     Swift,
-    /// Linux `usbmuxd` system daemon installed via validated `pkexec`.
-    Usbmuxd,
 }
 
 impl CoreInstallItem {
-    /// Display label used in progress banners (`xtool`, `Swift`, `usbmuxd`).
+    /// Display label used in progress banners (`usbmuxd`, `OS Keyring`, `xtool`, `Swift`).
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
+            Self::Usbmuxd => "usbmuxd",
+            Self::Keyring => "OS Keyring",
             Self::Xtool => "xtool",
             Self::Swift => "Swift",
-            Self::Usbmuxd => "usbmuxd",
         }
     }
 
@@ -239,14 +243,14 @@ impl CoreInstallItem {
     #[must_use]
     pub const fn component_id(self) -> Option<ComponentId> {
         match self {
+            Self::Usbmuxd | Self::Keyring => None,
             Self::Xtool => Some(ComponentId::Xtool),
             Self::Swift => Some(ComponentId::Swift),
-            Self::Usbmuxd => None,
         }
     }
 }
 
-/// Sequential batch queue installing `xtool` -> `Swift` -> Linux `usbmuxd` one at a time.
+/// Sequential batch queue installing missing Linux packages then `xtool` -> `Swift` one at a time.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct CoreInstallQueueState {
     /// Active item currently running, if any.
@@ -261,6 +265,8 @@ pub struct CoreInstallQueueState {
     pub progress_fraction: Option<f32>,
     /// Human-readable live readout (for example `"xtool · 42% · 38.4 / 91.0 MB"`).
     pub progress_label: String,
+    /// Non-secret item failures collected while draining the queue.
+    pub failures: Vec<String>,
 }
 
 impl CoreInstallQueueState {
@@ -269,11 +275,17 @@ impl CoreInstallQueueState {
         self.pending = items.into_iter().collect();
         self.total_items = self.pending.len();
         self.completed_count = 0;
+        self.failures.clear();
         self.current = self.pending.pop_front();
         self.progress_fraction = Some(0.0);
         self.progress_label = self
             .current
             .map_or_else(String::new, |item| format!("Starting {}…", item.label()));
+    }
+
+    /// Records a sanitized per-item failure without aborting the remaining queue.
+    pub fn record_failure(&mut self, message: String) {
+        self.failures.push(message);
     }
 
     /// Marks the active item finished and advances to the next queued item, if any.
@@ -290,7 +302,7 @@ impl CoreInstallQueueState {
         self.current
     }
 
-    /// Clears the queue completely (e.g., on failure or batch finish).
+    /// Clears the queue completely (e.g., on finish).
     pub fn clear(&mut self) {
         self.current = None;
         self.pending.clear();
@@ -298,6 +310,7 @@ impl CoreInstallQueueState {
         self.completed_count = 0;
         self.progress_fraction = None;
         self.progress_label.clear();
+        self.failures.clear();
     }
 
     /// Returns `true` while any core component item is actively installing or queued.
@@ -454,6 +467,8 @@ pub struct SetupHostProbe {
     pub detected_shell: Option<CompletionShell>,
     /// Shells whose `xtoolbox` auto-completion scripts are currently installed.
     pub installed_completions: BTreeSet<CompletionShell>,
+    /// Whether the OS keyring (`secret-tool` / `security`) is usable for Apple sessions.
+    pub keyring_ready: bool,
 }
 
 impl SetupHostProbe {
@@ -478,6 +493,7 @@ impl SetupHostProbe {
             apple_status: AppleSignInStatus::SignedOut,
             detected_shell: detect_current_shell(&ShellDetectionEnv::from_process()),
             installed_completions: BTreeSet::new(),
+            keyring_ready: is_macos,
         }
     }
 
@@ -504,6 +520,13 @@ impl SetupHostProbe {
             doc_ctx.path_env = Some(p.to_os_string());
         }
         info.local_doctor = Some(run_doctor(&doc_ctx));
+        info.keyring_ready = info.is_macos
+            || OsKeyring::new(
+                KeyringProbeEnv::from_process(),
+                path_env.map(OsStr::to_os_string),
+            )
+            .availability()
+            .available;
         info.apple_status = check_apple_sign_in_status(paths);
 
         let user_home = (!is_sandboxed)
@@ -814,24 +837,28 @@ pub fn is_simulator_runtime_ready(
     })
 }
 
-/// Computes the ordered list of missing core items (`xtool` -> `Swift` -> Linux `usbmuxd`).
+/// Computes the ordered list of missing core items: Linux host packages (`usbmuxd`,
+/// `OS Keyring`) first, followed by managed toolchains (`xtool` -> `Swift`).
 #[must_use]
 pub fn missing_core_install_items(
     snapshot: Option<&DaemonShellSnapshot>,
     probe: &SetupHostProbe,
 ) -> Vec<CoreInstallItem> {
     let mut items = Vec::new();
-    if !is_component_installed(snapshot, "xtool") {
-        items.push(CoreInstallItem::Xtool);
-    }
-    if !is_component_installed(snapshot, "swift") {
-        items.push(CoreInstallItem::Swift);
-    }
     if !probe.is_macos
         && !is_usbmuxd_ready(snapshot, probe)
         && !pkexec_usbmuxd_argv(probe.distro).is_empty()
     {
         items.push(CoreInstallItem::Usbmuxd);
+    }
+    if !probe.is_macos && !probe.keyring_ready && !pkexec_keyring_argv(probe.distro).is_empty() {
+        items.push(CoreInstallItem::Keyring);
+    }
+    if !is_component_installed(snapshot, "xtool") {
+        items.push(CoreInstallItem::Xtool);
+    }
+    if !is_component_installed(snapshot, "swift") {
+        items.push(CoreInstallItem::Swift);
     }
     items
 }
@@ -962,6 +989,30 @@ pub fn install_setup_completion(
     install_completion(shell, paths, user_home.as_deref(), is_sandboxed)
 }
 
+/// Installs shell auto-completions for all supported shells (`Bash`, `Zsh`, `Fish`, `Nushell`)
+/// in one pass, respecting `--sandbox` isolation.
+///
+/// # Errors
+///
+/// Propagates [`CoreError::Io`] on directory or atomic write errors.
+pub fn install_all_setup_completions(
+    paths: &ToolboxPaths,
+    is_sandboxed: bool,
+) -> Result<Vec<CompletionInstallOutcome>, CoreError> {
+    let user_home = (!is_sandboxed)
+        .then(|| OnboardingEnvSnapshot::from_process().home)
+        .flatten();
+    install_all_completions(paths, user_home.as_deref(), is_sandboxed)
+}
+
+/// Returns `true` when completion scripts for all supported shells are present.
+#[must_use]
+pub fn all_completions_installed(probe: &SetupHostProbe) -> bool {
+    CompletionShell::ALL
+        .iter()
+        .all(|shell| probe.installed_completions.contains(shell))
+}
+
 /// Returns the user-copyable CLI command to install completions for `shell`.
 #[must_use]
 pub fn completion_cli_command(shell: CompletionShell, is_sandboxed: bool) -> String {
@@ -993,7 +1044,17 @@ pub fn should_show_resume_setup_banner(
 /// Returns the non-interactive `pkexec` argument vector for installing only `usbmuxd` on `distro`.
 #[must_use]
 pub fn pkexec_usbmuxd_argv(distro: DistroFamily) -> Vec<String> {
-    let sudo_argv = usbmuxd_install_argv_for_distro(distro);
+    pkexec_from_sudo(&usbmuxd_install_argv_for_distro(distro))
+}
+
+/// Returns the non-interactive `pkexec` argument vector for installing `secret-tool` (`libsecret`)
+/// on `distro`.
+#[must_use]
+pub fn pkexec_keyring_argv(distro: DistroFamily) -> Vec<String> {
+    pkexec_from_sudo(&secret_tool_install_argv_for_distro(distro))
+}
+
+fn pkexec_from_sudo(sudo_argv: &[String]) -> Vec<String> {
     if sudo_argv.is_empty() {
         return Vec::new();
     }
@@ -1180,6 +1241,17 @@ pub fn usbmuxd_cli_command(distro: DistroFamily) -> String {
     let argv = usbmuxd_install_argv_for_distro(distro);
     if argv.is_empty() {
         String::from("# Install usbmuxd using your distro package manager")
+    } else {
+        argv.join(" ")
+    }
+}
+
+/// Returns the user-copyable CLI command to install `secret-tool` (`libsecret`) on `distro`.
+#[must_use]
+pub fn keyring_cli_command(distro: DistroFamily) -> String {
+    let argv = secret_tool_install_argv_for_distro(distro);
+    if argv.is_empty() {
+        String::from("# Install libsecret / secret-tool using your distro package manager")
     } else {
         argv.join(" ")
     }
@@ -1387,6 +1459,9 @@ mod tests {
             completion_cli_command(CompletionShell::Zsh, true),
             "xtoolbox completions install --shell zsh --config-only"
         );
+
+        let all = install_all_setup_completions(&paths, true).unwrap();
+        assert_eq!(all.len(), CompletionShell::ALL.len());
     }
 
     #[test]
@@ -1395,6 +1470,18 @@ mod tests {
         assert_eq!(valid, vec!["pkexec", "apt-get", "install", "-y", "usbmuxd"]);
         assert!(validate_pkexec_argv(&valid).is_ok());
         assert!(build_validated_pkexec_command(&valid).is_ok());
+
+        let valid_keyring = pkexec_keyring_argv(DistroFamily::DebianUbuntu);
+        assert_eq!(
+            valid_keyring,
+            vec!["pkexec", "apt-get", "install", "-y", "libsecret-tools"]
+        );
+        assert!(validate_pkexec_argv(&valid_keyring).is_ok());
+        assert!(build_validated_pkexec_command(&valid_keyring).is_ok());
+        assert_eq!(
+            keyring_cli_command(DistroFamily::DebianUbuntu),
+            "sudo apt-get install -y libsecret-tools"
+        );
 
         // Negative cases: missing pkexec, raw sh, whitespace, and shell metacharacters.
         assert!(validate_pkexec_argv(&[]).is_err());
@@ -1459,9 +1546,34 @@ mod tests {
         queue.start_batch(vec![CoreInstallItem::Xtool, CoreInstallItem::Swift]);
         assert_eq!(queue.current, Some(CoreInstallItem::Xtool));
         assert!(queue.is_active());
+        queue.record_failure(String::from("xtool: offline"));
         assert_eq!(queue.advance(), Some(CoreInstallItem::Swift));
         assert_eq!(queue.completed_count, 1);
+        assert_eq!(queue.failures, vec![String::from("xtool: offline")]);
         assert_eq!(queue.advance(), None);
         assert!(!queue.is_active());
+        queue.clear();
+        assert_eq!(queue.failures, [] as [String; 0]);
+
+        let (_dir, paths) = temp_paths();
+        let mut probe = SetupHostProbe::fast_local(&paths);
+        probe.is_macos = false;
+        probe.distro = DistroFamily::DebianUbuntu;
+        probe.keyring_ready = false;
+        assert_eq!(
+            missing_core_install_items(None, &probe),
+            vec![
+                CoreInstallItem::Usbmuxd,
+                CoreInstallItem::Keyring,
+                CoreInstallItem::Xtool,
+                CoreInstallItem::Swift,
+            ]
+        );
+        probe.keyring_ready = true;
+        assert!(!all_completions_installed(&probe));
+        for shell in CompletionShell::ALL {
+            probe.installed_completions.insert(shell);
+        }
+        assert!(all_completions_installed(&probe));
     }
 }

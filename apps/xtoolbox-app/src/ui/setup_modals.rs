@@ -21,7 +21,6 @@ use crate::ui::cupertino_controls::{
     CupertinoButtonLabel, CupertinoButtonSize, CupertinoButtonVariant, cupertino_button,
     cupertino_inline_error, cupertino_modal_backdrop, cupertino_modal_card,
 };
-use crate::ui::cupertino_toast::ToastKind;
 use crate::ui::shell_view::AppShellWindow;
 
 /// Number of digits in an Apple trusted-device verification code.
@@ -229,11 +228,12 @@ impl AppShellWindow {
         }
         self.apple_email_input
             .update(cx, |input, cx| input.set_value("", window, cx));
-        self.push_toast(
-            ToastKind::Success,
-            "Apple Account",
-            format!("Signed in as {account}. Your session is stored in the OS keyring."),
+        Self::push_status_toast(
+            window,
             cx,
+            true,
+            "Apple Account",
+            format!("Signed in as {account}. Click Download to fetch Xcode."),
         );
         self.setup_ui.host_probe.apple_status = AppleSignInStatus::SignedIn { account };
         self.trigger_host_probe(cx);
@@ -260,18 +260,21 @@ impl AppShellWindow {
                 .background_executor()
                 .spawn(async move { execute_apple_sign_out(&paths, &account) })
                 .await;
-            drop(this.update_in(cx, |shell, _, cx| {
+            drop(this.update_in(cx, |shell, window, cx| {
                 match result {
                     Ok(()) => {
                         shell.setup_ui.host_probe.apple_status = AppleSignInStatus::SignedOut;
-                        shell.push_toast(
-                            ToastKind::Success,
-                            "Apple Account",
-                            "Signed out and removed the session from your OS keyring.",
+                        Self::push_status_toast(
+                            window,
                             cx,
+                            true,
+                            "Apple Account",
+                            String::from("Signed out of Apple Account."),
                         );
                     }
-                    Err(error) => shell.push_toast(ToastKind::Error, "Apple Account", error, cx),
+                    Err(error) => {
+                        Self::push_status_toast(window, cx, false, "Apple Account", error);
+                    }
                 }
                 shell.trigger_host_probe(cx);
                 cx.notify();
@@ -366,7 +369,7 @@ impl AppShellWindow {
         cupertino_modal_card(tokens)
             .child(self.render_modal_header(
                 AppIcon::AppleKeyring,
-                "Sign in with Apple Account",
+                "Sign in to Download Xcode",
                 tokens,
             ))
             .child(modal_body_text(TRUST_NOTE, tokens))

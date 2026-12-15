@@ -1,11 +1,12 @@
 //! Milestone 1 Cupertino split-view desktop shell hosting the 30-icon `AppIcon`
 //! sidebar, live OS & override theme synchronization, async daemon auto-start,
-//! and the **Setup**, **Appearance**, and **About** views, plus the floating
-//! toast stack and Setup modal layer rendered above both root modes.
+//! and the **Setup**, **Appearance**, and **About** views, plus the Setup modal
+//! layer.
 
 use gpui_kit::component::color_picker::{ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::{WindowExt as _, notification::Notification};
 use gpui_kit::{
     App, Bounds, Div, Entity, FocusHandle, FontWeight, KeyDownEvent, Render, SharedString,
     TitlebarOptions, Window, WindowAppearance, WindowBounds, WindowOptions, div, prelude::*, px,
@@ -29,7 +30,6 @@ use crate::theme::fonts::{
 use crate::theme::icons::{IconRegistry, default_icon_svg_search_dirs};
 use crate::theme::phosphor_assets::AppAssets;
 use crate::ui::cupertino_controls::cupertino_pill;
-use crate::ui::cupertino_toast::CupertinoToast;
 use crate::ui::nav::{NavGroup, NavSection};
 use xtoolbox_core::manifest::Channel;
 use xtoolbox_core::setup::load_setup_state;
@@ -60,9 +60,6 @@ pub struct AppShellWindow {
     pub(super) checking_updates: bool,
     pub(super) last_update_summary: Option<String>,
     pub(super) focus_handle: FocusHandle,
-    /// Active floating toasts, oldest first (see `cupertino_toast`).
-    pub(super) toasts: Vec<CupertinoToast>,
-    pub(super) next_toast_id: u64,
     pub(super) apple_email_input: Entity<InputState>,
     /// Masked; cleared immediately on submit, cancel, and `Escape`.
     pub(super) apple_password_input: Entity<InputState>,
@@ -138,8 +135,6 @@ impl AppShellWindow {
             checking_updates: false,
             last_update_summary: None,
             focus_handle: cx.focus_handle(),
-            toasts: Vec::new(),
-            next_toast_id: 0,
             apple_email_input: inputs.email,
             apple_password_input: inputs.password,
             apple_2fa_input: inputs.two_factor,
@@ -238,6 +233,21 @@ impl AppShellWindow {
             &self.typography.mono_family,
             cx,
         );
+    }
+
+    pub(super) fn push_status_toast(
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+        ok: bool,
+        title: &'static str,
+        message: String,
+    ) {
+        let note = if ok {
+            Notification::success(message).title(title)
+        } else {
+            Notification::error(message).title(title)
+        };
+        window.push_notification(note.autohide(true), cx);
     }
 
     pub(super) fn select_section(&mut self, section: NavSection, cx: &mut Context<'_, Self>) {
@@ -683,10 +693,7 @@ impl Render for AppShellWindow {
                     .child(self.render_content_pane(window, &tokens, cx)),
             ),
         };
-        // Modal first, toasts last: banners stay visible above any dialog.
-        content
-            .when_some(self.render_setup_overlay(&tokens, cx), ParentElement::child)
-            .when_some(self.render_toast_overlay(&tokens, cx), ParentElement::child)
+        content.when_some(self.render_setup_overlay(&tokens, cx), ParentElement::child)
     }
 }
 

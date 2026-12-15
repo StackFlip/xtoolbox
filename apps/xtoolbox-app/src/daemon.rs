@@ -379,6 +379,115 @@ pub fn run_xcode_download(
     ))
 }
 
+const MAX_CLI_STDERR_CHARS: usize = 220;
+
+fn redact_url_queries(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut in_url = false;
+    let mut skip_query = false;
+    for ch in line.chars() {
+        let is_delim = ch.is_whitespace() || matches!(ch, '\'' | '"' | ')' | '>' | ']');
+        if is_delim {
+            in_url = false;
+            skip_query = false;
+        } else if in_url && ch == '?' {
+            skip_query = true;
+            continue;
+        }
+        if skip_query {
+            continue;
+        }
+        out.push(if ch.is_control() { ' ' } else { ch });
+        if out.ends_with("http://") || out.ends_with("https://") {
+            in_url = true;
+        }
+    }
+    out
+}
+
+/// Extracts a bounded, non-secret single-line summary from `xtoolbox` CLI stderr.
+#[must_use]
+pub fn sanitize_cli_stderr(stderr: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(stderr);
+    let raw_line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let stripped = raw_line
+        .strip_prefix("xtoolbox:")
+        .map_or(raw_line, str::trim);
+    let lower = stripped.to_ascii_lowercase();
+    for secret_marker in [
+        "password",
+        "myacinfo",
+        "itctx",
+        "adcdownloadauth",
+        "begin private key",
+        "authorization",
+        "bearer ",
+    ] {
+        if lower.contains(secret_marker) {
+            return None;
+        }
+    }
+    let cleaned = redact_url_queries(stripped);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(MAX_CLI_STDERR_CHARS).collect())
+}
+
+/// Constructs an isolated `xtoolbox install <component> --json` command.
+#[must_use]
+pub fn build_component_install_command(
+    binary: &Path,
+    paths: &ToolboxPaths,
+    sandbox_home: Option<&Path>,
+    component: ComponentId,
+) -> Command {
+    let mut command = Command::new(binary);
+    command
+        .args(["install", component.as_str(), "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    isolate_toolbox_env(&mut command, paths, sandbox_home);
+    strip_asc_secrets(&mut command);
+    command
+}
+
+/// Installs a managed component (`xtool`, `swift`) via `xtoolbox install` in an isolated
+/// environment, surfacing sanitized CLI stderr details on failure.
+///
+/// # Errors
+///
+/// Returns [`CoreError`] if spawning `xtoolbox` fails or the install exits non-zero.
+pub fn run_component_install(
+    paths: &ToolboxPaths,
+    sandbox_home: Option<&Path>,
+    current_exe: Option<&Path>,
+    component: ComponentId,
+) -> Result<(), CoreError> {
+    let binary = resolve_xtoolbox_binary(current_exe, Some(paths));
+    let mut command = build_component_install_command(&binary, paths, sandbox_home, component);
+    let output = command
+        .output()
+        .map_err(|err| CoreError::io("run xtoolbox install", &binary, &err))?;
+    if !output.status.success() {
+        let fallback = || {
+            let code = output
+                .status
+                .code()
+                .map_or_else(|| String::from("signal"), |c| c.to_string());
+            format!(
+                "xtoolbox install {} exited with status {code}",
+                component.as_str()
+            )
+        };
+        let message = sanitize_cli_stderr(&output.stderr).unwrap_or_else(fallback);
+        return Err(CoreError::ConfigInvalid { message });
+    }
+    Ok(())
+}
+
 /// Executes an allowlisted `pkexec` distro package-manager command built by [`build_validated_pkexec_command`].
 ///
 /// # Errors
@@ -985,6 +1094,44 @@ mod tests {
                 "bad account"
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn component_install_command_isolates_env_and_sanitizes_stderr() {
+        let dir = TempDir::new().unwrap();
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(dir.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        let cmd = build_component_install_command(
+            Path::new("/usr/bin/xtoolbox"),
+            &paths,
+            Some(dir.path()),
+            ComponentId::Xtool,
+        );
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, vec!["install", "xtool", "--json"]);
+
+        let msg = sanitize_cli_stderr(
+            b"\n  xtoolbox: download failed for 'https://xtoolbox.dev/manifests/stable/manifest.json?sig=secret': offline\n",
+        )
+        .unwrap();
+        assert_eq!(
+            msg,
+            "download failed for 'https://xtoolbox.dev/manifests/stable/manifest.json': offline"
+        );
+        assert_eq!(sanitize_cli_stderr(b"   \n "), None);
+        assert_eq!(sanitize_cli_stderr(b"xtoolbox: myacinfo=secret"), None);
+        assert_eq!(sanitize_cli_stderr(b"Bearer topsecret"), None);
+        let long_msg = format!("xtoolbox: {}", "a".repeat(300));
+        assert_eq!(
+            sanitize_cli_stderr(long_msg.as_bytes()).unwrap().len(),
+            MAX_CLI_STDERR_CHARS
         );
     }
 }

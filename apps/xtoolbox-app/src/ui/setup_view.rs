@@ -22,7 +22,7 @@ use xtoolbox_core::xsim::{
 };
 
 use crate::daemon::{
-    DaemonShellSnapshot, connect_or_start_daemon, run_ios_runtime_download,
+    DaemonShellSnapshot, connect_or_start_daemon, run_component_install, run_ios_runtime_download,
     run_validated_pkexec_argv, run_xcode_download,
 };
 use crate::prefs::{
@@ -31,22 +31,22 @@ use crate::prefs::{
 };
 use crate::setup_flow::{
     AppleSignInStatus, CMD_COMPLETIONS, CMD_CORE, CMD_ENGINE, CMD_SHELL, CMD_SIMULATOR, CMD_XCODE,
-    CoreInstallItem, RootMode, SetupHostProbe, SetupPane, TaskStatus, can_continue_core_components,
-    completion_cli_command, component_active_version, display_ios_runtime_short, effective_doctor,
-    engine_cli_command, has_doctor_failure, install_setup_completion, ios_download_arch_arg,
-    ios_runtime_cli_command, is_simulator_runtime_ready, is_usbmuxd_ready, is_xcode_ready,
-    missing_core_install_items, pkexec_usbmuxd_argv, poll_component_download_progress,
-    shell_source_command, usbmuxd_cli_command,
+    CoreInstallItem, RootMode, SetupHostProbe, SetupPane, TaskStatus, all_completions_installed,
+    can_continue_core_components, completion_cli_command, component_active_version,
+    display_ios_runtime_short, effective_doctor, engine_cli_command, has_doctor_failure,
+    install_all_setup_completions, ios_download_arch_arg, ios_runtime_cli_command,
+    is_simulator_runtime_ready, is_usbmuxd_ready, is_xcode_ready, keyring_cli_command,
+    missing_core_install_items, pkexec_keyring_argv, pkexec_usbmuxd_argv,
+    poll_component_download_progress, shell_source_command, usbmuxd_cli_command,
 };
 use crate::theme::cupertino::CupertinoTokens;
 use crate::theme::icons::AppIcon;
 use crate::ui::cupertino_controls::{
     CupertinoButtonLabel, CupertinoButtonSize, CupertinoButtonVariant, command_drawer_well,
-    cupertino_button, cupertino_pill, cupertino_segment_button, cupertino_segmented_bar,
-    cupertino_settings_group, cupertino_tinted_button, cupertino_warning_callout,
-    inline_progress_bar, step_dots, tabular_font,
+    cupertino_button, cupertino_info_callout, cupertino_pill, cupertino_segment_button,
+    cupertino_segmented_bar, cupertino_settings_group, cupertino_tinted_button,
+    cupertino_warning_callout, inline_progress_bar, step_dots, tabular_font,
 };
-use crate::ui::cupertino_toast::ToastKind;
 use crate::ui::nav::NavSection;
 use crate::ui::shell_view::AppShellWindow;
 
@@ -56,7 +56,6 @@ const POLL_INTERVAL: Duration = Duration::from_millis(180);
 const STAGE_MAX_WIDTH: f32 = 600.0;
 /// Maximum number of non-passing host checks listed under Host Readiness.
 const MAX_LISTED_HOST_ISSUES: usize = 4;
-const COMPLETIONS_HINT: &str = "installs command-line tab completion";
 
 /// One entry of the unified Core Components checklist.
 struct CoreChecklistItem {
@@ -321,7 +320,7 @@ impl AppShellWindow {
             label: format!("Installing {} ({step_num} of {total})…", item.label()),
         };
 
-        let client = self.daemon_client.clone();
+        let paths = self.launch.paths.clone();
         let sandbox_home = self.launch.sandbox_root.clone();
         let current_exe = self.launch.current_exe.clone();
         let distro = self.setup_ui.host_probe.distro;
@@ -332,7 +331,7 @@ impl AppShellWindow {
                 .spawn(async move {
                     execute_core_item_install(
                         item,
-                        &client,
+                        &paths,
                         sandbox_home.as_deref(),
                         current_exe.as_deref(),
                         distro,
@@ -358,29 +357,29 @@ impl AppShellWindow {
             Ok(()) => {
                 self.trigger_daemon_connect(false, cx);
                 self.trigger_host_probe(cx);
-                if self.setup_ui.install_queue.advance().is_some() {
-                    self.run_active_core_install_item(window, cx);
-                } else {
-                    self.setup_ui.install_queue.clear();
-                    self.setup_ui.task_status = TaskStatus::Succeeded {
-                        message: String::from("Core component installation finished."),
-                    };
-                    Self::push_status_toast(
-                        window,
-                        cx,
-                        true,
-                        "Core Components",
-                        String::from("Core component installation finished."),
-                    );
-                }
             }
             Err(err) => {
-                self.setup_ui.install_queue.clear();
-                let msg = format!("Failed installing {}: {err}", item.label());
-                self.setup_ui.task_status = TaskStatus::Failed {
+                self.setup_ui
+                    .install_queue
+                    .record_failure(format!("{}: {err}", item.label()));
+            }
+        }
+        if self.setup_ui.install_queue.advance().is_some() {
+            self.run_active_core_install_item(window, cx);
+        } else {
+            let failures = std::mem::take(&mut self.setup_ui.install_queue.failures);
+            self.setup_ui.install_queue.clear();
+            if failures.is_empty() {
+                let msg = String::from("Core component installation finished.");
+                self.setup_ui.task_status = TaskStatus::Succeeded {
                     message: msg.clone(),
                 };
-                Self::push_status_toast(window, cx, false, "Core Components", msg);
+                Self::push_status_toast(window, cx, true, "Core Components", msg);
+            } else {
+                // Shown inline via render_task_banner; avoid duplicate error toast.
+                self.setup_ui.task_status = TaskStatus::Failed {
+                    message: failures.join(" · "),
+                };
             }
         }
         cx.notify();
@@ -478,10 +477,7 @@ impl AppShellWindow {
                         shell.trigger_daemon_connect(false, cx);
                     }
                     Err(err) => {
-                        shell.setup_ui.task_status = TaskStatus::Failed {
-                            message: err.clone(),
-                        };
-                        Self::push_status_toast(window, cx, false, "Container Engine", err);
+                        shell.setup_ui.task_status = TaskStatus::Failed { message: err };
                     }
                 }
                 cx.notify();
@@ -594,10 +590,7 @@ impl AppShellWindow {
                 self.trigger_daemon_connect(false, cx);
             }
             Err(err) => {
-                self.setup_ui.task_status = TaskStatus::Failed {
-                    message: err.clone(),
-                };
-                Self::push_status_toast(window, cx, false, toast_title, err);
+                self.setup_ui.task_status = TaskStatus::Failed { message: err };
             }
         }
         cx.notify();
@@ -657,38 +650,40 @@ impl AppShellWindow {
         cx.notify();
     }
 
-    /// Installs tab completions for the selected shell on the background
-    /// executor, then refreshes the host probe and reports the written path.
+    /// Installs tab completions for all supported shells (`Bash`, `Zsh`, `Fish`,
+    /// `Nushell`) on the background executor, then refreshes the host probe.
     pub(super) fn install_shell_completion(
         &mut self,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let shell = self.setup_ui.selected_completion_shell;
         let paths = self.launch.paths.clone();
         let is_sandboxed = self.launch.sandbox_root.is_some();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    install_setup_completion(shell, &paths, is_sandboxed)
-                        .map(|outcome| {
-                            format!(
-                                "Installed {} completions at {}. {}",
-                                shell.label(),
-                                outcome.installed_path.display(),
-                                outcome.activation_hint
-                            )
+                    install_all_setup_completions(&paths, is_sandboxed)
+                        .map(|_| {
+                            String::from("Installed completions for Bash, Zsh, Fish, and Nushell.")
                         })
                         .map_err(|err| err.to_string())
                 })
                 .await;
-            drop(this.update_in(cx, |win, _, cx| {
+            drop(this.update_in(cx, |win, window, cx| {
                 match result {
                     Ok(message) => {
-                        win.push_toast(ToastKind::Success, "Shell Auto-Completions", message, cx);
+                        Self::push_status_toast(
+                            window,
+                            cx,
+                            true,
+                            "Shell Auto-Completions",
+                            message,
+                        );
                     }
-                    Err(err) => win.push_toast(ToastKind::Error, "Shell Auto-Completions", err, cx),
+                    Err(err) => {
+                        Self::push_status_toast(window, cx, false, "Shell Auto-Completions", err);
+                    }
                 }
                 win.trigger_host_probe(cx);
                 cx.notify();
@@ -1619,14 +1614,39 @@ impl AppShellWindow {
         cx: &mut Context<'_, Self>,
     ) -> Div {
         let probe = &self.setup_ui.host_probe;
-        let shell = self.setup_ui.selected_completion_shell;
-        let installed = probe.installed_completions.contains(&shell);
+        let installed = all_completions_installed(probe);
+        let cli_shell = probe.detected_shell.unwrap_or(CompletionShell::Bash);
         let drawer_open = self.setup_ui.is_command_open(CMD_COMPLETIONS);
         let detail = probe.detected_shell.map_or_else(
-            || format!("Shell not detected · {COMPLETIONS_HINT}"),
-            |detected| format!("Detected: {} · {COMPLETIONS_HINT}", detected.label()),
+            || String::from("Installs tab completions for Bash, Zsh, Fish, and Nushell."),
+            |detected| {
+                format!(
+                    "Detected {} · installs tab completions for Bash, Zsh, Fish, and Nushell.",
+                    detected.label()
+                )
+            },
         );
         let heading_pill = installed.then(|| cupertino_pill("Installed", tokens.ok, tokens));
+        let action_btn = Self::render_completions_action_button(installed, tokens, cx);
+
+        let label_col = div()
+            .flex()
+            .flex_col()
+            .gap(px(3.))
+            .min_w_0()
+            .flex_1()
+            .child(row_heading_opt(
+                "Shell Auto-Completions",
+                heading_pill,
+                tokens,
+            ))
+            .child(row_detail(detail, tokens))
+            .child(Self::render_command_toggle_link(
+                CMD_COMPLETIONS,
+                drawer_open,
+                tokens,
+                cx,
+            ));
 
         div()
             .flex()
@@ -1637,53 +1657,23 @@ impl AppShellWindow {
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap(px(3.))
-                    .min_w_0()
-                    .child(row_heading_opt(
-                        "Shell Auto-Completions",
-                        heading_pill,
-                        tokens,
-                    ))
-                    .child(row_detail(detail, tokens)),
+                    .items_start()
+                    .gap_3()
+                    .child(label_col)
+                    .child(div().flex_none().pt(px(1.)).child(action_btn)),
             )
-            .child(Self::render_completion_controls(
-                shell, installed, tokens, cx,
-            ))
-            .child(Self::render_command_toggle_link(
-                CMD_COMPLETIONS,
-                drawer_open,
-                tokens,
-                cx,
-            ))
             .when(drawer_open, |this| {
-                let cmd = completion_cli_command(shell, self.launch.sandbox_root.is_some());
+                let cmd = completion_cli_command(cli_shell, self.launch.sandbox_root.is_some());
                 this.child(self.render_drawer_box(CMD_COMPLETIONS, cmd, tokens, cx))
             })
     }
 
-    fn render_completion_controls(
-        selected: CompletionShell,
+    fn render_completions_action_button(
         installed: bool,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
-    ) -> Div {
-        let mut switcher = cupertino_segmented_bar(tokens);
-        for shell in CompletionShell::ALL {
-            switcher = switcher.child(
-                cupertino_segment_button(
-                    SharedString::from(format!("setup-completion-{}", shell.as_str())),
-                    shell.label(),
-                    shell == selected,
-                    tokens,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.setup_ui.selected_completion_shell = shell;
-                    cx.notify();
-                })),
-            );
-        }
-        let install_btn = if installed {
+    ) -> Stateful<Div> {
+        let btn = if installed {
             cupertino_button(
                 "setup-install-completions",
                 CupertinoButtonLabel::Text("Reinstall"),
@@ -1700,19 +1690,10 @@ impl AppShellWindow {
                 false,
                 tokens,
             )
-        }
-        .on_click(cx.listener(|this, _, window, cx| {
+        };
+        btn.on_click(cx.listener(|this, _, window, cx| {
             this.install_shell_completion(window, cx);
-        }));
-
-        div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .child(switcher)
-            .child(install_btn)
+        }))
     }
 
     fn render_apple_pane(&self, tokens: &CupertinoTokens, cx: &mut Context<'_, Self>) -> Div {
@@ -1730,7 +1711,7 @@ impl AppShellWindow {
                     .child(self.render_ios_runtime_optional_row(tokens, cx)),
             )
             .when(show_intel_warning, |this| {
-                this.child(Self::render_intel_27_warning_callout(tokens, cx))
+                this.child(self.render_intel_27_warning_callout(tokens, cx))
             })
             .child(
                 div()
@@ -1796,14 +1777,10 @@ impl AppShellWindow {
         } else {
             (AppIcon::AppleStore, tokens.label_tertiary)
         };
-        let subtitle = match (ready, status.is_signed_in()) {
-            (true, _) => "Verified Xcode SDK stored in DATA/apple",
-            (false, true) => {
-                "Needed to compile iOS apps · download the latest Xcode from Apple or import a local .xip"
-            }
-            (false, false) => {
-                "Needed to compile iOS apps · sign in to download from Apple, or import a local .xip"
-            }
+        let subtitle = if ready {
+            "Verified Xcode SDK stored in DATA/apple"
+        } else {
+            "Download directly from Apple (requires Apple Account) or import a local .xip archive"
         };
         let account_line = status
             .account()
@@ -1889,19 +1866,14 @@ impl AppShellWindow {
     ) -> Div {
         let busy = matches!(self.setup_ui.task_status, TaskStatus::Running { .. });
         let signed_in = self.setup_ui.host_probe.apple_status.is_signed_in();
-        // Import is the primary action only while signed out with no Xcode yet.
-        let import_btn = if ready || signed_in {
-            cupertino_button(
-                "setup-xcode-import",
-                CupertinoButtonLabel::Text("Import…"),
-                CupertinoButtonVariant::Bordered,
-                CupertinoButtonSize::Medium,
-                busy,
-                tokens,
-            )
-        } else {
-            cupertino_tinted_button("setup-xcode-import", "Import…", tokens.accent, busy, tokens)
-        }
+        let import_btn = cupertino_button(
+            "setup-xcode-import",
+            CupertinoButtonLabel::Text("Import…"),
+            CupertinoButtonVariant::Bordered,
+            CupertinoButtonSize::Medium,
+            busy,
+            tokens,
+        )
         .on_click(cx.listener(|this, _, _, cx| {
             if !matches!(this.setup_ui.task_status, TaskStatus::Running { .. }) {
                 this.open_xcode_import_overlay(cx);
@@ -1909,17 +1881,19 @@ impl AppShellWindow {
         }));
 
         let row = div().flex().flex_none().items_center().gap(px(6.));
-        let row = if ready {
+        if ready {
             row.child(cupertino_pill("Ready", tokens.ok, tokens))
-        } else if signed_in {
-            row.child(Self::render_xcode_download_button(busy, tokens, cx))
+                .child(import_btn)
         } else {
-            row.child(Self::render_apple_sign_in_button(tokens, cx))
-        };
-        row.child(import_btn)
+            row.child(import_btn)
+                .child(Self::render_xcode_download_button(
+                    signed_in, busy, tokens, cx,
+                ))
+        }
     }
 
     fn render_xcode_download_button(
+        signed_in: bool,
         busy: bool,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
@@ -1932,27 +1906,14 @@ impl AppShellWindow {
             busy,
             tokens,
         )
-        .on_click(cx.listener(|this, _, window, cx| {
+        .on_click(cx.listener(move |this, _, window, cx| {
             if !matches!(this.setup_ui.task_status, TaskStatus::Running { .. }) {
-                this.trigger_xcode_download(window, cx);
+                if signed_in {
+                    this.trigger_xcode_download(window, cx);
+                } else {
+                    this.open_apple_sign_in(window, cx);
+                }
             }
-        }))
-    }
-
-    fn render_apple_sign_in_button(
-        tokens: &CupertinoTokens,
-        cx: &mut Context<'_, Self>,
-    ) -> Stateful<Div> {
-        cupertino_button(
-            "setup-apple-signin",
-            CupertinoButtonLabel::Text("Sign in"),
-            CupertinoButtonVariant::Bordered,
-            CupertinoButtonSize::Medium,
-            false,
-            tokens,
-        )
-        .on_click(cx.listener(|this, _, window, cx| {
-            this.open_apple_sign_in(window, cx);
         }))
     }
 
@@ -2120,17 +2081,25 @@ impl AppShellWindow {
     }
 
     fn render_intel_27_warning_callout(
+        &self,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
-        let action =
-            cupertino_tinted_button("setup-use-ios-26", "Use 26.5", tokens.warn, false, tokens)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.select_ios_runtime(RECOMMENDED_IOS_RUNTIME_X86_64, window, cx);
-                }))
-                .into_any_element();
-        cupertino_warning_callout(
-            "iOS 26.5 runs natively on x86_64; iOS 27.x is ARM64-only and experimental on Intel.",
+        let action = cupertino_button(
+            "setup-use-ios-26",
+            CupertinoButtonLabel::Text("Use 26.5"),
+            CupertinoButtonVariant::Bordered,
+            CupertinoButtonSize::Medium,
+            false,
+            tokens,
+        )
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.select_ios_runtime(RECOMMENDED_IOS_RUNTIME_X86_64, window, cx);
+        }))
+        .into_any_element();
+        cupertino_info_callout(
+            "iOS 27.x is ARM64-only and runs via emulation on Intel. iOS 26.5 runs natively on x86_64.",
+            self.icons.icon(AppIcon::About, false),
             action,
             tokens,
         )
@@ -2286,23 +2255,20 @@ impl AppShellWindow {
 
 fn execute_core_item_install(
     item: CoreInstallItem,
-    client: &crate::daemon::DaemonClient,
+    paths: &xtoolbox_core::paths::ToolboxPaths,
     sandbox_home: Option<&std::path::Path>,
     current_exe: Option<&std::path::Path>,
     distro: xtoolbox_core::xsim::DistroFamily,
 ) -> Result<(), String> {
     if let Some(component) = item.component_id() {
-        if let crate::daemon::DaemonConnectionState::Offline(err) =
-            connect_or_start_daemon(client, sandbox_home, current_exe)
-        {
-            return Err(err);
-        }
-        client
-            .components_install(component)
-            .map(|_| ())
+        run_component_install(paths, sandbox_home, current_exe, component)
             .map_err(|err| err.to_string())
     } else {
-        let argv = pkexec_usbmuxd_argv(distro);
+        let argv = match item {
+            CoreInstallItem::Usbmuxd => pkexec_usbmuxd_argv(distro),
+            CoreInstallItem::Keyring => pkexec_keyring_argv(distro),
+            CoreInstallItem::Xtool | CoreInstallItem::Swift => Vec::new(),
+        };
         run_validated_pkexec_argv(&argv).map_err(|err| err.to_string())
     }
 }
@@ -2557,19 +2523,35 @@ fn core_checklist_items(
             detail: format!("USB device daemon · {state}"),
             ready,
         });
+
+        let keyring_state = if probe.keyring_ready {
+            "Active"
+        } else if pkexec_keyring_argv(probe.distro).is_empty() {
+            "install libsecret with your package manager"
+        } else {
+            "stores Apple Account sessions securely"
+        };
+        items.push(CoreChecklistItem {
+            item: CoreInstallItem::Keyring,
+            name: "OS Keyring",
+            detail: format!("secret-tool · {keyring_state}"),
+            ready: probe.keyring_ready,
+        });
     }
     items
 }
 
 /// CLI equivalents of the Core Components install action.
 fn core_cli_commands(snap: Option<&DaemonShellSnapshot>, probe: &SetupHostProbe) -> Vec<String> {
-    let mut commands = vec![
-        String::from("xtoolbox install xtool"),
-        String::from("xtoolbox install swift"),
-    ];
+    let mut commands = Vec::new();
     if !probe.is_macos && !is_usbmuxd_ready(snap, probe) {
         commands.push(usbmuxd_cli_command(probe.distro));
     }
+    if !probe.is_macos && !probe.keyring_ready {
+        commands.push(keyring_cli_command(probe.distro));
+    }
+    commands.push(String::from("xtoolbox install xtool"));
+    commands.push(String::from("xtoolbox install swift"));
     commands
 }
 

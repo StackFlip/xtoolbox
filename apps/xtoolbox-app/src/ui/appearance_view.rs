@@ -17,7 +17,6 @@ use crate::ui::cupertino_controls::{
     cupertino_segment_button, cupertino_segmented_bar, cupertino_settings_group,
     cupertino_settings_row, metadata_row, mono_metadata_row, section_heading,
 };
-use crate::ui::cupertino_toast::ToastKind;
 use crate::ui::shell_view::AppShellWindow;
 
 impl AppShellWindow {
@@ -158,13 +157,14 @@ impl AppShellWindow {
             false,
             tokens,
         )
-        .on_click(cx.listener(|this, _, _, cx| {
+        .on_click(cx.listener(|this, _, window, cx| {
             let accent = this.prefs.accent.describe(&this.system_accent);
-            this.push_toast(
-                ToastKind::Success,
+            Self::push_status_toast(
+                window,
+                cx,
+                true,
                 "Appearance",
                 format!("Cupertino theme updated ({accent})."),
-                cx,
             );
         }))
         .into_any_element();
