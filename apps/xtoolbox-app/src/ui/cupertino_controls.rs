@@ -6,11 +6,12 @@ use std::sync::Arc;
 use gpui_kit::component::Icon;
 use gpui_kit::{
     AnyElement, BoxShadow, Div, ElementId, Font, FontFeatures, FontStyle, FontWeight, Hsla,
-    ObjectFit, SharedString, Stateful, div, hsla, img, point, prelude::*, px, relative,
+    ImageSource, ObjectFit, SharedString, Stateful, div, hsla, img, point, prelude::*, px,
+    relative,
 };
 
 use crate::theme::cupertino::{AccentColor, CupertinoTokens};
-use crate::theme::phosphor_assets::BRAND_ICON_ASSET_PATH;
+use crate::theme::phosphor_assets::{BRAND_ICON_ASSET_PATH, PreloadedBrandIcon};
 
 /// Fixed width of Cupertino modal cards (sign-in and import dialogs).
 pub const MODAL_CARD_WIDTH: f32 = 420.0;
@@ -21,9 +22,15 @@ const BRAND_TILE_CORNER_RATIO: f32 = 230.0 / 1024.0;
 ///
 /// Set `elevated` to `true` on hero placements (Welcome, About) to add a
 /// calibrated macOS icon drop shadow matching the tile's squircle radius.
+/// Pass the pre-decoded [`PreloadedBrandIcon`] handle so the artwork paints
+/// synchronously on frame 0 rather than waiting on async SVG decoding.
 #[must_use]
-pub fn app_brand_icon(size_px: f32, elevated: bool) -> Div {
+pub fn app_brand_icon(size_px: f32, elevated: bool, preloaded: Option<&PreloadedBrandIcon>) -> Div {
     let corner = px(size_px * BRAND_TILE_CORNER_RATIO);
+    let source = preloaded.map_or_else(
+        || ImageSource::from(BRAND_ICON_ASSET_PATH),
+        PreloadedBrandIcon::image_source,
+    );
     div()
         .flex_none()
         .size(px(size_px))
@@ -49,11 +56,7 @@ pub fn app_brand_icon(size_px: f32, elevated: bool) -> Div {
                 },
             ])
         })
-        .child(
-            img(BRAND_ICON_ASSET_PATH)
-                .size(px(size_px))
-                .object_fit(ObjectFit::Contain),
-        )
+        .child(img(source).size(px(size_px)).object_fit(ObjectFit::Contain))
 }
 
 /// Visual emphasis variants matching Cupertino UI buttons.

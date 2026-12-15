@@ -2,13 +2,52 @@
 //! composing bundled Phosphor icons with `gpui-kit-assets` defaults.
 
 use std::borrow::Cow;
+use std::fmt;
+use std::sync::Arc;
 
-use gpui_kit::{AssetSource, Result, SharedString};
+use gpui_kit::{
+    App, AssetSource, Image, ImageFormat, ImageSource, RenderImage, Result, SharedString,
+};
 
 /// Virtual asset path for the full-color Toolcat application icon.
 pub const BRAND_ICON_ASSET_PATH: &str = "brand/xtoolbox.svg";
 
+/// Optimized `256×256` RGBA PNG pre-rendered from `assets/brand/xtoolbox.svg`
+/// for instant frame-0 desktop rendering (16× fewer pixels than `1024×1024`
+/// and zero runtime `resvg` CPU rasterization).
+pub const BRAND_ICON_PNG_256: &[u8] = include_bytes!("../../assets/brand/xtoolbox-256.png");
+
 const BRAND_ICON_SVG: &[u8] = include_bytes!("../../../../assets/brand/xtoolbox.svg");
+
+/// Pre-decoded Toolcat [`RenderImage`] ready for synchronous `img(...)` painting.
+#[derive(Clone)]
+pub struct PreloadedBrandIcon(Arc<RenderImage>);
+
+impl PreloadedBrandIcon {
+    /// Synchronously decodes [`BRAND_ICON_PNG_256`] once at window startup so
+    /// `img(...)` paints on frame 0 without async background loading lag.
+    #[must_use]
+    pub fn preload(cx: &App) -> Option<Self> {
+        Image::from_bytes(ImageFormat::Png, BRAND_ICON_PNG_256.to_vec())
+            .to_image_data(cx.svg_renderer())
+            .ok()
+            .map(Self)
+    }
+
+    /// Returns a synchronous [`ImageSource::Render`] handle backed by the decoded bitmap.
+    #[must_use]
+    pub fn image_source(&self) -> ImageSource {
+        ImageSource::Render(Arc::clone(&self.0))
+    }
+}
+
+impl fmt::Debug for PreloadedBrandIcon {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("PreloadedBrandIcon")
+            .field(&self.0.id)
+            .finish()
+    }
+}
 
 const PHOSPHOR_ASSETS: &[(&str, &[u8])] = &[
     (
@@ -300,5 +339,25 @@ mod tests {
             .list("brand/")
             .expect("brand asset listing should succeed");
         assert!(listed.contains(&SharedString::from(BRAND_ICON_ASSET_PATH)));
+    }
+
+    #[test]
+    fn bundled_brand_png_is_compact_256x256_png() {
+        assert!(BRAND_ICON_PNG_256.len() < 64 * 1024);
+        assert_eq!(
+            BRAND_ICON_PNG_256.get(..8),
+            Some(&[0x89_u8, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a][..])
+        );
+        assert_eq!(BRAND_ICON_PNG_256.get(12..16), Some(&b"IHDR"[..]));
+        let width = BRAND_ICON_PNG_256
+            .get(16..20)
+            .and_then(|slice| <[u8; 4]>::try_from(slice).ok())
+            .map(u32::from_be_bytes);
+        let height = BRAND_ICON_PNG_256
+            .get(20..24)
+            .and_then(|slice| <[u8; 4]>::try_from(slice).ok())
+            .map(u32::from_be_bytes);
+        assert_eq!(width, Some(256));
+        assert_eq!(height, Some(256));
     }
 }

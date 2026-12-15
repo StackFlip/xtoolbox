@@ -782,7 +782,7 @@ impl AppShellWindow {
             .flex_col()
             .items_center()
             .justify_center()
-            .child(app_brand_icon(80.0, true))
+            .child(app_brand_icon(80.0, true, self.brand_icon.as_ref()))
             .child(
                 div()
                     .mt(px(20.))

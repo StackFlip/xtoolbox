@@ -52,13 +52,13 @@ impl AppShellWindow {
             .flex()
             .flex_col()
             .gap_5()
-            .child(Self::render_about_identity_card(tokens))
+            .child(self.render_about_identity_card(tokens))
             .child(self.render_about_app_section(tokens, cx))
             .child(self.render_about_shims_section(tokens, cx))
             .child(Self::render_about_legal_section(tokens, cx))
     }
 
-    fn render_about_identity_card(tokens: &CupertinoTokens) -> Div {
+    fn render_about_identity_card(&self, tokens: &CupertinoTokens) -> Div {
         div()
             .rounded(px(10.))
             .bg(tokens.panel)
@@ -68,7 +68,7 @@ impl AppShellWindow {
             .flex()
             .items_center()
             .gap_4()
-            .child(app_brand_icon(56.0, true))
+            .child(app_brand_icon(56.0, true, self.brand_icon.as_ref()))
             .child(
                 div()
                     .flex_1()

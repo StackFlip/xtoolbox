@@ -27,7 +27,7 @@ use crate::theme::fonts::{
     TypographyOptions, TypographyResolution, default_font_search_dirs, load_typography,
 };
 use crate::theme::icons::{IconRegistry, default_icon_svg_search_dirs};
-use crate::theme::phosphor_assets::AppAssets;
+use crate::theme::phosphor_assets::{AppAssets, PreloadedBrandIcon};
 use crate::ui::cupertino_controls::{app_brand_icon, cupertino_pill};
 use crate::ui::cupertino_toast::{
     CupertinoToast, TOAST_EXIT_DURATION, ToastKind, mark_toast_closing, push_toast_bounded,
@@ -52,6 +52,7 @@ pub struct AppShellWindow {
     pub(super) launch: ResolvedLaunch,
     pub(super) typography: TypographyResolution,
     pub(super) icons: IconRegistry,
+    pub(super) brand_icon: Option<PreloadedBrandIcon>,
     pub(super) prefs: DesktopPrefs,
     pub(super) system_accent: SystemAccent,
     pub(super) shims: ShimInventory,
@@ -125,10 +126,12 @@ impl AppShellWindow {
             .accent;
         let accent_picker_state =
             cx.new(|cx| ColorPickerState::new(window, cx).default_value(initial_accent));
+        let brand_icon = PreloadedBrandIcon::preload(cx);
         let shell = Self {
             launch,
             typography,
             icons,
+            brand_icon,
             prefs,
             system_accent: SystemAccent::default(),
             shims,
@@ -495,7 +498,7 @@ impl AppShellWindow {
         .detach();
     }
 
-    fn render_sidebar_brand(tokens: &CupertinoTokens) -> Div {
+    fn render_sidebar_brand(&self, tokens: &CupertinoTokens) -> Div {
         div()
             .flex()
             .items_center()
@@ -503,7 +506,7 @@ impl AppShellWindow {
             .px_2()
             .pt(px(2.))
             .pb(px(2.))
-            .child(app_brand_icon(22.0, false))
+            .child(app_brand_icon(22.0, false, self.brand_icon.as_ref()))
             .child(
                 div()
                     .text_size(px(13.5))
@@ -525,7 +528,7 @@ impl AppShellWindow {
             .bg(tokens.sidebar)
             .border_r_1()
             .border_color(tokens.separator)
-            .child(Self::render_sidebar_brand(tokens))
+            .child(self.render_sidebar_brand(tokens))
             .child(self.render_nav_group(NavGroup::Workspace, tokens, cx))
             .child(self.render_nav_group(NavGroup::System, tokens, cx))
     }
