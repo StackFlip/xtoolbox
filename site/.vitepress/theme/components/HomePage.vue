@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import InstallCommand from './InstallCommand.vue'
 import HeroShowcase from './HeroShowcase.vue'
+import DoctorShowcase from './DoctorShowcase.vue'
 import ProductLineup from './ProductLineup.vue'
 import HighlightsGrid from './HighlightsGrid.vue'
 import ScreenshotPlaceholder from './ScreenshotPlaceholder.vue'
@@ -129,20 +130,7 @@ import ScreenshotPlaceholder from './ScreenshotPlaceholder.vue'
             capture-guide="Recommended capture (800×500 logical @2x → 1600×1000 PNG, dark mode, viewport only): Open http://127.0.0.1:7878 on the Simulators & Pool tab with prepared runtimes and one booted device. See site/screenshots/README.md."
           />
 
-          <ScreenshotPlaceholder
-            slug="doctor-check"
-            variant="doctor"
-            accent="violet"
-            aspect="4/3"
-            :intrinsic-width="1296"
-            :intrinsic-height="972"
-            window-title="xtoolbox doctor"
-            capture-spec="800×500 @2x"
-            alt="Terminal running xtoolbox doctor with passing host, component, and simulator checks"
-            caption-title="Fast host diagnostics"
-            caption="Verify container engines, FUSE fallback, managed components, and runtime readiness in one command."
-            capture-guide="Recommended capture (800×500 logical @2x → 1600×1000 PNG, dark terminal): Clean all-green xtoolbox doctor output with no personal home paths or usernames visible. See site/screenshots/README.md."
-          />
+          <DoctorShowcase />
         </div>
       </div>
     </section>
