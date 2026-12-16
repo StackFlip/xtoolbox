@@ -5,7 +5,6 @@ use std::collections::BTreeSet;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant};
@@ -1245,87 +1244,55 @@ fn spawn_stream_pump<R: std::io::Read + Send + 'static>(
 
 type CapturedCommandOutput = (Vec<u8>, Vec<u8>, Option<i32>);
 
-const AUTH_OUTPUT_BYTES_MAX: u64 = 64 * 1024;
-const AUTH_OVERFLOW_DRAIN_BYTES_MAX: u64 = 1024 * 1024;
-const AUTH_DRAIN_CHUNK_BYTES: usize = 4096;
+const AUTH_OUTPUT_BYTES_MAX: usize = 64 * 1024;
+const PIPE_CHUNK_BYTES: usize = 4096;
+const PIPE_POLL_CHUNKS_MAX: usize = 64;
+const PIPE_EINTR_RETRIES_MAX: usize = 16;
 
-const READER_FINISH_TIMEOUT: Duration = Duration::from_millis(500);
+const POST_EXIT_DRAIN_POLL: Duration = Duration::from_millis(20);
+const POST_EXIT_DRAIN_MAX_POLLS: usize = 25;
 
-struct ReaderStopGuard(Arc<AtomicBool>);
-
-impl Drop for ReaderStopGuard {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
-    }
-}
-
-fn read_bounded_into<R: std::io::Read>(
-    reader: &mut R,
-    stop: &AtomicBool,
-    max_bytes: u64,
-    mut sink: Option<&mut Vec<u8>>,
-) -> u64 {
-    let mut scratch = [0u8; AUTH_DRAIN_CHUNK_BYTES];
-    let mut remaining = max_bytes;
-    let mut total_read = 0_u64;
-    while remaining > 0 && !stop.load(Ordering::Acquire) {
-        let want = usize::try_from(remaining.min(AUTH_DRAIN_CHUNK_BYTES as u64))
-            .unwrap_or(AUTH_DRAIN_CHUNK_BYTES);
-        let Some(slice) = scratch.get_mut(..want) else {
-            break;
-        };
-        match reader.read(slice) {
-            Ok(0) => break,
-            Ok(count) => {
-                if let Some(chunk) = slice.get(..count)
-                    && let Some(buf) = sink.as_deref_mut()
-                {
-                    buf.extend_from_slice(chunk);
-                }
-                let bytes_read = u64::try_from(count).unwrap_or(remaining);
-                remaining = remaining.saturating_sub(bytes_read);
-                total_read = total_read.saturating_add(bytes_read);
+fn drain_nonblocking_pipe<R: std::io::Read>(
+    pipe: &mut Option<R>,
+    captured: &mut Vec<u8>,
+    capture_cap: usize,
+) -> usize {
+    let Some(reader) = pipe.as_mut() else {
+        return 0;
+    };
+    let mut scratch = [0u8; PIPE_CHUNK_BYTES];
+    let mut eintr_count = 0_usize;
+    let mut drained_total = 0_usize;
+    for _ in 0..PIPE_POLL_CHUNKS_MAX {
+        match reader.read(&mut scratch) {
+            Ok(0) => {
+                pipe.take();
+                break;
             }
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => break,
+            Ok(count) => {
+                eintr_count = 0;
+                drained_total = drained_total.saturating_add(count);
+                let remaining = capture_cap.saturating_sub(captured.len());
+                if remaining > 0
+                    && let Some(chunk) = scratch.get(..count.min(remaining))
+                {
+                    captured.extend_from_slice(chunk);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
+                eintr_count = eintr_count.saturating_add(1);
+                if eintr_count >= PIPE_EINTR_RETRIES_MAX {
+                    break;
+                }
+            }
+            Err(_) => {
+                pipe.take();
+                break;
+            }
         }
     }
-    total_read
-}
-
-fn drain_bounded_overflow<R: std::io::Read>(
-    mut reader: R,
-    stop: &AtomicBool,
-    max_bytes: u64,
-) -> u64 {
-    read_bounded_into(&mut reader, stop, max_bytes, None)
-}
-
-fn spawn_bounded_byte_reader_with_handle<R: std::io::Read + Send + 'static>(
-    stream: Option<R>,
-    stop: Arc<AtomicBool>,
-) -> Option<(
-    std::sync::mpsc::Receiver<Vec<u8>>,
-    std::thread::JoinHandle<()>,
-)> {
-    let mut reader = stream?;
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
-    let handle = std::thread::Builder::new()
-        .spawn(move || {
-            let mut buf = Vec::new();
-            read_bounded_into(&mut reader, &stop, AUTH_OUTPUT_BYTES_MAX, Some(&mut buf));
-            drop(tx.send(buf));
-            drain_bounded_overflow(reader, &stop, AUTH_OVERFLOW_DRAIN_BYTES_MAX);
-        })
-        .ok()?;
-    Some((rx, handle))
-}
-
-fn spawn_bounded_byte_reader<R: std::io::Read + Send + 'static>(
-    stream: Option<R>,
-    stop: Arc<AtomicBool>,
-) -> Option<std::sync::mpsc::Receiver<Vec<u8>>> {
-    spawn_bounded_byte_reader_with_handle(stream, stop).map(|(rx, _handle)| rx)
+    drained_total
 }
 
 const GRACEFUL_CANCEL_MAX_POLLS: usize = 24;
@@ -1349,6 +1316,52 @@ fn cancel_child_gracefully(
     drop(child.wait());
 }
 
+fn drain_pipes_after_exit(
+    stdout_pipe: &mut Option<std::process::ChildStdout>,
+    stderr_pipe: &mut Option<std::process::ChildStderr>,
+    stdout_buf: &mut Vec<u8>,
+    stderr_buf: &mut Vec<u8>,
+    cancel: &AtomicBool,
+) -> bool {
+    for _ in 0..POST_EXIT_DRAIN_MAX_POLLS {
+        if cancel.load(Ordering::Acquire) {
+            return false;
+        }
+        drain_nonblocking_pipe(stdout_pipe, stdout_buf, AUTH_OUTPUT_BYTES_MAX);
+        drain_nonblocking_pipe(stderr_pipe, stderr_buf, AUTH_OUTPUT_BYTES_MAX);
+        if stdout_pipe.is_none() && stderr_pipe.is_none() {
+            return true;
+        }
+        std::thread::sleep(POST_EXIT_DRAIN_POLL);
+    }
+    true
+}
+
+#[cfg(unix)]
+fn set_child_pipes_nonblocking(
+    stdout_pipe: Option<&std::process::ChildStdout>,
+    stderr_pipe: Option<&std::process::ChildStderr>,
+) -> std::io::Result<()> {
+    if let Some(stdout) = stdout_pipe {
+        xtoolbox_core::atomic::set_fd_nonblocking(stdout)?;
+    }
+    if let Some(stderr) = stderr_pipe {
+        xtoolbox_core::atomic::set_fd_nonblocking(stderr)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_child_pipes_nonblocking(
+    _stdout_pipe: Option<&std::process::ChildStdout>,
+    _stderr_pipe: Option<&std::process::ChildStderr>,
+) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "cancellable nonblocking pipes require Unix",
+    ))
+}
+
 pub(crate) fn run_cancellable_output(
     mut command: Command,
     context: &'static str,
@@ -1359,31 +1372,38 @@ pub(crate) fn run_cancellable_output(
         .spawn()
         .map_err(|err| CoreError::io(context, binary, &err))?;
     let mut stdin_guard = child.stdin.take();
-    let reader_stop = Arc::new(AtomicBool::new(false));
-    let _stop_guard = ReaderStopGuard(Arc::clone(&reader_stop));
-    let out_rx = spawn_bounded_byte_reader(child.stdout.take(), Arc::clone(&reader_stop));
-    let err_rx = spawn_bounded_byte_reader(child.stderr.take(), Arc::clone(&reader_stop));
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    if let Err(err) = set_child_pipes_nonblocking(stdout_pipe.as_ref(), stderr_pipe.as_ref()) {
+        cancel_child_gracefully(&mut child, stdin_guard.take());
+        return Err(CoreError::io(context, binary, &err));
+    }
+
+    let mut stdout_buf = Vec::new();
+    let mut stderr_buf = Vec::new();
     let mut status = None;
     for _ in 0..CANCELLABLE_OUTPUT_MAX_POLLS {
         if cancel.load(Ordering::Acquire) {
-            reader_stop.store(true, Ordering::Release);
             cancel_child_gracefully(&mut child, stdin_guard.take());
-            drop((out_rx, err_rx));
             return Ok(None);
         }
-        if let Some(done) = child
-            .try_wait()
-            .map_err(|err| CoreError::io(context, binary, &err))?
-        {
-            status = Some(done);
-            break;
+        drain_nonblocking_pipe(&mut stdout_pipe, &mut stdout_buf, AUTH_OUTPUT_BYTES_MAX);
+        drain_nonblocking_pipe(&mut stderr_pipe, &mut stderr_buf, AUTH_OUTPUT_BYTES_MAX);
+        match child.try_wait() {
+            Ok(Some(done)) => {
+                status = Some(done);
+                break;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                cancel_child_gracefully(&mut child, stdin_guard.take());
+                return Err(CoreError::io(context, binary, &err));
+            }
         }
         std::thread::sleep(CANCEL_POLL_INTERVAL);
     }
     let Some(exit_status) = status else {
-        reader_stop.store(true, Ordering::Release);
         cancel_child_gracefully(&mut child, stdin_guard.take());
-        drop((out_rx, err_rx));
         let err = std::io::Error::new(
             std::io::ErrorKind::TimedOut,
             "operation timed out before completing",
@@ -1391,13 +1411,16 @@ pub(crate) fn run_cancellable_output(
         return Err(CoreError::io(context, binary, &err));
     };
     drop(stdin_guard);
-    let stdout = out_rx
-        .and_then(|rx| rx.recv_timeout(READER_FINISH_TIMEOUT).ok())
-        .unwrap_or_default();
-    let stderr = err_rx
-        .and_then(|rx| rx.recv_timeout(READER_FINISH_TIMEOUT).ok())
-        .unwrap_or_default();
-    Ok(Some((stdout, stderr, exit_status.code())))
+    if !drain_pipes_after_exit(
+        &mut stdout_pipe,
+        &mut stderr_pipe,
+        &mut stdout_buf,
+        &mut stderr_buf,
+        cancel,
+    ) {
+        return Ok(None);
+    }
+    Ok(Some((stdout_buf, stderr_buf, exit_status.code())))
 }
 
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(80);
@@ -3581,6 +3604,7 @@ pub fn parse_schema_list_json(value: &serde_json::Value) -> Result<SchemaListPay
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::sync::Arc;
     use std::thread;
 
     use tempfile::TempDir;
@@ -5051,7 +5075,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn run_cancellable_output_kills_sleeping_child_promptly_on_cancel() {
-        use std::sync::Arc;
         use std::thread;
 
         let mut command = Command::new("/bin/sh");
@@ -5076,7 +5099,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn run_cancellable_output_closes_stdin_for_graceful_cleanup_before_kill() {
-        use std::sync::Arc;
         use std::thread;
 
         let dir = TempDir::new().unwrap();
@@ -5139,52 +5161,172 @@ mod tests {
         assert_eq!(domain_err, "Missing Mach-O executable");
     }
 
-    #[test]
-    fn bounded_byte_reader_caps_overflow_drain_and_honors_stop_signal() {
-        struct EndlessReader {
-            read_total: Arc<AtomicU64>,
-        }
+    #[cfg(unix)]
+    struct DescendantPidGuard(PathBuf);
 
+    #[cfg(unix)]
+    impl Drop for DescendantPidGuard {
+        fn drop(&mut self) {
+            if let Ok(raw) = fs::read_to_string(&self.0)
+                && let Ok(pid) = raw.trim().parse::<u32>()
+            {
+                drop(Command::new("kill").args(["-9", &pid.to_string()]).status());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn wait_for_pid_file(path: &Path) -> String {
+        for _ in 0..200 {
+            if let Ok(raw) = fs::read_to_string(path) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_owned();
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        String::new()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_cancellable_output_cancels_promptly_when_descendant_retains_pipes() {
+        let dir = TempDir::new().unwrap();
+        let pid_path = dir.path().join("descendant.pid");
+        let _guard = DescendantPidGuard(pid_path.clone());
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                "sleep 30 & echo $! > \"$1\"; sleep 30",
+                "_",
+                pid_path.to_str().unwrap(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::clone(&cancel);
+        let wait_path = pid_path.clone();
+        let handle = thread::spawn(move || {
+            let pid = wait_for_pid_file(&wait_path);
+            trigger.store(true, Ordering::Release);
+            pid
+        });
+        let started = Instant::now();
+        let outcome = run_cancellable_output(
+            command,
+            "descendant cancel test",
+            Path::new("/bin/sh"),
+            &cancel,
+        );
+        let descendant_pid = handle.join().unwrap();
+        assert_eq!(outcome.unwrap(), None);
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_ne!(descendant_pid, "");
+        assert!(
+            Command::new("kill")
+                .args(["-0", &descendant_pid])
+                .status()
+                .is_ok_and(|status| status.success())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_cancellable_output_returns_promptly_after_exit_when_descendant_retains_pipes() {
+        let dir = TempDir::new().unwrap();
+        let pid_path = dir.path().join("descendant_exit.pid");
+        let _guard = DescendantPidGuard(pid_path.clone());
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                "printf ok; sleep 30 & echo $! > \"$1\"",
+                "_",
+                pid_path.to_str().unwrap(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let cancel = AtomicBool::new(false);
+        let started = Instant::now();
+        let outcome = run_cancellable_output(
+            command,
+            "descendant exit test",
+            Path::new("/bin/sh"),
+            &cancel,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(outcome, (b"ok".to_vec(), Vec::new(), Some(0)));
+        let descendant_pid = wait_for_pid_file(&pid_path);
+        assert_ne!(descendant_pid, "");
+        assert!(
+            Command::new("kill")
+                .args(["-0", &descendant_pid])
+                .status()
+                .is_ok_and(|status| status.success())
+        );
+    }
+
+    #[test]
+    fn drain_nonblocking_pipe_caps_capture_handles_would_block_and_bounds_eintr() {
+        struct EndlessReader(usize);
         impl std::io::Read for EndlessReader {
             fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
                 buf.fill(b'x');
-                let len = u64::try_from(buf.len()).unwrap_or(0);
-                self.read_total.fetch_add(len, Ordering::SeqCst);
+                self.0 += buf.len();
                 Ok(buf.len())
             }
         }
+        struct MockErrorReader {
+            kind: std::io::ErrorKind,
+            calls: usize,
+        }
+        impl std::io::Read for MockErrorReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                self.calls += 1;
+                Err(std::io::Error::from(self.kind))
+            }
+        }
 
-        let total_reads = Arc::new(AtomicU64::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
-        let (rx, handle) = spawn_bounded_byte_reader_with_handle(
-            Some(EndlessReader {
-                read_total: Arc::clone(&total_reads),
-            }),
-            Arc::clone(&stop),
-        )
-        .unwrap();
-        let captured = rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        handle.join().unwrap();
+        let mut pipe = Some(EndlessReader(0));
+        let mut captured = Vec::new();
+        let drained = drain_nonblocking_pipe(&mut pipe, &mut captured, AUTH_OUTPUT_BYTES_MAX);
+        assert_eq!(captured.len(), AUTH_OUTPUT_BYTES_MAX);
+        assert_eq!(drained, PIPE_POLL_CHUNKS_MAX * PIPE_CHUNK_BYTES);
+        assert_eq!(pipe.as_ref().unwrap().0, drained);
 
+        let mut would_block = Some(MockErrorReader {
+            kind: std::io::ErrorKind::WouldBlock,
+            calls: 0,
+        });
         assert_eq!(
-            u64::try_from(captured.len()).unwrap(),
-            AUTH_OUTPUT_BYTES_MAX
+            drain_nonblocking_pipe(&mut would_block, &mut Vec::new(), AUTH_OUTPUT_BYTES_MAX),
+            0
         );
-        assert_eq!(
-            total_reads.load(Ordering::SeqCst),
-            AUTH_OUTPUT_BYTES_MAX + AUTH_OVERFLOW_DRAIN_BYTES_MAX
-        );
+        assert_eq!(would_block.as_ref().unwrap().calls, 1);
 
-        let stopped_reads = Arc::new(AtomicU64::new(0));
-        let stopped_flag = AtomicBool::new(true);
-        let drained = drain_bounded_overflow(
-            EndlessReader {
-                read_total: Arc::clone(&stopped_reads),
-            },
-            &stopped_flag,
-            AUTH_OVERFLOW_DRAIN_BYTES_MAX,
+        let mut eintr = Some(MockErrorReader {
+            kind: std::io::ErrorKind::Interrupted,
+            calls: 0,
+        });
+        assert_eq!(
+            drain_nonblocking_pipe(&mut eintr, &mut Vec::new(), AUTH_OUTPUT_BYTES_MAX),
+            0
         );
-        assert_eq!(drained, 0);
-        assert_eq!(stopped_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(eintr.as_ref().unwrap().calls, PIPE_EINTR_RETRIES_MAX);
+
+        let mut eof = Some(std::io::Cursor::new(b"hi".to_vec()));
+        let mut eof_buf = Vec::new();
+        assert_eq!(
+            drain_nonblocking_pipe(&mut eof, &mut eof_buf, AUTH_OUTPUT_BYTES_MAX),
+            2
+        );
+        assert!(eof.is_none());
+        assert_eq!(eof_buf, b"hi");
     }
 }

@@ -258,8 +258,9 @@ impl DownloadClient {
     }
 
     /// Fetches `manifest_url` and `<manifest_url>.minisig`, pinning `.minisig` to the
-    /// server's `X-Manifest-Generation` header when present, verifies the Ed25519
-    /// signature and schema v1, and atomically updates `CACHE/manifest.json*`.
+    /// server's `X-Manifest-Generation` header (or explicit `?generation=` query pin)
+    /// when present, verifies the Ed25519 signature and schema v1, and atomically
+    /// updates `CACHE/manifest.json*`.
     ///
     /// # Errors
     ///
@@ -271,22 +272,22 @@ impl DownloadClient {
         manifest_url: &str,
         public_key: &str,
     ) -> Result<SignedManifest, CoreError> {
+        let explicit_gen = parse_explicit_manifest_generation(manifest_url)?;
+        let has_explicit_pin = explicit_gen.is_some();
         let mut last_sig_err: Option<CoreError> = None;
         for attempt in 1..=MANIFEST_GENERATION_RETRIES_MAX {
             let (manifest_bytes, manifest_gen) =
                 self.fetch_bytes_with_generation(manifest_url, MANIFEST_BYTES_MAX)?;
-            let sig_url = manifest_signature_url(manifest_url, manifest_gen.as_deref());
+            let sig_pin = explicit_gen.as_deref().or(manifest_gen.as_deref());
+            let sig_url = manifest_signature_url(manifest_url, sig_pin);
             let (sig_bytes, sig_gen) =
                 self.fetch_bytes_with_generation(&sig_url, MINISIG_BYTES_MAX)?;
-            if let (Some(m_gen), Some(s_gen)) = (manifest_gen.as_deref(), sig_gen.as_deref())
-                && m_gen != s_gen
-            {
-                let err = CoreError::ManifestSignatureInvalid {
-                    message: format!(
-                        "manifest generation '{m_gen}' did not match signature generation '{s_gen}'"
-                    ),
-                };
-                if attempt < MANIFEST_GENERATION_RETRIES_MAX {
+            if let Err((err, retryable)) = validate_response_generations(
+                explicit_gen.as_deref(),
+                manifest_gen.as_deref(),
+                sig_gen.as_deref(),
+            ) {
+                if retryable && attempt < MANIFEST_GENERATION_RETRIES_MAX {
                     last_sig_err = Some(err);
                     continue;
                 }
@@ -309,7 +310,9 @@ impl DownloadClient {
                     return Ok(verified);
                 }
                 Err(err @ CoreError::ManifestSignatureInvalid { .. })
-                    if manifest_gen.is_some() && attempt < MANIFEST_GENERATION_RETRIES_MAX =>
+                    if !has_explicit_pin
+                        && manifest_gen.is_some()
+                        && attempt < MANIFEST_GENERATION_RETRIES_MAX =>
                 {
                     last_sig_err = Some(err);
                 }
@@ -697,6 +700,126 @@ fn extract_manifest_generation(headers: &ureq::http::HeaderMap) -> Option<String
     is_valid_sha256_hex(raw).then(|| raw.to_owned())
 }
 
+const fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_form_urlencoded(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0_usize;
+    while let Some(&byte) = bytes.get(idx) {
+        match byte {
+            b'+' => {
+                out.push(b' ');
+                idx = idx.saturating_add(1);
+            }
+            b'%' => {
+                if let (Some(&hi_byte), Some(&lo_byte)) = (
+                    bytes.get(idx.saturating_add(1)),
+                    bytes.get(idx.saturating_add(2)),
+                ) && let (Some(hi), Some(lo)) = (hex_nibble(hi_byte), hex_nibble(lo_byte))
+                {
+                    out.push((hi << 4) | lo);
+                    idx = idx.saturating_add(3);
+                } else {
+                    out.push(b'%');
+                    idx = idx.saturating_add(1);
+                }
+            }
+            other => {
+                out.push(other);
+                idx = idx.saturating_add(1);
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_explicit_manifest_generation(manifest_url: &str) -> Result<Option<String>, CoreError> {
+    let without_fragment = manifest_url
+        .split_once('#')
+        .map_or(manifest_url, |(prefix, _)| prefix);
+    let Some((_, query)) = without_fragment.split_once('?') else {
+        return Ok(None);
+    };
+    let mut found = Vec::new();
+    for pair in query.split('&').filter(|part| !part.is_empty()) {
+        let (raw_name, raw_val) = pair.split_once('=').unwrap_or((pair, ""));
+        if decode_form_urlencoded(raw_name) == "generation" {
+            found.push(decode_form_urlencoded(raw_val));
+        }
+    }
+    if found.len() > 1 {
+        return Err(CoreError::DownloadFailed {
+            url: manifest_url.to_owned(),
+            message: String::from("duplicate manifest generation query parameter"),
+        });
+    }
+    let Some(value) = found.into_iter().next() else {
+        return Ok(None);
+    };
+    if !is_valid_sha256_hex(&value) {
+        return Err(CoreError::DownloadFailed {
+            url: manifest_url.to_owned(),
+            message: String::from("invalid manifest generation query parameter"),
+        });
+    }
+    Ok(Some(value))
+}
+
+fn validate_response_generations(
+    explicit_gen: Option<&str>,
+    manifest_gen: Option<&str>,
+    sig_gen: Option<&str>,
+) -> Result<(), (CoreError, bool)> {
+    if let Some(expected) = explicit_gen {
+        if manifest_gen != Some(expected) {
+            return Err((
+                CoreError::ManifestSignatureInvalid {
+                    message: format!(
+                        "requested manifest generation '{expected}' did not match manifest response generation '{}'",
+                        manifest_gen.unwrap_or("missing")
+                    ),
+                },
+                false,
+            ));
+        }
+        if sig_gen != Some(expected) {
+            return Err((
+                CoreError::ManifestSignatureInvalid {
+                    message: format!(
+                        "requested manifest generation '{expected}' did not match signature response generation '{}'",
+                        sig_gen.unwrap_or("missing")
+                    ),
+                },
+                false,
+            ));
+        }
+        return Ok(());
+    }
+
+    match (manifest_gen, sig_gen) {
+        (None, None) => Ok(()),
+        (Some(m_gen), Some(s_gen)) if m_gen == s_gen => Ok(()),
+        _ => Err((
+            CoreError::ManifestSignatureInvalid {
+                message: format!(
+                    "manifest generation '{}' did not match signature generation '{}'",
+                    manifest_gen.unwrap_or("missing"),
+                    sig_gen.unwrap_or("missing")
+                ),
+            },
+            true,
+        )),
+    }
+}
+
 fn manifest_signature_url(manifest_url: &str, generation: Option<&str>) -> String {
     let without_fragment = manifest_url
         .split_once('#')
@@ -707,7 +830,13 @@ fn manifest_signature_url(manifest_url: &str, generation: Option<&str>) -> Strin
             (path, (!query.is_empty()).then_some(query))
         });
     if let Some(query) = existing_query {
-        let has_generation_pin = query.split('&').any(|pair| pair.starts_with("generation="));
+        let has_generation_pin = query.split('&').any(|pair| {
+            if pair.is_empty() {
+                return false;
+            }
+            let raw_name = pair.split_once('=').map_or(pair, |(name, _)| name);
+            decode_form_urlencoded(raw_name) == "generation"
+        });
         if has_generation_pin {
             return format!("{base_path}.minisig?{query}");
         }
@@ -796,6 +925,7 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
 
     use super::*;
     use crate::manifest::load_cached_manifest;
@@ -934,17 +1064,42 @@ mod tests {
         }
     }
 
+    fn accept_with_deadline(
+        listener: &TcpListener,
+        deadline: Instant,
+    ) -> Option<std::net::TcpStream> {
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => return Some(stream),
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return None;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
     fn spawn_scripted_http(
         responses: Vec<ResponseHandler>,
     ) -> (String, Arc<AtomicUsize>, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
         let counter = Arc::new(AtomicUsize::new(0));
         let counter_clone = Arc::clone(&counter);
 
         let handle = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
             for handler in responses {
-                let (mut stream, _) = listener.accept().unwrap();
+                let Some(mut stream) = accept_with_deadline(&listener, deadline) else {
+                    return;
+                };
+                drop(stream.set_nonblocking(false));
+                drop(stream.set_read_timeout(Some(Duration::from_secs(5))));
+                drop(stream.set_write_timeout(Some(Duration::from_secs(5))));
                 counter_clone.fetch_add(1, Ordering::SeqCst);
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut req_line = String::new();
@@ -1339,6 +1494,173 @@ mod tests {
         handle.join().unwrap();
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         assert_eq!(verified.xtoolbox.version, "1.0.0");
+    }
+
+    #[test]
+    fn manifest_fetch_rejects_explicit_pin_when_server_returns_other_generation() {
+        let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let pubkey = kp.pk.to_base64();
+        let gen_requested = "a".repeat(64);
+        let gen_returned = "b".repeat(64);
+        let (manifest_old, sig_old) = build_signed_manifest_pair(&kp, Channel::Stable, "1.0.0");
+        let (manifest_other, sig_other) = build_signed_manifest_pair(&kp, Channel::Stable, "2.0.0");
+
+        let dir = TempDir::new().unwrap();
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(dir.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        cache_manifest_pair(&paths, &manifest_old, &sig_old).unwrap();
+
+        let (m_wrong, s_wrong) = (manifest_other.clone(), sig_other.clone());
+        let (hdr_manifest, hdr_sig) = (gen_returned.clone(), gen_returned);
+        let (base_wrong, hits_wrong, h_wrong) = spawn_scripted_http(vec![
+            Box::new(move |_, _| http_ok_with_generation(&m_wrong, Some(&hdr_manifest))),
+            Box::new(move |_, _| http_ok_with_generation(&s_wrong, Some(&hdr_sig))),
+        ]);
+        let err = test_client()
+            .with_manifest_channel(Channel::Stable)
+            .fetch_and_verify_manifest(
+                &paths,
+                &format!("{base_wrong}/manifest.json?generation={gen_requested}"),
+                &pubkey,
+            )
+            .unwrap_err();
+        h_wrong.join().unwrap();
+        assert_eq!(hits_wrong.load(Ordering::SeqCst), 2);
+        assert!(matches!(err, CoreError::ManifestSignatureInvalid { .. }));
+        assert_eq!(
+            load_cached_manifest(&paths, &pubkey, true)
+                .unwrap()
+                .unwrap()
+                .xtoolbox
+                .version,
+            "1.0.0"
+        );
+
+        let (base_missing, hits_missing, h_missing) = spawn_scripted_http(vec![
+            Box::new(move |_, _| http_ok_with_generation(&manifest_other, None)),
+            Box::new(move |_, _| http_ok_with_generation(&sig_other, None)),
+        ]);
+        let missing_err = test_client()
+            .with_manifest_channel(Channel::Stable)
+            .fetch_and_verify_manifest(
+                &paths,
+                &format!("{base_missing}/manifest.json?generation={gen_requested}"),
+                &pubkey,
+            )
+            .unwrap_err();
+        h_missing.join().unwrap();
+        assert_eq!(hits_missing.load(Ordering::SeqCst), 2);
+        assert!(matches!(
+            missing_err,
+            CoreError::ManifestSignatureInvalid { .. }
+        ));
+        assert_eq!(
+            load_cached_manifest(&paths, &pubkey, true)
+                .unwrap()
+                .unwrap()
+                .xtoolbox
+                .version,
+            "1.0.0"
+        );
+    }
+
+    #[test]
+    fn manifest_generation_query_parsing_matches_url_search_params() {
+        let gen_pin = "a".repeat(64);
+        assert_eq!(
+            manifest_signature_url(
+                &format!(
+                    "https://xtoolbox.dev/manifests/stable/manifest.json?%67eneration={gen_pin}"
+                ),
+                Some(&"b".repeat(64)),
+            ),
+            format!(
+                "https://xtoolbox.dev/manifests/stable/manifest.json.minisig?%67eneration={gen_pin}"
+            )
+        );
+        assert_eq!(
+            manifest_signature_url(
+                "https://xtoolbox.dev/manifests/stable/manifest.json?generation",
+                Some(&gen_pin),
+            ),
+            "https://xtoolbox.dev/manifests/stable/manifest.json.minisig?generation"
+        );
+        let pct_value = "%61".repeat(64);
+        assert_eq!(
+            parse_explicit_manifest_generation(&format!(
+                "https://xtoolbox.dev/manifests/stable/manifest.json?%67eneration={pct_value}#frag"
+            ))
+            .unwrap()
+            .as_deref(),
+            Some(gen_pin.as_str())
+        );
+        for bad_query in [
+            format!("?generation={gen_pin}&%67eneration={}", "b".repeat(64)),
+            String::from("?generation"),
+            String::from("?generation=not-hex"),
+        ] {
+            assert!(matches!(
+                parse_explicit_manifest_generation(&format!(
+                    "https://xtoolbox.dev/manifests/stable/manifest.json{bad_query}"
+                )),
+                Err(CoreError::DownloadFailed { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn manifest_fetch_accepts_percent_encoded_pin_and_rejects_duplicate_before_http() {
+        let gen_pin = "a".repeat(64);
+        let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let pubkey = kp.pk.to_base64();
+        let (manifest_body, sig_body) = build_signed_manifest_pair(&kp, Channel::Stable, "1.0.0");
+        let dir = TempDir::new().unwrap();
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(dir.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        let expected_sig_path = format!("/manifest.json.minisig?%67eneration={gen_pin}");
+        let (hdr_manifest, hdr_sig) = (gen_pin.clone(), gen_pin.clone());
+        let (base_url, hits, handle) = spawn_scripted_http(vec![
+            Box::new(move |_, _| http_ok_with_generation(&manifest_body, Some(&hdr_manifest))),
+            Box::new(move |path, _| {
+                assert_eq!(path, expected_sig_path);
+                http_ok_with_generation(&sig_body, Some(&hdr_sig))
+            }),
+        ]);
+        let verified = test_client()
+            .with_manifest_channel(Channel::Stable)
+            .fetch_and_verify_manifest(
+                &paths,
+                &format!("{base_url}/manifest.json?%67eneration={gen_pin}"),
+                &pubkey,
+            )
+            .unwrap();
+        handle.join().unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(verified.xtoolbox.version, "1.0.0");
+
+        let unused_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let unused_addr = unused_listener.local_addr().unwrap();
+        unused_listener.set_nonblocking(true).unwrap();
+        assert!(matches!(
+            test_client()
+                .with_manifest_channel(Channel::Stable)
+                .fetch_and_verify_manifest(
+                    &paths,
+                    &format!("http://{unused_addr}/manifest.json?generation={gen_pin}&%67eneration={gen_pin}"),
+                    &pubkey,
+                ),
+            Err(CoreError::DownloadFailed { .. })
+        ));
+        assert!(matches!(
+            unused_listener.accept(),
+            Err(err) if err.kind() == ErrorKind::WouldBlock
+        ));
     }
 
     #[test]

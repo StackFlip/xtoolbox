@@ -743,6 +743,15 @@ test("serves generation-pinned manifest and signature across concurrent generati
   );
   assert.equal(missingGenRes.status, 404);
 
+  const res416 = await handleRequest(
+    new Request("https://xtoolbox.dev/manifests/stable/manifest.json", {
+      headers: { range: "bytes=999999-" },
+    }),
+    env,
+  );
+  assert.equal(res416.status, 416);
+  assert.equal(res416.headers.get("x-manifest-generation"), genB);
+
   // Bodyless R2 conditional GETs (ranged & full) must still include X-Manifest-Generation on 412.
   const bodylessKey = `manifests/stable/generations/${genA}/manifest.json`;
   const raceEnv = makeEnv({

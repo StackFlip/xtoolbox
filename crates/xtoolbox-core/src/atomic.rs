@@ -251,6 +251,21 @@ fn sync_parent_dir(parent: &Path) {
     {}
 }
 
+/// Sets `O_NONBLOCK` on a Unix file descriptor so reads and writes return
+/// [`std::io::ErrorKind::WouldBlock`] instead of blocking indefinitely.
+///
+/// # Errors
+///
+/// Returns any OS error reported by `fcntl(F_GETFL)` or `fcntl(F_SETFL)`.
+#[cfg(unix)]
+pub fn set_fd_nonblocking(fd: impl std::os::fd::AsFd) -> std::io::Result<()> {
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+
+    let flags = fcntl_getfl(&fd)?;
+    fcntl_setfl(fd, flags | OFlags::NONBLOCK)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

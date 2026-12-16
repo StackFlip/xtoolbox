@@ -508,6 +508,7 @@ async function handleR2Request(request, env, route, url) {
           const extra = {
             "content-range": `bytes */${head.size}`,
             "accept-ranges": "bytes",
+            ...genExtra,
           };
           if (strongEtag) {
             extra.etag = strongEtag;
