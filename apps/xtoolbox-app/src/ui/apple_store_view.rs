@@ -7,7 +7,7 @@ use gpui_kit::{Div, FontWeight, Window, div, prelude::*, px};
 use xtoolbox_core::apple_store::{AppleArtifactKind, AppleArtifactRecord};
 
 use crate::daemon::DaemonConnectionState;
-use crate::setup_flow::{TaskStatus, format_gigabytes};
+use crate::setup_flow::format_gigabytes;
 use crate::theme::cupertino::CupertinoTokens;
 use crate::theme::icons::AppIcon;
 use crate::ui::cupertino_controls::{
@@ -55,8 +55,7 @@ impl AppShellWindow {
             .apple_status
             .account()
             .map(str::to_owned);
-        let busy = self.setup_ui.auth_busy
-            || matches!(self.setup_ui.task_status, TaskStatus::Running { .. });
+        let busy = self.setup_ui.auth_busy || self.is_apple_action_locked();
 
         let mut card = cupertino_settings_group(tokens).child(
             div()
@@ -284,8 +283,7 @@ impl AppShellWindow {
     }
 
     fn render_artifacts_header(&self, tokens: &CupertinoTokens, cx: &mut Context<'_, Self>) -> Div {
-        let busy = self.busy_artifact_sha.is_some()
-            || matches!(self.setup_ui.task_status, TaskStatus::Running { .. });
+        let busy = self.busy_artifact_sha.is_some() || self.is_apple_action_locked();
         let subtitle = match &self.daemon_state {
             DaemonConnectionState::Connected(snap) => {
                 let count = snap.apple_artifacts.len();
@@ -387,7 +385,7 @@ impl AppShellWindow {
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
-        let task_busy = matches!(self.setup_ui.task_status, TaskStatus::Running { .. });
+        let task_busy = self.is_apple_action_locked();
         let this_removing = self.busy_artifact_sha.as_deref() == Some(record.sha256.as_str());
         let removable = artifact_can_remove(record, self.busy_artifact_sha.as_deref(), task_busy);
         let btn_label = if this_removing {
@@ -513,9 +511,7 @@ impl AppShellWindow {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if self.busy_artifact_sha.is_some()
-            || matches!(self.setup_ui.task_status, TaskStatus::Running { .. })
-        {
+        if self.busy_artifact_sha.is_some() || self.is_apple_action_locked() {
             return;
         }
         self.busy_artifact_sha = Some(sha256.clone());

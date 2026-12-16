@@ -166,6 +166,7 @@ impl AppShellWindow {
             drop(this.update(cx, |shell, cx| {
                 shell.setup_ui.apply_host_probe(probe);
                 shell.setup_ui.resumable_downloads = partials;
+                shell.try_reconcile_startup(true, false);
                 cx.notify();
             }));
         })
@@ -400,16 +401,10 @@ impl AppShellWindow {
         let Some(item) = self.setup_ui.install_queue.current else {
             return;
         };
-        let step_num = self
-            .setup_ui
-            .install_queue
-            .completed_count
-            .saturating_add(1);
-        let total = self.setup_ui.install_queue.total_items.max(1);
-        if self.setup_ui.active_apple_download.is_none() {
-            self.setup_ui.task_status = TaskStatus::Running {
-                label: format!("Installing {} ({step_num} of {total})…", item.label()),
-            };
+        if self.setup_ui.active_apple_download.is_none()
+            && let Some(label) = active_core_install_banner_label(&self.setup_ui.install_queue)
+        {
+            self.setup_ui.task_status = TaskStatus::Running { label };
         }
 
         let (log_tx, log_rx) =
@@ -570,6 +565,9 @@ impl AppShellWindow {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if self.is_apple_action_locked() {
+            return;
+        }
         let argv = install_plan_for_distro(self.setup_ui.host_probe.distro).gpui_pkexec_argv;
         if argv.is_empty() {
             Self::push_status_toast(
@@ -630,6 +628,9 @@ impl AppShellWindow {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if self.is_apple_action_locked() {
+            return;
+        }
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -646,12 +647,18 @@ impl AppShellWindow {
             let Some(chosen) = paths.into_iter().next() else {
                 return;
             };
-            drop(this.update(cx, |shell, cx| {
+            let Ok(true) = this.update(cx, |shell, cx| {
+                if shell.is_apple_action_locked() {
+                    return false;
+                }
                 shell.setup_ui.task_status = TaskStatus::Running {
                     label: String::from("Verifying & importing Xcode.xip…"),
                 };
                 cx.notify();
-            }));
+                true
+            }) else {
+                return;
+            };
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -731,9 +738,12 @@ impl AppShellWindow {
         self.setup_ui.active_download_cancel = None;
         self.setup_ui.resumable_downloads = scan_resumable_apple_downloads(&self.launch.paths);
         self.trigger_host_probe(cx);
+        let active_core_label = active_core_install_banner_label(&self.setup_ui.install_queue);
         match outcome {
             Ok(CancellableDownloadOutcome::Completed(msg)) => {
-                if !self.setup_ui.install_queue.is_active() {
+                if let Some(label) = active_core_label {
+                    self.setup_ui.task_status = TaskStatus::Running { label };
+                } else {
                     self.setup_ui.task_status = TaskStatus::Succeeded {
                         message: msg.clone(),
                     };
@@ -742,9 +752,10 @@ impl AppShellWindow {
                 self.trigger_daemon_connect(false, cx);
             }
             Ok(CancellableDownloadOutcome::Paused) => {
-                if !self.setup_ui.install_queue.is_active() {
-                    self.setup_ui.task_status = TaskStatus::Idle;
-                }
+                self.setup_ui.task_status = match active_core_label {
+                    Some(label) => TaskStatus::Running { label },
+                    None => TaskStatus::Idle,
+                };
                 Self::push_status_toast(
                     window,
                     cx,
@@ -754,7 +765,8 @@ impl AppShellWindow {
                 );
             }
             Err(err) => {
-                if self.setup_ui.install_queue.is_active() {
+                if let Some(label) = active_core_label {
+                    self.setup_ui.task_status = TaskStatus::Running { label };
                     Self::push_status_toast(window, cx, false, toast_title, err);
                 } else {
                     self.setup_ui.task_status = TaskStatus::Failed { message: err };
@@ -2005,7 +2017,7 @@ impl AppShellWindow {
             && !install_plan_for_distro(probe.distro)
                 .gpui_pkexec_argv
                 .is_empty();
-        let busy = self.is_component_action_locked();
+        let busy = self.is_apple_action_locked();
 
         let seg = cupertino_segmented_bar(tokens)
             .child(
@@ -2047,7 +2059,7 @@ impl AppShellWindow {
                         tokens,
                     )
                     .on_click(cx.listener(|this, _, window, cx| {
-                        if !matches!(this.setup_ui.task_status, TaskStatus::Running { .. }) {
+                        if !this.is_apple_action_locked() {
                             this.trigger_podman_install(window, cx);
                         }
                     })),
@@ -3396,6 +3408,19 @@ fn host_doctor_status(
     }
 }
 
+/// Returns the running banner label for the active item in `install_queue`.
+fn active_core_install_banner_label(
+    queue: &crate::setup_flow::CoreInstallQueueState,
+) -> Option<String> {
+    let item = queue.current?;
+    let step_num = queue.completed_count.saturating_add(1);
+    let total = queue.total_items.max(1);
+    Some(format!(
+        "Installing {} ({step_num} of {total})…",
+        item.label()
+    ))
+}
+
 /// Clears finished/failed status banners while preserving in-flight [`TaskStatus::Running`].
 pub(super) fn clear_finished_task_status(status: &mut TaskStatus) {
     if !matches!(status, TaskStatus::Running { .. }) {
@@ -3729,5 +3754,13 @@ mod tests {
         let (_, _, ready_to_configure) =
             xcode_readiness_presentation(XcodeReadiness::Downloaded, true, &tokens);
         assert!(ready_to_configure.contains("configure the SDK"));
+
+        let mut queue = crate::setup_flow::CoreInstallQueueState::default();
+        assert_eq!(active_core_install_banner_label(&queue), None);
+        queue.start_batch(vec![CoreInstallItem::Xtool, CoreInstallItem::Swift]);
+        assert_eq!(
+            active_core_install_banner_label(&queue).as_deref(),
+            Some("Installing xtool (1 of 2)…")
+        );
     }
 }

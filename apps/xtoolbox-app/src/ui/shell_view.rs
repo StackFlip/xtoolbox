@@ -55,9 +55,14 @@ pub const MIN_WINDOW_HEIGHT: f32 = 540.0;
 /// Tracks whether startup Setup Assistant auto-reconciliation is still pending.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StartupSetupSync {
-    /// Waiting for the initial live daemon snapshot before explicit user navigation.
-    Pending,
-    /// Reconciled against the initial snapshot or superseded by explicit user navigation.
+    /// Waiting for both the initial daemon snapshot and initial host probe.
+    Waiting {
+        /// `true` once the first background host probe has completed.
+        host_probe_ready: bool,
+        /// `true` once the first live daemon snapshot has connected.
+        snapshot_ready: bool,
+    },
+    /// Reconciled against initial live inputs or superseded by explicit user navigation.
     Settled,
 }
 
@@ -151,7 +156,10 @@ impl AppShellWindow {
             shims,
             daemon_client,
             daemon_state: DaemonConnectionState::Connecting,
-            startup_setup_sync: StartupSetupSync::Pending,
+            startup_setup_sync: StartupSetupSync::Waiting {
+                host_probe_ready: false,
+                snapshot_ready: false,
+            },
             daemon_connect_generation: 0,
             root_mode,
             setup_ui,
@@ -501,6 +509,30 @@ impl AppShellWindow {
         cx.notify();
     }
 
+    pub(super) fn try_reconcile_startup(
+        &mut self,
+        host_probe_arrived: bool,
+        snapshot_arrived: bool,
+    ) {
+        let (next_sync, should_reconcile) = advance_startup_sync(
+            self.startup_setup_sync,
+            host_probe_arrived,
+            snapshot_arrived,
+        );
+        self.startup_setup_sync = next_sync;
+        if should_reconcile && let Some(snap) = self.daemon_snapshot() {
+            let setup_state = load_setup_state(&self.launch.paths).unwrap_or_default();
+            self.root_mode = reconcile_startup_root_mode(
+                self.root_mode,
+                self.launch.entry_mode,
+                &self.prefs,
+                &setup_state,
+                snap,
+                &self.setup_ui.host_probe,
+            );
+        }
+    }
+
     pub(super) fn trigger_daemon_connect(
         &mut self,
         allow_autostart: bool,
@@ -534,21 +566,11 @@ impl AppShellWindow {
                 if !should_apply_generation(shell.daemon_connect_generation, request_gen) {
                     return;
                 }
-                if let DaemonConnectionState::Connected(ref snap) = next_state
-                    && shell.startup_setup_sync == StartupSetupSync::Pending
-                {
-                    shell.startup_setup_sync = StartupSetupSync::Settled;
-                    let setup_state = load_setup_state(&shell.launch.paths).unwrap_or_default();
-                    shell.root_mode = reconcile_startup_root_mode(
-                        shell.root_mode,
-                        shell.launch.entry_mode,
-                        &shell.prefs,
-                        &setup_state,
-                        snap.as_ref(),
-                        &shell.setup_ui.host_probe,
-                    );
-                }
+                let connected = matches!(next_state, DaemonConnectionState::Connected(_));
                 shell.daemon_state = next_state;
+                if connected {
+                    shell.try_reconcile_startup(false, true);
+                }
                 cx.notify();
             }));
         })
@@ -966,6 +988,34 @@ pub fn run_app(launch: ResolvedLaunch) {
         });
 }
 
+pub(super) const fn advance_startup_sync(
+    current: StartupSetupSync,
+    host_probe_arrived: bool,
+    snapshot_arrived: bool,
+) -> (StartupSetupSync, bool) {
+    match current {
+        StartupSetupSync::Settled => (StartupSetupSync::Settled, false),
+        StartupSetupSync::Waiting {
+            host_probe_ready,
+            snapshot_ready,
+        } => {
+            let next_probe = host_probe_ready || host_probe_arrived;
+            let next_snap = snapshot_ready || snapshot_arrived;
+            if next_probe && next_snap {
+                (StartupSetupSync::Settled, true)
+            } else {
+                (
+                    StartupSetupSync::Waiting {
+                        host_probe_ready: next_probe,
+                        snapshot_ready: next_snap,
+                    },
+                    false,
+                )
+            }
+        }
+    }
+}
+
 pub(super) const fn should_apply_generation(current_gen: u64, request_gen: u64) -> bool {
     current_gen == request_gen
 }
@@ -1089,5 +1139,36 @@ mod tests {
     fn should_apply_generation_rejects_stale_update_and_daemon_snapshots() {
         assert!(should_apply_generation(3, 3));
         assert!(!should_apply_generation(4, 3));
+    }
+
+    #[test]
+    fn advance_startup_sync_waits_for_both_snapshot_and_host_probe() {
+        let initial = StartupSetupSync::Waiting {
+            host_probe_ready: false,
+            snapshot_ready: false,
+        };
+        let (after_snap, fire) = advance_startup_sync(initial, false, true);
+        assert!(!fire);
+        assert!(matches!(
+            after_snap,
+            StartupSetupSync::Waiting {
+                host_probe_ready: false,
+                snapshot_ready: true
+            }
+        ));
+        let (done_1, fire_1) = advance_startup_sync(after_snap, true, false);
+        assert!(fire_1);
+        assert_eq!(done_1, StartupSetupSync::Settled);
+
+        let (after_probe, fire_p) = advance_startup_sync(initial, true, false);
+        assert!(!fire_p);
+        let (done_2, fire_2) = advance_startup_sync(after_probe, false, true);
+        assert!(fire_2);
+        assert_eq!(done_2, StartupSetupSync::Settled);
+
+        assert_eq!(
+            advance_startup_sync(StartupSetupSync::Settled, true, true),
+            (StartupSetupSync::Settled, false)
+        );
     }
 }

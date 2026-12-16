@@ -224,6 +224,7 @@ impl AppShellWindow {
                 .child(Self::render_hero_actions(
                     hero_state,
                     self.is_component_action_locked(),
+                    self.is_apple_action_locked(),
                     tokens,
                     cx,
                 )),
@@ -246,6 +247,7 @@ impl AppShellWindow {
     fn render_hero_actions(
         hero_state: &OverviewHeroState,
         action_locked: bool,
+        apple_locked: bool,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
@@ -293,7 +295,7 @@ impl AppShellWindow {
             OverviewHeroState::XcodeArchiveSaved => row.child(hero_nav_button(
                 "overview-hero-finish-xcode",
                 "Configure Xcode SDK",
-                action_locked,
+                apple_locked,
                 tokens,
                 |this, _, window, cx| this.trigger_xcode_sdk_install(window, cx),
                 cx,
@@ -1201,8 +1203,7 @@ pub fn resolve_overview_hero_state(
 
 const fn installing_pill_label(kind: HeroInstallKind) -> &'static str {
     match kind {
-        HeroInstallKind::BuildTools => "Installing…",
-        HeroInstallKind::Component => "Updating…",
+        HeroInstallKind::BuildTools | HeroInstallKind::Component => "Installing…",
         HeroInstallKind::XcodeSdk => "Configuring…",
     }
 }

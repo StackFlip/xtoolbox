@@ -2356,4 +2356,79 @@ mod tests {
         };
         assert_eq!(reconcile(reentry), reentry);
     }
+
+    #[test]
+    fn supported_linux_distro_reconciles_to_apple_after_keyring_probe_completes() {
+        use xtoolbox_core::apple_store::AppleArtifactRecord;
+        use xtoolbox_core::doctor::DoctorCheck;
+
+        let mut fast_local_linux =
+            SetupHostProbe::probe_blocking_with_path(&temp_paths().1, Some(OsStr::new("")), true);
+        fast_local_linux.is_macos = false;
+        fast_local_linux.distro = DistroFamily::DebianUbuntu;
+        fast_local_linux.keyring_ready = false;
+        fast_local_linux.snippets_present = true;
+        fast_local_linux.configured_engine = Some(ContainerEngine::Podman);
+
+        let mut snap = snapshot_with(
+            vec![AppleArtifactRecord {
+                sha256: "e".repeat(64),
+                kind: AppleArtifactKind::XcodeXip,
+                version: Some(String::from("16.3")),
+                original_filename: String::from("Xcode_16.3.xip"),
+                bytes: 100,
+                imported_at_unix: 1,
+                references: vec![],
+            }],
+            vec![DoctorCheck {
+                id: String::from("usbmuxd"),
+                status: CheckStatus::Ok,
+                summary: String::from("usbmuxd active"),
+                detail: String::new(),
+            }],
+        );
+        snap.components.components = resume_test_tools();
+        let persisted = completed_apple_pending_verify_state();
+        let prefs = DesktopPrefs::default();
+
+        let offline = resolve_initial_root_mode(
+            EntryMode::FromInstaller,
+            &prefs,
+            &persisted,
+            None,
+            &fast_local_linux,
+        );
+        // Before host_probe finishes, fast_local has keyring_ready=false, which would hit CoreComponents.
+        assert_eq!(
+            reconcile_startup_root_mode(
+                offline,
+                EntryMode::FromInstaller,
+                &prefs,
+                &persisted,
+                &snap,
+                &fast_local_linux,
+            ),
+            RootMode::Setup {
+                pane: SetupPane::CoreComponents,
+                reentry: false,
+            }
+        );
+
+        let mut probed_linux = fast_local_linux;
+        probed_linux.keyring_ready = true;
+        assert_eq!(
+            reconcile_startup_root_mode(
+                offline,
+                EntryMode::FromInstaller,
+                &prefs,
+                &persisted,
+                &snap,
+                &probed_linux,
+            ),
+            RootMode::Setup {
+                pane: SetupPane::Apple,
+                reentry: false,
+            }
+        );
+    }
 }
