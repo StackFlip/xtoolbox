@@ -26,13 +26,13 @@ export default defineConfig({
     ['meta', { property: 'og:site_name', content: 'xtoolbox' }],
     ['meta', { property: 'og:title', content: 'xtoolbox - Build and run iOS apps on Linux' }],
     ['meta', { property: 'og:description', content: SITE_DESCRIPTION }],
-    ['meta', { property: 'og:image', content: `${SITE_URL}/og-image.png` }],
+    ['meta', { property: 'og:image', content: `${SITE_URL}/og-image.png?v=2` }],
     ['meta', { property: 'og:image:width', content: '1200' }],
     ['meta', { property: 'og:image:height', content: '630' }],
     ['meta', { name: 'twitter:card', content: 'summary_large_image' }],
     ['meta', { name: 'twitter:title', content: 'xtoolbox - Build and run iOS apps on Linux' }],
     ['meta', { name: 'twitter:description', content: SITE_DESCRIPTION }],
-    ['meta', { name: 'twitter:image', content: `${SITE_URL}/og-image.png` }],
+    ['meta', { name: 'twitter:image', content: `${SITE_URL}/og-image.png?v=2` }],
   ],
 
   transformPageData(pageData) {
