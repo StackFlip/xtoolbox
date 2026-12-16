@@ -71,16 +71,6 @@ jobs:
             libfreetype-dev \
             libwayland-dev
 
-      - name: Check apps/xtoolbox-desktop (Linux)
-        if: matrix.os == 'ubuntu-latest'
-        working-directory: apps/xtoolbox-desktop
-        run: |
-          cargo fmt --check
-          cargo check --all-targets --locked
-          CLIPPY_CONF_DIR=../.. cargo clippy --all-targets --locked -- -D warnings
-          cargo test --locked
-          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items --locked
-
       - name: Check apps/xtoolbox-app (Linux)
         if: matrix.os == 'ubuntu-latest'
         working-directory: apps/xtoolbox-app
@@ -110,7 +100,7 @@ jobs:
           sh -n scripts/build-release.sh
           sh -n scripts/build-desktop-release.sh
           sh -n spikes/macos-setup-spike/probe.sh
-          ! grep -rn '#\[allow(' crates/ apps/xtoolbox-desktop/src/ apps/xtoolbox-app/src/ apps/xtoolbox-apple-auth/src/ spikes/asc-upload-spike/src/ tools/xtoolbox-release/src/
+          ! grep -rn '#\[allow(' crates/ apps/xtoolbox-app/src/ apps/xtoolbox-apple-auth/src/ spikes/asc-upload-spike/src/ tools/xtoolbox-release/src/
 
   apple-auth-linux:
     # webkit2gtk 0.18 / soup2 0.2 bind webkit2gtk-4.0, which Ubuntu 24.04 dropped

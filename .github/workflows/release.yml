@@ -264,7 +264,7 @@ jobs:
         with:
           name: desktop-tarball-${{ matrix.asset_key }}
           path: |
-            dist-desktop/xtoolbox-desktop-${{ matrix.asset_key }}.tar.gz
+            dist-desktop/xtoolbox-app-${{ matrix.asset_key }}.tar.gz
             dist-desktop/SHA256SUMS
           if-no-files-found: error
 

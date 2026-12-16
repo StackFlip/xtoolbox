@@ -55,21 +55,7 @@ with its own [dependency pins](../spikes/asc-upload-spike/Cargo.toml) and tests.
 > `serde_json`, `zeroize`, and `tempfile`) pinned inside
 > [tools/xtoolbox-release/Cargo.toml](../tools/xtoolbox-release/Cargo.toml).
 
-## `apps/xtoolbox-desktop` (excluded GPUI desktop client)
-
-Excluded from root workspace `members` so the shipped `xtoolbox` CLI binary
-remains static-musl clean with zero GUI, X11, Wayland, or Vulkan linkage.
-Communicates exclusively with `xtoolbox serve` over `0600 STATE/rpc.sock`.
-
-| Crate | Pulled in by | Why |
-| --- | --- | --- |
-| `gpui` `=0.2.2` | `xtoolbox-desktop` | Hardware-accelerated JetBrains-Toolbox-style desktop UI (`Render` / `div` flex chrome) isolated from core CLI musl builds. |
-| `serde` `=1.0.229` (`derive`) | `xtoolbox-desktop` | Typed deserialization of RPC responses and `--dry-run --json` probe output. |
-| `serde_json` `=1.0.154` | `xtoolbox-desktop` | JSON payload encoding/decoding over `STATE/rpc.sock`. |
-| `xtoolbox-core` (workspace path) | `xtoolbox-desktop` | Reuses typed RPC transport (`send_rpc_request`), `PolicyKit` constants, and `ToolboxPaths`. |
-| `tempfile` `=3.27.0` (dev-only) | `xtoolbox-desktop` | Isolated temporary `XTOOLBOX_HOME` and `0600` UNIX socket tests. |
-
-## `apps/xtoolbox-app` (excluded clean-slate GPUI desktop app)
+## `apps/xtoolbox-app` (excluded GPUI desktop app)
 
 Excluded from root workspace `members` so the shipped `xtoolbox` CLI binary
 remains static-musl clean with zero GUI, X11, Wayland, or Vulkan linkage.

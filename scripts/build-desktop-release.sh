@@ -3,7 +3,7 @@
 set -eu
 export LC_ALL=C TZ=UTC COPYFILE_DISABLE=1
 root=$(CDPATH='' cd "$(dirname "$0")/.." && pwd)
-app="$root/apps/xtoolbox-desktop"
+app="$root/apps/xtoolbox-app"
 entry=dev.stackflip.xtoolbox.desktop
 desktop="$root/packaging/linux/$entry"
 icon_name=dev.stackflip.xtoolbox.svg
@@ -67,13 +67,13 @@ if [ "$matrix" -eq 1 ]; then
     for triple in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
                   x86_64-apple-darwin aarch64-apple-darwin; do
         key=$(asset_key "$triple")
-        printf 'matrix target=%s asset_key=%s artifact=xtoolbox-desktop-%s.tar.gz\n' "$triple" "$key" "$key"
+        printf 'matrix target=%s asset_key=%s artifact=xtoolbox-app-%s.tar.gz\n' "$triple" "$key" "$key"
     done
     exit 0
 fi
 
 target_dir=${CARGO_TARGET_DIR:-"$app/target"}
-set -- --manifest-path "$app/Cargo.toml" --release --locked --bin xtoolbox-desktop
+set -- --manifest-path "$app/Cargo.toml" --release --locked --bin xtoolbox-app
 if [ -n "$target" ]; then
     set -- "$@" --target "$target"
     target_dir="$target_dir/$target"
@@ -83,16 +83,16 @@ else
 fi
 export CARGO_INCREMENTAL=0 SOURCE_DATE_EPOCH=0
 cargo build "$@"
-binary="$target_dir/release/xtoolbox-desktop"
+binary="$target_dir/release/xtoolbox-app"
 [ -f "$binary" ] && [ -x "$binary" ] && [ ! -L "$binary" ] || die "missing or invalid desktop binary"
 if [ -n "$expected" ]; then
     actual=$("$binary" --version) || die "could not run desktop version check"
-    [ "$actual" = "xtoolbox-desktop $expected" ] || die "desktop version mismatch (expected $expected)"
+    [ "$actual" = "xtoolbox-app $expected" ] || die "desktop version mismatch (expected $expected)"
 fi
 
 mkdir -p "$out"
 out=$(CDPATH='' cd "$out" && pwd)
-archive="xtoolbox-desktop-$key.tar.gz"
+archive="xtoolbox-app-$key.tar.gz"
 tmp=$(mktemp -d "$out/.desktop.XXXXXXXX")
 locked=0
 cleanup() {
@@ -103,9 +103,9 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
 # Only these explicitly named files can enter the archive.
-cp "$binary" "$tmp/xtoolbox-desktop"
-chmod 755 "$tmp/xtoolbox-desktop"
-set -- xtoolbox-desktop
+cp "$binary" "$tmp/xtoolbox-app"
+chmod 755 "$tmp/xtoolbox-app"
+set -- xtoolbox-app
 case "$key" in
     linux-*)
         cp "$desktop" "$tmp/$entry"

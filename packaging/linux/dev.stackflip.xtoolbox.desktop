@@ -2,7 +2,7 @@
 Version=1.0
 Name=xtoolbox
 Comment=Manage iOS development tools, simulators and Apple Artifacts
-Exec=xtoolbox-desktop
+Exec=xtoolbox-app
 Icon=dev.stackflip.xtoolbox
 Terminal=false
 Type=Application
