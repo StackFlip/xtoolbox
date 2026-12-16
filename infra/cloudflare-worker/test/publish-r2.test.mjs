@@ -19,7 +19,19 @@ function makeTempReleaseDir({
   fs.writeFileSync(path.join(dir, channel, "latest"), `${version}\n`);
   fs.writeFileSync(
     path.join(dir, "manifest.json"),
-    JSON.stringify({ schema: 1, channel, xtoolbox: { version } }),
+    JSON.stringify({
+      schema: 1,
+      channel,
+      xtoolbox: {
+        version,
+        assets: {
+          "linux-x86_64": {
+            url: `https://xtoolbox.dev/releases/${version}/xtoolbox-linux-x86_64.tar.gz`,
+            zsync: `https://xtoolbox.dev/releases/${version}/xtoolbox-linux-x86_64.tar.gz.zsync`,
+          },
+        },
+      },
+    }),
   );
   fs.writeFileSync(path.join(dir, "manifest.json.minisig"), "untrusted comment: sig\n");
   fs.writeFileSync(path.join(dir, "SHA256SUMS"), "0".repeat(64) + "  xtoolbox-linux-x86_64.tar.gz\n");
@@ -872,9 +884,33 @@ test("bounds directory traversal depth, entry count, object byte ceiling, and ca
 });
 
 test("preserves consistent live manifest pair when CDN publication fails mid-publish", async () => {
-  const manifestV1 = JSON.stringify({ schema: 1, channel: "stable", xtoolbox: { version: "0.1.0" } });
+  const manifestV1 = JSON.stringify({
+    schema: 1,
+    channel: "stable",
+    xtoolbox: {
+      version: "0.1.0",
+      assets: {
+        "linux-x86_64": {
+          url: "https://xtoolbox.dev/releases/0.1.0/xtoolbox-linux-x86_64.tar.gz",
+          zsync: "https://xtoolbox.dev/releases/0.1.0/xtoolbox-linux-x86_64.tar.gz.zsync",
+        },
+      },
+    },
+  });
   const sigV1 = "untrusted comment: sig-v1\nSIGV1_PAYLOAD\n";
-  const manifestV2 = JSON.stringify({ schema: 1, channel: "stable", xtoolbox: { version: "0.2.0" } });
+  const manifestV2 = JSON.stringify({
+    schema: 1,
+    channel: "stable",
+    xtoolbox: {
+      version: "0.2.0",
+      assets: {
+        "linux-x86_64": {
+          url: "https://xtoolbox.dev/releases/0.2.0/xtoolbox-linux-x86_64.tar.gz",
+          zsync: "https://xtoolbox.dev/releases/0.2.0/xtoolbox-linux-x86_64.tar.gz.zsync",
+        },
+      },
+    },
+  });
   const sigV2 = "untrusted comment: sig-v2\nSIGV2_PAYLOAD\n";
 
   const dirV1 = makeTempReleaseDir({
@@ -1032,5 +1068,83 @@ test("preserves consistent live manifest pair when CDN publication fails mid-pub
   } finally {
     fs.rmSync(dirV1, { recursive: true, force: true });
     fs.rmSync(dirV2, { recursive: true, force: true });
+  }
+});
+
+test("rejects stale release archives, undeclared zsync sidecars, and missing manifest targets", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xtoolbox-r2-stale-"));
+  const tarBytes = Buffer.from("linux-tarball-bytes");
+  const tarSha = crypto.createHash("sha256").update(tarBytes).digest("hex");
+  const writeManifest = (assets) => {
+    fs.writeFileSync(
+      path.join(dir, "manifest.json"),
+      JSON.stringify({ schema: 1, channel: "stable", xtoolbox: { version: "1.2.3", assets } }),
+    );
+  };
+  try {
+    fs.mkdirSync(path.join(dir, "stable"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "stable", "latest"), "1.2.3\n");
+    fs.writeFileSync(path.join(dir, "manifest.json.minisig"), "untrusted comment: sig\n");
+    fs.writeFileSync(path.join(dir, "SHA256SUMS"), `${tarSha}  xtoolbox-linux-x86_64.tar.gz\n`);
+    fs.writeFileSync(path.join(dir, "SHA256SUMS.minisig"), "untrusted comment: sums\n");
+    fs.writeFileSync(path.join(dir, "xtoolbox-linux-x86_64.tar.gz"), tarBytes);
+    const linuxSpec = {
+      url: "https://xtoolbox.dev/releases/1.2.3/xtoolbox-linux-x86_64.tar.gz",
+      sha256: tarSha,
+      bytes: tarBytes.byteLength,
+    };
+    writeManifest({ "linux-x86_64": linuxSpec });
+
+    fs.writeFileSync(path.join(dir, "xtoolbox-macos-aarch64.tar.gz"), "obsolete-macos");
+    assert.throws(
+      () => buildPublishPlan({ dir, channel: "stable" }),
+      /not declared in manifest\.json xtoolbox\.assets/,
+    );
+    fs.rmSync(path.join(dir, "xtoolbox-macos-aarch64.tar.gz"));
+
+    fs.writeFileSync(path.join(dir, "xtoolbox-linux-x86_64.tar.gz.zsync"), "stale-zsync");
+    assert.throws(
+      () => buildPublishPlan({ dir, channel: "stable" }),
+      /not declared in manifest\.json xtoolbox\.assets/,
+    );
+    fs.rmSync(path.join(dir, "xtoolbox-linux-x86_64.tar.gz.zsync"));
+
+    const cleanPlan = buildPublishPlan({ dir, channel: "stable" });
+    const immutableKeys = cleanPlan.uploads.filter((u) => u.phase === "immutable").map((u) => u.key);
+    assert.ok(immutableKeys.includes("releases/1.2.3/xtoolbox-linux-x86_64.tar.gz"));
+    assert.ok(!immutableKeys.some((k) => k.includes("macos") || k.endsWith(".zsync")));
+
+    writeManifest({
+      "linux-x86_64": linuxSpec,
+      "macos-aarch64": {
+        url: "https://xtoolbox.dev/releases/1.2.3/xtoolbox-macos-aarch64.tar.gz",
+        sha256: tarSha,
+        bytes: 12,
+      },
+    });
+    assert.throws(
+      () => buildPublishPlan({ dir, channel: "stable" }),
+      /Missing declared release archive 'xtoolbox-macos-aarch64\.tar\.gz'/,
+    );
+
+    writeManifest({});
+    assert.throws(
+      () => buildPublishPlan({ dir, channel: "stable" }),
+      /manifest\.json xtoolbox\.assets must declare at least one release target/,
+    );
+
+    writeManifest({ "linux-x86_64": { ...linuxSpec, sha256: "f".repeat(64) } });
+    assert.throws(
+      () => buildPublishPlan({ dir, channel: "stable" }),
+      /SHA-256 does not match manifest\.json/,
+    );
+
+    writeManifest({ "linux-x86_64": { ...linuxSpec, bytes: tarBytes.byteLength + 1 } });
+    assert.throws(
+      () => buildPublishPlan({ dir, channel: "stable" }),
+      /size .* does not match manifest\.json bytes/,
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

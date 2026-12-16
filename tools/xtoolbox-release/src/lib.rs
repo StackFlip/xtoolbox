@@ -1477,6 +1477,31 @@ fn stat_existing_dest(dest: &Path) -> Result<bool, ReleaseError> {
     }
 }
 
+fn reject_stale_managed_release_files(
+    normalized_out: &Path,
+    rel_files: &[PathBuf],
+) -> Result<(), ReleaseError> {
+    let mut managed = Vec::with_capacity(RELEASE_TARGETS.len() * 2 + 1);
+    for target in RELEASE_TARGETS {
+        managed.push(PathBuf::from(format!("xtoolbox-{target}.tar.gz")));
+        managed.push(PathBuf::from(format!("xtoolbox-{target}.tar.gz.zsync")));
+    }
+    managed.push(PathBuf::from(Channel::Nightly.as_str()));
+    for candidate in managed {
+        if !rel_files.contains(&candidate) && path_exists_strict(&normalized_out.join(&candidate))?
+        {
+            return Err(ReleaseError::PathUnsafe {
+                path: normalized_out.join(&candidate),
+                reason: format!(
+                    "stale managed release entry '{}' in existing output directory is absent from the promoted bundle; remove it or promote into a clean directory",
+                    candidate.display()
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn preflight_existing_dir_commit(
     out_dir: &Path,
     out_channel_dir: &Path,
@@ -1518,6 +1543,7 @@ fn preflight_existing_dir_commit(
     for rel in rel_files {
         let _exists = stat_existing_dest(&normalized_out.join(rel))?;
     }
+    reject_stale_managed_release_files(&normalized_out, rel_files)?;
     Ok(())
 }
 
@@ -5809,6 +5835,98 @@ cmp "$8" "$RELEASE_DIR/SHA256SUMS.minisig"
         );
         assert_eq!(report.drifts[0].index, "15.6");
         assert!(!report.drifts[0].hard);
+    }
+
+    fn build_linux_only_nightly_fixture_no_zsync(
+        base_dir: &Path,
+        keys: &KeygenReport,
+        out_dir: &Path,
+    ) {
+        let artifacts_dir = base_dir.join("artifacts");
+        fs::create_dir_all(&artifacts_dir).unwrap();
+        let bin = base_dir.join("xtoolbox-bin-linux-x86_64");
+        write_fake_binary(&bin, b"#!/bin/sh\necho 'xtoolbox linux-x86_64'\n");
+        run_package_tarball(&PackageTarballOptions {
+            bin_path: bin,
+            out_path: artifacts_dir.join("xtoolbox-linux-x86_64.tar.gz"),
+        })
+        .unwrap();
+        let spec_path = base_dir.join("spec-linux-only.json");
+        let spec_json = sample_spec_json("https://xtoolbox.dev/releases", &["linux-x86_64"]);
+        fs::write(&spec_path, serde_json::to_vec_pretty(&spec_json).unwrap()).unwrap();
+        run_build_manifest(&BuildManifestOptions {
+            spec_path,
+            channel: Channel::Nightly,
+            out_dir: out_dir.to_path_buf(),
+            artifacts_dir: Some(artifacts_dir),
+            secret_key: SecretKeySource::File(keys.secret_key_path.clone()),
+            allow_loopback_http: false,
+            require_production_pubkey: false,
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn promote_existing_dir_rejects_stale_managed_archive_and_zsync_sidecar() {
+        let dir = TempDir::new().unwrap();
+        let keys = run_keygen(&KeygenOptions {
+            out_dir: dir.path().join("keys"),
+            force: false,
+        })
+        .unwrap();
+        let nightly_linux = dir.path().join("nightly-linux");
+        build_linux_only_nightly_fixture_no_zsync(dir.path(), &keys, &nightly_linux);
+
+        let existing_out = dir.path().join("existing-out");
+        fs::create_dir_all(&existing_out).unwrap();
+        fs::write(existing_out.join("keep.txt"), b"preserve-me").unwrap();
+        fs::write(existing_out.join("manifest.json"), b"old-manifest").unwrap();
+
+        let stale_macos = existing_out.join("xtoolbox-macos-aarch64.tar.gz");
+        fs::write(&stale_macos, b"stale-macos").unwrap();
+        let opts = rotated_promote_opts(
+            &nightly_linux,
+            &existing_out,
+            &keys.public_key_base64,
+            &keys.secret_key_path,
+        );
+        let macos_err = run_promote_release(&opts).unwrap_err();
+        assert!(matches!(
+            macos_err,
+            ReleaseError::PathUnsafe { ref reason, .. }
+                if reason.contains("stale managed release entry")
+        ));
+        assert_eq!(
+            fs::read(existing_out.join("manifest.json")).unwrap(),
+            b"old-manifest"
+        );
+        fs::remove_file(&stale_macos).unwrap();
+
+        let stale_zsync = existing_out.join("xtoolbox-linux-x86_64.tar.gz.zsync");
+        fs::write(&stale_zsync, b"stale-zsync").unwrap();
+        let zsync_err = run_promote_release(&opts).unwrap_err();
+        assert!(matches!(
+            zsync_err,
+            ReleaseError::PathUnsafe { ref reason, .. }
+                if reason.contains("stale managed release entry")
+        ));
+        assert_eq!(
+            fs::read(existing_out.join("manifest.json")).unwrap(),
+            b"old-manifest"
+        );
+        fs::remove_file(&stale_zsync).unwrap();
+
+        run_promote_release(&opts).unwrap();
+        assert!(existing_out.join("stable/latest").is_file());
+        assert_eq!(
+            fs::read(existing_out.join("keep.txt")).unwrap(),
+            b"preserve-me"
+        );
+        assert!(
+            !dir_entry_names(dir.path())
+                .iter()
+                .any(|n| n.contains("promote.tmp") || n.contains("promote-backup.tmp"))
+        );
     }
 
     #[test]

@@ -41,13 +41,116 @@ const IMMUTABLE_CC = "public, max-age=31536000, immutable, no-transform";
 const MANIFEST_CC = "public, max-age=60, must-revalidate, no-transform";
 const INSTALLER_CC = "public, max-age=300, must-revalidate, no-transform";
 
+const TARGET_RE = /^(linux|macos)-(x86_64|aarch64)$/;
+const XTOOLBOX_TARBALL_RE = /^xtoolbox-(linux|macos)-(x86_64|aarch64)\.tar\.gz$/;
+const XTOOLBOX_ZSYNC_RE = /^xtoolbox-(linux|macos)-(x86_64|aarch64)\.tar\.gz\.zsync$/;
+const XTOOL_ZSYNC_RE = /^xtool-[A-Za-z0-9._-]+\.AppImage\.zsync$/;
+
 const ALLOWED_VERSION_FILES = [
   [/^SHA256SUMS$/, "text/plain; charset=utf-8"],
   [/^SHA256SUMS\.minisig$/, "text/plain; charset=utf-8"],
-  [/^xtoolbox-(linux|macos)-(x86_64|aarch64)\.tar\.gz$/, "application/gzip"],
-  [/^xtoolbox-(linux|macos)-(x86_64|aarch64)\.tar\.gz\.zsync$/, "application/octet-stream"],
-  [/^xtool-[A-Za-z0-9._-]+\.AppImage\.zsync$/, "application/octet-stream"],
+  [XTOOLBOX_TARBALL_RE, "application/gzip"],
+  [XTOOLBOX_ZSYNC_RE, "application/octet-stream"],
+  [XTOOL_ZSYNC_RE, "application/octet-stream"],
 ];
+
+function parseUrlBasename(rawUrl, label) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch (err) {
+    throw new Error(`Invalid ${label} URL '${rawUrl}' in manifest.json: ${err.message}`);
+  }
+  if (parsed.pathname.includes("..")) {
+    throw new Error(`Unsafe traversal in ${label} URL '${rawUrl}' in manifest.json`);
+  }
+  const segments = parsed.pathname.split("/").filter(Boolean);
+  const basename = segments[segments.length - 1] ?? "";
+  if (!basename) {
+    throw new Error(`Missing filename in ${label} URL '${rawUrl}' in manifest.json`);
+  }
+  return { pathname: parsed.pathname, basename };
+}
+
+function extractManifestReleaseFiles(manifest, version) {
+  const rawAssets = manifest?.xtoolbox?.assets;
+  if (rawAssets === null || typeof rawAssets !== "object" || Array.isArray(rawAssets)) {
+    throw new Error("manifest.json xtoolbox.assets must be an object declaring release targets");
+  }
+  const entries = Object.entries(rawAssets);
+  if (entries.length === 0) {
+    throw new Error("manifest.json xtoolbox.assets must declare at least one release target");
+  }
+  const expectedTarballs = new Map();
+  const expectedZsyncs = new Set();
+  for (const [target, spec] of entries) {
+    if (!TARGET_RE.test(target)) {
+      throw new Error(`Unsupported release target '${target}' in manifest.json xtoolbox.assets`);
+    }
+    if (spec === null || typeof spec !== "object" || Array.isArray(spec)) {
+      throw new Error(`Invalid asset spec for '${target}' in manifest.json xtoolbox.assets`);
+    }
+    const tarballName = `xtoolbox-${target}.tar.gz`;
+    if (spec.url !== undefined) {
+      if (typeof spec.url !== "string") {
+        throw new Error(`Invalid url for '${target}' in manifest.json xtoolbox.assets`);
+      }
+      const { pathname, basename } = parseUrlBasename(spec.url, `xtoolbox.assets.${target}`);
+      if (basename !== tarballName) {
+        throw new Error(
+          `manifest.json xtoolbox.assets.${target}.url filename '${basename}' does not match '${tarballName}'`,
+        );
+      }
+      if (pathname.includes("/releases/") && !pathname.endsWith(`/releases/${version}/${tarballName}`)) {
+        throw new Error(
+          `manifest.json xtoolbox.assets.${target}.url path '${pathname}' does not match release version '${version}'`,
+        );
+      }
+    }
+    expectedTarballs.set(tarballName, spec);
+    if (spec.zsync !== undefined && spec.zsync !== null) {
+      if (typeof spec.zsync !== "string") {
+        throw new Error(`Invalid zsync URL for '${target}' in manifest.json xtoolbox.assets`);
+      }
+      const zsyncName = `${tarballName}.zsync`;
+      const { pathname, basename } = parseUrlBasename(
+        spec.zsync,
+        `xtoolbox.assets.${target}.zsync`,
+      );
+      if (basename !== zsyncName) {
+        throw new Error(
+          `manifest.json xtoolbox.assets.${target}.zsync filename '${basename}' does not match '${zsyncName}'`,
+        );
+      }
+      if (pathname.includes("/releases/") && !pathname.endsWith(`/releases/${version}/${zsyncName}`)) {
+        throw new Error(
+          `manifest.json xtoolbox.assets.${target}.zsync path '${pathname}' does not match release version '${version}'`,
+        );
+      }
+      expectedZsyncs.add(zsyncName);
+    }
+  }
+  const expectedComponentZsyncs = new Set();
+  if (manifest?.components && typeof manifest.components === "object" && !Array.isArray(manifest.components)) {
+    for (const [compName, comp] of Object.entries(manifest.components)) {
+      const compAssets = comp?.assets;
+      if (compAssets && typeof compAssets === "object" && !Array.isArray(compAssets)) {
+        for (const [compTarget, assetSpec] of Object.entries(compAssets)) {
+          if (typeof assetSpec?.zsync === "string") {
+            const { basename } = parseUrlBasename(
+              assetSpec.zsync,
+              `components.${compName}.assets.${compTarget}.zsync`,
+            );
+            if (XTOOL_ZSYNC_RE.test(basename)) {
+              expectedComponentZsyncs.add(basename);
+            }
+          }
+        }
+      }
+    }
+  }
+  return { expectedTarballs, expectedZsyncs, expectedComponentZsyncs };
+}
 
 const ALLOWED_DESKTOP_FILES = [
   [/^xtoolbox-app-(linux|macos)-(x86_64|aarch64)\.tar\.gz$/, "application/gzip"],
@@ -334,10 +437,15 @@ export function buildPublishPlan({
     );
   }
 
-  // Validate top-level files strictly so unexpected/secret files never upload.
+  const { expectedTarballs, expectedZsyncs, expectedComponentZsyncs } =
+    extractManifestReleaseFiles(manifest, version);
+
+  // Validate top-level files strictly against the signed manifest target set so unexpected, stale, or secret files never upload.
   const topEntries = fs
     .readdirSync(resolvedDir, { withFileTypes: true })
     .sort((a, b) => a.name.localeCompare(b.name));
+  const seenTarballs = new Set();
+  const seenZsyncs = new Set();
   let tarballCount = 0;
 
   for (const entry of topEntries) {
@@ -358,6 +466,26 @@ export function buildPublishPlan({
     if (!contentType) {
       throw new Error(`Disallowed file '${entry.name}' in release bundle '${resolvedDir}'`);
     }
+    if (XTOOLBOX_TARBALL_RE.test(entry.name)) {
+      if (!expectedTarballs.has(entry.name)) {
+        throw new Error(
+          `Release archive '${entry.name}' in '${resolvedDir}' is not declared in manifest.json xtoolbox.assets`,
+        );
+      }
+      seenTarballs.add(entry.name);
+      tarballCount += 1;
+    } else if (XTOOLBOX_ZSYNC_RE.test(entry.name)) {
+      if (!expectedZsyncs.has(entry.name)) {
+        throw new Error(
+          `Release zsync sidecar '${entry.name}' in '${resolvedDir}' is not declared in manifest.json xtoolbox.assets`,
+        );
+      }
+      seenZsyncs.add(entry.name);
+    } else if (XTOOL_ZSYNC_RE.test(entry.name) && !expectedComponentZsyncs.has(entry.name)) {
+      throw new Error(
+        `Component zsync sidecar '${entry.name}' in '${resolvedDir}' is not declared in manifest.json components`,
+      );
+    }
     const localPath = path.join(resolvedDir, entry.name);
     const stat = assertRegularFile(localPath, entry.name);
     const key = `releases/${version}/${entry.name}`;
@@ -366,8 +494,27 @@ export function buildPublishPlan({
         `Immutable CDN object '${key}' size ${stat.size} exceeds ${MAX_IMMUTABLE_OBJECT_BYTES}-byte safety limit`,
       );
     }
-    if (/^xtoolbox-(linux|macos)-(x86_64|aarch64)\.tar\.gz$/.test(entry.name)) {
-      tarballCount += 1;
+    const digest = sha256File(localPath, MAX_IMMUTABLE_OBJECT_BYTES);
+    const declaredSpec = expectedTarballs.get(entry.name);
+    if (declaredSpec) {
+      if (
+        declaredSpec.bytes !== undefined &&
+        (typeof declaredSpec.bytes !== "number" ||
+          !Number.isInteger(declaredSpec.bytes) ||
+          stat.size !== declaredSpec.bytes)
+      ) {
+        throw new Error(
+          `Release archive '${entry.name}' size ${stat.size} does not match manifest.json bytes ${declaredSpec.bytes}`,
+        );
+      }
+      if (
+        declaredSpec.sha256 !== undefined &&
+        (typeof declaredSpec.sha256 !== "string" || digest !== declaredSpec.sha256)
+      ) {
+        throw new Error(
+          `Release archive '${entry.name}' SHA-256 does not match manifest.json`,
+        );
+      }
     }
     uploads.push({
       phase: "immutable",
@@ -376,8 +523,23 @@ export function buildPublishPlan({
       contentType,
       cacheControl: IMMUTABLE_CC,
       bytes: stat.size,
-      sha256: sha256File(localPath, MAX_IMMUTABLE_OBJECT_BYTES),
+      sha256: digest,
     });
+  }
+
+  for (const requiredTarball of expectedTarballs.keys()) {
+    if (!seenTarballs.has(requiredTarball)) {
+      throw new Error(
+        `Missing declared release archive '${requiredTarball}' in '${resolvedDir}'`,
+      );
+    }
+  }
+  for (const requiredZsync of expectedZsyncs) {
+    if (!seenZsyncs.has(requiredZsync)) {
+      throw new Error(
+        `Missing declared release zsync sidecar '${requiredZsync}' in '${resolvedDir}'`,
+      );
+    }
   }
 
   if (tarballCount === 0) {

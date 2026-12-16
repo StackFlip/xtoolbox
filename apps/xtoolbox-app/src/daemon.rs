@@ -5079,7 +5079,7 @@ mod tests {
 
         let mut command = Command::new("/bin/sh");
         command
-            .args(["-c", "sleep 30"])
+            .args(["-c", "exec sleep 30"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -5199,7 +5199,7 @@ mod tests {
         command
             .args([
                 "-c",
-                "sleep 30 & echo $! > \"$1\"; sleep 30",
+                "sleep 30 & echo $! > \"$1\"; wait",
                 "_",
                 pid_path.to_str().unwrap(),
             ])

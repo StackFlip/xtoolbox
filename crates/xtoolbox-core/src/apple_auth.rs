@@ -1616,9 +1616,7 @@ fn exchange_keyring_pipes(
 
 #[cfg(unix)]
 fn set_nonblocking(fd: impl std::os::fd::AsFd) -> Result<(), CoreError> {
-    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
-    let flags = fcntl_getfl(&fd).map_err(|_| keyring_pipe_error())?;
-    fcntl_setfl(fd, flags | OFlags::NONBLOCK).map_err(|_| keyring_pipe_error())
+    crate::atomic::set_fd_nonblocking(fd).map_err(|_| keyring_pipe_error())
 }
 
 #[cfg(unix)]

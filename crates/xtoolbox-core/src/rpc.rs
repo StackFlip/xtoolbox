@@ -1059,9 +1059,6 @@ pub(crate) fn rpc_command_output(_cmd: &mut Command, _timeout: Duration) -> io::
 
 #[cfg(unix)]
 fn collect_rpc_output(child: &mut Child, timeout: Duration) -> io::Result<Output> {
-    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
-    use std::os::fd::AsFd as _;
-
     const POLL_MS: u64 = 5;
 
     let mut stdout = child
@@ -1072,9 +1069,8 @@ fn collect_rpc_output(child: &mut Child, timeout: Duration) -> io::Result<Output
         .stderr
         .take()
         .ok_or_else(|| io::Error::other("missing stderr"))?;
-    for fd in [stdout.as_fd(), stderr.as_fd()] {
-        fcntl_setfl(fd, fcntl_getfl(fd)? | OFlags::NONBLOCK)?;
-    }
+    crate::atomic::set_fd_nonblocking(&stdout)?;
+    crate::atomic::set_fd_nonblocking(&stderr)?;
     let mut output = Vec::new();
     let mut diagnostics = Vec::new();
     let start = Instant::now();

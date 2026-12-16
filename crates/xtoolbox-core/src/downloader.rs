@@ -1664,6 +1664,53 @@ mod tests {
     }
 
     #[test]
+    fn manifest_fetch_rejects_unpinned_one_sided_generation_header() {
+        let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let pubkey = kp.pk.to_base64();
+        let gen_only_manifest = "a".repeat(64);
+        let (manifest_old, sig_old) = build_signed_manifest_pair(&kp, Channel::Stable, "1.0.0");
+        let (manifest_new, sig_new) = build_signed_manifest_pair(&kp, Channel::Stable, "2.0.0");
+
+        let dir = TempDir::new().unwrap();
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(dir.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        cache_manifest_pair(&paths, &manifest_old, &sig_old).unwrap();
+
+        let (m1, m2) = (manifest_new.clone(), manifest_new);
+        let (s1, s2) = (sig_new.clone(), sig_new);
+        let (g1, g2) = (gen_only_manifest.clone(), gen_only_manifest);
+        let (base_url, hits, handle) = spawn_scripted_http(vec![
+            Box::new(move |_, _| http_ok_with_generation(&m1, Some(&g1))),
+            Box::new(move |_, _| http_ok_with_generation(&s1, None)),
+            Box::new(move |_, _| http_ok_with_generation(&m2, Some(&g2))),
+            Box::new(move |_, _| http_ok_with_generation(&s2, None)),
+        ]);
+
+        let err = test_client()
+            .with_manifest_channel(Channel::Stable)
+            .fetch_and_verify_manifest(&paths, &format!("{base_url}/manifest.json"), &pubkey)
+            .unwrap_err();
+        handle.join().unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
+        assert!(matches!(
+            err,
+            CoreError::ManifestSignatureInvalid { ref message }
+                if message.contains("did not match signature generation")
+        ));
+        assert_eq!(
+            load_cached_manifest(&paths, &pubkey, true)
+                .unwrap()
+                .unwrap()
+                .xtoolbox
+                .version,
+            "1.0.0"
+        );
+    }
+
+    #[test]
     fn fetches_verifies_and_caches_signed_manifest_over_loopback() {
         let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
         let pubkey = kp.pk.to_base64();
