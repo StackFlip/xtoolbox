@@ -2,16 +2,18 @@
 
 // Fail-closed, ordered Cloudflare R2 publisher for xtoolbox.dev releases.
 //
-// Upload ordering guarantees zero 404 windows for clients:
-//   1. Immutable versioned release artifacts (releases/<version>/*)
+// Upload ordering guarantees zero 404 or mismatched-signature windows for clients:
+//   1. Immutable versioned release artifacts (releases/<version>/*) and
+//      immutable manifest generation pair (manifests/<channel>/generations/<sha256>/manifest.json{.minisig})
 //   2. Optional bootstrap installer (install.sh)
-//   3. Signed channel manifest pair (manifests/<channel>/manifest.json{.minisig})
+//   3. Atomic manifest generation pointer (manifests/<channel>/current.json)
 //   4. Channel latest pointer (releases/<channel>/latest)
 //   5. Cloudflare edge cache purge for mutable URLs only
 
 import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
@@ -24,6 +26,7 @@ const ACCOUNT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9-]{0,62}$/;
 const INSTALL_SH_MAX_BYTES = 262_144;
 const LATEST_MAX_BYTES = 1_024;
 const MANIFEST_MAX_BYTES = 1_048_576;
+const MAX_MANIFEST_POINTER_BYTES = 4_096;
 const MINISIG_MAX_BYTES = 4_096;
 const MAX_PUBLISH_DIR_DEPTH = 16;
 const MAX_PUBLISH_DIR_ENTRIES = 1_024;
@@ -279,6 +282,7 @@ export function buildPublishPlan({
       siteUrl: normalizedSiteUrl,
       channel: null,
       version: null,
+      manifestGeneration: null,
       uploads,
       purgeUrls,
     };
@@ -301,10 +305,13 @@ export function buildPublishPlan({
   const latestPath = path.join(resolvedDir, channel, "latest");
 
   const manifestStat = assertRegularFile(manifestPath, "manifest.json");
-  if (manifestStat.size > MANIFEST_MAX_BYTES) {
-    throw new Error(`manifest.json exceeds ${MANIFEST_MAX_BYTES} bytes`);
+  if (manifestStat.size === 0 || manifestStat.size > MANIFEST_MAX_BYTES) {
+    throw new Error(`manifest.json size ${manifestStat.size} is invalid`);
   }
   const manifestSigStat = assertRegularFile(manifestSigPath, "manifest.json.minisig");
+  if (manifestSigStat.size === 0 || manifestSigStat.size > MINISIG_MAX_BYTES) {
+    throw new Error(`manifest.json.minisig size ${manifestSigStat.size} is invalid`);
+  }
   assertRegularFile(sumsPath, "SHA256SUMS");
   assertRegularFile(sumsSigPath, "SHA256SUMS.minisig");
   const latestStat = assertRegularFile(latestPath, `${channel}/latest`);
@@ -439,6 +446,36 @@ export function buildPublishPlan({
     }
   }
 
+  // Phase 1b: Immutable manifest + signature generation objects (always precede current.json switch).
+  const manifestSha256 = sha256File(manifestPath, MANIFEST_MAX_BYTES);
+  const manifestSigSha256 = sha256File(manifestSigPath, MINISIG_MAX_BYTES);
+  const manifestGeneration = crypto
+    .createHash("sha256")
+    .update(`${channel}\n${version}\n${manifestSha256}\n${manifestSigSha256}\n`, "utf8")
+    .digest("hex");
+  const manifestGenKey = `manifests/${channel}/generations/${manifestGeneration}/manifest.json`;
+  const manifestGenSigKey = `manifests/${channel}/generations/${manifestGeneration}/manifest.json.minisig`;
+  uploads.push(
+    {
+      phase: "immutable",
+      key: manifestGenSigKey,
+      localPath: manifestSigPath,
+      contentType: "text/plain; charset=utf-8",
+      cacheControl: IMMUTABLE_CC,
+      bytes: manifestSigStat.size,
+      sha256: manifestSigSha256,
+    },
+    {
+      phase: "immutable",
+      key: manifestGenKey,
+      localPath: manifestPath,
+      contentType: "application/json; charset=utf-8",
+      cacheControl: IMMUTABLE_CC,
+      bytes: manifestStat.size,
+      sha256: manifestSha256,
+    },
+  );
+
   // Phase 2: Optional install.sh (after immutable release tarballs exist).
   if (installShPath) {
     const resolvedInstall = path.resolve(installShPath);
@@ -454,25 +491,23 @@ export function buildPublishPlan({
     purgeUrls.push(`${normalizedSiteUrl}/install.sh`, `${normalizedSiteUrl}/releases/install.sh`);
   }
 
-  // Phase 3: Mutable signed manifest pair (.minisig first, then manifest.json).
-  uploads.push(
-    {
-      phase: "manifest",
-      key: `manifests/${channel}/manifest.json.minisig`,
-      localPath: manifestSigPath,
-      contentType: "text/plain; charset=utf-8",
-      cacheControl: MANIFEST_CC,
-      bytes: manifestSigStat.size,
-    },
-    {
-      phase: "manifest",
-      key: `manifests/${channel}/manifest.json`,
-      localPath: manifestPath,
-      contentType: "application/json; charset=utf-8",
-      cacheControl: MANIFEST_CC,
-      bytes: manifestStat.size,
-    },
-  );
+  // Phase 3: Atomic single-object switch for the signed manifest + signature pair.
+  const manifestPointerBody = `${JSON.stringify({
+    schema: 1,
+    channel,
+    version,
+    generation: manifestGeneration,
+    manifest_key: manifestGenKey,
+    signature_key: manifestGenSigKey,
+  })}\n`;
+  uploads.push({
+    phase: "manifest",
+    key: `manifests/${channel}/current.json`,
+    inlineBody: manifestPointerBody,
+    contentType: "application/json; charset=utf-8",
+    cacheControl: MANIFEST_CC,
+    bytes: Buffer.byteLength(manifestPointerBody, "utf8"),
+  });
 
   // Phase 4: Mutable latest pointer LAST so install.sh never observes a 404.
   uploads.push({
@@ -495,6 +530,7 @@ export function buildPublishPlan({
     siteUrl: normalizedSiteUrl,
     channel,
     version,
+    manifestGeneration,
     uploads,
     purgeUrls,
   };
@@ -853,6 +889,7 @@ export async function executePublishPlan(
       bucket: plan.bucket,
       channel: plan.channel,
       version: plan.version,
+      manifest_generation: plan.manifestGeneration ?? null,
       uploaded_keys: plan.uploads.map((u) => ({
         phase: u.phase,
         key: u.key,
@@ -915,25 +952,44 @@ export async function executePublishPlan(
     if (item.phase === "immutable") {
       continue;
     }
-    const baseArgs = wranglerBin ? [] : ["--yes", "wrangler"];
-    const args = [
-      ...baseArgs,
-      "r2",
-      "object",
-      "put",
-      `${plan.bucket}/${item.key}`,
-      "--file",
-      item.localPath,
-      "--remote",
-      "--content-type",
-      item.contentType,
-      "--cache-control",
-      item.cacheControl,
-    ];
-    execFn(cmd, args, {
-      CLOUDFLARE_API_TOKEN: apiToken,
-      CLOUDFLARE_ACCOUNT_ID: accountId,
-    });
+    const uploadMutableFile = (filePath) => {
+      const baseArgs = wranglerBin ? [] : ["--yes", "wrangler"];
+      const args = [
+        ...baseArgs,
+        "r2",
+        "object",
+        "put",
+        `${plan.bucket}/${item.key}`,
+        "--file",
+        filePath,
+        "--remote",
+        "--content-type",
+        item.contentType,
+        "--cache-control",
+        item.cacheControl,
+      ];
+      execFn(cmd, args, {
+        CLOUDFLARE_API_TOKEN: apiToken,
+        CLOUDFLARE_ACCOUNT_ID: accountId,
+      });
+    };
+    if (typeof item.inlineBody === "string") {
+      if (Buffer.byteLength(item.inlineBody, "utf8") > MAX_MANIFEST_POINTER_BYTES) {
+        throw new Error(
+          `Manifest generation pointer '${item.key}' exceeds ${MAX_MANIFEST_POINTER_BYTES}-byte safety limit`,
+        );
+      }
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "xtoolbox-r2-pointer-"));
+      try {
+        const tempFile = path.join(tempDir, "current.json");
+        fs.writeFileSync(tempFile, item.inlineBody, { encoding: "utf8", mode: 0o600 });
+        uploadMutableFile(tempFile);
+      } finally {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    } else {
+      uploadMutableFile(item.localPath);
+    }
   }
 
   const purgedUrls = [];
@@ -974,6 +1030,7 @@ export async function executePublishPlan(
     bucket: plan.bucket,
     channel: plan.channel,
     version: plan.version,
+    manifest_generation: plan.manifestGeneration ?? null,
     uploaded_keys: plan.uploads.map((u) => ({
       phase: u.phase,
       key: u.key,

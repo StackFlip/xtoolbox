@@ -12,10 +12,12 @@
 
 export const MAX_PATH_LEN = 256;
 export const MAX_PROXY_BODY_BYTES = 2 * 1024 * 1024;
+export const MAX_MANIFEST_POINTER_BYTES = 4_096;
 export const DEFAULT_POSTHOG_HOST = "eu.i.posthog.com";
 export const DEFAULT_POSTHOG_ASSETS_HOST = "eu-assets.i.posthog.com";
 
 const CHANNELS = new Set(["stable", "nightly"]);
+const GENERATION_HEX_RE = /^[0-9a-f]{64}$/;
 const VERSION_RE = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/;
 const APPLE_ARTIFACT_RE = /\.(xip|dmg)$/i;
 
@@ -165,6 +167,8 @@ export function resolveRoute(pathname, segments) {
       return {
         kind: "r2",
         key: `manifests/${channel}/manifest.json`,
+        manifestChannel: channel,
+        manifestRole: "manifest",
         contentType: "application/json; charset=utf-8",
         cacheControl: MANIFEST_CACHE_CONTROL,
       };
@@ -173,6 +177,8 @@ export function resolveRoute(pathname, segments) {
       return {
         kind: "r2",
         key: `manifests/${channel}/manifest.json.minisig`,
+        manifestChannel: channel,
+        manifestRole: "signature",
         contentType: "text/plain; charset=utf-8",
         cacheControl: MANIFEST_CACHE_CONTROL,
       };
@@ -372,6 +378,55 @@ function evaluateConditionals(request, strongEtag, cacheControl) {
   return null;
 }
 
+async function resolveActiveManifestKey(bucket, route) {
+  if (!route.manifestChannel) {
+    return { key: route.key };
+  }
+  const pointerKey = `manifests/${route.manifestChannel}/current.json`;
+  const pointerObj = await bucket.get(pointerKey);
+  if (!pointerObj) {
+    return { key: route.key };
+  }
+  if (
+    (typeof pointerObj.size === "number" && pointerObj.size > MAX_MANIFEST_POINTER_BYTES) ||
+    !("body" in pointerObj) ||
+    pointerObj.body === null
+  ) {
+    await pointerObj.body?.cancel?.().catch(() => {});
+    return { error: errorResponse(500, "invalid manifest generation pointer") };
+  }
+  const read = await readBoundedStream(pointerObj.body, MAX_MANIFEST_POINTER_BYTES);
+  if (read.tooLarge) {
+    return { error: errorResponse(500, "invalid manifest generation pointer") };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(read.buffer));
+  } catch {
+    return { error: errorResponse(500, "invalid manifest generation pointer") };
+  }
+  if (
+    parsed === null ||
+    typeof parsed !== "object" ||
+    Array.isArray(parsed) ||
+    parsed.schema !== 1 ||
+    parsed.channel !== route.manifestChannel ||
+    typeof parsed.generation !== "string" ||
+    !GENERATION_HEX_RE.test(parsed.generation)
+  ) {
+    return { error: errorResponse(500, "invalid manifest generation pointer") };
+  }
+  const expectedManifestKey = `manifests/${route.manifestChannel}/generations/${parsed.generation}/manifest.json`;
+  const expectedSigKey = `manifests/${route.manifestChannel}/generations/${parsed.generation}/manifest.json.minisig`;
+  if (
+    (parsed.manifest_key !== undefined && parsed.manifest_key !== expectedManifestKey) ||
+    (parsed.signature_key !== undefined && parsed.signature_key !== expectedSigKey)
+  ) {
+    return { error: errorResponse(500, "invalid manifest generation pointer") };
+  }
+  return { key: route.manifestRole === "manifest" ? expectedManifestKey : expectedSigKey };
+}
+
 async function handleR2Request(request, env, route) {
   if (request.method !== "GET" && request.method !== "HEAD") {
     return errorResponse(405, "method not allowed", { allow: "GET, HEAD" });
@@ -380,6 +435,11 @@ async function handleR2Request(request, env, route) {
   if (!bucket) {
     return errorResponse(500, "R2 bucket binding RELEASES_BUCKET is missing");
   }
+  const resolvedKey = await resolveActiveManifestKey(bucket, route);
+  if (resolvedKey.error) {
+    return resolvedKey.error;
+  }
+  const objectKey = resolvedKey.key;
 
   const rangeHeader = request.headers.get("range");
   const ifMatchHeader = request.headers.get("if-match");
@@ -388,7 +448,7 @@ async function handleR2Request(request, env, route) {
   let expectedHeadEtag = null;
 
   if (request.method === "HEAD" || rangeHeader !== null || hasConditionals) {
-    const head = await bucket.head(route.key);
+    const head = await bucket.head(objectKey);
     if (!head) {
       return errorResponse(404, "not found");
     }
@@ -431,7 +491,7 @@ async function handleR2Request(request, env, route) {
           if (expectedHeadEtag !== null) {
             getOptions.onlyIf = { etagMatches: expectedHeadEtag };
           }
-          const obj = await bucket.get(route.key, getOptions);
+          const obj = await bucket.get(objectKey, getOptions);
           if (!obj) {
             return errorResponse(404, "not found");
           }
@@ -454,7 +514,7 @@ async function handleR2Request(request, env, route) {
   if (ifMatchHeader !== null && ifMatchHeader.trim() !== "*" && expectedHeadEtag !== null) {
     fullGetOptions.onlyIf = { etagMatches: expectedHeadEtag };
   }
-  const obj = await bucket.get(route.key, fullGetOptions);
+  const obj = await bucket.get(objectKey, fullGetOptions);
   if (!obj) {
     return errorResponse(404, "not found");
   }
@@ -475,18 +535,8 @@ async function handleR2Request(request, env, route) {
   });
 }
 
-async function readBoundedBody(request, maxBytes) {
-  const declaredLen = request.headers.get("content-length");
-  if (declaredLen !== null) {
-    const parsedLen = Number(declaredLen);
-    if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
-      return { tooLarge: true };
-    }
-  }
-  if (!request.body) {
-    return { tooLarge: false, buffer: new ArrayBuffer(0) };
-  }
-  const reader = request.body.getReader();
+async function readBoundedStream(stream, maxBytes) {
+  const reader = stream.getReader();
   const chunks = [];
   let total = 0;
   try {
@@ -519,6 +569,20 @@ async function readBoundedBody(request, maxBytes) {
     offset += chunk.byteLength;
   }
   return { tooLarge: false, buffer: out.buffer };
+}
+
+async function readBoundedBody(request, maxBytes) {
+  const declaredLen = request.headers.get("content-length");
+  if (declaredLen !== null) {
+    const parsedLen = Number(declaredLen);
+    if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      return { tooLarge: true };
+    }
+  }
+  if (!request.body) {
+    return { tooLarge: false, buffer: new ArrayBuffer(0) };
+  }
+  return readBoundedStream(request.body, maxBytes);
 }
 
 async function handlePosthogProxy(request, env, route, url, fetchImpl) {

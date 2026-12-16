@@ -506,3 +506,86 @@ test("wrangler.toml keeps scoped routes at top level rather than inside [[r2_buc
     );
   }
 });
+
+test("serves manifests through atomic current.json generation pointer and fails closed on corrupt pointers", async () => {
+  const genA = "a".repeat(64);
+  const manifestGenKey = `manifests/stable/generations/${genA}/manifest.json`;
+  const sigGenKey = `manifests/stable/generations/${genA}/manifest.json.minisig`;
+  const validPointer = JSON.stringify({
+    schema: 1,
+    channel: "stable",
+    version: "0.2.0",
+    generation: genA,
+    manifest_key: manifestGenKey,
+    signature_key: sigGenKey,
+  });
+
+  const bucket = createMockR2Bucket({
+    "manifests/stable/current.json": { body: validPointer, etag: "ptr-a" },
+    [manifestGenKey]: { body: '{"version":"0.2.0"}', etag: "gen-a-manifest" },
+    [sigGenKey]: { body: "sig-v2", etag: "gen-a-sig" },
+    "manifests/stable/manifest.json": { body: '{"version":"0.1.0-stale"}', etag: "legacy-manifest" },
+    "manifests/stable/manifest.json.minisig": { body: "sig-v1-stale", etag: "legacy-sig" },
+  });
+  const env = makeEnv(bucket);
+
+  const manifestRes = await handleRequest(
+    new Request("https://xtoolbox.dev/manifests/stable/manifest.json"),
+    env,
+  );
+  assert.equal(manifestRes.status, 200);
+  assert.equal(manifestRes.headers.get("cache-control"), "public, max-age=60, must-revalidate, no-transform");
+  assert.equal(manifestRes.headers.get("etag"), '"gen-a-manifest"');
+  assert.equal(await manifestRes.text(), '{"version":"0.2.0"}');
+
+  const sigHead = await handleRequest(
+    new Request("https://xtoolbox.dev/manifests/stable/manifest.json.minisig", { method: "HEAD" }),
+    env,
+  );
+  assert.equal(sigHead.status, 200);
+  assert.equal(sigHead.headers.get("etag"), '"gen-a-sig"');
+
+  const notModified = await handleRequest(
+    new Request("https://xtoolbox.dev/manifests/stable/manifest.json", {
+      headers: { "if-none-match": '"gen-a-manifest"' },
+    }),
+    env,
+  );
+  assert.equal(notModified.status, 304);
+
+  // Internal pointer and generation keys are never exposed directly as public HTTP routes.
+  const callsBeforeInternal = bucket.calls;
+  for (const internalPath of [
+    "/manifests/stable/current.json",
+    `/manifests/stable/generations/${genA}/manifest.json`,
+  ]) {
+    const internalRes = await handleRequest(new Request(`https://xtoolbox.dev${internalPath}`), env);
+    assert.equal(internalRes.status, 404);
+  }
+  assert.deepEqual(bucket.calls, callsBeforeInternal);
+
+  // Corrupt/mismatched/oversized current.json must fail closed (500) rather than serving stale legacy files.
+  for (const badPointer of [
+    "{not-json",
+    JSON.stringify({ schema: 2, channel: "stable", generation: genA }),
+    JSON.stringify({ schema: 1, channel: "nightly", generation: genA }),
+    JSON.stringify({ schema: 1, channel: "stable", generation: "../evil" }),
+    JSON.stringify({
+      schema: 1,
+      channel: "stable",
+      generation: genA,
+      manifest_key: "manifests/nightly/generations/" + genA + "/manifest.json",
+    }),
+    "x".repeat(5_000),
+  ]) {
+    const badBucket = createMockR2Bucket({
+      "manifests/stable/current.json": { body: badPointer, etag: "bad-ptr" },
+      "manifests/stable/manifest.json": { body: '{"version":"0.1.0-stale"}', etag: "legacy-manifest" },
+    });
+    const badRes = await handleRequest(
+      new Request("https://xtoolbox.dev/manifests/stable/manifest.json"),
+      makeEnv(badBucket),
+    );
+    assert.equal(badRes.status, 500, `expected 500 for pointer ${badPointer.slice(0, 48)}`);
+  }
+});

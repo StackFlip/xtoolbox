@@ -72,9 +72,9 @@ Set the public build environment variable `VITE_POSTHOG_KEY` (`phc_...` from the
 
 Release and promotion jobs publish through `infra/cloudflare-worker/scripts/publish-r2.mjs`, which enforces ADR-002 (hard-failing on any `.xip` or `.dmg` file) and uploads in strict order so clients never observe a 404 or mismatched signature:
 
-1. Immutable `releases/<version>/*` (`SHA256SUMS*`, tarballs, `.zsync` sidecars)
+1. Immutable `releases/<version>/*` (`SHA256SUMS*`, tarballs, `.zsync` sidecars) and `manifests/<channel>/generations/<sha256>/manifest.json{.minisig}`
 2. Optional `install.sh`
-3. Mutable `manifests/<channel>/manifest.json.minisig` and `manifest.json`
+3. Atomic `manifests/<channel>/current.json` generation switch
 4. Mutable `releases/<channel>/latest` (last)
 5. Cloudflare zone cache purge for all updated mutable URLs
 

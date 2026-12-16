@@ -460,7 +460,8 @@ and the cookieless EU PostHog reverse proxy (`/e/*`).
   validate strict SemVer, reject exact `-dev` and prereleases on `stable`, and
   verify exact equality between `${RELEASE_TAG#v}`, the authenticated CLI
   version, and the desktop bundle version before any R2 upload). Uploads strictly in order
-  (`releases/<version>/*` -> `install.sh` -> `manifests/<channel>/manifest.json{.minisig}`
+  (`releases/<version>/*` + `manifests/<channel>/generations/<sha256>/manifest.json{.minisig}`
+  -> `install.sh` -> atomic `manifests/<channel>/current.json` generation pointer
   -> `releases/<channel>/latest`) and purges only the mutable URLs from
   Cloudflare edge cache.
 

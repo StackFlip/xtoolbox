@@ -21,7 +21,7 @@ the VitePress documentation site (`site/.vitepress/dist`).
 
 - **ADR-002:** Any `.xip` or `.dmg` path returns `403 Forbidden` before touching R2, and `scripts/publish-r2.mjs` refuses to upload Apple artifacts or unexpected files.
 - **Range & `.zsync` integrity:** Supports `HEAD`, `GET`, single-span `Range` (`206 Partial Content` + exact `Content-Range`), strong quoted `ETag`, `If-Match` (`412`), `If-None-Match` (`304`), `416 Range Not Satisfiable`, and `no-transform` (no on-the-fly recompression).
-- **Safe publish order (`scripts/publish-r2.mjs`):** Immutable `releases/<version>/*` (atomic `If-None-Match: *` conditional S3 `PUT`, verifying digest on `412`) → optional `install.sh` → `manifests/<channel>/manifest.json.minisig` & `manifest.json` → `releases/<channel>/latest` → Cloudflare zone cache purge of mutable URLs.
+- **Safe publish order (`scripts/publish-r2.mjs`):** Immutable `releases/<version>/*` and `manifests/<channel>/generations/<sha256>/manifest.json{.minisig}` (atomic `If-None-Match: *` conditional S3 `PUT`, verifying digest on `412`) → optional `install.sh` → atomic `manifests/<channel>/current.json` generation switch → `releases/<channel>/latest` → Cloudflare zone cache purge of mutable URLs.
 
 ## Local Tests
 

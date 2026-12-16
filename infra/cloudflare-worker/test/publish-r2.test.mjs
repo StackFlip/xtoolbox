@@ -7,6 +7,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { buildPublishPlan, executePublishPlan, signR2S3Request } from "../scripts/publish-r2.mjs";
+import { handleRequest } from "../src/worker.mjs";
 
 function makeTempReleaseDir({
   channel = "stable",
@@ -49,14 +50,21 @@ test("orders uploads strictly: immutable -> install.sh -> manifest -> latest -> 
     const keys = plan.uploads.map((u) => u.key);
     const immutableEnd = plan.uploads.findLastIndex((u) => u.phase === "immutable");
     const installerIdx = keys.indexOf("install.sh");
-    const sigIdx = keys.indexOf("manifests/nightly/manifest.json.minisig");
-    const manifestIdx = keys.indexOf("manifests/nightly/manifest.json");
+    const genSigIdx = keys.indexOf(
+      `manifests/nightly/generations/${plan.manifestGeneration}/manifest.json.minisig`,
+    );
+    const genManifestIdx = keys.indexOf(
+      `manifests/nightly/generations/${plan.manifestGeneration}/manifest.json`,
+    );
+    const currentPtrIdx = keys.indexOf("manifests/nightly/current.json");
     const latestIdx = keys.indexOf("releases/nightly/latest");
 
-    assert.ok(immutableEnd >= 3);
+    assert.match(plan.manifestGeneration, /^[0-9a-f]{64}$/);
+    assert.ok(immutableEnd >= 5);
+    assert.ok(genSigIdx >= 0 && genManifestIdx > genSigIdx && genManifestIdx <= immutableEnd);
     assert.ok(immutableEnd < installerIdx);
-    assert.ok(installerIdx < sigIdx);
-    assert.ok(sigIdx < manifestIdx);
+    assert.ok(installerIdx < currentPtrIdx);
+    assert.ok(currentPtrIdx < latestIdx);
     assert.equal(latestIdx, keys.length - 1);
 
     const execCalls = [];
@@ -94,12 +102,18 @@ test("orders uploads strictly: immutable -> install.sh -> manifest -> latest -> 
 
     assert.equal(report.ok, true);
     assert.equal(report.dry_run, false);
+    assert.equal(report.manifest_generation, plan.manifestGeneration);
     const immutableCount = plan.uploads.filter((u) => u.phase === "immutable").length;
     const mutableCount = plan.uploads.length - immutableCount;
+    assert.equal(mutableCount, 3);
     assert.equal(execCalls.length, mutableCount);
     assert.equal(execCalls[0].cmd, "wrangler");
     assert.ok(execCalls[0].args.includes("--remote"));
     assert.ok(!execCalls.some((c) => c.args.some((a) => a.includes("releases/0.1.0-nightly.3/"))));
+    assert.ok(!execCalls.some((c) => c.args.some((a) => a.includes("manifests/nightly/generations/"))));
+    assert.ok(
+      execCalls.some((c) => c.args.includes("xtoolbox-releases/manifests/nightly/current.json")),
+    );
     assert.equal(fetchCalls.length, immutableCount + 1);
     const purgeCall = fetchCalls[fetchCalls.length - 1];
     assert.equal(purgeCall.url, "https://api.cloudflare.com/client/v4/zones/zone-456/purge_cache");
@@ -854,5 +868,169 @@ test("bounds directory traversal depth, entry count, object byte ceiling, and ca
     fs.rmSync(wideDir, { recursive: true, force: true });
     fs.rmSync(bigDir, { recursive: true, force: true });
     fs.rmSync(purgeDir, { recursive: true, force: true });
+  }
+});
+
+test("preserves consistent live manifest pair when CDN publication fails mid-publish", async () => {
+  const manifestV1 = JSON.stringify({ schema: 1, channel: "stable", xtoolbox: { version: "0.1.0" } });
+  const sigV1 = "untrusted comment: sig-v1\nSIGV1_PAYLOAD\n";
+  const manifestV2 = JSON.stringify({ schema: 1, channel: "stable", xtoolbox: { version: "0.2.0" } });
+  const sigV2 = "untrusted comment: sig-v2\nSIGV2_PAYLOAD\n";
+
+  const dirV1 = makeTempReleaseDir({
+    channel: "stable",
+    version: "0.1.0",
+    extraFiles: {
+      "manifest.json": manifestV1,
+      "manifest.json.minisig": sigV1,
+    },
+  });
+  const dirV2 = makeTempReleaseDir({
+    channel: "stable",
+    version: "0.2.0",
+    extraFiles: {
+      "manifest.json": manifestV2,
+      "manifest.json.minisig": sigV2,
+    },
+  });
+
+  const store = new Map();
+  const bucket = {
+    async head(key) {
+      const bytes = store.get(key);
+      if (!bytes) return null;
+      const etag = crypto.createHash("md5").update(bytes).digest("hex");
+      return { key, size: bytes.byteLength, etag, httpEtag: `"${etag}"` };
+    },
+    async get(key) {
+      const bytes = store.get(key);
+      if (!bytes) return null;
+      const etag = crypto.createHash("md5").update(bytes).digest("hex");
+      return {
+        key,
+        size: bytes.byteLength,
+        etag,
+        httpEtag: `"${etag}"`,
+        body: new ReadableStream({
+          start(controller) {
+            controller.enqueue(bytes);
+            controller.close();
+          },
+        }),
+      };
+    },
+  };
+  const workerEnv = { RELEASES_BUCKET: bucket };
+  const publishEnv = {
+    CLOUDFLARE_API_TOKEN: "tok-redacted",
+    CLOUDFLARE_ACCOUNT_ID: "acct-123",
+    CLOUDFLARE_ZONE_ID: "zone-456",
+    R2_ACCESS_KEY_ID: "r2-key-id",
+    R2_SECRET_ACCESS_KEY: "r2-secret",
+    WRANGLER_BIN: "wrangler",
+  };
+
+  const runPublish = (plan, { failImmutableKey = "", failMutableKey = "" } = {}) =>
+    executePublishPlan(plan, {
+      env: publishEnv,
+      execFn(_cmd, args) {
+        const targetArg = args[args.indexOf("put") + 1];
+        const key = targetArg.replace(/^xtoolbox-releases\//, "");
+        if (failMutableKey && key === failMutableKey) {
+          throw new Error(`simulated mutable upload failure on ${key}`);
+        }
+        const filePath = args[args.indexOf("--file") + 1];
+        store.set(key, fs.readFileSync(filePath));
+        return { stdout: "", stderr: "" };
+      },
+      async fetchImpl(url, init) {
+        if (url.includes("/purge_cache")) {
+          return new Response(JSON.stringify({ success: true }), { status: 200 });
+        }
+        const prefix = "https://acct-123.r2.cloudflarestorage.com/xtoolbox-releases/";
+        const key = decodeURIComponent(url.slice(prefix.length));
+        if (init.method === "PUT") {
+          const bytes = Buffer.from(await new Response(init.body).arrayBuffer());
+          if (failImmutableKey && key === failImmutableKey) {
+            return new Response("simulated S3 error", { status: 500 });
+          }
+          if (store.has(key)) {
+            return new Response("PreconditionFailed", { status: 412 });
+          }
+          store.set(key, bytes);
+          return new Response(null, { status: 200 });
+        }
+        if (init.method === "GET") {
+          const existing = store.get(key);
+          if (!existing) return new Response("NotFound", { status: 404 });
+          return new Response(existing, {
+            status: 200,
+            headers: { "content-length": String(existing.byteLength) },
+          });
+        }
+        throw new Error(`unexpected method ${init.method}`);
+      },
+    });
+
+  const assertServedPair = async (expectedManifest, expectedSig, expectedLatest) => {
+    const manifestRes = await handleRequest(
+      new Request("https://xtoolbox.dev/manifests/stable/manifest.json"),
+      workerEnv,
+    );
+    const sigRes = await handleRequest(
+      new Request("https://xtoolbox.dev/manifests/stable/manifest.json.minisig"),
+      workerEnv,
+    );
+    const latestRes = await handleRequest(
+      new Request("https://xtoolbox.dev/releases/stable/latest"),
+      workerEnv,
+    );
+    assert.equal(manifestRes.status, 200);
+    assert.equal(sigRes.status, 200);
+    assert.equal(latestRes.status, 200);
+    assert.equal(await manifestRes.text(), expectedManifest);
+    assert.equal(await sigRes.text(), expectedSig);
+    assert.equal(await latestRes.text(), `${expectedLatest}\n`);
+  };
+
+  try {
+    const planV1 = buildPublishPlan({ dir: dirV1, channel: "stable" });
+    await runPublish(planV1);
+    await assertServedPair(manifestV1, sigV1, "0.1.0");
+
+    const planV2 = buildPublishPlan({ dir: dirV2, channel: "stable" });
+    const genV2ManifestKey = `manifests/stable/generations/${planV2.manifestGeneration}/manifest.json`;
+    const genV2SigKey = `${genV2ManifestKey}.minisig`;
+
+    // Fault 1: v0.2.0 .minisig generation uploads, then v0.2.0 manifest generation fails before switch.
+    await assert.rejects(
+      () => runPublish(planV2, { failImmutableKey: genV2ManifestKey }),
+      /R2 conditional PUT failed/,
+    );
+    assert.ok(store.has(genV2SigKey));
+    await assertServedPair(manifestV1, sigV1, "0.1.0");
+
+    // Fault 2: both immutable v0.2.0 generation objects upload, then current.json pointer write fails.
+    await assert.rejects(
+      () => runPublish(planV2, { failMutableKey: "manifests/stable/current.json" }),
+      /simulated mutable upload failure/,
+    );
+    assert.ok(store.has(genV2ManifestKey));
+    await assertServedPair(manifestV1, sigV1, "0.1.0");
+
+    // Clean retry resumes cleanly (skips already uploaded v0.2.0 signature/manifest generations) and switches atomically.
+    const retryReport = await runPublish(planV2);
+    assert.equal(
+      retryReport.uploaded_keys.find((u) => u.key === genV2SigKey)?.skipped_identical,
+      true,
+    );
+    assert.equal(
+      retryReport.uploaded_keys.find((u) => u.key === genV2ManifestKey)?.skipped_identical,
+      true,
+    );
+    await assertServedPair(manifestV2, sigV2, "0.2.0");
+  } finally {
+    fs.rmSync(dirV1, { recursive: true, force: true });
+    fs.rmSync(dirV2, { recursive: true, force: true });
   }
 });

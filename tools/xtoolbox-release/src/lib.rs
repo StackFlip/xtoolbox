@@ -1552,6 +1552,9 @@ impl ExistingDirCommitTxn<'_> {
             self.backup_guard.disarm();
             sync_dir(&self.backup_guard.path().join(Channel::Stable.as_str()));
             sync_dir(self.backup_guard.path());
+            if let Ok(parent) = parent_dir(self.out_dir) {
+                sync_dir(parent);
+            }
         }
         sync_dir(&out_channel_dir);
         sync_dir(self.out_dir);

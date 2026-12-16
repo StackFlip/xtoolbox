@@ -20,8 +20,8 @@ use xtoolbox_core::manifest::{
 
 use crate::{
     RELEASE_TARGETS, RedactedSecretKey, ReleaseError, SHA256SUMS_BYTES_MAX, SecretKeySource,
-    copy_artifact_if_needed, hash_file_streaming, load_unencrypted_secret_key,
-    refuse_symlink_if_present, validate_version_str,
+    TempDirGuard, copy_artifact_if_needed, hash_file_streaming, load_unencrypted_secret_key,
+    parent_dir, refuse_symlink_if_present, sync_dir, validate_version_str,
 };
 
 /// Maximum compressed `.tar.gz` desktop release archive size accepted (512 MiB).
@@ -125,18 +125,20 @@ fn validate_desktop_version(version: &str) -> Result<(), ReleaseError> {
 }
 
 /// Aggregates `xtoolbox-app-<os>-<arch>.tar.gz` archives from `options.artifacts_dir`,
-/// writes `xtoolbox-app-SHA256SUMS` + version-bound `xtoolbox-app-SHA256SUMS.minisig`
-/// into `options.out_dir`, and self-verifies the output directory.
+/// writes `xtoolbox-app-SHA256SUMS` + version-bound `xtoolbox-app-SHA256SUMS.minisig` in
+/// a sibling staging directory, self-verifies the staged bundle, and commits it into an
+/// absent or empty `options.out_dir`.
 ///
 /// # Errors
 ///
-/// Returns [`ReleaseError`] on invalid `SemVer`, unsafe symlinks, Apple `.xip`/`.dmg`
-/// artifacts, unexpected files, missing targets, 0-byte or oversized archives, key
-/// loading or signing errors, or self-verification failures.
+/// Returns [`ReleaseError`] on invalid `SemVer`, unsafe symlinks, non-empty destination
+/// directory, Apple `.xip`/`.dmg` artifacts, unexpected files, missing targets, 0-byte
+/// or oversized archives, key loading or signing errors, self-verification failures, or
+/// commit/rollback I/O errors.
 pub fn run_sign_desktop(options: &SignDesktopOptions) -> Result<SignDesktopReport, ReleaseError> {
     validate_desktop_version(&options.version)?;
     refuse_symlink_if_present(&options.artifacts_dir, "desktop artifacts directory")?;
-    refuse_symlink_if_present(&options.out_dir, "desktop output directory")?;
+    let _out_exists = validate_desktop_out_dir(&options.out_dir)?;
 
     let discovered =
         discover_desktop_archives(&options.artifacts_dir, options.require_all_targets)?;
@@ -150,26 +152,30 @@ pub fn run_sign_desktop(options: &SignDesktopOptions) -> Result<SignDesktopRepor
         options.require_production_pubkey,
     )?;
 
-    let (sha256sums_path, sha256sums_signature_path) = write_desktop_bundle(
-        &options.out_dir,
+    let mut stage_guard =
+        TempDirGuard::create_in(parent_dir(&options.out_dir)?, "desktop-sign.tmp")?;
+    write_desktop_bundle(
+        stage_guard.path(),
         &discovered,
         sums_text.as_bytes(),
         &signature_text,
     )?;
 
     let verified = run_verify_desktop(&VerifyDesktopOptions {
-        dir: options.out_dir.clone(),
+        dir: stage_guard.path().to_path_buf(),
         expected_version: options.version.clone(),
         pubkey: verify_key,
         require_all_targets: options.require_all_targets,
     })?;
+    let filenames = desktop_bundle_filenames(&discovered);
+    commit_desktop_stage_dir(&mut stage_guard, &options.out_dir, &filenames)?;
 
     Ok(SignDesktopReport {
         out_dir: options.out_dir.clone(),
         version: verified.version,
         targets: verified.verified_targets,
-        sha256sums_path,
-        sha256sums_signature_path,
+        sha256sums_path: options.out_dir.join(DESKTOP_SUMS_FILENAME),
+        sha256sums_signature_path: options.out_dir.join(DESKTOP_SUMS_SIG_FILENAME),
         public_key_base64,
         ok: verified.ok,
     })
@@ -365,12 +371,120 @@ fn verify_desktop_sums_signature(
     Ok(signed_ver.to_owned())
 }
 
+fn validate_desktop_out_dir(out_dir: &Path) -> Result<bool, ReleaseError> {
+    match fs::symlink_metadata(out_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(ReleaseError::PathUnsafe {
+            path: out_dir.to_path_buf(),
+            reason: String::from("refusing symlink at desktop output directory"),
+        }),
+        Ok(meta) if !meta.is_dir() => Err(ReleaseError::PathUnsafe {
+            path: out_dir.to_path_buf(),
+            reason: String::from("desktop output path must be a directory"),
+        }),
+        Ok(_) => {
+            let mut entries = fs::read_dir(out_dir)
+                .map_err(|err| ReleaseError::io("list desktop output directory", out_dir, &err))?;
+            match entries.next() {
+                Some(Ok(_)) => Err(ReleaseError::PathUnsafe {
+                    path: out_dir.to_path_buf(),
+                    reason: String::from("desktop output directory must be empty"),
+                }),
+                Some(Err(err)) => Err(ReleaseError::io("read desktop output entry", out_dir, &err)),
+                None => Ok(true),
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(ReleaseError::io(
+            "stat desktop output directory",
+            out_dir,
+            &err,
+        )),
+    }
+}
+
+fn desktop_bundle_filenames(discovered: &BTreeMap<String, (&'static str, PathBuf)>) -> Vec<String> {
+    let mut names: Vec<String> = discovered.keys().cloned().collect();
+    names.push(String::from(DESKTOP_SUMS_FILENAME));
+    names.push(String::from(DESKTOP_SUMS_SIG_FILENAME));
+    names
+}
+
+fn rollback_empty_desktop_commit(
+    out_dir: &Path,
+    committed: &[String],
+    primary: ReleaseError,
+) -> ReleaseError {
+    let mut rollback_errors = Vec::new();
+    for name in committed.iter().rev() {
+        let dest = out_dir.join(name);
+        if let Err(err) = fs::remove_file(&dest)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            rollback_errors.push(format!("remove '{}': {err}", dest.display()));
+        }
+    }
+    sync_dir(out_dir);
+    if rollback_errors.is_empty() {
+        return primary;
+    }
+    ReleaseError::Io {
+        operation: "rollback desktop output directory",
+        path: out_dir.to_path_buf(),
+        message: format!("{primary}; rollback errors: {}", rollback_errors.join("; ")),
+    }
+}
+
+fn commit_files_into_empty_desktop_dir<F>(
+    stage_dir: &Path,
+    out_dir: &Path,
+    filenames: &[String],
+    rename_fn: F,
+) -> Result<(), ReleaseError>
+where
+    F: Fn(&Path, &Path) -> std::io::Result<()>,
+{
+    if !validate_desktop_out_dir(out_dir)? {
+        return Err(ReleaseError::PathUnsafe {
+            path: out_dir.to_path_buf(),
+            reason: String::from("desktop output directory disappeared before commit"),
+        });
+    }
+    let mut committed = Vec::with_capacity(filenames.len());
+    for name in filenames {
+        let (src, dest) = (stage_dir.join(name), out_dir.join(name));
+        if let Err(err) = rename_fn(&src, &dest) {
+            let primary = ReleaseError::io("commit desktop file", &dest, &err);
+            return Err(rollback_empty_desktop_commit(out_dir, &committed, primary));
+        }
+        committed.push(name.clone());
+    }
+    sync_dir(out_dir);
+    Ok(())
+}
+
+fn commit_desktop_stage_dir(
+    stage_guard: &mut TempDirGuard,
+    out_dir: &Path,
+    filenames: &[String],
+) -> Result<(), ReleaseError> {
+    if !validate_desktop_out_dir(out_dir)? {
+        fs::rename(stage_guard.path(), out_dir)
+            .map_err(|err| ReleaseError::io("commit desktop directory", out_dir, &err))?;
+        stage_guard.disarm();
+        sync_dir(parent_dir(out_dir)?);
+        return Ok(());
+    }
+    commit_files_into_empty_desktop_dir(stage_guard.path(), out_dir, filenames, |src, dst| {
+        fs::rename(src, dst)
+    })
+}
+
 fn write_desktop_bundle(
     out_dir: &Path,
     discovered: &BTreeMap<String, (&'static str, PathBuf)>,
     sums_bytes: &[u8],
     signature_text: &str,
-) -> Result<(PathBuf, PathBuf), ReleaseError> {
+) -> Result<(), ReleaseError> {
     ensure_dir(out_dir)?;
     let sums_path = out_dir.join(DESKTOP_SUMS_FILENAME);
     let sig_path = out_dir.join(DESKTOP_SUMS_SIG_FILENAME);
@@ -382,7 +496,7 @@ fn write_desktop_bundle(
     }
     write_atomic(&sums_path, sums_bytes)?;
     write_atomic(&sig_path, signature_text.as_bytes())?;
-    Ok((sums_path, sig_path))
+    Ok(())
 }
 
 fn scan_desktop_verify_dir(dir: &Path) -> Result<BTreeSet<String>, ReleaseError> {
@@ -790,5 +904,116 @@ mod tests {
         })
         .unwrap_err();
         assert!(matches!(sym_err, ReleaseError::PathUnsafe { .. }));
+    }
+
+    #[test]
+    fn sign_desktop_rejects_nonempty_output_and_preserves_existing_bundle() {
+        let dir = TempDir::new().unwrap();
+        let (keys, staged, existing_out) = setup_signed_four_target_bundle(dir.path(), "0.1.0");
+
+        let err = run_sign_desktop(&SignDesktopOptions {
+            artifacts_dir: staged.clone(),
+            out_dir: existing_out.clone(),
+            version: String::from("0.2.0"),
+            secret_key: SecretKeySource::File(keys.secret_key_path.clone()),
+            require_production_pubkey: false,
+            require_all_targets: true,
+        })
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ReleaseError::PathUnsafe { ref reason, .. } if reason.contains("must be empty")
+        ));
+        let preserved = run_verify_desktop(&VerifyDesktopOptions {
+            dir: existing_out,
+            expected_version: String::from("0.1.0"),
+            pubkey: keys.public_key_base64.clone(),
+            require_all_targets: true,
+        })
+        .unwrap();
+        assert_eq!(preserved.version, "0.1.0");
+        assert_eq!(preserved.verified_targets.len(), 4);
+
+        let empty_out = dir.path().join("empty-out");
+        fs::create_dir_all(&empty_out).unwrap();
+        let report = run_sign_desktop(&SignDesktopOptions {
+            artifacts_dir: staged,
+            out_dir: empty_out.clone(),
+            version: String::from("0.2.0"),
+            secret_key: SecretKeySource::File(keys.secret_key_path),
+            require_production_pubkey: false,
+            require_all_targets: true,
+        })
+        .unwrap();
+        assert_eq!(report.version, "0.2.0");
+        assert!(empty_out.join(DESKTOP_SUMS_SIG_FILENAME).is_file());
+        let stray_tmp = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains("desktop-sign.tmp")
+            });
+        assert!(!stray_tmp);
+    }
+
+    #[test]
+    fn sign_desktop_staged_failure_and_empty_dir_commit_rollback_leave_clean_output() {
+        let dir = TempDir::new().unwrap();
+        let (keys, staged, staged_bundle_dir) =
+            setup_signed_four_target_bundle(dir.path(), "0.1.0");
+
+        let bad_artifacts = dir.path().join("bad-artifacts");
+        fs::create_dir_all(&bad_artifacts).unwrap();
+        fs::write(bad_artifacts.join("xtoolbox-app-linux-x86_64.tar.gz"), b"").unwrap();
+        let never_created = dir.path().join("never-created");
+        let bad_err = run_sign_desktop(&SignDesktopOptions {
+            artifacts_dir: bad_artifacts,
+            out_dir: never_created.clone(),
+            version: String::from("0.1.0"),
+            secret_key: SecretKeySource::File(keys.secret_key_path),
+            require_production_pubkey: false,
+            require_all_targets: false,
+        })
+        .unwrap_err();
+        assert!(matches!(bad_err, ReleaseError::ArchiveInvalid { .. }));
+        assert!(!never_created.exists());
+
+        let discovered = discover_desktop_archives(&staged, true).unwrap();
+        let filenames = desktop_bundle_filenames(&discovered);
+        let empty_out = dir.path().join("empty-out");
+        fs::create_dir_all(&empty_out).unwrap();
+        let commit_err = commit_files_into_empty_desktop_dir(
+            &staged_bundle_dir,
+            &empty_out,
+            &filenames,
+            |src, dst| {
+                if dst.ends_with(DESKTOP_SUMS_SIG_FILENAME) {
+                    return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+                }
+                fs::rename(src, dst)
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            commit_err,
+            ReleaseError::Io {
+                operation: "commit desktop file",
+                ..
+            }
+        ));
+        assert!(fs::read_dir(&empty_out).unwrap().next().is_none());
+        let stray_tmp = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains("desktop-sign.tmp")
+            });
+        assert!(!stray_tmp);
     }
 }
