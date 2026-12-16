@@ -41,7 +41,7 @@ If `minisign` is on `PATH`, `install.sh` automatically verifies `SHA256SUMS.mini
 1. Detects OS and CPU architecture (including Apple Silicon under Rosetta) and resolves `latest` for the chosen Channel unless `XTOOLBOX_VERSION` is pinned.
 2. Verifies `SHA256SUMS` (and `SHA256SUMS.minisig` when `minisign` is available or required), downloads `xtoolbox-<os>-<arch>.tar.gz`, checks its exact SHA-256, and rejects unsafe archive entries or oversized payloads.
 3. Stages `DATA/versions/<version>/bin/xtoolbox` with `.install-complete.json`, records `active.json` / `previous.json`, and atomically updates `DATA/current` and `DATA/bin/{xtoolbox,xdev,xsim}`.
-4. Runs `xtoolbox setup --from-installer` (unless `XTOOLBOX_SKIP_SETUP=1`), where the compiled binary verifies `manifest.json` using pure-Rust Ed25519 minisign.
+4. On Linux, runs `xtoolbox setup --from-installer` (unless `XTOOLBOX_SKIP_SETUP=1`), where the compiled binary verifies `manifest.json` using pure-Rust Ed25519 minisign. On macOS, live `xtoolbox setup` is skipped (use `xtoolbox env setup`, `xtoolbox doctor`, or `xtoolbox setup --dry-run` until ADR-0006 macOS provisioning is enabled).
 
 ## Isolated & Scripted Installs
 

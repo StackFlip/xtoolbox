@@ -3536,10 +3536,18 @@ cmp "$8" "$RELEASE_DIR/SHA256SUMS.minisig"
             "stderr: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        assert_eq!(
-            fs::read_to_string(home.join("handoff.log"))?.trim(),
-            "setup --from-installer"
-        );
+        if cfg!(target_os = "macos") {
+            assert!(!home.join("handoff.log").exists());
+            assert!(
+                String::from_utf8_lossy(&out.stderr)
+                    .contains("skipping automatic 'xtoolbox setup' on macOS")
+            );
+        } else {
+            assert_eq!(
+                fs::read_to_string(home.join("handoff.log"))?.trim(),
+                "setup --from-installer"
+            );
+        }
         assert!(server.join().is_ok());
         Ok(())
     }

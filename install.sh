@@ -5,8 +5,9 @@ set -eu
 # Authenticates SHA256SUMS when minisign is available or required, verifies
 # the release tarball SHA-256 against it, places the versioned
 # binary atomically under DATA/versions/<ver>, swaps DATA/current and
-# DATA/bin/xtoolbox, and hands off to `xtoolbox setup --from-installer`
-# (which enforces full minisign verification on manifest.json).
+# DATA/bin/xtoolbox, and on Linux hands off to `xtoolbox setup --from-installer`
+# (which enforces full minisign verification on manifest.json; skipped on macOS
+# until ADR-0006 live provisioning lands).
 
 TMP_DIR=""
 STAGING_DIR=""
@@ -415,7 +416,13 @@ EOF
     printf 'Installed xtoolbox %s to %s/bin/xtoolbox\n' "${version}" "${data_dir}" >&2
 
     if [ "${XTOOLBOX_SKIP_SETUP:-0}" != "1" ]; then
-        "${data_dir}/bin/xtoolbox" setup --from-installer
+        if [ "${os}" = "macos" ]; then
+            printf '%s\n' \
+                "xtoolbox install.sh: skipping automatic 'xtoolbox setup' on macOS (live macOS provisioning is not yet enabled)." \
+                "Run 'xtoolbox env setup', 'xtoolbox doctor', or 'xtoolbox setup --dry-run'." >&2
+        else
+            "${data_dir}/bin/xtoolbox" setup --from-installer
+        fi
     fi
 }
 

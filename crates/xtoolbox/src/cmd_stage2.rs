@@ -36,7 +36,7 @@ use xtoolbox_core::mobile_asset::{
 use xtoolbox_core::paths::ToolboxPaths;
 use xtoolbox_core::setup::{
     SetupDryRunOptions, SetupDryRunReport, SetupEvent, SetupOptions, SetupReport, SetupStep,
-    plan_setup_dry_run, reject_if_root, run_setup,
+    plan_setup_dry_run, reject_if_macos_live_setup, reject_if_root, run_setup,
 };
 use xtoolbox_core::{PRODUCT_NAME, validate_version_str};
 
@@ -1121,6 +1121,9 @@ pub fn cmd_setup(
     }
     if flags.mode == SetupRunMode::DryRun {
         return run_setup_dry_run_cli(&flags, paths, stdout, stderr);
+    }
+    if let Err(err) = reject_if_macos_live_setup(None) {
+        return fail_msg(stderr, &err.to_string());
     }
     if flags.xcode.is_some() || flags.allow_unverified {
         return fail_msg(

@@ -1113,6 +1113,23 @@ exec /bin/mv "$@"
     }
 
     #[cfg(unix)]
+    fn assert_install_sh_handoff(home_dir: &Path, stderr: &[u8]) -> std::io::Result<()> {
+        if cfg!(target_os = "macos") {
+            assert!(!home_dir.join("handoff.log").exists());
+            assert!(
+                String::from_utf8_lossy(stderr)
+                    .contains("skipping automatic 'xtoolbox setup' on macOS")
+            );
+        } else {
+            assert_eq!(
+                fs::read_to_string(home_dir.join("handoff.log"))?.trim(),
+                "setup --from-installer"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
     #[test]
     fn install_sh_verifies_sha256_swaps_atomically_and_hands_off_setup() -> std::io::Result<()> {
         let install_sh = repo_root().join("install.sh");
@@ -1177,10 +1194,7 @@ exec /bin/mv "$@"
         let prev_json: serde_json::Value =
             serde_json::from_slice(&fs::read(dir.path().join("data/versions/previous.json"))?)?;
         assert_eq!(prev_json["version"], "1.2.3");
-        assert_eq!(
-            fs::read_to_string(dir.path().join("handoff.log"))?.trim(),
-            "setup --from-installer"
-        );
+        assert_install_sh_handoff(dir.path(), &second.stderr)?;
         assert_eq!(fs::read_dir(&tmp)?.count(), 0);
         Ok(())
     }

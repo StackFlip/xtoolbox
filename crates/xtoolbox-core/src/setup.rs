@@ -338,6 +338,31 @@ pub fn reject_if_root(effective_uid: Option<u32>) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// Refuses live (non-`--dry-run`) `xtoolbox setup` execution on macOS before touching disk.
+///
+/// Live macOS Xcode and simulator runtime provisioning is gated behind the ADR-0006 spike
+/// (`xtoolbox setup --dry-run`, `xtoolbox doctor`, and `xtoolbox env setup` remain available).
+///
+/// # Errors
+///
+/// Returns [`CoreError::SetupStepFailed`] with `step: "macos_guard"` when `target_os` is
+/// `Some("macos")` or when `target_os` is `None` and the binary targets macOS.
+pub fn reject_if_macos_live_setup(target_os: Option<&str>) -> Result<(), CoreError> {
+    let is_macos = target_os.map_or(cfg!(target_os = "macos"), |os| os == "macos");
+    if is_macos {
+        return Err(CoreError::SetupStepFailed {
+            step: "macos_guard",
+            message: String::from(
+                "live 'xtoolbox setup' is not yet enabled on macOS (pending ADR-0006 live \
+                 provisioning); run 'xtoolbox setup --dry-run' to inspect host compatibility, \
+                 'xtoolbox doctor' to verify Xcode/simctl, or 'xtoolbox env setup' to configure \
+                 shell PATH",
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Plans `xtoolbox setup --dry-run` strictly offline without writing files or invoking installers.
 ///
 /// # Errors
@@ -559,6 +584,7 @@ where
     F: FnMut(&SetupEvent),
 {
     reject_if_root(options.effective_uid)?;
+    reject_if_macos_live_setup(options.doctor_context.as_ref().map(|ctx| ctx.os.as_str()))?;
     let mut state = load_setup_state(paths)?;
     if options.from_installer {
         state.from_installer = true;
@@ -1713,5 +1739,56 @@ mod tests {
         assert!(report.planned_steps.iter().any(|s| s.contains("podman")));
         assert!(!paths.config_dir().exists());
         assert!(!paths.state_dir().exists());
+    }
+
+    #[test]
+    fn setup_blocks_live_run_on_macos_without_touching_disk() {
+        assert!(matches!(
+            reject_if_macos_live_setup(Some("macos")),
+            Err(CoreError::SetupStepFailed {
+                step: "macos_guard",
+                ..
+            })
+        ));
+        assert!(reject_if_macos_live_setup(Some("linux")).is_ok());
+
+        let dir = TempDir::new().unwrap();
+        let (paths, macos_ctx) = make_macos_ctx_fixture(&dir, "26.4", false);
+        let mut events = Vec::new();
+        let err = run_setup(
+            &paths,
+            &SetupOptions {
+                from_installer: true,
+                doctor_context: Some(macos_ctx.clone()),
+                effective_uid: Some(1_000),
+                ..SetupOptions::default()
+            },
+            |event| events.push(event.clone()),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            CoreError::SetupStepFailed {
+                step: "macos_guard",
+                ..
+            }
+        ));
+        assert_eq!(events, [] as [SetupEvent; 0]);
+        assert!(!paths.setup_state_path().exists());
+        assert!(!paths.env_sh_path().exists());
+        assert!(!paths.config_file_path().exists());
+
+        let dry = plan_setup_dry_run(
+            &paths,
+            &SetupDryRunOptions {
+                doctor_context: Some(macos_ctx),
+                effective_uid: Some(1_000),
+                ..SetupDryRunOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(dry.ok);
+        assert!(dry.dry_run);
+        assert!(!paths.data_dir().exists());
     }
 }

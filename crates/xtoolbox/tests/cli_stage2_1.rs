@@ -228,6 +228,7 @@ mod stage2_cli_tests {
         assert!(!tb_home.exists());
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn cli_setup_from_installer_resumes_idempotently_and_redoes_step() {
         let dir = TempDir::new().unwrap();
@@ -277,6 +278,35 @@ mod stage2_cli_tests {
         let bad_redo = run_cli_isolated(&tb_home, &fake_home, &["setup", "--redo", "bogus"]);
         assert!(!bad_redo.status.success());
         assert_eq!(bad_redo.stdout, [] as [u8; 0]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cli_setup_blocks_live_run_on_macos_without_touching_disk() {
+        let dir = TempDir::new().unwrap();
+        let tb_home = dir.path().join("tb");
+        let fake_home = dir.path().join("home");
+        fs::create_dir_all(&fake_home).unwrap();
+
+        for args in [vec!["setup"], vec!["setup", "--from-installer", "--json"]] {
+            let out = run_cli_isolated(&tb_home, &fake_home, &args);
+            assert!(!out.status.success(), "expected failure for {args:?}");
+            assert_eq!(out.stdout, [] as [u8; 0]);
+            let stderr_text = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr_text.contains("not yet enabled on macOS"),
+                "unexpected stderr for {args:?}: {stderr_text}"
+            );
+            assert!(!tb_home.exists());
+        }
+
+        let dry = run_cli_isolated(&tb_home, &fake_home, &["setup", "--dry-run", "--json"]);
+        assert!(
+            dry.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&dry.stderr)
+        );
+        assert!(!tb_home.exists());
     }
 
     #[test]
