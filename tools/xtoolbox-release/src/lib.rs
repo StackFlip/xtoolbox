@@ -1195,6 +1195,19 @@ pub fn run_build_manifest(
     )
 }
 
+struct VerifiedSha256Sums {
+    raw_bytes: Vec<u8>,
+    signature: String,
+    entries: BTreeMap<String, String>,
+}
+
+struct VerifiedReleaseBundle {
+    report: VerifyReleaseReport,
+    manifest: SignedManifest,
+    sha256sums_bytes: Vec<u8>,
+    sha256sums_signature: String,
+}
+
 /// Verifies a complete release directory against `options.pubkey` and `options.channel`.
 ///
 /// Checks the release-directory file set, both minisign signatures, schema v1 validity,
@@ -1213,6 +1226,12 @@ pub fn run_build_manifest(
 pub fn run_verify_release(
     options: &VerifyReleaseOptions,
 ) -> Result<VerifyReleaseReport, ReleaseError> {
+    Ok(verify_release_authenticated(options)?.report)
+}
+
+fn verify_release_authenticated(
+    options: &VerifyReleaseOptions,
+) -> Result<VerifiedReleaseBundle, ReleaseError> {
     refuse_symlink_if_present(&options.dir, "release directory")?;
     let (dir_tarballs, dir_zsyncs) = verify_release_dir_entries(&options.dir, options.channel)?;
 
@@ -1249,19 +1268,25 @@ pub fn run_verify_release(
         &options.pubkey,
     )?;
     let verified_targets =
-        verify_tarballs_against_manifest(options, &manifest, &sums, &dir_tarballs)?;
+        verify_tarballs_against_manifest(options, &manifest, &sums.entries, &dir_tarballs)?;
     verify_zsync_sidecars(options, &manifest, &dir_zsyncs)?;
-    assert_eq!(verified_targets.len(), sums.len());
+    assert_eq!(verified_targets.len(), sums.entries.len());
 
-    Ok(VerifyReleaseReport {
+    let report = VerifyReleaseReport {
         dir: options.dir.clone(),
         channel: manifest.channel,
-        version: manifest.xtoolbox.version,
-        published_at: manifest.published_at,
+        version: manifest.xtoolbox.version.clone(),
+        published_at: manifest.published_at.clone(),
         verified_targets,
-        sha256sums_entries: sums.len(),
+        sha256sums_entries: sums.entries.len(),
         sha256sums_signature_path,
         ok: true,
+    };
+    Ok(VerifiedReleaseBundle {
+        report,
+        manifest,
+        sha256sums_bytes: sums.raw_bytes,
+        sha256sums_signature: sums.signature,
     })
 }
 
@@ -1282,7 +1307,7 @@ pub fn run_promote_release(
     options: &PromoteReleaseOptions,
 ) -> Result<PromoteReleaseReport, ReleaseError> {
     validate_promote_dirs(&options.from_dir, &options.out_dir)?;
-    let verified_nightly = run_verify_release(&VerifyReleaseOptions {
+    let verified_nightly = verify_release_authenticated(&VerifyReleaseOptions {
         dir: options.from_dir.clone(),
         channel: Channel::Nightly,
         pubkey: options.verify_pubkey.clone(),
@@ -1290,9 +1315,17 @@ pub fn run_promote_release(
         verify_binary_format: options.verify.verify_binary_format,
         require_static_linux: options.verify.require_static_linux,
     })?;
+    promote_from_verified_bundle(options, verified_nightly)
+}
 
+fn promote_from_verified_bundle(
+    options: &PromoteReleaseOptions,
+    verified_nightly: VerifiedReleaseBundle,
+) -> Result<PromoteReleaseReport, ReleaseError> {
+    let source_sums_bytes = verified_nightly.sha256sums_bytes;
+    let source_sums_sig = verified_nightly.sha256sums_signature;
     let promoted = build_promoted_manifest(
-        &options.from_dir,
+        verified_nightly.manifest,
         options.published_at.as_deref(),
         options.verify.allow_loopback_http,
     )?;
@@ -1313,10 +1346,9 @@ pub fn run_promote_release(
 
     let tarballs = collect_promoted_tarballs(
         &options.from_dir,
-        &verified_nightly.verified_targets,
+        &verified_nightly.report.verified_targets,
         &promoted,
     )?;
-    let (source_sums_bytes, source_sums_sig) = load_verified_source_sha256sums(&options.from_dir)?;
     let reusable_sig =
         (options.verify_pubkey == public_key_base64).then_some(source_sums_sig.as_str());
     let _report = write_release_bundle(
@@ -1368,19 +1400,6 @@ fn verify_promoted_out_dir(
     })
 }
 
-fn load_verified_source_sha256sums(from_dir: &Path) -> Result<(Vec<u8>, String), ReleaseError> {
-    let sums_path = from_dir.join("SHA256SUMS");
-    let sig_path = from_dir.join("SHA256SUMS.minisig");
-    refuse_symlink_if_present(&sums_path, "source SHA256SUMS")?;
-    refuse_symlink_if_present(&sig_path, "source SHA256SUMS.minisig")?;
-    let sums_bytes = read_bounded(&sums_path, SHA256SUMS_BYTES_MAX)?;
-    let sig_bytes = read_bounded(&sig_path, MINISIG_BYTES_MAX)?;
-    let signature = String::from_utf8(sig_bytes).map_err(|err| {
-        ReleaseError::VerificationFailed(format!("source SHA256SUMS.minisig is not UTF-8: {err}"))
-    })?;
-    Ok((sums_bytes, signature))
-}
-
 fn validate_promote_dirs(from_dir: &Path, out_dir: &Path) -> Result<(), ReleaseError> {
     refuse_symlink_if_present(from_dir, "source nightly directory")?;
     refuse_symlink_if_present(out_dir, "promoted output directory")?;
@@ -1399,13 +1418,10 @@ fn validate_promote_dirs(from_dir: &Path, out_dir: &Path) -> Result<(), ReleaseE
 }
 
 fn build_promoted_manifest(
-    from_dir: &Path,
+    src: SignedManifest,
     published_at_override: Option<&str>,
     allow_loopback_http: bool,
 ) -> Result<SignedManifest, ReleaseError> {
-    let raw = read_bounded(&from_dir.join("manifest.json"), MANIFEST_BYTES_MAX)?;
-    let src: SignedManifest = serde_json::from_slice(&raw)
-        .map_err(|err| ReleaseError::VerificationFailed(format!("parse source manifest: {err}")))?;
     let mut url_errors = Vec::new();
     for (target, asset) in &src.xtoolbox.assets {
         if !is_allowed_download_url(&asset.url, allow_loopback_http) {
@@ -2448,21 +2464,21 @@ fn read_and_verify_sha256sums(
     path: &Path,
     signature_path: &Path,
     pubkey: &str,
-) -> Result<BTreeMap<String, String>, ReleaseError> {
+) -> Result<VerifiedSha256Sums, ReleaseError> {
     refuse_symlink_if_present(path, "SHA256SUMS")?;
     refuse_symlink_if_present(signature_path, "SHA256SUMS.minisig")?;
     let bytes = read_bounded(path, SHA256SUMS_BYTES_MAX)?;
-    let signature = read_bounded(signature_path, MINISIG_BYTES_MAX).map_err(|err| {
+    let sig_bytes = read_bounded(signature_path, MINISIG_BYTES_MAX).map_err(|err| {
         ReleaseError::VerificationFailed(format!("cannot read SHA256SUMS.minisig: {err}"))
     })?;
-    let signature = std::str::from_utf8(&signature).map_err(|err| {
+    let signature = String::from_utf8(sig_bytes).map_err(|err| {
         ReleaseError::VerificationFailed(format!("SHA256SUMS.minisig is not UTF-8: {err}"))
     })?;
-    verify_sha256sums_signature(&bytes, signature, pubkey)?;
+    verify_sha256sums_signature(&bytes, &signature, pubkey)?;
     let text = String::from_utf8(bytes)
         .map_err(|err| ReleaseError::VerificationFailed(format!("SHA256SUMS not UTF-8: {err}")))?;
 
-    let mut map = BTreeMap::new();
+    let mut entries = BTreeMap::new();
     for (idx, line) in text.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -2485,18 +2501,25 @@ fn read_and_verify_sha256sums(
                 "unexpected filename '{filename}' in SHA256SUMS"
             )));
         }
-        if map.insert(filename.to_owned(), digest.to_owned()).is_some() {
+        if entries
+            .insert(filename.to_owned(), digest.to_owned())
+            .is_some()
+        {
             return Err(ReleaseError::VerificationFailed(format!(
                 "duplicate SHA256SUMS entry for '{filename}'"
             )));
         }
     }
-    if map.is_empty() {
+    if entries.is_empty() {
         return Err(ReleaseError::VerificationFailed(String::from(
             "SHA256SUMS contains no entries",
         )));
     }
-    Ok(map)
+    Ok(VerifiedSha256Sums {
+        raw_bytes: text.into_bytes(),
+        signature,
+        entries,
+    })
 }
 
 fn verify_tarballs_against_manifest(
@@ -4654,6 +4677,101 @@ cmp "$8" "$RELEASE_DIR/SHA256SUMS.minisig"
         assert_ne!(
             fs::read(stable_rotated.join("SHA256SUMS.minisig")).unwrap(),
             fs::read(nightly_dir.join("SHA256SUMS.minisig")).unwrap()
+        );
+    }
+
+    fn test_verify_nightly(dir: &Path, pubkey: &str) -> VerifiedReleaseBundle {
+        verify_release_authenticated(&VerifyReleaseOptions {
+            dir: dir.to_path_buf(),
+            channel: Channel::Nightly,
+            pubkey: pubkey.to_owned(),
+            allow_loopback_http: false,
+            verify_binary_format: false,
+            require_static_linux: false,
+        })
+        .unwrap()
+    }
+
+    fn rotated_promote_opts(
+        from_dir: &Path,
+        out_dir: &Path,
+        verify_pubkey: &str,
+        secret_key_path: &Path,
+    ) -> PromoteReleaseOptions {
+        PromoteReleaseOptions {
+            from_dir: from_dir.to_path_buf(),
+            out_dir: out_dir.to_path_buf(),
+            verify_pubkey: verify_pubkey.to_owned(),
+            secret_key: SecretKeySource::File(secret_key_path.to_path_buf()),
+            published_at: Some(String::from("2026-12-16T00:00:00Z")),
+            require_production_pubkey: false,
+            verify: PromoteVerifyOptions {
+                allow_loopback_http: false,
+                verify_binary_format: false,
+                require_static_linux: false,
+            },
+        }
+    }
+
+    #[test]
+    fn promote_uses_authenticated_snapshot_and_rejects_concurrent_source_tampering() {
+        let dir = TempDir::new().unwrap();
+        let keys_1 = run_keygen(&KeygenOptions {
+            out_dir: dir.path().join("keys-1"),
+            force: false,
+        })
+        .unwrap();
+        let keys_2 = run_keygen(&KeygenOptions {
+            out_dir: dir.path().join("keys-2"),
+            force: false,
+        })
+        .unwrap();
+        let nightly_dir = dir.path().join("nightly");
+        build_four_target_nightly_fixture(dir.path(), &keys_1, &nightly_dir);
+        let orig_sums = fs::read(nightly_dir.join("SHA256SUMS")).unwrap();
+
+        let verified_1 = test_verify_nightly(&nightly_dir, &keys_1.public_key_base64);
+        fs::write(
+            nightly_dir.join("manifest.json"),
+            b"{\"version\":\"9.9.9\"}",
+        )
+        .unwrap();
+        fs::write(
+            nightly_dir.join("SHA256SUMS"),
+            format!("{}  x.tar.gz\n", "f".repeat(64)),
+        )
+        .unwrap();
+        fs::write(nightly_dir.join("SHA256SUMS.minisig"), b"tampered").unwrap();
+
+        let stable_out = dir.path().join("stable-isolated");
+        let rep = promote_from_verified_bundle(
+            &rotated_promote_opts(
+                &nightly_dir,
+                &stable_out,
+                &keys_1.public_key_base64,
+                &keys_2.secret_key_path,
+            ),
+            verified_1,
+        )
+        .unwrap();
+        assert_eq!(rep.version, "1.2.3");
+        assert_eq!(fs::read(stable_out.join("SHA256SUMS")).unwrap(), orig_sums);
+
+        let nightly_2 = dir.path().join("nightly-2");
+        build_four_target_nightly_fixture(dir.path(), &keys_1, &nightly_2);
+        let verified_2 = test_verify_nightly(&nightly_2, &keys_1.public_key_base64);
+        fs::write(nightly_2.join("xtoolbox-linux-x86_64.tar.gz"), b"swapped").unwrap();
+        assert!(
+            promote_from_verified_bundle(
+                &rotated_promote_opts(
+                    &nightly_2,
+                    &dir.path().join("stable-bad-tarball"),
+                    &keys_1.public_key_base64,
+                    &keys_2.secret_key_path,
+                ),
+                verified_2,
+            )
+            .is_err()
         );
     }
 

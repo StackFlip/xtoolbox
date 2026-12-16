@@ -21,7 +21,7 @@ the VitePress documentation site (`site/.vitepress/dist`).
 
 - **ADR-002:** Any `.xip` or `.dmg` path returns `403 Forbidden` before touching R2, and `scripts/publish-r2.mjs` refuses to upload Apple artifacts or unexpected files.
 - **Range & `.zsync` integrity:** Supports `HEAD`, `GET`, single-span `Range` (`206 Partial Content` + exact `Content-Range`), strong quoted `ETag`, `If-Match` (`412`), `If-None-Match` (`304`), `416 Range Not Satisfiable`, and `no-transform` (no on-the-fly recompression).
-- **Safe publish order (`scripts/publish-r2.mjs`):** Immutable `releases/<version>/*` → optional `install.sh` → `manifests/<channel>/manifest.json.minisig` & `manifest.json` → `releases/<channel>/latest` → Cloudflare zone cache purge of mutable URLs.
+- **Safe publish order (`scripts/publish-r2.mjs`):** Immutable `releases/<version>/*` (atomic `If-None-Match: *` conditional S3 `PUT`, verifying digest on `412`) → optional `install.sh` → `manifests/<channel>/manifest.json.minisig` & `manifest.json` → `releases/<channel>/latest` → Cloudflare zone cache purge of mutable URLs.
 
 ## Local Tests
 
@@ -39,5 +39,5 @@ npx wrangler deploy --config infra/cloudflare-worker/wrangler.toml
 ```
 
 Then configure GitHub repository secrets & variables:
-- **Secrets:** `CLOUDFLARE_API_TOKEN` (R2 Object Write, Workers Scripts Edit, Cloudflare Pages Edit, Zone Cache Purge), `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_ZONE_ID`
+- **Secrets:** `CLOUDFLARE_API_TOKEN` (R2 Object Write, Workers Scripts Edit, Cloudflare Pages Edit, Zone Cache Purge), `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_ZONE_ID`, `R2_ACCESS_KEY_ID` (bucket-scoped R2 S3 API token with Object Read & Write on `xtoolbox-releases`), `R2_SECRET_ACCESS_KEY`
 - **Variables:** `VITE_POSTHOG_KEY` (public `phc_...` token for the EU `xtoolbox-web` project)
