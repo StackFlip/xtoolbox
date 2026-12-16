@@ -15,6 +15,13 @@ A versioned unit managed by the Toolbox: `xtoolbox` itself, `xtool`, `swift`,
 `xsim`, and `xdev`.
 _Avoid_: plugin, module, package (when a managed toolchain unit is meant)
 
+**iOS Build Tools**:
+The developer-facing setup and readiness capability for building iOS apps:
+managed `xtool` and `swift` Components together with required host
+dependencies (`usbmuxd` and OS Keyring on Linux). Reserve **Component** for
+the individually versioned Toolbox units themselves.
+_Avoid_: Core Components, core toolchains (when host dependencies are included)
+
 **Manifest**:
 The minisign-signed JSON document (`manifest.json`) published per Channel that pins
 a tested set of Component versions, asset URLs, byte sizes, SHA-256 hashes, and

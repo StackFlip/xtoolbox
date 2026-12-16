@@ -105,12 +105,13 @@ impl SetupPane {
 
     /// Heading displayed under the pane icon.
     #[must_use]
-    pub const fn title(self) -> &'static str {
+    pub const fn title(self, is_macos: bool) -> &'static str {
         match self {
             Self::Greeting => "Welcome to xtoolbox",
-            Self::CoreComponents => "Core Components",
-            Self::Environment => "Environment & Shell",
-            Self::Apple => "Apple Development",
+            Self::CoreComponents => "iOS Build Tools",
+            Self::Environment if is_macos => "Terminal",
+            Self::Environment => "Terminal & Containers",
+            Self::Apple => "Xcode & Runtimes",
             Self::Ready => "Setup Summary",
         }
     }
@@ -123,16 +124,16 @@ impl SetupPane {
                 "Manage xtool, Swift toolchains, Apple SDKs, and iOS runtimes from one place."
             }
             Self::CoreComponents if is_macos => {
-                "Verify macOS host readiness and install required xtool and Swift toolchains."
+                "Install xtool and the Swift toolchain for iOS builds."
             }
             Self::CoreComponents => {
-                "Verify Linux host readiness and install xtool, Swift, and USB device support."
+                "Verify host readiness and install xtool, Swift, and Linux device support."
             }
             Self::Environment if is_macos => {
-                "Review macOS native passthrough and generate shell PATH environment snippets."
+                "Configure your terminal PATH and shell auto-completions."
             }
             Self::Environment => {
-                "Choose your Linux container engine and generate shell PATH snippets."
+                "Choose a container engine, configure your terminal PATH, and install shell completions."
             }
             Self::Apple => {
                 "Import your Xcode SDK archive and optionally fetch an iOS Simulator runtime."
@@ -967,7 +968,7 @@ impl SetupUiState {
             .clone()
             .unwrap_or(default_runtime);
         let selected_completion_shell = host_probe.detected_shell.unwrap_or(CompletionShell::Bash);
-        let snippets_enabled = host_probe.snippets_present || !paths.config_file_path().is_file();
+        let snippets_enabled = true;
 
         Self {
             selected_engine,
@@ -1091,8 +1092,7 @@ pub fn resume_pane_for_state(
             .is_some_and(|rec| rec.status == StepStatus::Completed)
     };
     let core_ready = if snapshot.is_some() {
-        missing_core_install_items(snapshot, probe).is_empty()
-            && !has_doctor_failure(snapshot, probe)
+        is_build_tools_ready(snapshot, probe)
     } else {
         step_done(SetupStep::Doctor) && step_done(SetupStep::Components)
     };
@@ -1406,19 +1406,29 @@ pub fn completion_cli_command(shell: CompletionShell, is_sandboxed: bool) -> Str
     }
 }
 
-/// Returns `true` when the dismissible `"Resume Setup"` banner should be shown in `Components`.
+/// Returns `true` when iOS Build Tools (`xtool`, `Swift`, and supported-distro Linux
+/// host packages) are installed and host diagnostics report no blocking failures.
+#[must_use]
+pub fn is_build_tools_ready(
+    snapshot: Option<&DaemonShellSnapshot>,
+    probe: &SetupHostProbe,
+) -> bool {
+    snapshot.is_some()
+        && missing_core_install_items(snapshot, probe).is_empty()
+        && !has_doctor_failure(snapshot, probe)
+}
+
+/// Returns `true` when the dismissible `"Resume Setup"` banner should be shown outside Overview.
 #[must_use]
 pub fn should_show_resume_setup_banner(
     snapshot: Option<&DaemonShellSnapshot>,
+    probe: &SetupHostProbe,
     banner_dismissed: bool,
 ) -> bool {
-    if banner_dismissed {
+    if banner_dismissed || snapshot.is_none() {
         return false;
     }
-    let Some(snap) = snapshot else {
-        return false;
-    };
-    !is_component_installed(Some(snap), "xtool") || !is_component_installed(Some(snap), "swift")
+    !is_build_tools_ready(snapshot, probe)
 }
 
 /// Returns the non-interactive `pkexec` argument vector for installing only `usbmuxd` on `distro`.
@@ -2461,5 +2471,49 @@ mod tests {
                 reentry: false,
             }
         );
+    }
+
+    #[test]
+    fn setup_pane_titles_follow_canonical_ios_build_tools_and_platform_copy() {
+        assert_eq!(SetupPane::Greeting.title(false), "Welcome to xtoolbox");
+        assert_eq!(SetupPane::CoreComponents.title(false), "iOS Build Tools");
+        assert_eq!(SetupPane::Environment.title(false), "Terminal & Containers");
+        assert_eq!(SetupPane::Environment.title(true), "Terminal");
+        assert_eq!(SetupPane::Apple.title(false), "Xcode & Runtimes");
+        assert_eq!(SetupPane::Ready.title(false), "Setup Summary");
+    }
+
+    #[test]
+    fn build_tools_readiness_and_resume_banner_match_platform_and_doctor_checks() {
+        let mut probe =
+            SetupHostProbe::probe_blocking_with_path(&temp_paths().1, Some(OsStr::new("")), true);
+        probe.is_macos = false;
+        probe.distro = DistroFamily::DebianUbuntu;
+        probe.keyring_ready = true;
+
+        assert!(!is_build_tools_ready(None, &probe));
+        assert!(!should_show_resume_setup_banner(None, &probe, false));
+
+        let mut snap = snapshot_with(
+            vec![],
+            vec![xtoolbox_core::doctor::DoctorCheck {
+                id: String::from("usbmuxd"),
+                status: CheckStatus::Warn,
+                summary: String::from("usbmuxd missing"),
+                detail: String::new(),
+            }],
+        );
+        snap.components.components = resume_test_tools();
+        assert!(!is_build_tools_ready(Some(&snap), &probe));
+        assert!(should_show_resume_setup_banner(Some(&snap), &probe, false));
+        assert!(!should_show_resume_setup_banner(Some(&snap), &probe, true));
+
+        snap.doctor.checks[0].status = CheckStatus::Ok;
+        assert!(is_build_tools_ready(Some(&snap), &probe));
+        assert!(!should_show_resume_setup_banner(Some(&snap), &probe, false));
+
+        snap.doctor.ok = false;
+        assert!(!is_build_tools_ready(Some(&snap), &probe));
+        assert!(should_show_resume_setup_banner(Some(&snap), &probe, false));
     }
 }

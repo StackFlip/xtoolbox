@@ -361,8 +361,11 @@ impl AppShellWindow {
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
-        let show_resume =
-            should_show_resume_setup_banner(self.daemon_snapshot(), self.setup_ui.banner_dismissed);
+        let show_resume = should_show_resume_setup_banner(
+            self.daemon_snapshot(),
+            &self.setup_ui.host_probe,
+            self.setup_ui.banner_dismissed,
+        );
         let page = div().flex().flex_col().gap_5().when(show_resume, |this| {
             this.child(self.render_resume_setup_banner(tokens, cx))
         });

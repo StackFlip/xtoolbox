@@ -423,11 +423,18 @@ impl AppShellWindow {
         )
     }
 
+    pub(super) fn refresh_shims(&mut self) {
+        if let Ok(updated) = inspect_shims(&self.launch.paths) {
+            self.shims = updated;
+        }
+    }
+
     pub(super) fn select_section(&mut self, section: NavSection, cx: &mut Context<'_, Self>) {
         self.active_section = section;
         match section {
             NavSection::Simulators => self.trigger_simulators_refresh(false, cx),
             NavSection::ToolsMcp => self.trigger_tools_refresh(false, cx),
+            NavSection::About => self.refresh_shims(),
             _ => {}
         }
         cx.notify();

@@ -81,7 +81,7 @@ impl NavSection {
     #[must_use]
     pub const fn subtitle(self) -> &'static str {
         match self {
-            Self::Components => "Development environment readiness, core build tools, and updates",
+            Self::Components => "Development environment readiness, iOS Build Tools, and updates",
             Self::Simulators => "Create, boot, and manage iOS Simulator devices and runtimes",
             Self::AppleStore => "Xcode SDKs and iOS Simulator runtimes downloaded from Apple",
             Self::UploadSign => "App Store Connect uploads and local distribution signing",

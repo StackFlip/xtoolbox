@@ -1,5 +1,5 @@
-//! Milestone 2 full-window 5-step Setup Assistant (`Greeting -> Core Components ->
-//! Environment & Shell -> Apple Development -> Ready`), async action runners,
+//! Milestone 2 full-window 5-step Setup Assistant (`Welcome -> iOS Build Tools ->
+//! Terminal & Containers -> Xcode & Runtimes -> Setup Summary`), async action runners,
 //! live `.part` download polling, and re-entry / dismissal handlers.
 //!
 //! Layout rule for every row in this file: text columns are `min_w_0 + flex_1`
@@ -35,7 +35,7 @@ use crate::daemon::{
 };
 use crate::prefs::{
     generate_shell_snippets, set_preferred_container_engine, set_preferred_ios_runtime,
-    set_setup_dismissed,
+    set_setup_dismissed, sync_cli_shims,
 };
 use crate::setup_flow::{
     ActiveAppleDownloadKind, AppleSignInStatus, AppleStorageTier, CMD_COMPLETIONS, CMD_CORE,
@@ -47,11 +47,11 @@ use crate::setup_flow::{
     component_active_version, discard_resumable_apple_download, display_ios_runtime_short,
     effective_doctor, engine_cli_command, format_gigabytes, format_resumable_progress,
     has_doctor_failure, has_enough_disk_space, install_all_setup_completions,
-    ios_download_arch_arg, ios_runtime_cli_command, is_simulator_runtime_ready, is_usbmuxd_ready,
-    keyring_cli_command, missing_core_install_items, pkexec_keyring_argv, pkexec_usbmuxd_argv,
-    poll_component_download_progress, resumable_download_fraction, resume_pane_for_state,
-    scan_resumable_apple_downloads, shell_source_command, usbmuxd_cli_command,
-    xcode_readiness_state,
+    ios_download_arch_arg, ios_runtime_cli_command, is_build_tools_ready,
+    is_simulator_runtime_ready, is_usbmuxd_ready, keyring_cli_command, missing_core_install_items,
+    pkexec_keyring_argv, pkexec_usbmuxd_argv, poll_component_download_progress,
+    resumable_download_fraction, resume_pane_for_state, scan_resumable_apple_downloads,
+    shell_source_command, usbmuxd_cli_command, xcode_readiness_state,
 };
 use crate::theme::cupertino::CupertinoTokens;
 use crate::theme::icons::AppIcon;
@@ -240,16 +240,22 @@ impl AppShellWindow {
     }
 
     pub(super) fn go_back_setup_pane(&mut self, cx: &mut Context<'_, Self>) {
+        if let RootMode::Setup { pane, .. } = self.root_mode
+            && let Some(prev) = pane.prev()
+        {
+            self.jump_to_setup_pane(prev, cx);
+        }
+    }
+
+    pub(super) fn jump_to_setup_pane(&mut self, target: SetupPane, cx: &mut Context<'_, Self>) {
         if self.is_component_action_locked() {
             return;
         }
         self.startup_setup_sync = StartupSetupSync::Settled;
-        if let RootMode::Setup { pane, reentry } = self.root_mode
-            && let Some(prev) = pane.prev()
-        {
+        if let RootMode::Setup { reentry, .. } = self.root_mode {
             clear_finished_task_status(&mut self.setup_ui.task_status);
             self.root_mode = RootMode::Setup {
-                pane: prev,
+                pane: target,
                 reentry,
             };
             cx.notify();
@@ -272,6 +278,9 @@ impl AppShellWindow {
             };
             cx.notify();
         } else {
+            if !reentry {
+                self.sync_gui_shims_best_effort(window, cx);
+            }
             self.skip_or_finish_setup(window, cx);
         }
     }
@@ -292,6 +301,16 @@ impl AppShellWindow {
                 Err(err) => {
                     Self::push_status_toast(window, cx, false, "Terminal PATH", err.to_string());
                 }
+            }
+        }
+        self.sync_gui_shims_best_effort(window, cx);
+    }
+
+    fn sync_gui_shims_best_effort(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        match sync_cli_shims(&self.launch.paths) {
+            Ok(updated) => self.shims = updated,
+            Err(err) => {
+                Self::push_status_toast(window, cx, false, "CLI Shims", err.to_string());
             }
         }
     }
@@ -356,6 +375,7 @@ impl AppShellWindow {
                     Self::push_status_toast(window, cx, false, "Terminal PATH", err.to_string());
                 }
             }
+            self.sync_gui_shims_best_effort(window, cx);
         }
         cx.notify();
     }
@@ -392,8 +412,8 @@ impl AppShellWindow {
                 window,
                 cx,
                 true,
-                "Core Components",
-                String::from("All required core components are already ready."),
+                "iOS Build Tools",
+                String::from("iOS Build Tools are already installed."),
             );
             return;
         }
@@ -499,13 +519,13 @@ impl AppShellWindow {
             let failures = std::mem::take(&mut self.setup_ui.install_queue.failures);
             self.setup_ui.install_queue.finish_batch();
             if failures.is_empty() {
-                let msg = String::from("Core component installation finished.");
+                let msg = String::from("iOS Build Tools installed.");
                 if self.setup_ui.active_apple_download.is_none() {
                     self.setup_ui.task_status = TaskStatus::Succeeded {
                         message: msg.clone(),
                     };
                 }
-                Self::push_status_toast(window, cx, true, "Core Components", msg);
+                Self::push_status_toast(window, cx, true, "iOS Build Tools", msg);
             } else {
                 let failed_items: Vec<&str> = failures
                     .iter()
@@ -1137,7 +1157,7 @@ impl AppShellWindow {
                     .line_height(px(32.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(tokens.label)
-                    .child(SetupPane::Greeting.title()),
+                    .child(SetupPane::Greeting.title(self.setup_ui.host_probe.is_macos)),
             )
             .child(
                 div()
@@ -1198,7 +1218,7 @@ impl AppShellWindow {
             SetupPane::CoreComponents => self.render_core_components_pane(tokens, cx),
             SetupPane::Environment => self.render_environment_pane(tokens, cx),
             SetupPane::Apple => self.render_apple_pane(tokens, cx),
-            SetupPane::Ready => self.render_ready_pane(tokens),
+            SetupPane::Ready => self.render_ready_pane(tokens, cx),
         };
 
         div()
@@ -1241,7 +1261,7 @@ impl AppShellWindow {
                     .line_height(px(31.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(tokens.label)
-                    .child(pane.title()),
+                    .child(pane.title(self.setup_ui.host_probe.is_macos)),
             )
             .child(
                 div()
@@ -1335,16 +1355,20 @@ impl AppShellWindow {
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
-        let left_col = div()
-            .min_w_0()
-            .flex_1()
-            .flex()
-            .justify_start()
-            .when(reentry, |this| {
+        let left_action = if reentry {
+            Some("Close")
+        } else if pane != SetupPane::Ready {
+            Some("Skip for now")
+        } else {
+            None
+        };
+        let left_col = div().min_w_0().flex_1().flex().justify_start().when_some(
+            left_action,
+            |this, label| {
                 this.child(
                     cupertino_button(
                         "setup-footer-skip",
-                        CupertinoButtonLabel::Text("Close"),
+                        CupertinoButtonLabel::Text(label),
                         CupertinoButtonVariant::Borderless,
                         CupertinoButtonSize::Large,
                         false,
@@ -1355,7 +1379,8 @@ impl AppShellWindow {
                         this.skip_or_finish_setup(window, cx);
                     })),
                 )
-            });
+            },
+        );
 
         // Equal-width side columns keep the step dots optically centered.
         div()
@@ -1380,22 +1405,26 @@ impl AppShellWindow {
                     .flex_1()
                     .flex()
                     .justify_end()
-                    .child(self.render_footer_nav_buttons(pane, tokens, cx)),
+                    .child(self.render_footer_nav_buttons(pane, reentry, tokens, cx)),
             )
     }
 
     fn render_footer_nav_buttons(
         &self,
         pane: SetupPane,
+        reentry: bool,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
         let snap = self.daemon_snapshot();
         let locked = self.is_component_action_locked();
-        let primary_label = if pane == SetupPane::Ready {
-            "Open xtoolbox"
-        } else {
-            "Continue"
+        let primary_label = match pane {
+            SetupPane::Ready if reentry => "Return to About",
+            SetupPane::Ready => "Open Overview",
+            SetupPane::CoreComponents if !is_build_tools_ready(snap, &self.setup_ui.host_probe) => {
+                "Continue Without Installing"
+            }
+            _ => "Continue",
         };
         let primary_disabled = match pane {
             SetupPane::CoreComponents => {
@@ -1559,7 +1588,7 @@ impl AppShellWindow {
                     .items_center()
                     .gap_3()
                     .child(row_heading(
-                        "Core Components",
+                        "iOS Build Tools",
                         cupertino_pill("Required", tokens.accent, tokens),
                         tokens,
                     ))
@@ -1783,7 +1812,7 @@ impl AppShellWindow {
             let label = if installing {
                 "Installing…"
             } else {
-                "Install"
+                "Install Build Tools"
             };
             return cupertino_button(
                 "setup-install-core",
@@ -2085,7 +2114,7 @@ impl AppShellWindow {
         ) {
             (true, _) => "Podman detected on PATH (rootless containers ready)",
             (false, true) => "Docker daemon reachable · Podman not installed yet",
-            (false, false) => "Optional for building Linux xtool/xsim containers",
+            (false, false) => "Optional for running Linux iOS Simulator containers",
         };
         let heading = div()
             .flex()
@@ -2164,9 +2193,9 @@ impl AppShellWindow {
                 tokens,
             ))
             .child(row_detail(
-                "Writes CONFIG/env and CONFIG/env.fish so your terminal can find xtoolbox, \
-                 xtool, and swift. Add the line below to your shell profile to load them \
-                 automatically; xtoolbox never edits ~/.zshrc or ~/.bashrc for you.",
+                "Writes CONFIG/env and CONFIG/env.fish and enables the default xtoolbox, \
+                 xdev, and xsim CLI shims on PATH. Open Show command below to source it \
+                 from your shell profile; xtoolbox never edits ~/.zshrc or ~/.bashrc for you.",
                 tokens,
             ))
             .child(Self::render_command_toggle_link(
@@ -2534,6 +2563,11 @@ impl AppShellWindow {
             .then(|| self.render_apple_download_progress("xcode", view.phase, tokens, cx))
             .flatten();
 
+        let xcode_heading = if self.setup_ui.host_probe.is_macos {
+            "Xcode"
+        } else {
+            "Xcode SDK Archive"
+        };
         div()
             .flex()
             .items_start()
@@ -2556,7 +2590,7 @@ impl AppShellWindow {
                     .min_w_0()
                     .flex_1()
                     .child(row_heading(
-                        "Xcode SDK Archive",
+                        xcode_heading,
                         cupertino_pill("Required", tokens.accent, tokens),
                         tokens,
                     ))
@@ -3022,13 +3056,13 @@ impl AppShellWindow {
         )
     }
 
-    fn render_ready_pane(&self, tokens: &CupertinoTokens) -> Div {
+    fn render_ready_pane(&self, tokens: &CupertinoTokens, cx: &mut Context<'_, Self>) -> Div {
         let snap = self.daemon_snapshot();
         let probe = &self.setup_ui.host_probe;
         let xtool_ok = component_active_version(snap, "xtool").is_some();
         let swift_ok = component_active_version(snap, "swift").is_some();
         let doctor_failed = has_doctor_failure(snap, probe);
-        let core_ok = missing_core_install_items(snap, probe).is_empty() && !doctor_failed;
+        let core_ok = is_build_tools_ready(snap, probe);
         let env_ok =
             probe.snippets_present && (probe.is_macos || probe.configured_engine.is_some());
         let xcode_state = xcode_readiness_state(snap, probe.is_macos);
@@ -3040,36 +3074,45 @@ impl AppShellWindow {
             doctor_failed,
             !probe.is_macos && xtool_ok && swift_ok,
         );
-        let env_detail = if probe.is_macos {
-            "macOS native passthrough & terminal PATH configured"
-        } else if env_ok {
-            "Container engine preference saved & terminal PATH files written"
-        } else {
-            "Container engine or terminal PATH can be finished later"
-        };
+        let env_detail = ready_env_detail(probe.is_macos, env_ok);
         let apple_detail = ready_apple_detail(xcode_state, sim_ok, probe.is_macos);
 
         cupertino_settings_group(tokens)
             .child(render_summary_row(
-                "Core Components",
-                core_detail,
-                core_ok,
-                true,
+                SummaryRowSpec {
+                    id: "setup-summary-review-core",
+                    title: "iOS Build Tools",
+                    detail: core_detail,
+                    target: SetupPane::CoreComponents,
+                    ready: core_ok,
+                    show_divider: true,
+                },
                 tokens,
+                cx,
             ))
             .child(render_summary_row(
-                "Environment & Shell",
-                env_detail,
-                env_ok,
-                true,
+                SummaryRowSpec {
+                    id: "setup-summary-review-env",
+                    title: SetupPane::Environment.title(probe.is_macos),
+                    detail: env_detail,
+                    target: SetupPane::Environment,
+                    ready: env_ok,
+                    show_divider: true,
+                },
                 tokens,
+                cx,
             ))
             .child(render_summary_row(
-                "Apple Development",
-                apple_detail,
-                xcode_ok,
-                false,
+                SummaryRowSpec {
+                    id: "setup-summary-review-apple",
+                    title: "Xcode & Runtimes",
+                    detail: apple_detail,
+                    target: SetupPane::Apple,
+                    ready: xcode_ok,
+                    show_divider: false,
+                },
                 tokens,
+                cx,
             ))
     }
 
@@ -3210,18 +3253,49 @@ fn execute_core_item_install(
     }
 }
 
-fn render_summary_row(
+#[derive(Clone, Copy)]
+struct SummaryRowSpec {
+    id: &'static str,
     title: &'static str,
     detail: &'static str,
+    target: SetupPane,
     ready: bool,
     show_divider: bool,
+}
+
+fn render_summary_row(
+    spec: SummaryRowSpec,
     tokens: &CupertinoTokens,
+    cx: &mut Context<'_, AppShellWindow>,
 ) -> Div {
-    let (badge, color) = if ready {
+    let (badge, color) = if spec.ready {
         ("Ready", tokens.ok)
     } else {
         ("Pending", tokens.warn)
     };
+    let trailing = div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap_2()
+        .when(!spec.ready, |this| {
+            let target = spec.target;
+            this.child(
+                cupertino_button(
+                    spec.id,
+                    CupertinoButtonLabel::Text("Review"),
+                    CupertinoButtonVariant::Bordered,
+                    CupertinoButtonSize::Medium,
+                    false,
+                    tokens,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.jump_to_setup_pane(target, cx);
+                })),
+            )
+        })
+        .child(cupertino_pill(badge, color, tokens));
+
     div()
         .flex()
         .items_center()
@@ -3229,7 +3303,7 @@ fn render_summary_row(
         .gap_3()
         .px_4()
         .py(px(12.))
-        .when(show_divider, |this| {
+        .when(spec.show_divider, |this| {
             this.border_b_1().border_color(tokens.separator)
         })
         .child(
@@ -3244,16 +3318,16 @@ fn render_summary_row(
                         .text_size(px(13.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(tokens.label)
-                        .child(title),
+                        .child(spec.title),
                 )
                 .child(
                     div()
                         .text_size(px(11.))
                         .text_color(tokens.label_secondary)
-                        .child(detail),
+                        .child(spec.detail),
                 ),
         )
-        .child(cupertino_pill(badge, color, tokens))
+        .child(trailing)
 }
 
 fn apply_polled_progress(
@@ -3461,11 +3535,20 @@ const fn ready_core_detail(
     if core_ok {
         "xtool and Swift toolchain verified on this machine"
     } else if doctor_failed {
-        "Host diagnostics reported a blocking issue — review in Setup"
+        "Host diagnostics reported a blocking issue — review iOS Build Tools"
     } else if tools_only_linux {
-        "Linux USB or keyring setup can be finished anytime from Setup"
+        "xtool and Swift installed — finish Linux USB or keyring setup"
     } else {
-        "xtool or Swift missing — complete anytime from Overview"
+        "xtool or Swift missing — install now or later from Overview"
+    }
+}
+
+const fn ready_env_detail(is_macos: bool, env_ok: bool) -> &'static str {
+    match (is_macos, env_ok) {
+        (true, true) => "macOS native passthrough & terminal PATH files configured",
+        (true, false) => "Terminal PATH environment can be written now or later",
+        (false, true) => "Container engine preference saved & terminal PATH files written",
+        (false, false) => "Container engine or terminal PATH can be finished later",
     }
 }
 
@@ -3769,5 +3852,18 @@ mod tests {
             active_core_install_banner_label(&queue).as_deref(),
             Some("Installing xtool (1 of 2)…")
         );
+    }
+
+    #[test]
+    fn ready_summary_copy_covers_all_platform_and_doctor_states() {
+        assert!(ready_env_detail(true, true).contains("macOS native"));
+        assert!(ready_env_detail(true, false).contains("later"));
+        assert!(ready_env_detail(false, true).contains("Container engine preference"));
+        assert!(ready_env_detail(false, false).contains("finished later"));
+
+        assert!(ready_core_detail(true, false, false).contains("verified"));
+        assert!(ready_core_detail(false, true, false).contains("iOS Build Tools"));
+        assert!(ready_core_detail(false, false, true).contains("USB or keyring"));
+        assert!(ready_core_detail(false, false, false).contains("Overview"));
     }
 }

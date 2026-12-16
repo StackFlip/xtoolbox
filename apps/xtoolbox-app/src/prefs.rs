@@ -10,7 +10,9 @@ use xtoolbox_core::config::ToolboxConfig;
 use xtoolbox_core::env_setup::{EnvSetupOptions, EnvSetupOutcome, set_bare_shims, setup_env};
 use xtoolbox_core::manifest::Channel;
 use xtoolbox_core::paths::ToolboxPaths;
-use xtoolbox_core::store::SHIM_RELATIVE_TARGET;
+#[cfg(unix)]
+use xtoolbox_core::store::ComponentStore;
+use xtoolbox_core::store::{SHIM_RELATIVE_TARGET, ensure_managed_shim_or_absent};
 use xtoolbox_core::xsim::{ContainerEngine, normalize_ios_runtime_preference};
 use xtoolbox_core::{CoreError, TOOLBOX_VERSION};
 
@@ -142,17 +144,26 @@ pub fn set_named_shim(
         });
     }
     let link = paths.shim_path(shim_name);
-    let target = Path::new(SHIM_RELATIVE_TARGET);
-    ensure_managed_or_absent(&link, target, shim_name)?;
+    ensure_managed_shim_or_absent(&link, shim_name)?;
+    #[cfg(not(unix))]
+    if enabled {
+        return Err(CoreError::ConfigInvalid {
+            message: String::from("symlink shims are only supported on Unix hosts"),
+        });
+    }
+
+    let mut config = ToolboxConfig::load(paths)?;
+    if shim_name == "xdev" {
+        config.xdev_shim = enabled;
+    } else {
+        config.xsim_shim = enabled;
+    }
+    config.save(paths)?;
 
     if enabled {
         ensure_dir(&paths.bin_dir())?;
         #[cfg(unix)]
-        xtoolbox_core::atomic::swap_symlink_atomic(&link, target)?;
-        #[cfg(not(unix))]
-        return Err(CoreError::ConfigInvalid {
-            message: String::from("symlink shims are only supported on Unix hosts"),
-        });
+        xtoolbox_core::atomic::swap_symlink_atomic(&link, Path::new(SHIM_RELATIVE_TARGET))?;
         return Ok(true);
     }
 
@@ -162,41 +173,23 @@ pub fn set_named_shim(
     Ok(false)
 }
 
-fn ensure_managed_or_absent(
-    link: &Path,
-    expected_target: &Path,
-    name: &str,
-) -> Result<(), CoreError> {
-    match fs::symlink_metadata(link) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(CoreError::io("stat shim path", link, &err)),
-        Ok(meta) => {
-            if !meta.file_type().is_symlink() {
-                return Err(CoreError::ConfigInvalid {
-                    message: format!(
-                        "refusing to modify non-symlink file at '{}' for '{name}' shim",
-                        link.display()
-                    ),
-                });
-            }
-            let current = fs::read_link(link)
-                .map_err(|err| CoreError::io("read shim symlink", link, &err))?;
-            if current != expected_target {
-                return Err(CoreError::ConfigInvalid {
-                    message: format!(
-                        "refusing to replace external symlink '{}' (-> '{}')",
-                        link.display(),
-                        current.display()
-                    ),
-                });
-            }
-            Ok(())
-        }
-    }
+/// Synchronizes default `DATA/bin` CLI shims (`xtoolbox`, `xdev`, `xsim`) and optional
+/// bare shims according to the persisted [`ToolboxConfig`] policy.
+///
+/// # Errors
+///
+/// Returns [`CoreError`] on config read errors, non-managed file conflicts, or symlink errors.
+pub fn sync_cli_shims(paths: &ToolboxPaths) -> Result<ShimInventory, CoreError> {
+    let config = ToolboxConfig::load(paths)?;
+    #[cfg(unix)]
+    ComponentStore::new(paths).sync_shims_with_policy(config.shim_policy())?;
+    #[cfg(not(unix))]
+    let _ = config;
+    inspect_shims(paths)
 }
 
 /// Toggles optional bare tool shims (`xtool`, `swift`, `simctl`) while preserving
-/// the current enabled/disabled state of `xdev` and `xsim`.
+/// the persisted enabled/disabled policy of `xdev` and `xsim`.
 ///
 /// # Errors
 ///
@@ -205,14 +198,7 @@ pub fn set_bare_shims_preserving_named(
     paths: &ToolboxPaths,
     enabled: bool,
 ) -> Result<ShimInventory, CoreError> {
-    let prior = inspect_shims(paths)?;
     let _outcome = set_bare_shims(paths, enabled)?;
-    if !prior.xdev_enabled {
-        set_named_shim(paths, "xdev", false)?;
-    }
-    if !prior.xsim_enabled {
-        set_named_shim(paths, "xsim", false)?;
-    }
     inspect_shims(paths)
 }
 
@@ -452,5 +438,28 @@ mod tests {
         assert!(env_outcome.snippets.fish_env.is_file());
         assert_eq!(env_outcome.snippets.posix_env, paths.env_sh_path());
         assert_eq!(env_outcome.snippets.fish_env, paths.env_fish_path());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_cli_shims_enables_xdev_and_xsim_by_default_and_respects_opt_out() {
+        let (_dir, paths) = temp_paths();
+
+        let synced = sync_cli_shims(&paths).unwrap();
+        assert!(synced.xdev_enabled);
+        assert!(synced.xsim_enabled);
+        assert!(!synced.bare_shims_enabled);
+        assert!(is_managed_shim_present(&paths.shim_path("xtoolbox")));
+
+        assert!(!set_named_shim(&paths, "xsim", false).unwrap());
+        let after_sync = sync_cli_shims(&paths).unwrap();
+        assert!(after_sync.xdev_enabled);
+        assert!(!after_sync.xsim_enabled);
+        assert!(!after_sync.bare_shims_enabled);
+
+        let with_bare = set_bare_shims_preserving_named(&paths, true).unwrap();
+        assert!(with_bare.xdev_enabled);
+        assert!(!with_bare.xsim_enabled);
+        assert!(with_bare.bare_shims_enabled);
     }
 }

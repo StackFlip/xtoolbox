@@ -150,7 +150,7 @@ impl AppShellWindow {
         let btn_label = if self.checking_updates {
             "Checking…"
         } else {
-            "Check Updates"
+            "Check for Updates"
         };
         let check_disabled = self.checking_updates || self.is_component_action_locked();
         let trailing = div()
@@ -258,7 +258,7 @@ impl AppShellWindow {
                         NamedShimSpec {
                             name: "xdev",
                             title: "xdev shim",
-                            desc_prefix: "Enable sibling CLI wrapper in ",
+                            desc_prefix: "Enable sibling xdev CLI shim in ",
                             switch_id: "toggle-xdev-shim",
                             a11y_label: "Toggle xdev shim",
                             checked: self.shims.xdev_enabled,
@@ -270,7 +270,7 @@ impl AppShellWindow {
                         NamedShimSpec {
                             name: "xsim",
                             title: "xsim shim",
-                            desc_prefix: "Enable simulator wrapper in ",
+                            desc_prefix: "Enable xsim simulator CLI shim in ",
                             switch_id: "toggle-xsim-shim",
                             a11y_label: "Toggle xsim shim",
                             checked: self.shims.xsim_enabled,

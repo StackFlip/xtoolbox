@@ -18,7 +18,8 @@ use crate::daemon::{
 };
 use crate::setup_flow::{
     ActiveAppleDownloadKind, SetupHostProbe, TaskStatus, XcodeReadiness, component_active_version,
-    core_setup_needs_privileged_packages, missing_core_install_items, xcode_readiness_state,
+    core_setup_needs_privileged_packages, has_doctor_failure, is_build_tools_ready,
+    xcode_readiness_state,
 };
 use crate::theme::cupertino::CupertinoTokens;
 use crate::theme::icons::AppIcon;
@@ -266,7 +267,7 @@ impl AppShellWindow {
                 needs_privileged: true,
             } => row.child(hero_nav_button(
                 "overview-hero-continue-setup",
-                "Continue Setup",
+                "Resume Setup",
                 false,
                 tokens,
                 |this, _, _, cx| this.open_setup_stepper(false, cx),
@@ -423,7 +424,7 @@ impl AppShellWindow {
 
         let manage_btn = cupertino_button(
             "overview-env-xcode-manage",
-            CupertinoButtonLabel::Text("Manage"),
+            CupertinoButtonLabel::Text("Manage Xcode"),
             CupertinoButtonVariant::Bordered,
             CupertinoButtonSize::Medium,
             false,
@@ -466,16 +467,21 @@ impl AppShellWindow {
         let (pill_label, pill_color, detail, ready_icon) =
             simulator_env_row_status(snap, is_macos, tokens);
 
+        let (sim_action_label, sim_target) = if ready_icon {
+            ("Open Simulators", NavSection::Simulators)
+        } else {
+            ("Manage Runtimes", NavSection::AppleStore)
+        };
         let manage_btn = cupertino_button(
             "overview-env-sim-manage",
-            CupertinoButtonLabel::Text("Manage"),
+            CupertinoButtonLabel::Text(sim_action_label),
             CupertinoButtonVariant::Bordered,
             CupertinoButtonSize::Medium,
             false,
             tokens,
         )
-        .on_click(cx.listener(|this, _, _, cx| {
-            this.select_section(NavSection::AppleStore, cx);
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.select_section(sim_target, cx);
         }));
 
         render_capability_row(
@@ -1183,9 +1189,10 @@ pub fn resolve_overview_hero_state(
         DaemonConnectionState::Offline(_) => return OverviewHeroState::Offline,
         DaemonConnectionState::Connected(snap) => snap.as_ref(),
     };
-    if !missing_core_install_items(Some(snap), probe).is_empty() {
+    if !is_build_tools_ready(Some(snap), probe) {
         return OverviewHeroState::SetupNeeded {
-            needs_privileged: core_setup_needs_privileged_packages(Some(snap), probe),
+            needs_privileged: core_setup_needs_privileged_packages(Some(snap), probe)
+                || has_doctor_failure(Some(snap), probe),
         };
     }
     match xcode_readiness_state(Some(snap), probe.is_macos) {
@@ -1228,8 +1235,8 @@ fn hero_copy(
         OverviewHeroState::Installing(HeroInstallKind::BuildTools) => (
             AppIcon::Download,
             tokens.accent,
-            "Installing build tools",
-            String::from("Downloading and verifying your core development environment…"),
+            "Installing iOS Build Tools",
+            String::from("Downloading and verifying xtool, Swift, and host dependencies…"),
         ),
         OverviewHeroState::Installing(HeroInstallKind::Component) => (
             AppIcon::Download,
@@ -1247,13 +1254,15 @@ fn hero_copy(
             AppIcon::Setup,
             tokens.accent,
             "Set up iOS development",
-            String::from("Install the tools needed to build and package iOS apps."),
+            String::from("Install iOS Build Tools to build and package iOS apps."),
         ),
         OverviewHeroState::XcodeNeeded => (
             AppIcon::AppleStore,
             tokens.accent,
             "Add Xcode to finish setup",
-            String::from("Build tools are installed. Download or import Xcode to build iOS apps."),
+            String::from(
+                "iOS Build Tools are installed. Download or import Xcode to build iOS apps.",
+            ),
         ),
         OverviewHeroState::XcodeArchiveSaved => (
             AppIcon::AppleStore,
@@ -1267,19 +1276,16 @@ fn hero_copy(
             "Updates available",
             format!("{count} update(s) ready on the {channel} channel."),
         ),
-        OverviewHeroState::Ready { updates_verified } => {
-            let subtitle = if *updates_verified {
-                "Your build tools and Xcode are configured and up to date."
+        OverviewHeroState::Ready { updates_verified } => (
+            AppIcon::ReadyOk,
+            tokens.ok,
+            "iOS development is ready",
+            String::from(if *updates_verified {
+                "Your iOS Build Tools and Xcode are configured and up to date."
             } else {
-                "Your build tools and Xcode are configured and ready."
-            };
-            (
-                AppIcon::ReadyOk,
-                tokens.ok,
-                "iOS development is ready",
-                String::from(subtitle),
-            )
-        }
+                "Your iOS Build Tools and Xcode are configured and ready."
+            }),
+        ),
     }
 }
 
@@ -1306,7 +1312,7 @@ fn hero_guided_setup_link(
 ) -> gpui_kit::Stateful<Div> {
     cupertino_button(
         "overview-hero-guided-setup",
-        CupertinoButtonLabel::Text("Guided Setup…"),
+        CupertinoButtonLabel::Text("Resume Setup"),
         CupertinoButtonVariant::Borderless,
         CupertinoButtonSize::Medium,
         false,
@@ -1488,7 +1494,7 @@ fn build_tools_row_status(
         return (
             "Installing…",
             tokens.accent,
-            String::from("Installing core build tools and host dependencies…"),
+            String::from("Installing iOS Build Tools and host dependencies…"),
         );
     }
     let Some(snap) = snap else {
@@ -1500,13 +1506,19 @@ fn build_tools_row_status(
     };
     let xtool_ver = component_active_version(Some(snap), "xtool");
     let swift_ver = component_active_version(Some(snap), "swift");
-    if missing_core_install_items(Some(snap), probe).is_empty() {
+    if is_build_tools_ready(Some(snap), probe) {
         let x_ver = xtool_ver.unwrap_or("ready");
         let s_ver = swift_ver.unwrap_or("ready");
         (
             "Ready",
             tokens.ok,
             format!("Compiles, signs, and packages iOS apps · xtool v{x_ver} · Swift v{s_ver}"),
+        )
+    } else if has_doctor_failure(Some(snap), probe) {
+        (
+            "Action needed",
+            tokens.err,
+            String::from("Host diagnostics reported a blocking issue — review in Setup"),
         )
     } else if xtool_ver.is_some() && swift_ver.is_some() {
         (
@@ -2046,6 +2058,31 @@ mod tests {
             OverviewHeroState::XcodeArchiveSaved
         );
         assert!(!crate::ui::shell_view::should_apply_generation(5, 4));
+    }
+
+    #[test]
+    fn blocking_doctor_failure_requires_setup_resume_even_when_tools_exist() {
+        let probe = base_probe(false);
+        let mut snap = base_snapshot(
+            vec![
+                entry("xtool", Some("1.9"), None, vec!["1.9"], None, false),
+                entry("swift", Some("6.1"), None, vec!["6.1"], None, false),
+            ],
+            vec![xip_artifact(vec!["xtool-sdk-16.3"])],
+        );
+        snap.doctor.ok = false;
+        let conn = DaemonConnectionState::Connected(Box::new(snap.clone()));
+        assert_eq!(
+            resolve_overview_hero_state(&conn, &probe, None, 0, false),
+            OverviewHeroState::SetupNeeded {
+                needs_privileged: true
+            }
+        );
+
+        let tokens = CupertinoTokens::dark(crate::theme::cupertino::AccentColor::Blue);
+        let (pill, _, detail) = build_tools_row_status(Some(&snap), &probe, false, &tokens);
+        assert_eq!(pill, "Action needed");
+        assert!(detail.contains("blocking issue"));
     }
 
     #[test]

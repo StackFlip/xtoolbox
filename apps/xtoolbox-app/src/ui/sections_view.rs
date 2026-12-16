@@ -37,14 +37,14 @@ impl AppShellWindow {
                     .text_size(px(13.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(tokens.label)
-                    .child("Core toolchains need setup"),
+                    .child("iOS Build Tools need setup"),
             )
             .child(
                 div()
                     .text_size(px(12.))
                     .text_color(tokens.label_secondary)
                     .child(
-                        "xtool or Swift is not installed yet. Open Setup to finish installation.",
+                        "Install xtool, Swift, and host dependencies in Setup to build iOS apps.",
                     ),
             );
 
