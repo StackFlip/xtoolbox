@@ -299,6 +299,7 @@ impl AppShellWindow {
                 {
                     self.sim_ui.selected_runtime_id = None;
                 }
+                self.sync_creator_preset_to_runtime();
             }
             Err(err) => {
                 self.sim_ui.devices.clear();
@@ -397,6 +398,20 @@ impl AppShellWindow {
         cx: &mut Context<'_, Self>,
     ) {
         if !self.sim_ui.create_open || self.sim_ui.is_locked() {
+            return;
+        }
+        if !selected_creator_preset_supported(
+            &self.sim_ui.runtimes,
+            self.sim_ui.selected_runtime_id.as_deref(),
+            self.sim_ui.selected_device_type_idx,
+        ) {
+            Self::push_status_toast(
+                window,
+                cx,
+                false,
+                "New Simulator",
+                String::from("Selected device model is not supported by this iOS runtime."),
+            );
             return;
         }
         let raw_name = self
@@ -618,10 +633,27 @@ impl AppShellWindow {
         self.sim_ui.create_open = true;
         self.sim_ui.pending_confirm = None;
         self.close_sim_url_editor(window, cx);
+        self.sync_creator_preset_to_runtime();
         self.sim_ui
             .new_device_name_input
             .update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
+    }
+
+    fn sync_creator_preset_to_runtime(&mut self) {
+        let selected_rt = self.sim_ui.selected_runtime_id.as_deref();
+        if selected_creator_preset_supported(
+            &self.sim_ui.runtimes,
+            selected_rt,
+            self.sim_ui.selected_device_type_idx,
+        ) {
+            return;
+        }
+        if let Some(first_supported) = SIM_DEVICE_PRESETS.iter().position(|(_, dt)| {
+            preset_supported_for_creator(&self.sim_ui.runtimes, selected_rt, dt)
+        }) {
+            self.sim_ui.selected_device_type_idx = first_supported;
+        }
     }
 
     fn close_sim_url_editor(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
@@ -686,13 +718,6 @@ impl AppShellWindow {
             return true;
         }
         false
-    }
-
-    fn selected_creator_runtime(&self) -> Option<&SimRuntimeSummary> {
-        let selected = self.sim_ui.selected_runtime_id.as_deref()?;
-        creator_ios_runtimes(&self.sim_ui.runtimes)
-            .into_iter()
-            .find(|rt| rt.identifier == selected)
     }
 
     /// Renders the **Workspace / Simulators** page.
@@ -862,9 +887,15 @@ impl AppShellWindow {
         cx: &mut Context<'_, Self>,
     ) -> Div {
         let locked = self.sim_ui.is_locked();
-        let selected_rt = self.selected_creator_runtime();
+        let selected_rt = self.sim_ui.selected_runtime_id.as_deref();
+        let can_create = selected_creator_preset_supported(
+            &self.sim_ui.runtimes,
+            selected_rt,
+            self.sim_ui.selected_device_type_idx,
+        );
         let device_bar = render_device_preset_bar(
             self.sim_ui.selected_device_type_idx,
+            &self.sim_ui.runtimes,
             selected_rt,
             locked,
             tokens,
@@ -892,21 +923,19 @@ impl AppShellWindow {
         if let Some(runtime_row) = self.render_create_runtime_row(locked, tokens, cx) {
             card = card.child(runtime_row);
         } else if self.sim_ui.runtimes_error.is_some() {
-            card = card.child(
-                div()
-                    .px_4()
-                    .py(px(8.))
-                    .border_b_1()
-                    .border_color(tokens.separator)
-                    .text_size(px(11.5))
-                    .text_color(tokens.warn)
-                    .child(
-                        "Could not load installed iOS runtimes — creation will use the backend default runtime.",
-                    ),
-            );
+            card = card.child(creator_notice_row(
+                "Could not load installed iOS runtimes — creation will use the backend default runtime.",
+                tokens,
+            ));
+        }
+        if !can_create {
+            card = card.child(creator_notice_row(
+                "No built-in device preset is supported by the selected runtime.",
+                tokens,
+            ));
         }
 
-        card = card.child(render_create_footer(locked, tokens, cx));
+        card = card.child(render_create_footer(locked, !can_create, tokens, cx));
         div()
             .flex()
             .flex_col()
@@ -936,8 +965,10 @@ impl AppShellWindow {
                     tokens,
                 )
                 .when(!locked, |btn| {
-                    btn.on_click(cx.listener(|this, _, _, cx| {
+                    btn.on_click(cx.listener(|this, _, window, cx| {
                         this.sim_ui.selected_runtime_id = None;
+                        this.sync_creator_preset_to_runtime();
+                        this.focus_handle.focus(window, cx);
                         cx.notify();
                     }))
                 }),
@@ -970,17 +1001,7 @@ impl AppShellWindow {
 
     fn select_creator_runtime(&mut self, rt: &SimRuntimeSummary, cx: &mut Context<'_, Self>) {
         self.sim_ui.selected_runtime_id = Some(rt.identifier.clone());
-        let (_, current_dt) = SIM_DEVICE_PRESETS
-            .get(self.sim_ui.selected_device_type_idx)
-            .copied()
-            .unwrap_or(DEFAULT_SIM_DEVICE_PRESET);
-        if !runtime_supports_device_type(rt, current_dt)
-            && let Some(first_supported) = SIM_DEVICE_PRESETS
-                .iter()
-                .position(|(_, dt)| runtime_supports_device_type(rt, dt))
-        {
-            self.sim_ui.selected_device_type_idx = first_supported;
-        }
+        self.sync_creator_preset_to_runtime();
         cx.notify();
     }
 
@@ -1627,6 +1648,7 @@ fn render_new_sim_toggle_btn(
         btn.on_click(cx.listener(|this, _, window, cx| {
             if this.sim_ui.create_open {
                 this.sim_ui.create_open = false;
+                this.focus_handle.focus(window, cx);
                 cx.notify();
             } else {
                 this.open_sim_creator(window, cx);
@@ -1635,16 +1657,28 @@ fn render_new_sim_toggle_btn(
     })
 }
 
+fn creator_notice_row(message: &'static str, tokens: &CupertinoTokens) -> Div {
+    div()
+        .px_4()
+        .py(px(8.))
+        .border_b_1()
+        .border_color(tokens.separator)
+        .text_size(px(11.5))
+        .text_color(tokens.warn)
+        .child(message)
+}
+
 fn render_device_preset_bar(
     selected_idx: usize,
-    selected_rt: Option<&SimRuntimeSummary>,
+    runtimes: &[SimRuntimeSummary],
+    selected_rt: Option<&str>,
     locked: bool,
     tokens: &CupertinoTokens,
     cx: &mut Context<'_, AppShellWindow>,
 ) -> Div {
     let mut bar = cupertino_segmented_bar(tokens);
     for (idx, (label, dt_id)) in SIM_DEVICE_PRESETS.iter().enumerate() {
-        let supported = selected_rt.is_none_or(|rt| runtime_supports_device_type(rt, dt_id));
+        let supported = preset_supported_for_creator(runtimes, selected_rt, dt_id);
         let btn = cupertino_segment_button(
             SharedString::from(format!("sim-preset-{idx}")),
             label,
@@ -1665,9 +1699,11 @@ fn render_device_preset_bar(
 
 fn render_create_footer(
     locked: bool,
+    submit_incompatible: bool,
     tokens: &CupertinoTokens,
     cx: &mut Context<'_, AppShellWindow>,
 ) -> Div {
+    let submit_disabled = locked || submit_incompatible;
     div()
         .flex()
         .items_center()
@@ -1698,10 +1734,10 @@ fn render_create_footer(
                 CupertinoButtonLabel::Text(if locked { "Working…" } else { "Create" }),
                 CupertinoButtonVariant::Filled,
                 CupertinoButtonSize::Large,
-                locked,
+                submit_disabled,
                 tokens,
             )
-            .when(!locked, |btn| {
+            .when(!submit_disabled, |btn| {
                 btn.on_click(cx.listener(|this, _, window, cx| {
                     this.submit_create_simulator(window, cx);
                 }))
@@ -2314,12 +2350,14 @@ fn ready_header_summary(
     tokens: &CupertinoTokens,
 ) -> SimHeaderSummary {
     let total = devices.len();
-    let booted = devices.iter().filter(|d| d.state == "Booted").count();
-    let standby = if is_macos {
-        0
-    } else {
-        devices.iter().filter(|d| d.state == "Standby").count()
-    };
+    let booted = devices
+        .iter()
+        .filter(|dev| classify_device_phase(dev, is_macos) == SimDevicePhase::Booted)
+        .count();
+    let standby = devices
+        .iter()
+        .filter(|dev| classify_device_phase(dev, is_macos) == SimDevicePhase::Standby)
+        .count();
     SimHeaderSummary {
         pill_label: format!("{total} device{}", if total == 1 { "" } else { "s" }),
         pill_color: if booted > 0 {
@@ -2345,6 +2383,40 @@ pub(crate) fn creator_ios_runtimes(runtimes: &[SimRuntimeSummary]) -> Vec<&SimRu
         .iter()
         .filter(|rt| rt.available && is_ios_runtime(rt))
         .collect()
+}
+
+/// Returns `true` when `device_type_id` is supported by the explicit or default iOS runtime.
+#[must_use]
+pub(crate) fn preset_supported_for_creator(
+    runtimes: &[SimRuntimeSummary],
+    selected_runtime_id: Option<&str>,
+    device_type_id: &str,
+) -> bool {
+    let ios = creator_ios_runtimes(runtimes);
+    if let Some(rt_id) = selected_runtime_id {
+        return ios
+            .into_iter()
+            .find(|rt| rt.identifier == rt_id)
+            .is_some_and(|rt| runtime_supports_device_type(rt, device_type_id));
+    }
+    ios.is_empty()
+        || ios
+            .into_iter()
+            .any(|rt| runtime_supports_device_type(rt, device_type_id))
+}
+
+/// Returns `true` when the currently selected creator preset is supported by the target runtime.
+#[must_use]
+pub(crate) fn selected_creator_preset_supported(
+    runtimes: &[SimRuntimeSummary],
+    selected_runtime_id: Option<&str>,
+    preset_idx: usize,
+) -> bool {
+    let (_, dt_id) = SIM_DEVICE_PRESETS
+        .get(preset_idx)
+        .copied()
+        .unwrap_or(DEFAULT_SIM_DEVICE_PRESET);
+    preset_supported_for_creator(runtimes, selected_runtime_id, dt_id)
 }
 
 /// Maps `device` onto the UI lifecycle phase used for action gating and confirmations.
@@ -2750,6 +2822,42 @@ mod tests {
         let filtered = creator_ios_runtimes(&list);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].version, "26.5");
+    }
+
+    #[test]
+    fn creator_preset_compatibility_blocks_zero_supported_presets_and_handles_default_runtime() {
+        let old_ios = vec![SimRuntimeSummary {
+            identifier: String::from("com.apple.CoreSimulator.SimRuntime.iOS-17-5"),
+            name: String::from("iOS 17.5"),
+            version: String::from("17.5"),
+            build_version: None,
+            platform: Some(String::from("iOS")),
+            supported_device_types: vec![String::from(
+                "com.apple.CoreSimulator.SimDeviceType.iPhone-15",
+            )],
+            available: true,
+        }];
+        for idx in 0..SIM_DEVICE_PRESETS.len() {
+            assert!(!selected_creator_preset_supported(
+                &old_ios,
+                Some("com.apple.CoreSimulator.SimRuntime.iOS-17-5"),
+                idx
+            ));
+        }
+
+        let ios_18 = vec![SimRuntimeSummary {
+            identifier: String::from("com.apple.CoreSimulator.SimRuntime.iOS-18-4"),
+            name: String::from("iOS 18.4"),
+            version: String::from("18.4"),
+            build_version: None,
+            platform: Some(String::from("iOS")),
+            supported_device_types: vec![String::from(
+                "com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro",
+            )],
+            available: true,
+        }];
+        assert!(!selected_creator_preset_supported(&ios_18, None, 0));
+        assert!(selected_creator_preset_supported(&ios_18, None, 1));
     }
 
     #[test]

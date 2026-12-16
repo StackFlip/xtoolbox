@@ -1876,19 +1876,19 @@ fn non_empty_str(val: Option<&serde_json::Value>) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-fn runtime_version_key(raw: &str) -> (u8, Vec<std::cmp::Reverse<u64>>, &str) {
+fn runtime_version_key(raw: &str) -> (u8, std::cmp::Reverse<Vec<u64>>, &str) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return (1, Vec::new(), trimmed);
+        return (1, std::cmp::Reverse(Vec::new()), trimmed);
     }
     let mut parts = Vec::new();
     for seg in trimmed.split('.') {
         let Ok(num) = seg.trim().parse::<u64>() else {
-            return (1, Vec::new(), trimmed);
+            return (1, std::cmp::Reverse(Vec::new()), trimmed);
         };
-        parts.push(std::cmp::Reverse(num));
+        parts.push(num);
     }
-    (0, parts, trimmed)
+    (0, std::cmp::Reverse(parts), trimmed)
 }
 
 #[cfg(test)]
@@ -2374,6 +2374,13 @@ mod tests {
             .map(|r| r.version.as_str())
             .collect();
         assert_eq!(non_ios, vec!["10", "2", "1x"]);
+    }
+
+    #[test]
+    fn runtime_version_key_sorts_patch_versions_descending() {
+        let mut versions = vec!["18.4", "18.4.1", "26.5"];
+        versions.sort_by_key(|v| runtime_version_key(v));
+        assert_eq!(versions, vec!["26.5", "18.4.1", "18.4"]);
     }
 
     #[test]
