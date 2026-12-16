@@ -1200,6 +1200,8 @@ mod tests {
             apple_artifacts_error: None,
             prepared_runtimes: vec![],
             prepared_runtimes_error: None,
+            native_sim_runtimes: vec![],
+            native_sim_runtimes_error: None,
         }
     }
 

@@ -93,8 +93,14 @@ jobs:
           import sys
 
           channel = os.environ.get("CHANNEL", "")
-          artifact_name = os.environ.get("ARTIFACT_NAME", "").strip()
-          release_tag = os.environ.get("RELEASE_TAG", "").strip()
+          raw_artifact_name = os.environ.get("ARTIFACT_NAME", "")
+          raw_release_tag = os.environ.get("RELEASE_TAG", "")
+          if raw_artifact_name != raw_artifact_name.strip():
+              sys.exit(f"artifact_name must not contain leading or trailing whitespace: {raw_artifact_name!r}")
+          if raw_release_tag != raw_release_tag.strip():
+              sys.exit(f"release_tag must not contain leading or trailing whitespace: {raw_release_tag!r}")
+          artifact_name = raw_artifact_name
+          release_tag = raw_release_tag
 
           if channel not in ("stable", "nightly"):
               sys.exit(f"Invalid CDN publish channel: {channel!r}")

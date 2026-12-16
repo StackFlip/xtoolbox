@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -73,6 +74,10 @@ test("orders uploads strictly: immutable -> install.sh -> manifest -> latest -> 
       },
       async fetchImpl(url, init) {
         fetchCalls.push({ url, init });
+        if (init?.method === "HEAD") {
+          assert.equal(execCalls.length, 0, "preflight HEAD must precede wrangler uploads");
+          return new Response(null, { status: 404 });
+        }
         return new Response(JSON.stringify({ success: true }), { status: 200 });
       },
     });
@@ -84,9 +89,11 @@ test("orders uploads strictly: immutable -> install.sh -> manifest -> latest -> 
     assert.ok(execCalls[0].args.includes("--remote"));
     assert.ok(execCalls[0].args.includes("public, max-age=31536000, immutable, no-transform"));
 
-    assert.equal(fetchCalls.length, 1);
-    assert.equal(fetchCalls[0].url, "https://api.cloudflare.com/client/v4/zones/zone-456/purge_cache");
-    const purged = JSON.parse(fetchCalls[0].init.body).files;
+    const immutableCount = plan.uploads.filter((u) => u.phase === "immutable").length;
+    assert.equal(fetchCalls.length, immutableCount + 1);
+    const purgeCall = fetchCalls[fetchCalls.length - 1];
+    assert.equal(purgeCall.url, "https://api.cloudflare.com/client/v4/zones/zone-456/purge_cache");
+    const purged = JSON.parse(purgeCall.init.body).files;
     assert.deepEqual(purged, [
       "https://xtoolbox.dev/install.sh",
       "https://xtoolbox.dev/releases/install.sh",
@@ -306,6 +313,7 @@ test("GitHub release, promote, and CDN workflows enforce input switches, desktop
   assert.match(publishCdn, /--desktop-dir desktop-in/);
 
   assert.match(deploySite, /sync-installer:[\s\S]*needs:\s*\[verify,\s*deploy-worker\]/);
+  assert.match(deploySite, /!cancelled\(\)/);
   assert.match(deploySite, /needs\.verify\.result == 'success'/);
   assert.match(deploySite, /needs\.deploy-worker\.result == 'skipped'/);
 
@@ -395,5 +403,133 @@ test("remaps desktop SHA256SUMS and SHA256SUMS.minisig to xtoolbox-app-SHA256SUM
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
     fs.rmSync(remapDesktopDir, { recursive: true, force: true });
+  }
+});
+
+test("enforces write-once immutable R2 uploads: skips identical retries and rejects conflicts", async () => {
+  const dir = makeTempReleaseDir({ channel: "stable", version: "0.1.0" });
+  const env = {
+    CLOUDFLARE_API_TOKEN: "tok-redacted",
+    CLOUDFLARE_ACCOUNT_ID: "acct-123",
+    CLOUDFLARE_ZONE_ID: "zone-456",
+    WRANGLER_BIN: "wrangler",
+  };
+  try {
+    const plan = buildPublishPlan({ dir, channel: "stable" });
+    const tarItem = plan.uploads.find((u) => u.key.endsWith("xtoolbox-linux-x86_64.tar.gz"));
+    const tarBytes = fs.readFileSync(tarItem.localPath);
+    assert.equal(tarItem.sha256, crypto.createHash("sha256").update(tarBytes).digest("hex"));
+
+    const retryExec = [];
+    const retryPurges = [];
+    const retryReport = await executePublishPlan(plan, {
+      env,
+      execFn(cmd, args) {
+        retryExec.push({ cmd, args });
+        return { stdout: "", stderr: "" };
+      },
+      async fetchImpl(url, init) {
+        if (url.endsWith(`/objects/${tarItem.key}`)) {
+          if (init.method === "HEAD") {
+            return new Response(null, { status: 200, headers: { "content-length": String(tarBytes.byteLength) } });
+          }
+          return new Response(tarBytes, { status: 200 });
+        }
+        if (url.includes("/purge_cache")) {
+          retryPurges.push(url);
+          return new Response(JSON.stringify({ success: true }), { status: 200 });
+        }
+        return new Response(null, { status: 404 });
+      },
+    });
+    assert.equal(retryExec.length, plan.uploads.length - 1);
+    assert.ok(!retryExec.some((c) => c.args.includes(`xtoolbox-releases/${tarItem.key}`)));
+    assert.equal(retryPurges.length, 1);
+    assert.equal(retryReport.uploaded_keys.find((k) => k.key === tarItem.key)?.skipped_identical, true);
+
+    for (const conflictCase of ["size-mismatch", "digest-mismatch", "preflight-500"]) {
+      const execs = [];
+      await assert.rejects(
+        () =>
+          executePublishPlan(plan, {
+            env,
+            execFn(cmd, args) {
+              execs.push({ cmd, args });
+              return { stdout: "", stderr: "" };
+            },
+            async fetchImpl(url, init) {
+              if (!url.includes("/objects/")) {
+                throw new Error(`unexpected request ${url}`);
+              }
+              if (url.endsWith(`/objects/${tarItem.key}`)) {
+                if (conflictCase === "preflight-500") {
+                  return new Response("err", { status: 500 });
+                }
+                if (init.method === "HEAD") {
+                  const len = conflictCase === "size-mismatch" ? tarBytes.byteLength + 1 : tarBytes.byteLength;
+                  return new Response(null, { status: 200, headers: { "content-length": String(len) } });
+                }
+                return new Response("rebuilt-bytes", { status: 200 });
+              }
+              return new Response(null, { status: 404 });
+            },
+          }),
+        conflictCase === "preflight-500"
+          ? /R2 preflight HEAD failed/
+          : /Refusing to overwrite immutable CDN object/,
+      );
+      assert.equal(execs.length, 0, `${conflictCase} must abort before uploading any objects`);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("bounds directory traversal depth and cache purge response sizes", async () => {
+  const deepDir = makeTempReleaseDir({ channel: "stable", version: "0.1.0" });
+  const purgeDir = makeTempReleaseDir({ channel: "stable", version: "0.1.0" });
+  try {
+    let nested = deepDir;
+    for (let i = 0; i < 18; i += 1) {
+      nested = path.join(nested, `d${i}`);
+      fs.mkdirSync(nested);
+    }
+    assert.throws(() => buildPublishPlan({ dir: deepDir, channel: "stable" }), /safety bound/);
+
+    const plan = buildPublishPlan({ dir: purgeDir, channel: "stable" });
+    let pulls = 0;
+    await assert.rejects(
+      () =>
+        executePublishPlan(plan, {
+          env: {
+            CLOUDFLARE_API_TOKEN: "tok-redacted",
+            CLOUDFLARE_ACCOUNT_ID: "acct-123",
+            CLOUDFLARE_ZONE_ID: "zone-456",
+            WRANGLER_BIN: "wrangler",
+          },
+          execFn: () => ({ stdout: "", stderr: "" }),
+          async fetchImpl(url, init) {
+            if (init?.method === "HEAD") {
+              return new Response(null, { status: 404 });
+            }
+            const hugeBody = new ReadableStream({
+              pull(controller) {
+                pulls += 1;
+                if (pulls > 20) {
+                  controller.close();
+                  return;
+                }
+                controller.enqueue(new Uint8Array(16_384).fill(0x78));
+              },
+            });
+            return new Response(hugeBody, { status: 502 });
+          },
+        }),
+      /exceeded 65536-byte safety bound/,
+    );
+    assert.ok(pulls <= 6, `expected reader cancel before consuming full stream, saw ${pulls} pulls`);
+  } finally {
+    fs.rmSync(deepDir, { recursive: true, force: true });
+    fs.rmSync(purgeDir, { recursive: true, force: true });
   }
 });

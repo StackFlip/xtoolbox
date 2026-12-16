@@ -10,6 +10,7 @@
 //   5. Cloudflare edge cache purge for mutable URLs only
 
 import { spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,6 +23,10 @@ const INSTALL_SH_MAX_BYTES = 262_144;
 const LATEST_MAX_BYTES = 1_024;
 const MANIFEST_MAX_BYTES = 1_048_576;
 const MINISIG_MAX_BYTES = 4_096;
+const MAX_PUBLISH_DIR_DEPTH = 16;
+const MAX_PUBLISH_DIR_ENTRIES = 1_024;
+const MAX_PURGE_RESPONSE_BYTES = 65_536;
+const MAX_IMMUTABLE_VERIFY_BYTES = 512 * 1024 * 1024;
 
 const IMMUTABLE_CC = "public, max-age=31536000, immutable, no-transform";
 const MANIFEST_CC = "public, max-age=60, must-revalidate, no-transform";
@@ -70,11 +75,18 @@ function assertRealDirectory(dirPath, label) {
 }
 
 function assertNoAppleArtifactsRecursive(rootDir) {
-  const stack = [rootDir];
+  const stack = [{ dir: rootDir, depth: 0 }];
+  let visitedEntries = 0;
   while (stack.length > 0) {
-    const current = stack.pop();
+    const { dir: current, depth } = stack.pop();
     const entries = fs.readdirSync(current, { withFileTypes: true });
     for (const entry of entries) {
+      visitedEntries += 1;
+      if (visitedEntries > MAX_PUBLISH_DIR_ENTRIES) {
+        throw new Error(
+          `Publish directory '${rootDir}' exceeds ${MAX_PUBLISH_DIR_ENTRIES}-entry safety bound`,
+        );
+      }
       const full = path.join(current, entry.name);
       if (APPLE_ARTIFACT_RE.test(entry.name)) {
         throw new Error(
@@ -85,10 +97,31 @@ function assertNoAppleArtifactsRecursive(rootDir) {
         throw new Error(`Refusing symlink inside publish directory: '${full}'`);
       }
       if (entry.isDirectory()) {
-        stack.push(full);
+        const nextDepth = depth + 1;
+        if (nextDepth > MAX_PUBLISH_DIR_DEPTH) {
+          throw new Error(
+            `Publish directory '${full}' exceeds ${MAX_PUBLISH_DIR_DEPTH}-level nesting safety bound`,
+          );
+        }
+        stack.push({ dir: full, depth: nextDepth });
       }
     }
   }
+}
+
+function sha256File(filePath) {
+  const hash = crypto.createHash("sha256");
+  const buf = Buffer.allocUnsafe(65_536);
+  const fd = fs.openSync(filePath, "r");
+  try {
+    let bytesRead = 0;
+    while ((bytesRead = fs.readSync(fd, buf, 0, buf.length, null)) > 0) {
+      hash.update(buf.subarray(0, bytesRead));
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return hash.digest("hex");
 }
 
 function matchVersionFile(name) {
@@ -303,6 +336,7 @@ export function buildPublishPlan({
       contentType,
       cacheControl: IMMUTABLE_CC,
       bytes: stat.size,
+      sha256: sha256File(localPath),
     });
   }
 
@@ -348,6 +382,7 @@ export function buildPublishPlan({
         contentType: matched.contentType,
         cacheControl: IMMUTABLE_CC,
         bytes: stat.size,
+        sha256: sha256File(localPath),
       });
     }
     if (desktopTarballCount === 0) {
@@ -446,6 +481,129 @@ function defaultExec(cmd, args, env) {
 /**
  * Executes a validated publish plan against Cloudflare R2 and purges mutable CDN URLs.
  */
+function r2ObjectApiUrl(accountId, bucket, key) {
+  const encodedKey = key
+    .split("/")
+    .map((segment) => encodeURIComponent(segment))
+    .join("/");
+  return `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/r2/buckets/${encodeURIComponent(bucket)}/objects/${encodedKey}`;
+}
+
+async function readBoundedResponseText(response, maxBytes) {
+  if (!response.body) {
+    const raw = await response.text();
+    const rawBytes = Buffer.byteLength(raw, "utf8");
+    return {
+      text: rawBytes > maxBytes ? raw.slice(0, maxBytes) : raw,
+      truncated: rawBytes > maxBytes,
+    };
+  }
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  let truncated = false;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) {
+      break;
+    }
+    const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+    const remaining = maxBytes - total;
+    if (chunk.byteLength > remaining) {
+      if (remaining > 0) {
+        chunks.push(Buffer.from(chunk.subarray(0, remaining)));
+      }
+      await reader.cancel("response exceeded bound");
+      truncated = true;
+      break;
+    }
+    chunks.push(Buffer.from(chunk));
+    total += chunk.byteLength;
+  }
+  return {
+    text: Buffer.concat(chunks).toString("utf8"),
+    truncated,
+  };
+}
+
+async function hashBoundedResponseBody(response, expectedBytes, key) {
+  if (expectedBytes > MAX_IMMUTABLE_VERIFY_BYTES) {
+    throw new Error(
+      `Immutable CDN object '${key}' size ${expectedBytes} exceeds ${MAX_IMMUTABLE_VERIFY_BYTES}-byte verification limit`,
+    );
+  }
+  const hash = crypto.createHash("sha256");
+  let totalBytes = 0;
+  if (!response.body) {
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    totalBytes = bytes.byteLength;
+    hash.update(bytes);
+    return { totalBytes, sha256: hash.digest("hex") };
+  }
+  const reader = response.body.getReader();
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) {
+      break;
+    }
+    const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+    totalBytes += chunk.byteLength;
+    if (totalBytes > expectedBytes || totalBytes > MAX_IMMUTABLE_VERIFY_BYTES) {
+      await reader.cancel("remote object exceeded expected size");
+      throw new Error(
+        `Refusing to overwrite immutable CDN object '${key}': existing body exceeds expected size ${expectedBytes}`,
+      );
+    }
+    hash.update(chunk);
+  }
+  return { totalBytes, sha256: hash.digest("hex") };
+}
+
+async function inspectImmutableObject(bucket, item, { accountId, apiToken, fetchImpl }) {
+  const objectUrl = r2ObjectApiUrl(accountId, bucket, item.key);
+  const authHeaders = { authorization: `Bearer ${apiToken}` };
+  const headRes = await fetchImpl(objectUrl, { method: "HEAD", headers: authHeaders });
+  if (headRes.status === 404) {
+    return { exists: false, identical: false };
+  }
+  if (headRes.status !== 200) {
+    throw new Error(`R2 preflight HEAD failed for '${item.key}' (HTTP ${headRes.status})`);
+  }
+  const declaredLen = headRes.headers?.get?.("content-length");
+  if (declaredLen !== null && declaredLen !== undefined) {
+    const remoteBytes = Number(declaredLen);
+    if (!Number.isInteger(remoteBytes) || remoteBytes < 0) {
+      throw new Error(`R2 preflight HEAD returned invalid content-length '${declaredLen}' for '${item.key}'`);
+    }
+    if (remoteBytes !== item.bytes) {
+      throw new Error(
+        `Refusing to overwrite immutable CDN object '${item.key}': existing size ${remoteBytes} differs from local size ${item.bytes}`,
+      );
+    }
+  }
+  const getRes = await fetchImpl(objectUrl, { method: "GET", headers: authHeaders });
+  if (getRes.status !== 200) {
+    throw new Error(`R2 preflight GET failed for '${item.key}' (HTTP ${getRes.status})`);
+  }
+  const localSha256 = item.sha256 || sha256File(item.localPath);
+  const { totalBytes, sha256: remoteSha256 } = await hashBoundedResponseBody(
+    getRes,
+    item.bytes,
+    item.key,
+  );
+  if (totalBytes !== item.bytes) {
+    throw new Error(
+      `Refusing to overwrite immutable CDN object '${item.key}': existing size ${totalBytes} differs from local size ${item.bytes}`,
+    );
+  }
+  if (remoteSha256 !== localSha256) {
+    throw new Error(
+      `Refusing to overwrite immutable CDN object '${item.key}': remote SHA-256 '${remoteSha256}' differs from local SHA-256 '${localSha256}'`,
+    );
+  }
+  return { exists: true, identical: true };
+}
+
 export async function executePublishPlan(
   plan,
   {
@@ -488,10 +646,28 @@ export async function executePublishPlan(
     throw new Error("CLOUDFLARE_ZONE_ID is required to purge mutable CDN URLs (or pass --skip-purge)");
   }
 
+  const skippedImmutableKeys = new Set();
+  for (const item of plan.uploads) {
+    if (item.phase !== "immutable") {
+      continue;
+    }
+    const existing = await inspectImmutableObject(plan.bucket, item, {
+      accountId,
+      apiToken,
+      fetchImpl,
+    });
+    if (existing.exists && existing.identical) {
+      skippedImmutableKeys.add(item.key);
+    }
+  }
+
   const wranglerBin = String(env.WRANGLER_BIN || "").trim();
   const cmd = wranglerBin || "npx";
 
   for (const item of plan.uploads) {
+    if (skippedImmutableKeys.has(item.key)) {
+      continue;
+    }
     const baseArgs = wranglerBin ? [] : ["--yes", "wrangler"];
     const args = [
       ...baseArgs,
@@ -524,17 +700,22 @@ export async function executePublishPlan(
       },
       body: JSON.stringify({ files: plan.purgeUrls }),
     });
-    const text = await response.text();
+    const { text, truncated } = await readBoundedResponseText(response, MAX_PURGE_RESPONSE_BYTES);
     let parsed = null;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      parsed = null;
+    if (!truncated) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = null;
+      }
     }
-    if (!response.ok || parsed?.success !== true) {
-      throw new Error(
-        `Cloudflare cache purge failed (HTTP ${response.status}): ${parsed?.errors ? JSON.stringify(parsed.errors) : text.slice(0, 200)}`,
-      );
+    if (truncated || !response.ok || parsed?.success !== true) {
+      const detail = truncated
+        ? `response exceeded ${MAX_PURGE_RESPONSE_BYTES}-byte safety bound: ${text.slice(0, 200)}`
+        : parsed?.errors
+          ? JSON.stringify(parsed.errors)
+          : text.slice(0, 200);
+      throw new Error(`Cloudflare cache purge failed (HTTP ${response.status}): ${detail}`);
     }
     purgedUrls.push(...plan.purgeUrls);
   }
@@ -551,6 +732,7 @@ export async function executePublishPlan(
       content_type: u.contentType,
       cache_control: u.cacheControl,
       bytes: u.bytes,
+      skipped_identical: skippedImmutableKeys.has(u.key),
     })),
     purged_urls: purgedUrls,
   };

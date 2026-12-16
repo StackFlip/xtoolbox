@@ -1612,23 +1612,67 @@ fn build_tools_row_status(
     }
 }
 
-fn prepared_simulator_row_status(
+fn macos_simulator_env_row_status(
     data: &DaemonShellSnapshot,
-    is_macos: bool,
     tokens: &CupertinoTokens,
 ) -> (&'static str, Hsla, String, bool) {
-    let count = data.prepared_runtimes.len();
-    if is_macos {
+    let native_count = data
+        .native_sim_runtimes
+        .iter()
+        .filter(|rt| rt.available && crate::daemon::is_ios_runtime(rt))
+        .count();
+    if native_count > 0 {
         return (
             "Ready",
             tokens.ok,
             format!(
-                "{count} iOS Simulator {} ready",
-                plural_word(count, "runtime", "runtimes")
+                "{native_count} iOS Simulator {} ready",
+                plural_word(native_count, "runtime", "runtimes")
             ),
             true,
         );
     }
+    if data.native_sim_runtimes_error.is_some() {
+        return (
+            "Unavailable",
+            tokens.warn,
+            String::from("Could not inspect macOS Simulator runtimes — retry connection"),
+            false,
+        );
+    }
+    if data
+        .apple_artifacts
+        .iter()
+        .any(|item| item.kind == AppleArtifactKind::SimulatorRuntimeDmg)
+    {
+        return (
+            "Downloaded",
+            tokens.accent,
+            String::from("iOS Simulator runtime archive saved locally"),
+            false,
+        );
+    }
+    if data.apple_artifacts_error.is_some() {
+        return (
+            "Unavailable",
+            tokens.warn,
+            String::from("Could not inspect saved simulator archives — retry connection"),
+            false,
+        );
+    }
+    (
+        "Optional",
+        tokens.label_secondary,
+        String::from("Download an iOS Simulator runtime for Simulator"),
+        false,
+    )
+}
+
+fn prepared_simulator_row_status(
+    data: &DaemonShellSnapshot,
+    tokens: &CupertinoTokens,
+) -> (&'static str, Hsla, String, bool) {
+    let count = data.prepared_runtimes.len();
     if is_component_installed(Some(data), "xsim") {
         return (
             "Ready",
@@ -1663,6 +1707,7 @@ fn simulator_env_row_status(
             String::from("Reconnect background service to inspect Simulator runtimes"),
             false,
         ),
+        Some(data) if is_macos => macos_simulator_env_row_status(data, tokens),
         Some(data) if data.prepared_runtimes_error.is_some() => (
             "Unavailable",
             tokens.warn,
@@ -1670,7 +1715,7 @@ fn simulator_env_row_status(
             false,
         ),
         Some(data) if !data.prepared_runtimes.is_empty() => {
-            prepared_simulator_row_status(data, is_macos, tokens)
+            prepared_simulator_row_status(data, tokens)
         }
         Some(data)
             if data
@@ -1694,11 +1739,7 @@ fn simulator_env_row_status(
         Some(_) => (
             "Optional",
             tokens.label_secondary,
-            String::from(if is_macos {
-                "Download an iOS Simulator runtime for Simulator"
-            } else {
-                "Save an iOS Simulator runtime archive for later"
-            }),
+            String::from("Save an iOS Simulator runtime archive for later"),
             false,
         ),
     }
@@ -1887,6 +1928,8 @@ mod tests {
             apple_artifacts_error: None,
             prepared_runtimes: Vec::<PreparedRuntimeInfo>::new(),
             prepared_runtimes_error: None,
+            native_sim_runtimes: Vec::new(),
+            native_sim_runtimes_error: None,
         }
     }
 
@@ -2176,12 +2219,6 @@ mod tests {
         assert_eq!(linux_detail, "1 saved runtime");
         assert!(!linux_detail.contains("ready"));
 
-        let (mac_pill, _, mac_detail, mac_ready) =
-            simulator_env_row_status(Some(&prepared), true, &tokens);
-        assert_eq!(mac_pill, "Ready");
-        assert!(mac_ready);
-        assert_eq!(mac_detail, "1 iOS Simulator runtime ready");
-
         let mut with_xsim = base_snapshot(
             vec![entry(
                 "xsim",
@@ -2230,6 +2267,80 @@ mod tests {
         assert_eq!(empty_pill, "Optional", "xsim without runtimes is not ready");
         assert!(!empty_ready);
         assert_eq!(plural_word(0, "update", "updates"), "updates");
+    }
+
+    #[test]
+    fn macos_simulator_row_uses_native_coresimulator_inventory() {
+        let tokens = CupertinoTokens::dark(crate::theme::cupertino::AccentColor::Blue);
+        let mut snap = base_snapshot(vec![], vec![]);
+        snap.prepared_runtimes.push(prepared_runtime("ios-26.5"));
+        assert_eq!(
+            simulator_env_row_status(Some(&snap), true, &tokens).0,
+            "Optional"
+        );
+
+        snap.native_sim_runtimes_error = Some(String::from("sim.runtimes failed"));
+        let (err_pill, _, err_detail, err_ready) =
+            simulator_env_row_status(Some(&snap), true, &tokens);
+        assert_eq!(err_pill, "Unavailable");
+        assert!(err_detail.contains("macOS Simulator runtimes"));
+        assert!(!err_ready);
+
+        snap.native_sim_runtimes_error = None;
+        snap.apple_artifacts.push(AppleArtifactRecord {
+            sha256: "a".repeat(64),
+            kind: AppleArtifactKind::SimulatorRuntimeDmg,
+            original_filename: String::from("iOS_26.5_Simulator_Runtime.dmg"),
+            version: Some(String::from("26.5")),
+            bytes: 1024,
+            imported_at_unix: 0,
+            references: vec![],
+        });
+        assert_eq!(
+            simulator_env_row_status(Some(&snap), true, &tokens).0,
+            "Downloaded"
+        );
+
+        snap.native_sim_runtimes
+            .push(crate::daemon::SimRuntimeSummary {
+                identifier: String::from("com.apple.CoreSimulator.SimRuntime.tvOS-26-0"),
+                name: String::from("tvOS 26.0"),
+                version: String::from("26.0"),
+                build_version: None,
+                platform: Some(String::from("tvOS")),
+                supported_device_types: vec![],
+                available: true,
+            });
+        snap.native_sim_runtimes
+            .push(crate::daemon::SimRuntimeSummary {
+                identifier: String::from("com.apple.CoreSimulator.SimRuntime.iOS-26-5"),
+                name: String::from("iOS 26.5"),
+                version: String::from("26.5"),
+                build_version: None,
+                platform: Some(String::from("iOS")),
+                supported_device_types: vec![],
+                available: false,
+            });
+        assert_eq!(
+            simulator_env_row_status(Some(&snap), true, &tokens).0,
+            "Downloaded"
+        );
+
+        snap.native_sim_runtimes
+            .push(crate::daemon::SimRuntimeSummary {
+                identifier: String::from("com.apple.CoreSimulator.SimRuntime.iOS-27-0"),
+                name: String::from("iOS 27.0"),
+                version: String::from("27.0"),
+                build_version: None,
+                platform: Some(String::from("iOS")),
+                supported_device_types: vec![],
+                available: true,
+            });
+        let (mac_pill, _, mac_detail, mac_ready) =
+            simulator_env_row_status(Some(&snap), true, &tokens);
+        assert_eq!(mac_pill, "Ready");
+        assert!(mac_ready);
+        assert_eq!(mac_detail, "1 iOS Simulator runtime ready");
     }
 
     #[test]

@@ -155,6 +155,7 @@ jobs:
     needs: [verify, deploy-worker]
     if: >-
       always() &&
+      !cancelled() &&
       needs.verify.result == 'success' &&
       (needs.deploy-worker.result == 'success' || needs.deploy-worker.result == 'skipped') &&
       github.event_name == 'workflow_dispatch' &&

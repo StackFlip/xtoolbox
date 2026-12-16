@@ -35,7 +35,8 @@ Every release MUST uphold these non-negotiable invariants (enforced by
      to stop before downloading anything if `minisign` is unavailable.
    - `install.sh` always checks `xtoolbox-<os>-<arch>.tar.gz` against
      `SHA256SUMS`, atomically swaps `DATA/current`, and hands off to
-     `xtoolbox setup --from-installer`.
+     `xtoolbox setup --from-installer` on Linux (skipping automatic setup on
+     macOS until live macOS provisioning under ADR-0006 is enabled).
    - `xtoolbox` compiles in `PRODUCTION_MINISIGN_PUBKEY` and refuses any
      `manifest.json` whose detached `manifest.json.minisig` signature fails
      Ed25519 verification.
@@ -258,9 +259,9 @@ XTOOLBOX_SKIP_SETUP=1 \
    only (leaving `version` empty builds the current `Cargo.toml` version as a
    dry-run, while passing an explicit non-prerelease `version` creates verified
    artifacts usable as `release_run_id` for `.github/workflows/promote.yml`).
-   Only `push` events on `v*` tags publish GitHub Releases and CDN updates;
-   exact `vX.Y.Z-dev` tags are rejected because exact `-dev` builds default to
-   the `stable` channel. Before pushing a tagged nightly (such as
+   Within `release.yml`, only `push` events on `v*` tags publish GitHub Releases
+   and CDN updates; exact `vX.Y.Z-dev` tags are rejected because exact `-dev`
+   builds default to the `stable` channel. Before pushing a tagged nightly (such as
    `v0.1.0-nightly.1`) or passing an explicit `version` to
    `workflow_dispatch`, bump `[workspace.package].version` in `Cargo.toml` plus
    `[package].version` in `apps/xtoolbox-app/Cargo.toml` and

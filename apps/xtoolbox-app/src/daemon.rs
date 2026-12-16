@@ -111,6 +111,10 @@ pub struct DaemonShellSnapshot {
     pub prepared_runtimes: Vec<PreparedRuntimeInfo>,
     /// Sanitized failure from `runtimes.list` when the inventory is unavailable.
     pub prepared_runtimes_error: Option<String>,
+    /// Native Apple `CoreSimulator` runtimes discovered via `sim.runtimes` on macOS.
+    pub native_sim_runtimes: Vec<SimRuntimeSummary>,
+    /// Sanitized failure from `sim.runtimes` on macOS when the native inventory is unavailable.
+    pub native_sim_runtimes_error: Option<String>,
 }
 
 /// Supported `CoreSimulator` device type descriptor parsed from `sim.runtimes`.
@@ -2313,6 +2317,11 @@ impl DaemonClient {
         let doctor = self.doctor()?;
         let (apple_artifacts, apple_artifacts_error) = inventory_result(self.apple_list());
         let (prepared_runtimes, prepared_runtimes_error) = inventory_result(self.runtimes_list());
+        #[cfg(target_os = "macos")]
+        let (native_sim_runtimes, native_sim_runtimes_error) =
+            inventory_result(self.sim_runtimes());
+        #[cfg(not(target_os = "macos"))]
+        let (native_sim_runtimes, native_sim_runtimes_error) = (Vec::new(), None);
         Ok(DaemonShellSnapshot {
             status,
             components,
@@ -2321,6 +2330,8 @@ impl DaemonClient {
             apple_artifacts_error,
             prepared_runtimes,
             prepared_runtimes_error,
+            native_sim_runtimes,
+            native_sim_runtimes_error,
         })
     }
 
@@ -2331,19 +2342,29 @@ impl DaemonClient {
             return offline_probe_report(self.socket_path.clone(), paths, None);
         }
         match self.fetch_shell_snapshot() {
-            Ok(snap) => DryRunProbeReport {
-                connected: true,
-                socket_path: self.socket_path.clone(),
-                data_dir: paths.data_dir().to_path_buf(),
-                config_dir: paths.config_dir().to_path_buf(),
-                version: Some(snap.status.version),
-                channel: Some(snap.status.channel),
-                bare_shims: Some(snap.status.bare_shims),
-                component_count: snap.components.components.len(),
-                artifact_count: snap.apple_artifacts.len(),
-                runtime_count: snap.prepared_runtimes.len(),
-                error: None,
-            },
+            Ok(snap) => {
+                #[cfg(target_os = "macos")]
+                let runtime_count = snap
+                    .native_sim_runtimes
+                    .iter()
+                    .filter(|rt| rt.available && is_ios_runtime(rt))
+                    .count();
+                #[cfg(not(target_os = "macos"))]
+                let runtime_count = snap.prepared_runtimes.len();
+                DryRunProbeReport {
+                    connected: true,
+                    socket_path: self.socket_path.clone(),
+                    data_dir: paths.data_dir().to_path_buf(),
+                    config_dir: paths.config_dir().to_path_buf(),
+                    version: Some(snap.status.version),
+                    channel: Some(snap.status.channel),
+                    bare_shims: Some(snap.status.bare_shims),
+                    component_count: snap.components.components.len(),
+                    artifact_count: snap.apple_artifacts.len(),
+                    runtime_count,
+                    error: None,
+                }
+            }
             Err(err) => {
                 offline_probe_report(self.socket_path.clone(), paths, Some(err.to_string()))
             }

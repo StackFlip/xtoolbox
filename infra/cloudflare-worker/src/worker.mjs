@@ -382,13 +382,18 @@ async function handleR2Request(request, env, route) {
   }
 
   const rangeHeader = request.headers.get("range");
+  const ifMatchHeader = request.headers.get("if-match");
   const hasConditionals =
-    request.headers.has("if-match") || request.headers.has("if-none-match");
+    ifMatchHeader !== null || request.headers.has("if-none-match");
+  let expectedHeadEtag = null;
 
   if (request.method === "HEAD" || rangeHeader !== null || hasConditionals) {
     const head = await bucket.head(route.key);
     if (!head) {
       return errorResponse(404, "not found");
+    }
+    if (typeof head.etag === "string" && head.etag.length > 0) {
+      expectedHeadEtag = head.etag;
     }
     const strongEtag = formatStrongEtag(head);
     const conditionalResponse = evaluateConditionals(request, strongEtag, route.cacheControl);
@@ -423,8 +428,8 @@ async function handleR2Request(request, env, route) {
           const getOptions = {
             range: { offset: parsed.start, length },
           };
-          if (typeof head.etag === "string" && head.etag.length > 0) {
-            getOptions.onlyIf = { etagMatches: head.etag };
+          if (expectedHeadEtag !== null) {
+            getOptions.onlyIf = { etagMatches: expectedHeadEtag };
           }
           const obj = await bucket.get(route.key, getOptions);
           if (!obj) {
@@ -445,11 +450,25 @@ async function handleR2Request(request, env, route) {
     }
   }
 
-  const obj = await bucket.get(route.key);
+  const fullGetOptions = {};
+  if (ifMatchHeader !== null && ifMatchHeader.trim() !== "*" && expectedHeadEtag !== null) {
+    fullGetOptions.onlyIf = { etagMatches: expectedHeadEtag };
+  }
+  const obj = await bucket.get(route.key, fullGetOptions);
   if (!obj) {
     return errorResponse(404, "not found");
   }
+  if (!("body" in obj) || obj.body === null) {
+    return errorResponse(412, "precondition failed");
+  }
   const strongEtag = formatStrongEtag(obj);
+  if (hasConditionals) {
+    const conditionalResponse = evaluateConditionals(request, strongEtag, route.cacheControl);
+    if (conditionalResponse) {
+      await obj.body.cancel();
+      return conditionalResponse;
+    }
+  }
   return new Response(obj.body, {
     status: 200,
     headers: buildObjectHeaders(route, obj.size, strongEtag),

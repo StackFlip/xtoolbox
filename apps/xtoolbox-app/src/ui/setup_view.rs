@@ -41,18 +41,17 @@ use crate::setup_flow::{
     ActiveAppleDownloadKind, AppleSignInIntent, AppleSignInStatus, AppleStorageTier,
     CMD_COMPLETIONS, CMD_CORE, CMD_ENGINE, CMD_SHELL, CMD_SIMULATOR, CMD_XCODE, CoreInstallItem,
     IOS_RUNTIME_DOWNLOAD_REQUIRED_BYTES, PendingAppleDelete, ResumableAppleDownload,
-    ResumableAppleDownloads, RootMode, SetupHostProbe, SetupPane, TaskStatus,
-    XCODE_DOWNLOAD_REQUIRED_BYTES, XcodeReadiness, all_completions_installed,
+    ResumableAppleDownloads, RootMode, SetupHostProbe, SetupPane, SimulatorRuntimeReadiness,
+    TaskStatus, XCODE_DOWNLOAD_REQUIRED_BYTES, XcodeReadiness, all_completions_installed,
     apple_storage_headroom_fraction, can_continue_core_components, classify_apple_storage,
     completion_cli_command, component_active_version, discard_resumable_apple_download,
     display_ios_runtime_short, effective_doctor, engine_cli_command, format_gigabytes,
     format_resumable_progress, format_signed_in_label, has_doctor_failure, has_enough_disk_space,
     install_all_setup_completions, ios_download_arch_arg, ios_runtime_cli_command,
-    is_build_tools_ready, is_simulator_runtime_ready, is_usbmuxd_ready, keyring_cli_command,
-    missing_core_install_items, pkexec_keyring_argv, pkexec_usbmuxd_argv,
-    poll_component_download_progress, resumable_download_fraction, resume_pane_for_state,
-    scan_resumable_apple_downloads, shell_source_command, usbmuxd_cli_command,
-    xcode_readiness_state,
+    is_build_tools_ready, is_usbmuxd_ready, keyring_cli_command, missing_core_install_items,
+    pkexec_keyring_argv, pkexec_usbmuxd_argv, poll_component_download_progress,
+    resumable_download_fraction, resume_pane_for_state, scan_resumable_apple_downloads,
+    shell_source_command, simulator_runtime_readiness, usbmuxd_cli_command, xcode_readiness_state,
 };
 use crate::theme::cupertino::CupertinoTokens;
 use crate::theme::icons::AppIcon;
@@ -122,7 +121,7 @@ struct XcodeRowView<'a> {
 /// Shared UI state for the `iOS Simulator Runtime` row.
 struct IosRuntimeRowView<'a> {
     short_label: &'a str,
-    ready: bool,
+    readiness: SimulatorRuntimeReadiness,
     has_space: bool,
     is_27: bool,
     phase: DownloadRowPhase<'a>,
@@ -2873,7 +2872,7 @@ impl AppShellWindow {
         );
         let view = IosRuntimeRowView {
             short_label: display_ios_runtime_short(selected),
-            ready: is_simulator_runtime_ready(self.daemon_snapshot(), selected, is_macos),
+            readiness: simulator_runtime_readiness(self.daemon_snapshot(), selected, is_macos),
             has_space: self
                 .setup_ui
                 .download_has_space(ActiveAppleDownloadKind::IosRuntime),
@@ -2921,31 +2920,41 @@ impl AppShellWindow {
         snap: Option<&DaemonShellSnapshot>,
         tokens: &CupertinoTokens,
     ) -> (AppIcon, Hsla, bool, String) {
-        let inventory_failed = (probe.is_macos
-            && snap.is_some_and(|data| data.prepared_runtimes_error.is_some()))
-            || (!view.ready
-                && snap.is_some_and(|data| {
-                    data.prepared_runtimes_error.is_some() || data.apple_artifacts_error.is_some()
-                }));
+        let inventory_failed = snap.is_some_and(|data| {
+            if probe.is_macos {
+                (view.readiness != SimulatorRuntimeReadiness::Installed
+                    && data.native_sim_runtimes_error.is_some())
+                    || (view.readiness == SimulatorRuntimeReadiness::NotInstalled
+                        && data.apple_artifacts_error.is_some())
+            } else {
+                view.readiness == SimulatorRuntimeReadiness::NotInstalled
+                    && (data.prepared_runtimes_error.is_some()
+                        || data.apple_artifacts_error.is_some())
+            }
+        });
         if inventory_failed {
-            return (
-                AppIcon::Warning,
-                tokens.warn,
-                false,
-                String::from("Could not inspect saved simulator runtimes — retry connection."),
-            );
+            let msg = if probe.is_macos {
+                "Could not inspect macOS Simulator runtimes — retry connection."
+            } else {
+                "Could not inspect saved simulator runtimes — retry connection."
+            };
+            return (AppIcon::Warning, tokens.warn, false, String::from(msg));
         }
         let subcopy = format!(
             "iOS {} · {}",
             view.short_label,
             ios_runtime_subcopy(probe.is_macos, &probe.host_arch, selected)
         );
-        let (glyph_icon, glyph_color, icon_active) = if view.ready && probe.is_macos {
-            (AppIcon::ReadyOk, tokens.ok, true)
-        } else if view.ready {
-            (AppIcon::Download, tokens.accent_text, false)
-        } else {
-            (AppIcon::Download, tokens.label_tertiary, false)
+        let (glyph_icon, glyph_color, icon_active) = match view.readiness {
+            SimulatorRuntimeReadiness::Installed if probe.is_macos => {
+                (AppIcon::ReadyOk, tokens.ok, true)
+            }
+            SimulatorRuntimeReadiness::Installed | SimulatorRuntimeReadiness::SavedArchive => {
+                (AppIcon::Download, tokens.accent_text, false)
+            }
+            SimulatorRuntimeReadiness::NotInstalled => {
+                (AppIcon::Download, tokens.label_tertiary, false)
+            }
         };
         (glyph_icon, glyph_color, icon_active, subcopy)
     }
@@ -2965,13 +2974,14 @@ impl AppShellWindow {
             self.daemon_snapshot(),
             tokens,
         );
+        let has_saved_or_installed = view.readiness != SimulatorRuntimeReadiness::NotInstalled;
         let space_note = ios_runtime_space_note(
             probe,
-            view.ready,
+            has_saved_or_installed,
             view.has_space || view.phase.is_active(),
             tokens,
         );
-        let progress_block = (!view.ready)
+        let progress_block = (!has_saved_or_installed)
             .then(|| self.render_apple_download_progress("ios-runtime", view.phase, tokens, cx))
             .flatten();
         div()
@@ -3045,12 +3055,13 @@ impl AppShellWindow {
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let can_download = view.has_space;
-        if view.ready {
-            let (label, color) = if is_macos {
-                ("Ready", tokens.ok)
-            } else {
-                ("Saved", tokens.accent)
-            };
+        if view.readiness != SimulatorRuntimeReadiness::NotInstalled {
+            let (label, color) =
+                if view.readiness == SimulatorRuntimeReadiness::Installed && is_macos {
+                    ("Ready", tokens.ok)
+                } else {
+                    ("Saved", tokens.accent)
+                };
             cupertino_pill(label, color, tokens).into_any_element()
         } else if view.phase.is_active() {
             cupertino_button(
@@ -3205,8 +3216,8 @@ impl AppShellWindow {
             probe.snippets_present && (probe.is_macos || probe.configured_engine.is_some());
         let xcode_state = xcode_readiness_state(snap, probe.is_macos);
         let xcode_ok = xcode_state == XcodeReadiness::Configured;
-        let sim_ok =
-            is_simulator_runtime_ready(snap, &self.setup_ui.selected_ios_runtime, probe.is_macos);
+        let sim_readiness =
+            simulator_runtime_readiness(snap, &self.setup_ui.selected_ios_runtime, probe.is_macos);
 
         let core_detail = ready_core_detail(
             core_ok,
@@ -3214,7 +3225,7 @@ impl AppShellWindow {
             !probe.is_macos && xtool_ok && swift_ok,
         );
         let env_detail = ready_env_detail(probe.is_macos, env_ok);
-        let apple_detail = ready_apple_detail(xcode_state, sim_ok, probe.is_macos);
+        let apple_detail = ready_apple_detail(xcode_state, sim_readiness, probe.is_macos);
 
         cupertino_settings_group(tokens)
             .child(render_summary_row(
@@ -3716,24 +3727,34 @@ const fn ready_env_detail(is_macos: bool, env_ok: bool) -> &'static str {
 
 const fn ready_apple_detail(
     xcode_state: XcodeReadiness,
-    sim_ok: bool,
+    sim_readiness: SimulatorRuntimeReadiness,
     is_macos: bool,
 ) -> &'static str {
-    match (xcode_state, sim_ok) {
-        (XcodeReadiness::Configured, true) if is_macos => {
+    match (xcode_state, sim_readiness) {
+        (XcodeReadiness::Configured, SimulatorRuntimeReadiness::Installed) if is_macos => {
             "Xcode SDK and iOS Simulator runtime ready"
         }
-        (XcodeReadiness::Configured, true) => "Xcode SDK ready · iOS Simulator runtime saved",
-        (XcodeReadiness::Configured, false) => {
+        (XcodeReadiness::Configured, SimulatorRuntimeReadiness::SavedArchive) if is_macos => {
+            "Xcode SDK ready · iOS Simulator runtime archive saved"
+        }
+        (
+            XcodeReadiness::Configured,
+            SimulatorRuntimeReadiness::Installed | SimulatorRuntimeReadiness::SavedArchive,
+        ) => "Xcode SDK ready · iOS Simulator runtime saved",
+        (XcodeReadiness::Configured, SimulatorRuntimeReadiness::NotInstalled) => {
             "Xcode SDK ready · Simulator runtime optional in Xcode & Runtimes"
         }
         (XcodeReadiness::Downloaded, _) => {
             "Xcode archive downloaded — configure the SDK from Overview or Xcode & Runtimes"
         }
-        (XcodeReadiness::NotInstalled, true) => {
-            "Simulator runtime saved · Import Xcode in Xcode & Runtimes"
+        (XcodeReadiness::NotInstalled, SimulatorRuntimeReadiness::Installed) if is_macos => {
+            "iOS Simulator runtime ready · Import Xcode in Xcode & Runtimes"
         }
-        (XcodeReadiness::NotInstalled, false) => {
+        (
+            XcodeReadiness::NotInstalled,
+            SimulatorRuntimeReadiness::Installed | SimulatorRuntimeReadiness::SavedArchive,
+        ) => "Simulator runtime saved · Import Xcode in Xcode & Runtimes",
+        (XcodeReadiness::NotInstalled, SimulatorRuntimeReadiness::NotInstalled) => {
             "Download or import Xcode anytime in Xcode & Runtimes to build apps"
         }
     }

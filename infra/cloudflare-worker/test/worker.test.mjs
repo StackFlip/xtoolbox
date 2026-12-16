@@ -222,6 +222,39 @@ test("enforces exact Range 206, Content-Range, strong ETag, If-Match 412, and 41
   assert.equal(zsyncRes.status, 200);
   assert.equal(zsyncRes.headers.get("content-type"), "application/octet-stream");
   assert.equal(zsyncRes.headers.get("cache-control"), "public, max-age=31536000, immutable, no-transform");
+
+  // Full GET with If-Match must reject concurrent replacement between HEAD and GET (412).
+  let headCount = 0;
+  const racingBucket = {
+    async head(key) {
+      headCount += 1;
+      assert.equal(key, "releases/0.1.0/xtoolbox-linux-x86_64.tar.gz");
+      return { key, size: 32, etag: "v1", httpEtag: '"v1"' };
+    },
+    async get(key, options = {}) {
+      if (options.onlyIf?.etagMatches && options.onlyIf.etagMatches !== "v2") {
+        return { key, size: 32, etag: "v2", httpEtag: '"v2"' };
+      }
+      return {
+        key,
+        size: 32,
+        etag: "v2",
+        httpEtag: '"v2"',
+        body: new ReadableStream({
+          start(controller) {
+            controller.enqueue(payload);
+            controller.close();
+          },
+        }),
+      };
+    },
+  };
+  const raceRes = await handleRequest(
+    new Request(tarUrl, { headers: { "if-match": '"v1"' } }),
+    makeEnv(racingBucket),
+  );
+  assert.equal(headCount, 1);
+  assert.equal(raceRes.status, 412);
 });
 
 test("ADR-002 negative space: refuses .xip and .dmg paths without touching R2", async () => {
@@ -245,6 +278,8 @@ test("ADR-002 negative space: refuses .xip and .dmg paths without touching R2", 
 test("rejects traversal, unknown channels, unknown filenames, and write HTTP methods", async () => {
   const bucket = createMockR2Bucket({
     "install.sh": { body: "#!/bin/sh\n" },
+    "releases/0.1.0/xtoolbox-desktop-linux-x86_64.tar.gz": { body: "legacy-desktop" },
+    "releases/0.1.0/xtoolbox-desktop-SHA256SUMS": { body: "legacy-sums" },
   });
   const env = makeEnv(bucket);
 
@@ -276,11 +311,14 @@ test("rejects traversal, unknown channels, unknown filenames, and write HTTP met
     "/releases/0.1..0/SHA256SUMS",
     "/releases/0.1.0/arbitrary.bin",
     "/releases/0.1.0/xtoolbox-desktop-linux-x86_64.tar.gz",
+    "/releases/0.1.0/xtoolbox-desktop-SHA256SUMS",
     "/releases/stable/SHA256SUMS",
   ]) {
     const res = await handleRequest(new Request(`https://xtoolbox.dev${missingPath}`), env);
     assert.equal(res.status, 404, `expected 404 for ${missingPath}`);
   }
+  assert.equal(bucket.calls.headCalls, 0);
+  assert.equal(bucket.calls.getCalls, 0);
 
   const putRes = await handleRequest(
     new Request("https://xtoolbox.dev/install.sh", { method: "PUT", body: "x" }),

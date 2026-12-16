@@ -1369,16 +1369,31 @@ pub fn core_setup_needs_privileged_packages(
         .any(|item| matches!(item, CoreInstallItem::Usbmuxd | CoreInstallItem::Keyring))
 }
 
-/// Returns `true` when an iOS Simulator runtime matching `runtime_version` (e.g. `"26.5"` or `"27.0"`)
-/// is ready on this host (prepared runtime everywhere; saved `.dmg` counts on Linux only).
+/// Readiness state of an iOS Simulator runtime for the active host platform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimulatorRuntimeReadiness {
+    /// Runtime is installed/available natively (`CoreSimulator` on macOS) or prepared on Linux.
+    Installed,
+    /// A matching `.dmg` archive is saved in `DATA/apple`, not yet installed/prepared.
+    SavedArchive,
+    /// Neither installed/prepared nor saved locally.
+    NotInstalled,
+}
+
+fn runtime_version_matches(candidate: &str, runtime_version: &str, major_prefix: &str) -> bool {
+    candidate == runtime_version
+        || (!major_prefix.is_empty() && candidate.starts_with(major_prefix))
+}
+
+/// Computes platform-aware readiness of an iOS Simulator runtime matching `runtime_version`.
 #[must_use]
-pub fn is_simulator_runtime_ready(
+pub fn simulator_runtime_readiness(
     snapshot: Option<&DaemonShellSnapshot>,
     runtime_version: &str,
     is_macos: bool,
-) -> bool {
+) -> SimulatorRuntimeReadiness {
     let Some(snap) = snapshot else {
-        return false;
+        return SimulatorRuntimeReadiness::NotInstalled;
     };
     let major_prefix = if runtime_version.starts_with("27.") {
         "27."
@@ -1387,20 +1402,48 @@ pub fn is_simulator_runtime_ready(
     } else {
         runtime_version
     };
-    let prepared = snap.prepared_runtimes.iter().any(|rt| {
-        rt.version == runtime_version
-            || (!major_prefix.is_empty() && rt.version.starts_with(major_prefix))
-    });
-    if prepared || is_macos {
-        return prepared;
+    let installed = if is_macos {
+        snap.native_sim_runtimes.iter().any(|rt| {
+            rt.available
+                && crate::daemon::is_ios_runtime(rt)
+                && runtime_version_matches(&rt.version, runtime_version, major_prefix)
+        })
+    } else {
+        snap.prepared_runtimes
+            .iter()
+            .any(|rt| runtime_version_matches(&rt.version, runtime_version, major_prefix))
+    };
+    if installed {
+        return SimulatorRuntimeReadiness::Installed;
     }
-    snap.apple_artifacts.iter().any(|artifact| {
+    let has_dmg = snap.apple_artifacts.iter().any(|artifact| {
         artifact.kind == AppleArtifactKind::SimulatorRuntimeDmg
             && artifact
                 .version
                 .as_deref()
-                .is_some_and(|ver| ver == runtime_version || ver.starts_with(major_prefix))
-    })
+                .is_some_and(|ver| runtime_version_matches(ver, runtime_version, major_prefix))
+    });
+    if has_dmg {
+        SimulatorRuntimeReadiness::SavedArchive
+    } else {
+        SimulatorRuntimeReadiness::NotInstalled
+    }
+}
+
+/// Returns `true` when an iOS Simulator runtime matching `runtime_version` (e.g. `"26.5"` or `"27.0"`)
+/// is ready on this host (native `CoreSimulator` runtime on macOS; prepared runtime or saved `.dmg` on Linux).
+#[must_use]
+pub fn is_simulator_runtime_ready(
+    snapshot: Option<&DaemonShellSnapshot>,
+    runtime_version: &str,
+    is_macos: bool,
+) -> bool {
+    let readiness = simulator_runtime_readiness(snapshot, runtime_version, is_macos);
+    if is_macos {
+        readiness == SimulatorRuntimeReadiness::Installed
+    } else {
+        readiness != SimulatorRuntimeReadiness::NotInstalled
+    }
 }
 
 /// Computes the ordered list of missing core items: Linux host packages (`usbmuxd`,
@@ -2409,6 +2452,8 @@ mod tests {
             apple_artifacts_error: None,
             prepared_runtimes: Vec::new(),
             prepared_runtimes_error: None,
+            native_sim_runtimes: Vec::new(),
+            native_sim_runtimes_error: None,
         }
     }
 
@@ -2817,11 +2862,15 @@ mod tests {
             imported_at_unix: 0,
             references: vec![],
         }];
-        snap.prepared_runtimes_error = Some(String::from("runtimes.list failed"));
-
+        snap.native_sim_runtimes_error = Some(String::from("sim.runtimes failed"));
+        assert_eq!(
+            simulator_runtime_readiness(Some(&snap), "26.5", true),
+            SimulatorRuntimeReadiness::SavedArchive
+        );
         assert!(!is_simulator_runtime_ready(Some(&snap), "26.5", true));
         assert!(is_simulator_runtime_ready(Some(&snap), "26.5", false));
 
+        // Linux prepared runtime does not mark macOS installed, and tvOS / unavailable runtimes are ignored.
         snap.prepared_runtimes.push(PreparedRuntimeInfo {
             id: String::from("ios-26.5"),
             version: String::from("26.5"),
@@ -2829,6 +2878,43 @@ mod tests {
             path: PathBuf::new(),
             prefix_dir: PathBuf::new(),
         });
+        snap.native_sim_runtimes
+            .push(crate::daemon::SimRuntimeSummary {
+                identifier: String::from("com.apple.CoreSimulator.SimRuntime.tvOS-26-5"),
+                name: String::from("tvOS 26.5"),
+                version: String::from("26.5"),
+                build_version: None,
+                platform: Some(String::from("tvOS")),
+                supported_device_types: Vec::new(),
+                available: true,
+            });
+        snap.native_sim_runtimes
+            .push(crate::daemon::SimRuntimeSummary {
+                identifier: String::from("com.apple.CoreSimulator.SimRuntime.iOS-26-5"),
+                name: String::from("iOS 26.5"),
+                version: String::from("26.5"),
+                build_version: None,
+                platform: Some(String::from("iOS")),
+                supported_device_types: Vec::new(),
+                available: false,
+            });
+        assert!(!is_simulator_runtime_ready(Some(&snap), "26.5", true));
+
+        snap.prepared_runtimes.clear();
+        snap.native_sim_runtimes
+            .push(crate::daemon::SimRuntimeSummary {
+                identifier: String::from("com.apple.CoreSimulator.SimRuntime.iOS-26-5"),
+                name: String::from("iOS 26.5"),
+                version: String::from("26.5"),
+                build_version: None,
+                platform: Some(String::from("iOS")),
+                supported_device_types: Vec::new(),
+                available: true,
+            });
+        assert_eq!(
+            simulator_runtime_readiness(Some(&snap), "26.5", true),
+            SimulatorRuntimeReadiness::Installed
+        );
         assert!(is_simulator_runtime_ready(Some(&snap), "26.5", true));
     }
 }
