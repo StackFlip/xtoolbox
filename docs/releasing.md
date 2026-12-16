@@ -368,7 +368,9 @@ rotation), preserves `xtoolbox`, `components` (including `xsim.oci`) and
 `compat`, sets `channel` to `stable`, refreshes `published_at`, writes
 `stable/latest`, re-signs `manifest.json`, stages and self-verifies the
 promoted bundle in a temporary directory before committing `stable-out/`
-(with transactional rollback when committing into a pre-existing directory). Use
+(with transactional rollback when committing into a pre-existing directory; if
+rollback restoration itself fails, unrecovered originals are preserved on disk
+and their backup directory path is reported in the error). Use
 a fresh or empty `stable-out/` if running standalone `verify-release` on it
 afterward, since `verify-release` rejects unrelated entries.
 
