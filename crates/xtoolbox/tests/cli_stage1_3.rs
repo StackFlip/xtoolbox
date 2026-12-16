@@ -376,6 +376,9 @@ mod stage1_3_tests {
         let refused = Command::new(bin_path())
             .env("HOME", &fake_home)
             .env("XTOOLBOX_HOME", &xt_home)
+            .env("PATH", "")
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .env_remove("XDG_RUNTIME_DIR")
             .args(["implode"])
             .output()
             .unwrap();
@@ -391,6 +394,9 @@ mod stage1_3_tests {
         let yes = Command::new(bin_path())
             .env("HOME", &fake_home)
             .env("XTOOLBOX_HOME", &xt_home)
+            .env("PATH", "")
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .env_remove("XDG_RUNTIME_DIR")
             .args([
                 "implode",
                 "-y",
@@ -415,6 +421,290 @@ mod stage1_3_tests {
             fs::read_to_string(fake_home.join(".swiftpm/prefs")).unwrap(),
             "keep"
         );
+    }
+
+    #[cfg(unix)]
+    struct UninstallCliFixture {
+        fake_home: PathBuf,
+        xt_home: PathBuf,
+        xdg_data: PathBuf,
+        ext_bin: PathBuf,
+        mock_bin: PathBuf,
+        call_log: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl UninstallCliFixture {
+        fn run(&self, args: &[&str]) -> Output {
+            Command::new(bin_path())
+                .env_clear()
+                .env("HOME", &self.fake_home)
+                .env("XTOOLBOX_HOME", &self.xt_home)
+                .env("XDG_DATA_HOME", &self.xdg_data)
+                .env("XTOOLBOX_INSTALL_BIN_DIR", &self.ext_bin)
+                .env("PATH", &self.mock_bin)
+                .args(args)
+                .output()
+                .unwrap()
+        }
+    }
+
+    #[cfg(unix)]
+    fn seed_uninstall_profiles(root: &Path, fake_home: &Path, xt_home: &Path) {
+        let bashrc = fake_home.join(".bashrc");
+        let fish_cfg = fake_home.join(".config/fish/config.fish");
+        fs::create_dir_all(fish_cfg.parent().unwrap()).unwrap();
+        fs::write(&bashrc, "export KEEP_BASH=1\n").unwrap();
+        fs::write(&fish_cfg, "set -gx KEEP_FISH 1\n").unwrap();
+        for profile in [&bashrc, &fish_cfg] {
+            let out = Command::new(bin_path())
+                .env("HOME", fake_home)
+                .env("XTOOLBOX_HOME", xt_home)
+                .args(["env", "setup", "--profile", profile.to_str().unwrap()])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+        let external_zsh = root.join("dot-zshrc");
+        fs::write(
+            &external_zsh,
+            "# >>> xtoolbox env >>>\n# keep symlinked\n# <<< xtoolbox env <<<\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&external_zsh, fake_home.join(".zshrc")).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn seed_uninstall_cli_fixture(root: &Path) -> UninstallCliFixture {
+        let fake_home = root.join("home");
+        let xt_home = fake_home.join("xt");
+        let xdg_data = root.join("xdg-data");
+        let ext_bin = root.join("ext-bin");
+        let mock_bin = root.join("mock-bin");
+        let call_log = root.join("calls.log");
+        for dir in [
+            &mock_bin,
+            &ext_bin,
+            &fake_home.join(".config/xtool"),
+            &fake_home.join(".swiftpm"),
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(fake_home.join(".config/xtool/auth.json"), "keep-xtool").unwrap();
+        fs::write(fake_home.join(".swiftpm/prefs"), "keep-swiftpm").unwrap();
+        seed_uninstall_profiles(root, &fake_home, &xt_home);
+
+        let xsim_bin = xt_home.join("data/tools/xsim/current/xsim");
+        fs::create_dir_all(xsim_bin.parent().unwrap()).unwrap();
+        write_exec_script(
+            &xsim_bin,
+            &format!(
+                "#!/bin/sh\nprintf 'xsim:%s:%s\\n' \"$*\" \"$XSIM_STATE_DIR\" >> '{}'\n",
+                call_log.display()
+            ),
+        );
+        for sub in [
+            "data/bin",
+            "data/sdk",
+            "config/xsim",
+            "cache/lldb-ios",
+            "state/hub",
+        ] {
+            fs::create_dir_all(xt_home.join(sub)).unwrap();
+        }
+        fs::write(
+            xt_home.join("config/desktop.toml"),
+            "apple_account = \"dev@example.com\"\n",
+        )
+        .unwrap();
+        fs::write(xt_home.join("state/rpc.sock"), "").unwrap();
+
+        let desktop = xdg_data.join("applications/dev.stackflip.xtoolbox.desktop");
+        let icon = xdg_data.join("icons/hicolor/scalable/apps/dev.stackflip.xtoolbox.svg");
+        fs::create_dir_all(desktop.parent().unwrap()).unwrap();
+        fs::create_dir_all(icon.parent().unwrap()).unwrap();
+        fs::write(&desktop, "[Desktop Entry]\n").unwrap();
+        fs::write(&icon, "<svg/>\n").unwrap();
+        std::os::unix::fs::symlink(xt_home.join("data/bin/xtoolbox"), ext_bin.join("xtoolbox"))
+            .unwrap();
+        fs::write(ext_bin.join("other-tool"), "keep-other").unwrap();
+        write_exec_script(
+            &mock_bin.join("podman"),
+            &format!(
+                "#!/bin/sh\nprintf 'podman:%s\\n' \"$*\" >> '{}'\ncase \"$1\" in\n  ps) printf 'xsim-cont-1\\n' ;;\n  rm) exit 0 ;;\n  images) printf 'ghcr.io/stackflip/xsim-runtime\\tv1.0\\tsha1\\nlocalhost/xsim-runtime\\tdev\\tsha2\\ndocker.io/library/alpine\\tlatest\\tsha3\\n' ;;\n  rmi) exit 0 ;;\n  *) exit 1 ;;\nesac\n",
+                call_log.display()
+            ),
+        );
+        UninstallCliFixture {
+            fake_home,
+            xt_home,
+            xdg_data,
+            ext_bin,
+            mock_bin,
+            call_log,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uninstall_cli_cleans_profiles_xsim_containers_images_desktop_and_symlinks() {
+        let dir = TempDir::new().unwrap();
+        let fx = seed_uninstall_cli_fixture(dir.path());
+
+        let help = run_cli(&fx.xt_home, &["--help"]);
+        assert!(help.status.success());
+        let help_out = String::from_utf8(help.stdout).unwrap();
+        assert!(help_out.contains("uninstall [-y|--yes]"));
+        assert!(help_out.contains("alias: implode"));
+
+        let unconfirmed = fx.run(&["uninstall"]);
+        assert!(!unconfirmed.status.success());
+        assert_eq!(unconfirmed.stdout, [] as [u8; 0]);
+        assert!(!fx.call_log.exists());
+
+        let out = fx.run(&[
+            "uninstall",
+            "-y",
+            "--purge-images",
+            "--keep-keyring",
+            "--json",
+        ]);
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(json["xsim_shutdown_attempted"], true);
+        assert_eq!(json["removed_container_count"], 1);
+        assert_eq!(
+            json["removed_containers"],
+            serde_json::json!(["xsim-cont-1"])
+        );
+        assert_eq!(json["purge_images_requested"], true);
+        assert_eq!(
+            json["removed_images"],
+            serde_json::json!([
+                "ghcr.io/stackflip/xsim-runtime:v1.0",
+                "localhost/xsim-runtime:dev"
+            ])
+        );
+        assert_eq!(json["keyring"]["kept"], true);
+        assert_eq!(json["removed_dirs"].as_array().unwrap().len(), 4);
+        assert_eq!(json["cleaned_profiles"].as_array().unwrap().len(), 2);
+        assert_eq!(json["removed_desktop_files"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            json["removed_external_symlinks"].as_array().unwrap().len(),
+            1
+        );
+        assert_uninstall_cli_filesystem_state(
+            dir.path(),
+            &fx.fake_home,
+            &fx.xt_home,
+            &fx.xdg_data,
+            &fx.ext_bin,
+            &fx.call_log,
+        );
+    }
+
+    #[cfg(unix)]
+    fn assert_uninstall_cli_filesystem_state(
+        root: &Path,
+        fake_home: &Path,
+        xt_home: &Path,
+        xdg_data: &Path,
+        ext_bin: &Path,
+        call_log: &Path,
+    ) {
+        for sub in ["data", "config", "cache", "state"] {
+            assert!(!xt_home.join(sub).exists(), "{sub}");
+        }
+        assert!(
+            !xdg_data
+                .join("applications/dev.stackflip.xtoolbox.desktop")
+                .exists()
+        );
+        assert!(
+            !xdg_data
+                .join("icons/hicolor/scalable/apps/dev.stackflip.xtoolbox.svg")
+                .exists()
+        );
+        assert!(fs::symlink_metadata(ext_bin.join("xtoolbox")).is_err());
+        assert!(ext_bin.join("other-tool").is_file());
+        assert_eq!(
+            fs::read_to_string(fake_home.join(".bashrc")).unwrap(),
+            "export KEEP_BASH=1\n"
+        );
+        assert_eq!(
+            fs::read_to_string(fake_home.join(".config/fish/config.fish")).unwrap(),
+            "set -gx KEEP_FISH 1\n"
+        );
+        assert!(
+            fs::read_to_string(root.join("dot-zshrc"))
+                .unwrap()
+                .contains("# keep symlinked")
+        );
+        assert_eq!(
+            fs::read_to_string(fake_home.join(".config/xtool/auth.json")).unwrap(),
+            "keep-xtool"
+        );
+        assert_eq!(
+            fs::read_to_string(fake_home.join(".swiftpm/prefs")).unwrap(),
+            "keep-swiftpm"
+        );
+
+        let log_text = fs::read_to_string(call_log).unwrap();
+        assert!(log_text.contains("xsim:simctl shutdown all:"));
+        assert!(log_text.contains("podman:rm -f xsim-cont-1"));
+        assert!(
+            log_text.contains(
+                "podman:rmi ghcr.io/stackflip/xsim-runtime:v1.0 localhost/xsim-runtime:dev"
+            )
+        );
+
+        let text_out = Command::new(bin_path())
+            .env_clear()
+            .env("HOME", fake_home)
+            .env("XTOOLBOX_HOME", xt_home)
+            .env("PATH", "")
+            .args(["uninstall", "--yes"])
+            .output()
+            .unwrap();
+        assert!(text_out.status.success());
+        assert!(
+            String::from_utf8(text_out.stdout)
+                .unwrap()
+                .contains("pass --purge-images")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uninstall_cli_refuses_unknown_files_before_running_podman() {
+        let dir = TempDir::new().unwrap();
+        let fake_home = dir.path().join("home");
+        let xt_home = fake_home.join("xt");
+        let mock_bin = dir.path().join("mock-bin");
+        let marker = dir.path().join("podman-ran");
+        fs::create_dir_all(&mock_bin).unwrap();
+        fs::create_dir_all(xt_home.join("data")).unwrap();
+        fs::write(xt_home.join("data/personal.txt"), "do not delete").unwrap();
+        write_exec_script(
+            &mock_bin.join("podman"),
+            &format!("#!/bin/sh\n: > '{}'\nexit 0\n", marker.display()),
+        );
+
+        let out = Command::new(bin_path())
+            .env_clear()
+            .env("HOME", &fake_home)
+            .env("XTOOLBOX_HOME", &xt_home)
+            .env("PATH", &mock_bin)
+            .args(["uninstall", "-y", "--purge-images"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(!marker.exists());
+        assert!(xt_home.join("data/personal.txt").is_file());
     }
 
     fn run_bg_with_env(home: &Path, url: &str, pubkey: &str, key: &str, val: &str) -> String {

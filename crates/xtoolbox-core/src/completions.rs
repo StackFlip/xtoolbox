@@ -248,12 +248,13 @@ fn activation_hint_for(shell: CompletionShell, installed_path: &Path) -> String 
     }
 }
 
-const TOP_COMMANDS: &str = "status which install update rollback pin unpin env completions implode doctor setup apple run serve rpc lldb-setup symbolicate device distro schema mcp hub upload sign xtool swift simctl xsim xdev";
+const TOP_COMMANDS: &str = "status which install update rollback pin unpin env completions uninstall implode doctor setup apple run serve rpc lldb-setup symbolicate device distro schema mcp hub upload sign xtool swift simctl xsim xdev";
 const COMPONENTS_LIST: &str = "xtoolbox xtool swift xsim xdev";
 const APPLE_SUBCOMMANDS: &str =
     "import list verify remove login logout status catalog download install-sdk";
 const ENV_SUBCOMMANDS: &str = "setup on off";
 const COMPLETION_SUBCOMMANDS: &str = "bash zsh fish nushell install";
+const UNINSTALL_FLAGS: &str = "-y --yes --profile --purge-images --keep-keyring --json --help";
 
 /// Generates the completion script text for `shell`.
 #[must_use]
@@ -289,6 +290,8 @@ fn render_bash() -> String {
          \x20           else\n\
          \x20               COMPREPLY=( $(compgen -W \"{COMPLETION_SUBCOMMANDS} --shell --json --help\" -- \"$cur\") )\n\
          \x20           fi ;;\n\
+         \x20       uninstall|implode)\n\
+         \x20           COMPREPLY=( $(compgen -W \"{UNINSTALL_FLAGS}\" -- \"$cur\") ) ;;\n\
          \x20       apple)\n\
          \x20           COMPREPLY=( $(compgen -W \"{APPLE_SUBCOMMANDS} --json --kind --arch --help\" -- \"$cur\") ) ;;\n\
          \x20       device)\n\
@@ -318,7 +321,7 @@ fn render_zsh() -> String {
          \x20       'unpin:Remove a component version pin'\n\
          \x20       'env:Configure terminal PATH script and bare shims'\n\
          \x20       'completions:Print or install shell auto-completions'\n\
-         \x20       'implode:Remove xtoolbox directories cleanly'\n\
+         \x20       'uninstall:Remove xtoolbox, xsim sessions, and shell setup cleanly'\n\
          \x20       'doctor:Run host and runtime diagnostic checks'\n\
          \x20       'setup:Run or preview onboarding'\n\
          \x20       'apple:Sign in, browse, download, or import Apple Artifacts'\n\
@@ -337,6 +340,8 @@ fn render_zsh() -> String {
          \x20           compadd -- {ENV_SUBCOMMANDS} --json --refresh --help ;;\n\
          \x20       completions)\n\
          \x20           compadd -- {COMPLETION_SUBCOMMANDS} --shell --json --help ;;\n\
+         \x20       uninstall|implode)\n\
+         \x20           compadd -- {UNINSTALL_FLAGS} ;;\n\
          \x20       apple)\n\
          \x20           compadd -- {APPLE_SUBCOMMANDS} --json --kind --arch --help ;;\n\
          \x20       *)\n\
@@ -376,6 +381,18 @@ fn render_fish() -> String {
             comp,
         );
     }
+    out.push_str(
+        "complete -c xtoolbox -n '__fish_seen_subcommand_from uninstall implode' -s y -l yes -d 'Skip confirmation prompt'\n",
+    );
+    out.push_str(
+        "complete -c xtoolbox -n '__fish_seen_subcommand_from uninstall implode' -l profile -r -d 'Explicit shell profile to clean'\n",
+    );
+    out.push_str(
+        "complete -c xtoolbox -n '__fish_seen_subcommand_from uninstall implode' -l purge-images -d 'Also remove xsim-runtime OCI images'\n",
+    );
+    out.push_str(
+        "complete -c xtoolbox -n '__fish_seen_subcommand_from uninstall implode' -l keep-keyring -d 'Keep saved OS keyring entries'\n",
+    );
     out.push_str("complete -c xtoolbox -s h -l help -d 'Show help'\n");
     out.push_str("complete -c xtoolbox -s V -l version -d 'Print version'\n");
     out.push_str("complete -c xtoolbox -l json -d 'Emit JSON output'\n");
@@ -401,6 +418,7 @@ fn render_nushell() -> String {
          export extern \"xtoolbox rollback\" [ component: string@\"nu-complete xtoolbox components\", --json ]\n\
          export extern \"xtoolbox env setup\" [ --refresh, --shell: string, --json ]\n\
          export extern \"xtoolbox completions install\" [ --shell: string@\"nu-complete xtoolbox shells\", --config-only, --json ]\n\
+         export extern \"xtoolbox uninstall\" [ --yes(-y), --profile: path, --purge-images, --keep-keyring, --json ]\n\
          export extern \"xtoolbox apple catalog\" [ --kind: string@\"nu-complete xtoolbox apple-kind\", --json ]\n\
          export extern \"xtoolbox apple download\" [ version: string, --kind: string@\"nu-complete xtoolbox apple-kind\", --arch: string, --account: string, --json ]\n\
          export extern \"xtoolbox apple import\" [ path: path, --yes, --json ]\n\
@@ -464,6 +482,7 @@ mod tests {
             let script = render_completion_script(shell);
             assert!(script.contains("xtoolbox"));
             assert!(script.contains("completions"));
+            assert!(script.contains("uninstall"));
 
             let iso = install_completion(shell, &paths, Some(&fake_home), true).unwrap();
             assert_eq!(iso.installed_path, iso.config_copy_path);

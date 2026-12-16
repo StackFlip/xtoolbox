@@ -932,6 +932,18 @@ pub trait KeyringBackend: fmt::Debug {
     ///
     /// Returns [`CoreError::KeyringUnavailable`] on backend failure.
     fn clear_session(&self, account: &str) -> Result<(), CoreError>;
+
+    /// Removes all persisted `xtoolbox` Apple Account sessions if supported by the backend.
+    ///
+    /// Returns `Ok(true)` when a service-wide clear was executed, or `Ok(false)` when
+    /// only per-account clearing via [`Self::clear_session`] is supported.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::KeyringUnavailable`] on backend failure.
+    fn clear_all_sessions(&self) -> Result<bool, CoreError> {
+        Ok(false)
+    }
 }
 
 /// Persists session cookies only when [`KeyringBackend::availability`] reports `available`.
@@ -1241,6 +1253,55 @@ impl KeyringBackend for OsKeyring {
         }
         Err(keyring_error("could not clear Apple Account session"))
     }
+
+    fn clear_all_sessions(&self) -> Result<bool, CoreError> {
+        let availability = self.availability();
+        if !availability.available {
+            return Err(keyring_error(availability.reason));
+        }
+        let bin = self
+            .executable()
+            .ok_or_else(|| keyring_error("keyring executable disappeared"))?;
+        match self.env.os.as_str() {
+            "linux" => clear_all_secret_service(&bin, &self.env),
+            "macos" => clear_all_macos_keychain(&bin),
+            _ => Ok(false),
+        }
+    }
+}
+
+fn clear_all_secret_service(bin: &Path, env: &KeyringProbeEnv) -> Result<bool, CoreError> {
+    let mut command = Command::new(bin);
+    configure_secret_service(&mut command, env)?;
+    command.args(["clear", "service", KEYRING_SERVICE_NAME]);
+    let output = run_command_with_stdin_bounded(&mut command, Zeroizing::new(Vec::new()))?;
+    if output.status.success() {
+        return Ok(true);
+    }
+    Err(keyring_error(
+        "could not clear xtoolbox Apple Account sessions",
+    ))
+}
+
+fn clear_all_macos_keychain(bin: &Path) -> Result<bool, CoreError> {
+    const MACOS_KEYCHAIN_CLEAR_MAX: usize = 16;
+    let mut deleted_any = false;
+    for _ in 0..MACOS_KEYCHAIN_CLEAR_MAX {
+        let mut command = Command::new(bin);
+        command.args(["delete-generic-password", "-s", KEYRING_SERVICE_NAME]);
+        let output = run_command_with_stdin_bounded(&mut command, Zeroizing::new(Vec::new()))?;
+        if output.status.success() {
+            deleted_any = true;
+            continue;
+        }
+        if output.status.code() == Some(44) && output.stdout.is_empty() {
+            return Ok(deleted_any);
+        }
+        return Err(keyring_error(
+            "could not clear xtoolbox Apple Account sessions",
+        ));
+    }
+    Ok(deleted_any)
 }
 
 fn keyring_error(reason: impl Into<String>) -> CoreError {
@@ -2190,5 +2251,42 @@ esac"#
             .unwrap_err();
         assert!(matches!(mac_err, CoreError::KeyringUnavailable { .. }));
         assert!(!mac_err.to_string().contains(secret_marker));
+    }
+
+    #[test]
+    fn clear_all_sessions_sweeps_linux_and_macos_service_entries() {
+        let (dir, _listener, backend) = mock_keyring(
+            "linux",
+            "secret-tool",
+            r#"
+case "$1" in
+  lookup) exit 1 ;;
+  clear)
+    test "$2" = "service" && test "$3" = "xtoolbox-apple-account" && test "$#" -eq 3 || exit 2
+    : > cleared_all
+    exit 0 ;;
+esac"#,
+        );
+        assert!(backend.clear_all_sessions().unwrap());
+        assert!(dir.path().join("cleared_all").is_file());
+
+        let (mac_dir, _mac_listener, mac_backend) = mock_keyring(
+            "macos",
+            "security",
+            r#"
+case "$1" in
+  show-keychain-info) exit 0 ;;
+  delete-generic-password)
+    if test -f item2; then /bin/rm item2; exit 0; fi
+    if test -f item1; then /bin/rm item1; exit 0; fi
+    exit 44 ;;
+esac"#,
+        );
+        fs::write(mac_dir.path().join("item1"), "").unwrap();
+        fs::write(mac_dir.path().join("item2"), "").unwrap();
+        assert!(mac_backend.clear_all_sessions().unwrap());
+        assert!(!mac_dir.path().join("item1").exists());
+        assert!(!mac_dir.path().join("item2").exists());
+        assert!(!mac_backend.clear_all_sessions().unwrap());
     }
 }

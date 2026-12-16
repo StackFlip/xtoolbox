@@ -1,4 +1,5 @@
-//! Stage 1.3 management CLI commands (`env` and `implode`), each supporting `--json`.
+//! Stage 1.3 management CLI commands (`env`, `completions`, and `uninstall` / `implode`),
+//! each supporting `--json`.
 
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
@@ -7,13 +8,15 @@ use std::process::ExitCode;
 use serde::Serialize;
 
 use xtoolbox_core::PRODUCT_NAME;
+use xtoolbox_core::apple_auth::OsKeyring;
 use xtoolbox_core::completions::{
     CompletionInstallOutcome, CompletionShell, ShellDetectionEnv, detect_current_shell,
     install_completion, render_completion_script,
 };
 use xtoolbox_core::env_setup::{
-    EnvSetupOptions, EnvSetupOutcome, EnvShimOutcome, ImplodeOptions, ImplodeOutcome, ShellKind,
-    implode, set_bare_shims, setup_env,
+    EnvSetupOptions, EnvSetupOutcome, EnvShimOutcome, ShellKind, SystemUninstallRunner,
+    UninstallEnv, UninstallOptions, UninstallOutcome, set_bare_shims, setup_env,
+    uninstall_with_hooks,
 };
 use xtoolbox_core::paths::{EnvSnapshot, ToolboxPaths};
 
@@ -163,14 +166,16 @@ fn emit_completions_install(
     ExitCode::SUCCESS
 }
 
-/// Executes `xtoolbox implode [-y|--yes] [--profile <path>...] [--json]`.
-pub fn cmd_implode(
+/// Executes `xtoolbox uninstall [-y|--yes] [--profile <path>...] [--purge-images] [--keep-keyring] [--json]`
+/// (and backward-compatible alias `xtoolbox implode`).
+pub fn cmd_uninstall(
+    command_name: &str,
     args: &[String],
     paths: &ToolboxPaths,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> ExitCode {
-    let parsed = match parse_implode_args(args) {
+    let parsed = match parse_uninstall_args(command_name, args) {
         Ok(opts) => opts,
         Err(msg) => return fail_msg(stderr, &msg),
     };
@@ -178,19 +183,25 @@ pub fn cmd_implode(
     let confirmed = if parsed.yes {
         true
     } else if !parsed.json && io::stdin().is_terminal() {
-        prompt_implode_confirmation(stderr)
+        prompt_uninstall_confirmation(stderr)
     } else {
         false
     };
 
-    let options = ImplodeOptions {
+    let env_snap = UninstallEnv::from_process();
+    let runner = SystemUninstallRunner::new(env_snap.path_env.clone());
+    let keyring = OsKeyring::from_process();
+    let options = UninstallOptions {
         confirmed,
-        user_home_guard: EnvSnapshot::from_process().home,
-        profile_paths: parsed.profile_paths,
+        user_home_guard: env_snap.home,
+        path_env: env_snap.path_env,
+        xdg_data_home: env_snap.xdg_data_home,
+        install_bin_dir: env_snap.install_bin_dir,
+        ..parsed.options
     };
 
-    match implode(paths, &options) {
-        Ok(outcome) => emit_implode(&outcome, parsed.json, stdout, stderr),
+    match uninstall_with_hooks(paths, &options, &runner, Some(&keyring)) {
+        Ok(outcome) => emit_uninstall(&outcome, parsed.json, stdout, stderr),
         Err(err) => {
             write_line(stderr, format_args!("{PRODUCT_NAME}: {err}"));
             ExitCode::from(EXIT_UNAVAILABLE)
@@ -272,45 +283,46 @@ fn parse_env_setup_args(args: &[String]) -> Result<(EnvSetupOptions, bool), Stri
     Ok((options, json))
 }
 
-struct ParsedImplodeArgs {
+struct ParsedUninstallArgs {
     yes: bool,
     json: bool,
-    profile_paths: Vec<PathBuf>,
+    options: UninstallOptions,
 }
 
-fn parse_implode_args(args: &[String]) -> Result<ParsedImplodeArgs, String> {
+fn parse_uninstall_args(
+    command_name: &str,
+    args: &[String],
+) -> Result<ParsedUninstallArgs, String> {
     let mut yes = false;
     let mut json = false;
-    let mut profile_paths = Vec::new();
+    let mut options = UninstallOptions::default();
     let mut idx: usize = 0;
 
     while let Some(arg) = args.get(idx).map(String::as_str) {
         match arg {
             "-y" | "--yes" => yes = true,
             "--json" => json = true,
+            "--purge-images" => options.purge_images = true,
+            "--keep-keyring" => options.keep_keyring = true,
             "--profile" => {
                 idx = idx.saturating_add(1);
                 let val = args
                     .get(idx)
                     .filter(|p| !p.is_empty())
                     .ok_or_else(|| String::from("--profile requires a file path"))?;
-                if profile_paths.len() >= IMPLODE_PROFILES_MAX {
+                if options.profile_paths.len() >= IMPLODE_PROFILES_MAX {
                     return Err(format!(
                         "too many --profile arguments (max {IMPLODE_PROFILES_MAX})"
                     ));
                 }
-                profile_paths.push(PathBuf::from(val));
+                options.profile_paths.push(PathBuf::from(val));
             }
-            other => return Err(format!("unknown argument '{other}' for implode")),
+            other => return Err(format!("unknown argument '{other}' for {command_name}")),
         }
         idx = idx.saturating_add(1);
     }
 
-    Ok(ParsedImplodeArgs {
-        yes,
-        json,
-        profile_paths,
-    })
+    Ok(ParsedUninstallArgs { yes, json, options })
 }
 
 fn parse_json_only(args: &[String], cmd: &str) -> Result<bool, String> {
@@ -325,11 +337,12 @@ fn parse_json_only(args: &[String], cmd: &str) -> Result<bool, String> {
     Ok(json)
 }
 
-fn prompt_implode_confirmation(stderr: &mut dyn Write) -> bool {
+fn prompt_uninstall_confirmation(stderr: &mut dyn Write) -> bool {
     write_raw(
         stderr,
         format_args!(
-            "{PRODUCT_NAME}: this deletes all xtoolbox data, cache, config, and state directories.\n\
+            "{PRODUCT_NAME}: this stops running xsim sessions, removes xtoolbox data, cache, \
+             config, and state directories, and cleans shell/desktop/keyring entries.\n\
              Type 'yes' to confirm: "
         ),
     );
@@ -412,8 +425,8 @@ fn emit_env_toggle(
     ExitCode::SUCCESS
 }
 
-fn emit_implode(
-    outcome: &ImplodeOutcome,
+fn emit_uninstall(
+    outcome: &UninstallOutcome,
     json: bool,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
@@ -421,6 +434,7 @@ fn emit_implode(
     if json {
         return emit_json(outcome, stdout, stderr);
     }
+    emit_uninstall_runtime_summary(outcome, stdout);
     if outcome.removed_dirs.is_empty() {
         write_line(
             stdout,
@@ -438,7 +452,70 @@ fn emit_implode(
             format_args!("Cleaned profile block: {}", profile.display()),
         );
     }
+    for file in &outcome.removed_desktop_files {
+        write_line(
+            stdout,
+            format_args!("Removed desktop entry: {}", file.display()),
+        );
+    }
+    for link in &outcome.removed_external_symlinks {
+        write_line(
+            stdout,
+            format_args!("Removed external symlink: {}", link.display()),
+        );
+    }
+    for warning in &outcome.warnings {
+        write_line(stderr, format_args!("{PRODUCT_NAME}: warning: {warning}"));
+    }
     ExitCode::SUCCESS
+}
+
+fn emit_uninstall_runtime_summary(outcome: &UninstallOutcome, stdout: &mut dyn Write) {
+    if outcome.xsim_shutdown_attempted {
+        write_line(stdout, format_args!("Stopped running xsim sessions."));
+    }
+    if !outcome.removed_containers.is_empty() {
+        write_line(
+            stdout,
+            format_args!(
+                "Removed {} xsim container(s): {}",
+                outcome.removed_container_count,
+                outcome.removed_containers.join(", ")
+            ),
+        );
+    }
+    if outcome.purge_images_requested {
+        if outcome.removed_images.is_empty() {
+            write_line(
+                stdout,
+                format_args!("No xsim-runtime OCI images were found to purge."),
+            );
+        } else {
+            write_line(
+                stdout,
+                format_args!(
+                    "Removed xsim-runtime OCI image(s): {}",
+                    outcome.removed_images.join(", ")
+                ),
+            );
+        }
+    } else {
+        write_line(
+            stdout,
+            format_args!("Kept xsim-runtime OCI images (pass --purge-images to remove them)."),
+        );
+    }
+    if outcome.keyring.kept {
+        write_line(
+            stdout,
+            format_args!("Kept OS keyring entries (--keep-keyring)."),
+        );
+    } else if !outcome.keyring.cleared_accounts.is_empty() || outcome.keyring.cleared_service {
+        write_line(
+            stdout,
+            format_args!("Cleared saved Apple Account entries from the OS keyring."),
+        );
+    }
 }
 
 fn emit_json<T: Serialize>(value: &T, stdout: &mut dyn Write, stderr: &mut dyn Write) -> ExitCode {

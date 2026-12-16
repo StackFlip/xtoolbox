@@ -160,7 +160,9 @@ fn run_toolbox(
         "update" => commands::cmd_update(tail, paths, stdout, stderr),
         "env" => cmd_stage1::cmd_env(tail, paths, stdout, stderr),
         "completions" => cmd_stage1::cmd_completions(tail, paths, stdout, stderr),
-        "implode" => cmd_stage1::cmd_implode(tail, paths, stdout, stderr),
+        "uninstall" | "implode" => {
+            cmd_stage1::cmd_uninstall(subcommand, tail, paths, stdout, stderr)
+        }
         "apple" => cmd_stage2::cmd_apple(tail, paths, stdout, stderr),
         "doctor" => cmd_stage2::cmd_doctor(tail, paths, stdout, stderr),
         "setup" => cmd_stage2::cmd_setup(tail, paths, stdout, stderr),
@@ -196,7 +198,10 @@ fn run_toolbox(
 }
 
 fn should_emit_update_notice(subcommand: &str, tail: &[String]) -> bool {
-    if matches!(subcommand, "implode" | "serve" | "rpc" | "mcp" | "hub") {
+    if matches!(
+        subcommand,
+        "uninstall" | "implode" | "serve" | "rpc" | "mcp" | "hub"
+    ) {
         return false;
     }
     if tail
@@ -305,7 +310,7 @@ fn help_text() -> String {
          \x20   unpin <component> [--json]          Remove a component version pin\n\
          \x20   env <setup|on|off> [--json]         Configure shell PATH snippets and bare shims\n\
          \x20   completions <bash|zsh|fish|nushell|install> [--json]  Print or install shell completions\n\
-         \x20   implode [-y|--yes] [--json]         Remove xtoolbox directories cleanly\n\
+         \x20   uninstall [-y|--yes] [--profile <path>...] [--purge-images] [--keep-keyring] [--json]  Remove xtoolbox cleanly (alias: implode)\n\
          \x20   doctor [--json]                     Run host, component, OCI engine, and runtime checks\n\
          \x20   setup [--engine podman|docker] [--ios-runtime <ver>] [--xcode <ver>] [--dry-run] [--allow-unverified] [--redo <step>] [--json]  Run or preview onboarding\n\
          \x20   apple <command> [--help]            Sign in, browse, download, or manage Apple Artifacts\n\
@@ -416,5 +421,7 @@ mod tests {
             Channel::Nightly,
             100_010
         ));
+        assert!(!should_emit_update_notice("uninstall", &[]));
+        assert!(!should_emit_update_notice("implode", &[]));
     }
 }

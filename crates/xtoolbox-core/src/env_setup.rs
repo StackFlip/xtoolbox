@@ -1,16 +1,25 @@
-//! Shell environment snippets, optional bare `Shim` toggling, and safe `implode`
-//! (ADR-001 & ADR-002).
+//! Shell environment snippets, optional bare `Shim` toggling, and safe `uninstall`
+//! (backward-compatible alias: `implode`) (ADR-001 & ADR-002).
 
+use std::ffi::OsString;
+use std::fmt;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
 use crate::CoreError;
+use crate::apple_auth::{KeyringBackend, validate_keyring_account};
 use crate::atomic::{read_bounded, write_atomic};
-use crate::config::ToolboxConfig;
+use crate::config::{CONFIG_BYTES_MAX, ToolboxConfig};
+use crate::doctor::find_executable_in_os_path;
+use crate::manifest::ComponentId;
 use crate::paths::ToolboxPaths;
 use crate::store::ComponentStore;
+use crate::swift::{IsolatedSwiftlyProvider, run_command_bounded};
+use crate::xsim::ENV_XSIM_CONFIG_DIR;
 
 /// Opening fence line for managed shell profile blocks.
 pub const ENV_FENCE_START: &str = "# >>> xtoolbox env >>>";
@@ -20,6 +29,36 @@ pub const ENV_FENCE_END: &str = "# <<< xtoolbox env <<<";
 
 /// Maximum shell profile size read into memory (1 MiB).
 pub const PROFILE_BYTES_MAX: u64 = 1_048_576;
+
+/// Maximum `CONFIG/desktop.toml` size inspected during uninstall (16 KiB).
+const DESKTOP_PREFS_BYTES_MAX: u64 = 16_384;
+
+/// Maximum container IDs collected per OCI engine during uninstall.
+pub const UNINSTALL_CONTAINERS_MAX: usize = 256;
+
+/// Maximum OCI image lines inspected per engine during `--purge-images`.
+pub const UNINSTALL_IMAGES_MAX: usize = 256;
+
+/// Maximum saved Apple Account identifiers collected for keyring cleanup.
+pub const UNINSTALL_KEYRING_ACCOUNTS_MAX: usize = 16;
+
+/// Bounded timeout in seconds for best-effort uninstall subprocesses.
+pub const UNINSTALL_CMD_TIMEOUT_SECS: u64 = 30;
+
+/// Bounded timeout in seconds for `podman unshare rm -rf` fallback removal.
+pub const UNINSTALL_UNSHARE_TIMEOUT_SECS: u64 = 60;
+
+const DESKTOP_ENTRY_REL_PATH: &str = "applications/dev.stackflip.xtoolbox.desktop";
+const DESKTOP_ICON_REL_PATH: &str = "icons/hicolor/scalable/apps/dev.stackflip.xtoolbox.svg";
+const DEFAULT_SHELL_PROFILES: [&str; 5] = [
+    ".bashrc",
+    ".zshrc",
+    ".bash_profile",
+    ".profile",
+    ".config/fish/config.fish",
+];
+const EXTERNAL_BIN_SYMLINK_NAMES: [&str; 3] = ["xtoolbox", "xdev", "xsim"];
+const OCI_ENGINE_NAMES: [&str; 2] = ["podman", "docker"];
 
 /// Supported shell syntax families for environment snippets and profile blocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,25 +138,184 @@ pub struct EnvShimOutcome {
     pub snippets: EnvSnippetPaths,
 }
 
-/// Options controlling [`implode`].
+/// Output captured from a bounded external command executed during [`uninstall`].
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct ImplodeOptions {
-    /// Must be `true` or [`implode`] refuses to delete any directories.
-    pub confirmed: bool,
-    /// Explicit user home directory guard (protects `$HOME`, `.config/xtool`, `.swiftpm`).
-    pub user_home_guard: Option<PathBuf>,
-    /// Explicit shell profile files from which `# >>> xtoolbox env >>>` blocks are stripped.
-    pub profile_paths: Vec<PathBuf>,
+pub struct UninstallCommandOutput {
+    /// Whether the command exited with status 0 and did not time out.
+    pub success: bool,
+    /// Process exit code when available.
+    pub exit_code: Option<i32>,
+    /// Bounded captured standard output.
+    pub stdout: String,
+    /// Bounded captured standard error.
+    pub stderr: String,
+    /// Whether the subprocess timed out and was terminated.
+    pub timed_out: bool,
 }
 
-/// Summary of directories and profile blocks removed by [`implode`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ImplodeOutcome {
+/// Injectable process seam for [`uninstall_with_hooks`] so unit tests remain 100% offline.
+pub trait UninstallCommandRunner: fmt::Debug {
+    /// Locates an executable by bare name (for example `"podman"` or `"docker"`).
+    fn find_executable(&self, name: &str) -> Option<PathBuf>;
+
+    /// Executes `program` with `args`, optional environment pairs, and a hard timeout.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Io`] if spawning or waiting on the subprocess fails.
+    fn run_command(
+        &self,
+        program: &Path,
+        args: &[String],
+        envs: &[(&str, PathBuf)],
+        timeout_secs: u64,
+    ) -> Result<UninstallCommandOutput, CoreError>;
+}
+
+/// Production [`UninstallCommandRunner`] backed by bounded OS subprocesses.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SystemUninstallRunner {
+    path_env: Option<OsString>,
+}
+
+impl SystemUninstallRunner {
+    /// Constructs a system runner searching only the explicit `path_env`.
+    #[must_use]
+    pub const fn new(path_env: Option<OsString>) -> Self {
+        Self { path_env }
+    }
+}
+
+impl UninstallCommandRunner for SystemUninstallRunner {
+    fn find_executable(&self, name: &str) -> Option<PathBuf> {
+        find_executable_in_os_path(name, self.path_env.as_deref())
+    }
+
+    fn run_command(
+        &self,
+        program: &Path,
+        args: &[String],
+        envs: &[(&str, PathBuf)],
+        timeout_secs: u64,
+    ) -> Result<UninstallCommandOutput, CoreError> {
+        let mut command = Command::new(program);
+        command.args(args);
+        for (key, value) in envs {
+            command.env(key, value);
+        }
+        let output = run_command_bounded(&mut command, timeout_secs)?;
+        Ok(UninstallCommandOutput {
+            success: output.success,
+            exit_code: output.exit_code,
+            stdout: output.stdout,
+            stderr: output.stderr,
+            timed_out: output.timed_out,
+        })
+    }
+}
+
+/// Process environment snapshot captured once at the CLI boundary for [`uninstall`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct UninstallEnv {
+    /// `HOME` directory path.
+    pub home: Option<PathBuf>,
+    /// `PATH` used for `podman`/`docker` discovery.
+    pub path_env: Option<OsString>,
+    /// `XDG_DATA_HOME` directory path.
+    pub xdg_data_home: Option<PathBuf>,
+    /// `XTOOLBOX_INSTALL_BIN_DIR` directory path.
+    pub install_bin_dir: Option<PathBuf>,
+}
+
+impl UninstallEnv {
+    /// Captures uninstall-related environment variables once at the process boundary.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "process-boundary snapshot of uninstall environment variables"
+    )]
+    #[must_use]
+    pub fn from_process() -> Self {
+        Self {
+            home: std::env::var_os("HOME").map(PathBuf::from),
+            path_env: std::env::var_os("PATH"),
+            xdg_data_home: std::env::var_os("XDG_DATA_HOME").map(PathBuf::from),
+            install_bin_dir: std::env::var_os("XTOOLBOX_INSTALL_BIN_DIR")
+                .filter(|val| !val.is_empty())
+                .map(PathBuf::from),
+        }
+    }
+}
+
+/// Options controlling [`uninstall`] (and backward-compatible alias [`implode`]).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct UninstallOptions {
+    /// Must be `true` or [`uninstall`] refuses to delete any directories.
+    pub confirmed: bool,
+    /// Explicit user home directory guard (protects `$HOME`, `.config/xtool`, `.swiftpm`)
+    /// and base for default shell profile and desktop entry discovery.
+    pub user_home_guard: Option<PathBuf>,
+    /// Explicit shell profile files from which `# >>> xtoolbox env >>>` blocks are stripped.
+    /// When empty and `user_home_guard` is set, standard default profiles are auto-detected.
+    pub profile_paths: Vec<PathBuf>,
+    /// Remove `xsim-runtime` OCI images (`ghcr.io/stackflip/xsim-runtime` and
+    /// `localhost/xsim-runtime`) via `podman`/`docker`. Disabled by default.
+    pub purge_images: bool,
+    /// Keep saved Apple Account entries in the OS keyring instead of clearing them.
+    pub keep_keyring: bool,
+    /// Optional `PATH` value used to locate `podman` and `docker`.
+    pub path_env: Option<OsString>,
+    /// Optional `XDG_DATA_HOME` path used to locate user desktop launcher/icon files.
+    pub xdg_data_home: Option<PathBuf>,
+    /// Optional `XTOOLBOX_INSTALL_BIN_DIR` path inspected for `DATA`-pointing symlinks.
+    pub install_bin_dir: Option<PathBuf>,
+}
+
+/// Backward-compatible alias for [`UninstallOptions`].
+pub type ImplodeOptions = UninstallOptions;
+
+/// Summary of OS keyring cleanup performed during [`uninstall`].
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyringCleanupOutcome {
+    /// Whether `--keep-keyring` preserved OS keyring entries.
+    pub kept: bool,
+    /// Saved Apple Account identifiers cleared from the OS keyring (non-secret labels).
+    pub cleared_accounts: Vec<String>,
+    /// Whether a service-wide OS keyring sweep succeeded.
+    pub cleared_service: bool,
+}
+
+/// Summary of directories, sessions, containers, images, profiles, keyring entries,
+/// desktop launchers, and external symlinks cleaned by [`uninstall`].
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UninstallOutcome {
     /// `xtoolbox`-owned root directories deleted.
     pub removed_dirs: Vec<PathBuf>,
+    /// Validated directories removed via rootless `podman unshare rm -rf` fallback.
+    pub podman_unshare_dirs: Vec<PathBuf>,
     /// Shell profile files from which fenced `xtoolbox` blocks were removed.
     pub cleaned_profiles: Vec<PathBuf>,
+    /// Whether `<DATA>/tools/xsim/.../xsim simctl shutdown all` was attempted.
+    pub xsim_shutdown_attempted: bool,
+    /// Container IDs matching `xsim-*` removed via `podman`/`docker`.
+    pub removed_containers: Vec<String>,
+    /// Number of `xsim-*` containers removed (`removed_containers.len()`).
+    pub removed_container_count: u64,
+    /// Whether `--purge-images` was requested.
+    pub purge_images_requested: bool,
+    /// `xsim-runtime` OCI image references removed when `--purge-images` was requested.
+    pub removed_images: Vec<String>,
+    /// OS keyring cleanup summary (never contains cookies or secrets).
+    pub keyring: KeyringCleanupOutcome,
+    /// User desktop launcher and icon files removed.
+    pub removed_desktop_files: Vec<PathBuf>,
+    /// External `XTOOLBOX_INSTALL_BIN_DIR` symlinks pointing into `DATA` that were removed.
+    pub removed_external_symlinks: Vec<PathBuf>,
+    /// Non-fatal best-effort warnings encountered during uninstall.
+    pub warnings: Vec<String>,
 }
+
+/// Backward-compatible alias for [`UninstallOutcome`].
+pub type ImplodeOutcome = UninstallOutcome;
 
 /// Escapes `raw` as a single-quoted `POSIX` shell string.
 #[must_use]
@@ -460,7 +658,9 @@ pub fn set_bare_shims(paths: &ToolboxPaths, enabled: bool) -> Result<EnvShimOutc
     })
 }
 
-/// Removes `xtoolbox`-owned `DATA`, `CACHE`, `CONFIG`, and `STATE` directories safely.
+/// Removes `xtoolbox`-owned `DATA`, `CACHE`, `CONFIG`, and `STATE` directories safely,
+/// stopping `xsim` sessions/containers, cleaning shell profiles, keyring entries,
+/// desktop launchers, and external bin symlinks.
 ///
 /// Refuses without `options.confirmed == true` or if any target path resolves to
 /// `/`, `$HOME`, `$HOME/.config/xtool`, or `$HOME/.swiftpm` (or an ancestor thereof).
@@ -469,10 +669,39 @@ pub fn set_bare_shims(paths: &ToolboxPaths, enabled: bool) -> Result<EnvShimOutc
 ///
 /// Returns [`CoreError::ImplodeRefused`] on unconfirmed or unsafe targets, or
 /// [`CoreError::Io`] / [`CoreError::FileTooLarge`] on profile/filesystem failure.
+pub fn uninstall(
+    paths: &ToolboxPaths,
+    options: &UninstallOptions,
+) -> Result<UninstallOutcome, CoreError> {
+    let runner = SystemUninstallRunner::new(options.path_env.clone());
+    uninstall_with_hooks(paths, options, &runner, None)
+}
+
+/// Backward-compatible alias for [`uninstall`].
+///
+/// # Errors
+///
+/// Propagates all errors from [`uninstall`].
 pub fn implode(
     paths: &ToolboxPaths,
     options: &ImplodeOptions,
 ) -> Result<ImplodeOutcome, CoreError> {
+    uninstall(paths, options)
+}
+
+/// Executes [`uninstall`] using injected command runner and optional OS keyring seams.
+///
+/// # Errors
+///
+/// Returns [`CoreError::ImplodeRefused`] on unconfirmed or unsafe targets, or
+/// [`CoreError::Io`] / [`CoreError::FileTooLarge`] / [`CoreError::ConfigInvalid`]
+/// on explicit profile or filesystem failure.
+pub fn uninstall_with_hooks(
+    paths: &ToolboxPaths,
+    options: &UninstallOptions,
+    runner: &dyn UninstallCommandRunner,
+    keyring: Option<&dyn KeyringBackend>,
+) -> Result<UninstallOutcome, CoreError> {
     if !options.confirmed {
         return Err(CoreError::ImplodeRefused {
             message: String::from(
@@ -486,17 +715,63 @@ pub fn implode(
         validate_implode_target(target, kinds, options.user_home_guard.as_deref())?;
     }
 
-    let cleaned_profiles = clean_profile_files(&options.profile_paths)?;
-    let mut removed_dirs = Vec::new();
-    for (_, target) in targets {
-        if remove_target_root(&target)? {
-            removed_dirs.push(target);
-        }
-    }
+    let mut warnings = Vec::new();
+    let cleaned_profiles = if options.profile_paths.is_empty() {
+        clean_default_profile_files(options.user_home_guard.as_deref(), &mut warnings)
+    } else {
+        clean_profile_files(&options.profile_paths)?
+    };
 
-    Ok(ImplodeOutcome {
+    let saved_accounts = collect_saved_apple_accounts(paths);
+    let canon_data_dir = canonicalize_best_effort(paths.data_dir());
+
+    let xsim_shutdown_attempted = stop_xsim_sessions(paths, &canon_data_dir, runner, &mut warnings);
+    let removed_containers = remove_xsim_containers(runner, &mut warnings);
+    let removed_container_count = u64::try_from(removed_containers.len()).unwrap_or(u64::MAX);
+    let removed_images = if options.purge_images {
+        purge_xsim_images(runner, &mut warnings)
+    } else {
+        Vec::new()
+    };
+
+    let keyring_outcome = if options.keep_keyring {
+        KeyringCleanupOutcome {
+            kept: true,
+            ..KeyringCleanupOutcome::default()
+        }
+    } else {
+        clean_keyring_entries(&saved_accounts, keyring, &mut warnings)
+    };
+
+    let removed_external_symlinks = clean_external_bin_symlinks(
+        options.install_bin_dir.as_deref(),
+        paths.data_dir(),
+        &canon_data_dir,
+        options.user_home_guard.as_deref(),
+        &mut warnings,
+    );
+    let removed_desktop_files = clean_desktop_entries(
+        options.xdg_data_home.as_deref(),
+        options.user_home_guard.as_deref(),
+        &mut warnings,
+    );
+
+    let (removed_dirs, podman_unshare_dirs) =
+        remove_validated_targets(targets, options.user_home_guard.as_deref(), runner)?;
+
+    Ok(UninstallOutcome {
         removed_dirs,
+        podman_unshare_dirs,
         cleaned_profiles,
+        xsim_shutdown_attempted,
+        removed_containers,
+        removed_container_count,
+        purge_images_requested: options.purge_images,
+        removed_images,
+        keyring: keyring_outcome,
+        removed_desktop_files,
+        removed_external_symlinks,
+        warnings,
     })
 }
 
@@ -552,6 +827,483 @@ fn clean_profile_files(profile_paths: &[PathBuf]) -> Result<Vec<PathBuf>, CoreEr
         }
     }
     Ok(cleaned)
+}
+
+fn clean_default_profile_files(
+    user_home: Option<&Path>,
+    warnings: &mut Vec<String>,
+) -> Vec<PathBuf> {
+    let Some(home) = user_home.filter(|path| path.is_absolute()) else {
+        return Vec::new();
+    };
+    let mut cleaned = Vec::new();
+    for rel in DEFAULT_SHELL_PROFILES {
+        let candidate = home.join(rel);
+        let Ok(meta) = fs::symlink_metadata(&candidate) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let raw = match read_bounded(&candidate, PROFILE_BYTES_MAX) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                warnings.push(format!(
+                    "skipped shell profile '{}': {err}",
+                    candidate.display()
+                ));
+                continue;
+            }
+        };
+        let Ok(text) = String::from_utf8(raw) else {
+            warnings.push(format!(
+                "skipped non-UTF-8 shell profile '{}'",
+                candidate.display()
+            ));
+            continue;
+        };
+        let (updated, changed) = match strip_fenced_block_checked(&text) {
+            Ok(res) => res,
+            Err(err) => {
+                warnings.push(format!(
+                    "skipped shell profile '{}': {err}",
+                    candidate.display()
+                ));
+                continue;
+            }
+        };
+        if changed {
+            match write_atomic(&candidate, updated.as_bytes()) {
+                Ok(()) => cleaned.push(candidate),
+                Err(err) => warnings.push(format!(
+                    "failed to update shell profile '{}': {err}",
+                    candidate.display()
+                )),
+            }
+        }
+    }
+    cleaned
+}
+
+fn collect_saved_apple_accounts(paths: &ToolboxPaths) -> Vec<String> {
+    let mut accounts = Vec::new();
+    let files = [
+        (
+            paths.config_dir().join("desktop.toml"),
+            DESKTOP_PREFS_BYTES_MAX,
+        ),
+        (paths.config_file_path(), CONFIG_BYTES_MAX),
+    ];
+    for (file_path, limit_bytes) in files {
+        let Ok(meta) = fs::symlink_metadata(&file_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let Ok(raw) = read_bounded(&file_path, limit_bytes) else {
+            continue;
+        };
+        let Ok(text) = String::from_utf8(raw) else {
+            continue;
+        };
+        let Ok(table) = text.parse::<toml::Table>() else {
+            continue;
+        };
+        extract_account_from_toml(&table, &mut accounts);
+    }
+    accounts
+}
+
+fn extract_account_from_toml(table: &toml::Table, accounts: &mut Vec<String>) {
+    if accounts.len() >= UNINSTALL_KEYRING_ACCOUNTS_MAX {
+        return;
+    }
+    let Some(raw) = table.get("apple_account").and_then(toml::Value::as_str) else {
+        return;
+    };
+    let trimmed = raw.trim();
+    if validate_keyring_account(trimmed).is_ok()
+        && !accounts.iter().any(|existing| existing == trimmed)
+    {
+        accounts.push(trimmed.to_owned());
+    }
+}
+
+fn stop_xsim_sessions(
+    paths: &ToolboxPaths,
+    canon_data_dir: &Path,
+    runner: &dyn UninstallCommandRunner,
+    warnings: &mut Vec<String>,
+) -> bool {
+    let Some(xsim_bin) = resolve_managed_xsim_for_uninstall(paths, canon_data_dir) else {
+        return false;
+    };
+    let contract = paths.xsim_env_contract();
+    let mut envs: Vec<(&str, PathBuf)> = contract
+        .as_env_pairs()
+        .into_iter()
+        .map(|(k, v)| (k, v.to_path_buf()))
+        .collect();
+    envs.push((ENV_XSIM_CONFIG_DIR, paths.xsim_config_dir()));
+    let args = vec![
+        String::from("simctl"),
+        String::from("shutdown"),
+        String::from("all"),
+    ];
+    match runner.run_command(&xsim_bin, &args, &envs, UNINSTALL_CMD_TIMEOUT_SECS) {
+        Ok(output) if output.success => {}
+        Ok(output) if output.timed_out => {
+            warnings.push(String::from(
+                "xsim simctl shutdown all timed out; continuing uninstall",
+            ));
+        }
+        Ok(output) => {
+            warnings.push(format!(
+                "xsim simctl shutdown all exited with status {:?}; continuing uninstall",
+                output.exit_code
+            ));
+        }
+        Err(err) => {
+            warnings.push(format!(
+                "failed to run xsim simctl shutdown all: {err}; continuing uninstall"
+            ));
+        }
+    }
+    true
+}
+
+fn resolve_managed_xsim_for_uninstall(
+    paths: &ToolboxPaths,
+    canon_data_dir: &Path,
+) -> Option<PathBuf> {
+    let mut candidates = vec![
+        paths.data_dir().join("tools/xsim/current/xsim"),
+        paths.data_dir().join("tools/xsim/current/bin/xsim"),
+    ];
+    if let Ok(Some(active_bin)) = ComponentStore::new(paths)
+        .active_executable_path(ComponentId::Xsim, &IsolatedSwiftlyProvider)
+    {
+        candidates.push(active_bin);
+    }
+    for candidate in candidates {
+        let Ok(meta) = fs::symlink_metadata(&candidate) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        if let Ok(canon_cand) = fs::canonicalize(&candidate)
+            && canon_cand.starts_with(canon_data_dir)
+        {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn remove_xsim_containers(
+    runner: &dyn UninstallCommandRunner,
+    warnings: &mut Vec<String>,
+) -> Vec<String> {
+    let mut removed = Vec::new();
+    for engine in OCI_ENGINE_NAMES {
+        let Some(engine_bin) = runner.find_executable(engine) else {
+            continue;
+        };
+        let ps_args = vec![
+            String::from("ps"),
+            String::from("-aq"),
+            String::from("--filter"),
+            String::from("name=xsim-"),
+        ];
+        let ps_out =
+            match runner.run_command(&engine_bin, &ps_args, &[], UNINSTALL_CMD_TIMEOUT_SECS) {
+                Ok(out) if out.success => out,
+                Ok(out) => {
+                    warnings.push(format!(
+                        "{engine} ps for xsim-* containers failed (exit {:?}); skipping",
+                        out.exit_code
+                    ));
+                    continue;
+                }
+                Err(err) => {
+                    warnings.push(format!(
+                        "failed to query {engine} for xsim-* containers: {err}"
+                    ));
+                    continue;
+                }
+            };
+        let ids = parse_container_ids(&ps_out.stdout);
+        if ids.is_empty() {
+            continue;
+        }
+        let mut rm_args = Vec::with_capacity(ids.len().saturating_add(2));
+        rm_args.push(String::from("rm"));
+        rm_args.push(String::from("-f"));
+        rm_args.extend(ids.iter().cloned());
+        match runner.run_command(&engine_bin, &rm_args, &[], UNINSTALL_CMD_TIMEOUT_SECS) {
+            Ok(out) if out.success => {
+                for id in ids {
+                    if !removed.contains(&id) {
+                        removed.push(id);
+                    }
+                }
+            }
+            Ok(out) => warnings.push(format!(
+                "{engine} rm -f failed for xsim-* containers (exit {:?})",
+                out.exit_code
+            )),
+            Err(err) => warnings.push(format!(
+                "failed to remove {engine} xsim-* containers: {err}"
+            )),
+        }
+    }
+    removed
+}
+
+fn parse_container_ids(stdout: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    for line in stdout.lines().take(UNINSTALL_CONTAINERS_MAX) {
+        let trimmed = line.trim();
+        if is_safe_oci_token(trimmed) && !ids.iter().any(|seen| seen == trimmed) {
+            ids.push(trimmed.to_owned());
+        }
+    }
+    ids
+}
+
+fn is_safe_oci_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= 128
+        && !token.starts_with('-')
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'/'))
+}
+
+fn purge_xsim_images(
+    runner: &dyn UninstallCommandRunner,
+    warnings: &mut Vec<String>,
+) -> Vec<String> {
+    let mut removed = Vec::new();
+    for engine in OCI_ENGINE_NAMES {
+        let Some(engine_bin) = runner.find_executable(engine) else {
+            continue;
+        };
+        let list_args = vec![
+            String::from("images"),
+            String::from("--format"),
+            String::from("{{.Repository}}\t{{.Tag}}\t{{.ID}}"),
+        ];
+        let list_out =
+            match runner.run_command(&engine_bin, &list_args, &[], UNINSTALL_CMD_TIMEOUT_SECS) {
+                Ok(out) if out.success => out,
+                Ok(out) => {
+                    warnings.push(format!(
+                        "{engine} images query failed (exit {:?}); skipping image purge",
+                        out.exit_code
+                    ));
+                    continue;
+                }
+                Err(err) => {
+                    warnings.push(format!("failed to query {engine} images: {err}"));
+                    continue;
+                }
+            };
+        let refs = parse_xsim_runtime_images(&list_out.stdout);
+        if refs.is_empty() {
+            continue;
+        }
+        let mut rmi_args = Vec::with_capacity(refs.len().saturating_add(1));
+        rmi_args.push(String::from("rmi"));
+        rmi_args.extend(refs.iter().cloned());
+        match runner.run_command(&engine_bin, &rmi_args, &[], UNINSTALL_CMD_TIMEOUT_SECS) {
+            Ok(out) if out.success => {
+                for image in refs {
+                    if !removed.contains(&image) {
+                        removed.push(image);
+                    }
+                }
+            }
+            Ok(out) => warnings.push(format!(
+                "{engine} rmi failed for xsim-runtime images (exit {:?})",
+                out.exit_code
+            )),
+            Err(err) => warnings.push(format!(
+                "failed to remove {engine} xsim-runtime images: {err}"
+            )),
+        }
+    }
+    removed
+}
+
+fn parse_xsim_runtime_images(stdout: &str) -> Vec<String> {
+    let mut refs = Vec::new();
+    for line in stdout.lines().take(UNINSTALL_IMAGES_MAX) {
+        let mut parts = line.split('\t');
+        let Some(repo) = parts.next().map(str::trim) else {
+            continue;
+        };
+        let tag = parts.next().map_or("", str::trim);
+        let id = parts.next().map_or("", str::trim);
+        if !is_xsim_runtime_image_repo(repo) {
+            continue;
+        }
+        let candidate = if !tag.is_empty() && tag != "<none>" {
+            format!("{repo}:{tag}")
+        } else {
+            id.to_owned()
+        };
+        if is_safe_oci_token(&candidate) && !refs.contains(&candidate) {
+            refs.push(candidate);
+        }
+    }
+    refs
+}
+
+fn is_xsim_runtime_image_repo(repo: &str) -> bool {
+    let normalized = repo.trim().to_ascii_lowercase();
+    normalized == "ghcr.io/stackflip/xsim-runtime"
+        || normalized.starts_with("ghcr.io/stackflip/xsim-runtime/")
+        || normalized == "localhost/xsim-runtime"
+        || normalized.starts_with("localhost/xsim-runtime/")
+}
+
+fn clean_keyring_entries(
+    saved_accounts: &[String],
+    keyring: Option<&dyn KeyringBackend>,
+    warnings: &mut Vec<String>,
+) -> KeyringCleanupOutcome {
+    let Some(backend) = keyring else {
+        return KeyringCleanupOutcome::default();
+    };
+    if !backend.availability().available {
+        return KeyringCleanupOutcome::default();
+    }
+    let mut cleared_accounts = Vec::new();
+    for account in saved_accounts {
+        match backend.clear_session(account) {
+            Ok(()) => cleared_accounts.push(account.clone()),
+            Err(_) => warnings.push(format!(
+                "could not clear OS keyring entry for Apple Account '{account}'"
+            )),
+        }
+    }
+    let cleared_service = if let Ok(done) = backend.clear_all_sessions() {
+        done
+    } else {
+        warnings.push(String::from(
+            "could not sweep OS keyring service entries for xtoolbox",
+        ));
+        false
+    };
+    KeyringCleanupOutcome {
+        kept: false,
+        cleared_accounts,
+        cleared_service,
+    }
+}
+
+fn clean_external_bin_symlinks(
+    install_bin_dir: Option<&Path>,
+    data_dir: &Path,
+    canon_data_dir: &Path,
+    user_home_guard: Option<&Path>,
+    warnings: &mut Vec<String>,
+) -> Vec<PathBuf> {
+    let Some(bin_dir) = install_bin_dir.filter(|path| path.is_absolute()) else {
+        return Vec::new();
+    };
+    let mut removed = Vec::new();
+    for name in EXTERNAL_BIN_SYMLINK_NAMES {
+        let link = bin_dir.join(name);
+        if is_inside_tool_owned_dirs(&link, user_home_guard) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&link) else {
+            continue;
+        };
+        if !meta.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(raw_target) = fs::read_link(&link) else {
+            continue;
+        };
+        let resolved = if raw_target.is_absolute() {
+            raw_target
+        } else {
+            bin_dir.join(raw_target)
+        };
+        let points_into_data = resolved.starts_with(data_dir)
+            || canonicalize_best_effort(&resolved).starts_with(canon_data_dir);
+        if !points_into_data {
+            continue;
+        }
+        match fs::remove_file(&link) {
+            Ok(()) => removed.push(link),
+            Err(err) => warnings.push(format!(
+                "failed to remove external symlink '{}': {err}",
+                link.display()
+            )),
+        }
+    }
+    removed
+}
+
+fn clean_desktop_entries(
+    xdg_data_home: Option<&Path>,
+    user_home_guard: Option<&Path>,
+    warnings: &mut Vec<String>,
+) -> Vec<PathBuf> {
+    let data_root = if let Some(xdg) = xdg_data_home.filter(|path| path.is_absolute()) {
+        xdg.to_path_buf()
+    } else if let Some(home) = user_home_guard.filter(|path| path.is_absolute()) {
+        home.join(".local/share")
+    } else {
+        return Vec::new();
+    };
+    let mut removed = Vec::new();
+    for rel in [DESKTOP_ENTRY_REL_PATH, DESKTOP_ICON_REL_PATH] {
+        let candidate = data_root.join(rel);
+        if candidate
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+            || is_inside_tool_owned_dirs(&candidate, user_home_guard)
+        {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&candidate) else {
+            continue;
+        };
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            continue;
+        }
+        match fs::remove_file(&candidate) {
+            Ok(()) => removed.push(candidate),
+            Err(err) => warnings.push(format!(
+                "failed to remove desktop file '{}': {err}",
+                candidate.display()
+            )),
+        }
+    }
+    removed
+}
+
+fn is_inside_tool_owned_dirs(path: &Path, user_home_guard: Option<&Path>) -> bool {
+    let Some(home) = user_home_guard else {
+        return false;
+    };
+    let xtool_dir = home.join(".config").join("xtool");
+    let swiftpm_dir = home.join(".swiftpm");
+    let c_path = canonicalize_best_effort(path);
+    for tool_owned in [&xtool_dir, &swiftpm_dir] {
+        let c_owned = canonicalize_best_effort(tool_owned);
+        if path.starts_with(tool_owned) || c_path.starts_with(&c_owned) {
+            return true;
+        }
+    }
+    false
 }
 
 fn collect_implode_targets(paths: &ToolboxPaths) -> Vec<(Vec<RootKind>, PathBuf)> {
@@ -745,6 +1497,11 @@ fn is_allowed_root_entry(name: &str, kinds: &[RootKind]) -> bool {
         "apple",
         "apple-store",
         "runtimes",
+        "sdk",
+        "sdk-free",
+        "darwin.artifactbundle",
+        "sf-symbols",
+        "fonts",
         ".install-complete.json",
     ];
     const CONFIG_ENTRIES: &[&str] = &[
@@ -753,14 +1510,26 @@ fn is_allowed_root_entry(name: &str, kinds: &[RootKind]) -> bool {
         "desktop.toml",
         "env",
         "env.fish",
+        "xsim",
+        "sdk-mode.json",
     ];
     const CACHE_ENTRIES: &[&str] = &[
         "manifest.json",
         "manifest.json.minisig",
         "update-check.json",
         "downloads",
+        "lldb-ios",
+        "screenshots",
     ];
-    const STATE_ENTRIES: &[&str] = &["locks", "setup.json", "setup-state.json", "xsim", "logs"];
+    const STATE_ENTRIES: &[&str] = &[
+        "locks",
+        "setup.json",
+        "setup-state.json",
+        "xsim",
+        "logs",
+        "rpc.sock",
+        "hub",
+    ];
 
     kinds.iter().any(|kind| match kind {
         RootKind::Data => DATA_ENTRIES.contains(&name),
@@ -770,20 +1539,120 @@ fn is_allowed_root_entry(name: &str, kinds: &[RootKind]) -> bool {
     })
 }
 
-fn remove_target_root(target: &Path) -> Result<bool, CoreError> {
-    let Ok(meta) = fs::symlink_metadata(target) else {
-        return Ok(false);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetRemovalStatus {
+    NotPresent,
+    RemovedDirect,
+    RemovedViaPodmanUnshare,
+}
+
+fn remove_validated_targets(
+    targets: Vec<(Vec<RootKind>, PathBuf)>,
+    user_home_guard: Option<&Path>,
+    runner: &dyn UninstallCommandRunner,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>), CoreError> {
+    let mut removed_dirs = Vec::new();
+    let mut podman_unshare_dirs = Vec::new();
+    for (kinds, target) in targets {
+        match remove_target_root_with_op(&target, &kinds, user_home_guard, runner, |path| {
+            fs::remove_dir_all(path)
+        })? {
+            TargetRemovalStatus::NotPresent => {}
+            TargetRemovalStatus::RemovedDirect => removed_dirs.push(target),
+            TargetRemovalStatus::RemovedViaPodmanUnshare => {
+                podman_unshare_dirs.push(target.clone());
+                removed_dirs.push(target);
+            }
+        }
+    }
+    Ok((removed_dirs, podman_unshare_dirs))
+}
+
+fn remove_target_root_with_op<F>(
+    target: &Path,
+    kinds: &[RootKind],
+    user_home_guard: Option<&Path>,
+    runner: &dyn UninstallCommandRunner,
+    remove_dir_op: F,
+) -> Result<TargetRemovalStatus, CoreError>
+where
+    F: FnOnce(&Path) -> std::io::Result<()>,
+{
+    let meta = match fs::symlink_metadata(target) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Ok(TargetRemovalStatus::NotPresent);
+        }
+        Err(err) => return Err(CoreError::io("stat uninstall root", target, &err)),
     };
     if meta.file_type().is_symlink() {
         fs::remove_file(target)
             .map_err(|err| CoreError::io("remove symlink root", target, &err))?;
-    } else if meta.is_dir() {
-        fs::remove_dir_all(target)
-            .map_err(|err| CoreError::io("remove directory tree", target, &err))?;
-    } else {
-        fs::remove_file(target).map_err(|err| CoreError::io("remove file root", target, &err))?;
+        return Ok(TargetRemovalStatus::RemovedDirect);
     }
-    Ok(true)
+    if !meta.is_dir() {
+        fs::remove_file(target).map_err(|err| CoreError::io("remove file root", target, &err))?;
+        return Ok(TargetRemovalStatus::RemovedDirect);
+    }
+    match remove_dir_op(target) {
+        Ok(()) => Ok(TargetRemovalStatus::RemovedDirect),
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+            remove_dir_via_podman_unshare(target, kinds, user_home_guard, runner, &err)
+        }
+        Err(err) => Err(CoreError::io("remove directory tree", target, &err)),
+    }
+}
+
+fn remove_dir_via_podman_unshare(
+    target: &Path,
+    kinds: &[RootKind],
+    user_home_guard: Option<&Path>,
+    runner: &dyn UninstallCommandRunner,
+    original_err: &std::io::Error,
+) -> Result<TargetRemovalStatus, CoreError> {
+    // Re-verify every safety invariant immediately before invoking podman unshare.
+    validate_implode_target(target, kinds, user_home_guard)?;
+    let meta = fs::symlink_metadata(target)
+        .map_err(|err| CoreError::io("re-stat uninstall root", target, &err))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(CoreError::ImplodeRefused {
+            message: format!(
+                "refusing podman unshare on non-directory or symlink '{}'",
+                target.display()
+            ),
+        });
+    }
+    assert!(target.is_absolute());
+    let target_str = path_to_utf8(target, "uninstall target")?;
+    let Some(podman_bin) = runner.find_executable("podman") else {
+        return Err(CoreError::io("remove directory tree", target, original_err));
+    };
+    let args = vec![
+        String::from("unshare"),
+        String::from("rm"),
+        String::from("-rf"),
+        String::from("--"),
+        target_str.to_owned(),
+    ];
+    let output = runner.run_command(&podman_bin, &args, &[], UNINSTALL_UNSHARE_TIMEOUT_SECS)?;
+    if !output.success {
+        return Err(CoreError::Io {
+            operation: "remove directory via podman unshare",
+            path: target.to_path_buf(),
+            message: format!(
+                "podman unshare rm -rf failed (exit {:?}, timed_out={})",
+                output.exit_code, output.timed_out
+            ),
+        });
+    }
+    if fs::symlink_metadata(target).is_ok() {
+        return Err(CoreError::Io {
+            operation: "remove directory via podman unshare",
+            path: target.to_path_buf(),
+            message: String::from("directory still present after podman unshare rm -rf"),
+        });
+    }
+    Ok(TargetRemovalStatus::RemovedViaPodmanUnshare)
 }
 
 fn find_fence_bounds(lines: &[&str]) -> Option<(usize, usize)> {
@@ -808,8 +1677,6 @@ fn path_to_utf8<'a>(path: &'a Path, label: &str) -> Result<&'a str, CoreError> {
 
 #[cfg(test)]
 mod tests {
-    use std::process::Command;
-
     use tempfile::TempDir;
 
     use super::*;
@@ -971,6 +1838,7 @@ mod tests {
                     confirmed: true,
                     user_home_guard: Some(fake_home.clone()),
                     profile_paths: Vec::new(),
+                    ..ImplodeOptions::default()
                 }
             ),
             Err(CoreError::ImplodeRefused { .. })
@@ -982,6 +1850,7 @@ mod tests {
                 confirmed: true,
                 user_home_guard: Some(fake_home),
                 profile_paths: vec![profile.clone()],
+                ..ImplodeOptions::default()
             },
         )
         .unwrap();
@@ -1049,6 +1918,7 @@ mod tests {
                 confirmed: true,
                 user_home_guard: Some(sym_home.clone()),
                 profile_paths: Vec::new(),
+                ..ImplodeOptions::default()
             },
         )
         .unwrap_err();
@@ -1067,10 +1937,599 @@ mod tests {
                 confirmed: true,
                 user_home_guard: Some(sym_home),
                 profile_paths: Vec::new(),
+                ..ImplodeOptions::default()
             },
         )
         .unwrap_err();
         assert!(matches!(err_unknown, CoreError::ImplodeRefused { .. }));
         assert!(user_file.exists());
+    }
+
+    #[derive(Debug, Default)]
+    struct RecordedCall {
+        program: PathBuf,
+        args: Vec<String>,
+        envs: Vec<(String, PathBuf)>,
+    }
+
+    #[derive(Debug, Default)]
+    struct MockRunner {
+        engines: Vec<(String, PathBuf)>,
+        calls: std::sync::Mutex<Vec<RecordedCall>>,
+        podman_ps: String,
+        docker_ps: String,
+        podman_images: String,
+        docker_images: String,
+        fail_docker_ps: bool,
+        remove_on_unshare: bool,
+    }
+
+    impl MockRunner {
+        fn recorded_calls(&self) -> Vec<RecordedCall> {
+            let guard = self.calls.lock().unwrap();
+            guard
+                .iter()
+                .map(|c| RecordedCall {
+                    program: c.program.clone(),
+                    args: c.args.clone(),
+                    envs: c.envs.clone(),
+                })
+                .collect()
+        }
+    }
+
+    impl UninstallCommandRunner for MockRunner {
+        fn find_executable(&self, name: &str) -> Option<PathBuf> {
+            self.engines
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, p)| p.clone())
+        }
+
+        fn run_command(
+            &self,
+            program: &Path,
+            args: &[String],
+            envs: &[(&str, PathBuf)],
+            _timeout_secs: u64,
+        ) -> Result<UninstallCommandOutput, CoreError> {
+            self.calls.lock().unwrap().push(RecordedCall {
+                program: program.to_path_buf(),
+                args: args.to_vec(),
+                envs: envs
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), v.clone()))
+                    .collect(),
+            });
+            let name = program
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            let first = args.first().map_or_default(String::as_str);
+            if name == "podman" && first == "unshare" {
+                if self.remove_on_unshare
+                    && let Some(target) = args.last()
+                    && let Err(_err) = fs::remove_dir_all(target)
+                {}
+                return Ok(UninstallCommandOutput {
+                    success: true,
+                    exit_code: Some(0),
+                    ..UninstallCommandOutput::default()
+                });
+            }
+            if first == "ps" {
+                if name == "docker" && self.fail_docker_ps {
+                    return Ok(UninstallCommandOutput {
+                        success: false,
+                        exit_code: Some(1),
+                        stderr: String::from("Cannot connect to the Docker daemon"),
+                        ..UninstallCommandOutput::default()
+                    });
+                }
+                let stdout = if name == "podman" {
+                    self.podman_ps.clone()
+                } else {
+                    self.docker_ps.clone()
+                };
+                return Ok(UninstallCommandOutput {
+                    success: true,
+                    exit_code: Some(0),
+                    stdout,
+                    ..UninstallCommandOutput::default()
+                });
+            }
+            if first == "images" {
+                let stdout = if name == "podman" {
+                    self.podman_images.clone()
+                } else {
+                    self.docker_images.clone()
+                };
+                return Ok(UninstallCommandOutput {
+                    success: true,
+                    exit_code: Some(0),
+                    stdout,
+                    ..UninstallCommandOutput::default()
+                });
+            }
+            Ok(UninstallCommandOutput {
+                success: true,
+                exit_code: Some(0),
+                ..UninstallCommandOutput::default()
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct MockKeyring {
+        available: bool,
+        cleared_accounts: std::sync::Mutex<Vec<String>>,
+        cleared_all: std::sync::Mutex<bool>,
+    }
+
+    impl MockKeyring {
+        fn new(available: bool) -> Self {
+            Self {
+                available,
+                cleared_accounts: std::sync::Mutex::new(Vec::new()),
+                cleared_all: std::sync::Mutex::new(false),
+            }
+        }
+    }
+
+    impl KeyringBackend for MockKeyring {
+        fn availability(&self) -> crate::apple_auth::KeyringAvailability {
+            crate::apple_auth::KeyringAvailability {
+                available: self.available,
+                backend: if self.available { "mock" } else { "none" },
+                reason: String::from("mock keyring"),
+            }
+        }
+
+        fn store_session(
+            &self,
+            _account: &str,
+            _cookies: &crate::apple_auth::AppleSessionCookies,
+        ) -> Result<(), CoreError> {
+            Ok(())
+        }
+
+        fn load_session(
+            &self,
+            _account: &str,
+        ) -> Result<Option<crate::apple_auth::AppleSessionCookies>, CoreError> {
+            Ok(None)
+        }
+
+        fn clear_session(&self, account: &str) -> Result<(), CoreError> {
+            self.cleared_accounts
+                .lock()
+                .unwrap()
+                .push(account.to_owned());
+            Ok(())
+        }
+
+        fn clear_all_sessions(&self) -> Result<bool, CoreError> {
+            *self.cleared_all.lock().unwrap() = true;
+            Ok(true)
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uninstall_auto_detects_default_profiles_and_skips_symlinks() {
+        let root = TempDir::new().unwrap();
+        let fake_home = root.path().join("home");
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(fake_home.join("xt")),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+
+        let posix_block = render_profile_block(&paths, ShellKind::Posix).unwrap();
+        let fish_block = render_profile_block(&paths, ShellKind::Fish).unwrap();
+
+        for rel in [".bashrc", ".zshrc", ".bash_profile", ".profile"] {
+            write_atomic(
+                &fake_home.join(rel),
+                format!("export KEEP=1\n\n{posix_block}").as_bytes(),
+            )
+            .unwrap();
+        }
+        write_atomic(
+            &fake_home.join(".config/fish/config.fish"),
+            format!("set -gx KEEP 1\n\n{fish_block}").as_bytes(),
+        )
+        .unwrap();
+
+        // Replace .zshrc with a symlink to ensure auto-detection skips symlinked dotfiles.
+        let external_zshrc = root.path().join("dotfiles-zshrc");
+        write_atomic(
+            &external_zshrc,
+            format!("export SYM=1\n\n{posix_block}").as_bytes(),
+        )
+        .unwrap();
+        fs::remove_file(fake_home.join(".zshrc")).unwrap();
+        std::os::unix::fs::symlink(&external_zshrc, fake_home.join(".zshrc")).unwrap();
+
+        let runner = MockRunner::default();
+        let outcome = uninstall_with_hooks(
+            &paths,
+            &UninstallOptions {
+                confirmed: true,
+                user_home_guard: Some(fake_home.clone()),
+                ..UninstallOptions::default()
+            },
+            &runner,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(outcome.cleaned_profiles.len(), 4);
+        assert!(!outcome.cleaned_profiles.contains(&fake_home.join(".zshrc")));
+        assert!(
+            fs::read_to_string(&external_zshrc)
+                .unwrap()
+                .contains(ENV_FENCE_START)
+        );
+        assert_eq!(
+            fs::read_to_string(fake_home.join(".bashrc")).unwrap(),
+            "export KEEP=1\n"
+        );
+        assert_eq!(
+            fs::read_to_string(fake_home.join(".config/fish/config.fish")).unwrap(),
+            "set -gx KEEP 1\n"
+        );
+    }
+
+    #[cfg(unix)]
+    fn seed_full_allowlisted_layout(paths: &ToolboxPaths) -> PathBuf {
+        let xsim_bin = paths.data_dir().join("tools/xsim/current/xsim");
+        write_atomic(&xsim_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+        write_atomic(&paths.data_dir().join("active.json"), b"{}").unwrap();
+        write_atomic(&paths.data_dir().join("previous.json"), b"{}").unwrap();
+        write_atomic(&paths.data_dir().join(".install-complete.json"), b"{}").unwrap();
+        for dir_name in [
+            "bin",
+            "versions",
+            "apple",
+            "apple-store",
+            "runtimes",
+            "sdk",
+            "sdk-free",
+            "darwin.artifactbundle",
+            "sf-symbols",
+            "fonts",
+        ] {
+            fs::create_dir_all(paths.data_dir().join(dir_name)).unwrap();
+        }
+        write_atomic(
+            &paths.config_dir().join("desktop.toml"),
+            b"apple_account = \"dev@example.com\"\n",
+        )
+        .unwrap();
+        write_atomic(&paths.config_dir().join("sdk-mode.json"), b"{}").unwrap();
+        fs::create_dir_all(paths.xsim_config_dir()).unwrap();
+        fs::create_dir_all(paths.cache_dir().join("lldb-ios")).unwrap();
+        fs::create_dir_all(paths.cache_dir().join("screenshots")).unwrap();
+        write_atomic(&paths.state_dir().join("rpc.sock"), b"").unwrap();
+        fs::create_dir_all(paths.state_dir().join("hub")).unwrap();
+        fs::create_dir_all(paths.state_dir().join("xsim")).unwrap();
+        xsim_bin
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uninstall_stops_xsim_cleans_containers_images_keyring_desktop_and_symlinks() {
+        let root = TempDir::new().unwrap();
+        let fake_home = root.path().join("home");
+        let xdg_data = root.path().join("xdg-data");
+        let ext_bin = root.path().join("usr-local-bin");
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(fake_home.join("xt")),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        let xsim_bin = seed_full_allowlisted_layout(&paths);
+
+        let desktop_file = xdg_data.join(DESKTOP_ENTRY_REL_PATH);
+        let icon_file = xdg_data.join(DESKTOP_ICON_REL_PATH);
+        write_atomic(&desktop_file, b"[Desktop Entry]\n").unwrap();
+        write_atomic(&icon_file, b"<svg/>\n").unwrap();
+
+        fs::create_dir_all(&ext_bin).unwrap();
+        let ext_xtoolbox = ext_bin.join("xtoolbox");
+        std::os::unix::fs::symlink(paths.bin_dir().join("xtoolbox"), &ext_xtoolbox).unwrap();
+        let ext_xsim_outside = ext_bin.join("xsim");
+        let outside_bin = root.path().join("outside-xsim");
+        write_atomic(&outside_bin, b"keep").unwrap();
+        std::os::unix::fs::symlink(&outside_bin, &ext_xsim_outside).unwrap();
+        let ext_xdev_regular = ext_bin.join("xdev");
+        write_atomic(&ext_xdev_regular, b"regular-keep").unwrap();
+
+        let xtool_cfg = fake_home.join(".config/xtool/auth.json");
+        let swiftpm_file = fake_home.join(".swiftpm/state");
+        write_atomic(&xtool_cfg, b"keep").unwrap();
+        write_atomic(&swiftpm_file, b"keep").unwrap();
+
+        let runner = MockRunner {
+            engines: vec![
+                (String::from("podman"), PathBuf::from("/usr/bin/podman")),
+                (String::from("docker"), PathBuf::from("/usr/bin/docker")),
+            ],
+            podman_ps: String::from("abc123\ndef456\n"),
+            podman_images: String::from(
+                "ghcr.io/stackflip/xsim-runtime\tv1.0\timg1\n\
+                 localhost/xsim-runtime\tdev\timg2\n\
+                 localhost/xsim-runtime-other\tdev\timg3\n\
+                 docker.io/library/ubuntu\tlatest\timg4\n",
+            ),
+            fail_docker_ps: true,
+            ..MockRunner::default()
+        };
+        let keyring = MockKeyring::new(true);
+        let outcome = uninstall_with_hooks(
+            &paths,
+            &UninstallOptions {
+                confirmed: true,
+                user_home_guard: Some(fake_home),
+                purge_images: true,
+                xdg_data_home: Some(xdg_data),
+                install_bin_dir: Some(ext_bin),
+                ..UninstallOptions::default()
+            },
+            &runner,
+            Some(&keyring),
+        )
+        .unwrap();
+
+        assert_full_uninstall_outcome(
+            &outcome,
+            &runner,
+            &xsim_bin,
+            &desktop_file,
+            &icon_file,
+            &ext_xtoolbox,
+        );
+        assert!(fs::symlink_metadata(&ext_xsim_outside).is_ok());
+        assert!(ext_xdev_regular.is_file());
+        assert!(xtool_cfg.is_file());
+        assert!(swiftpm_file.is_file());
+    }
+
+    #[cfg(unix)]
+    fn assert_full_uninstall_outcome(
+        outcome: &UninstallOutcome,
+        runner: &MockRunner,
+        xsim_bin: &Path,
+        desktop_file: &Path,
+        icon_file: &Path,
+        ext_xtoolbox: &Path,
+    ) {
+        assert!(outcome.xsim_shutdown_attempted);
+        assert_eq!(outcome.removed_containers, vec!["abc123", "def456"]);
+        assert_eq!(outcome.removed_container_count, 2);
+        assert!(outcome.purge_images_requested);
+        assert_eq!(
+            outcome.removed_images,
+            vec![
+                "ghcr.io/stackflip/xsim-runtime:v1.0",
+                "localhost/xsim-runtime:dev"
+            ]
+        );
+        assert!(!outcome.keyring.kept);
+        assert_eq!(outcome.keyring.cleared_accounts, vec!["dev@example.com"]);
+        assert!(outcome.keyring.cleared_service);
+        assert_eq!(
+            outcome.removed_desktop_files,
+            vec![desktop_file.to_path_buf(), icon_file.to_path_buf()]
+        );
+        assert_eq!(
+            outcome.removed_external_symlinks,
+            vec![ext_xtoolbox.to_path_buf()]
+        );
+        assert!(!desktop_file.exists());
+        assert!(!icon_file.exists());
+        assert!(fs::symlink_metadata(ext_xtoolbox).is_err());
+        assert_eq!(outcome.removed_dirs.len(), 4);
+        assert_ne!(outcome.warnings, [] as [String; 0]);
+        let calls = runner.recorded_calls();
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.program == xsim_bin && c.args == ["simctl", "shutdown", "all"])
+        );
+        assert!(calls.iter().any(|c| {
+            c.program == Path::new("/usr/bin/podman") && c.args == ["rm", "-f", "abc123", "def456"]
+        }));
+    }
+
+    #[test]
+    fn uninstall_defaults_preserve_images_and_keep_keyring_skips_keyring_clear() {
+        let root = TempDir::new().unwrap();
+        let fake_home = root.path().join("home");
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(fake_home.join("xt")),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        write_atomic(
+            &paths.config_dir().join("desktop.toml"),
+            b"apple_account = \"keep@example.com\"\n",
+        )
+        .unwrap();
+
+        let runner = MockRunner {
+            engines: vec![(String::from("podman"), PathBuf::from("/usr/bin/podman"))],
+            podman_images: String::from("ghcr.io/stackflip/xsim-runtime\tv1\timg1\n"),
+            ..MockRunner::default()
+        };
+        let keyring = MockKeyring::new(true);
+
+        let outcome = uninstall_with_hooks(
+            &paths,
+            &UninstallOptions {
+                confirmed: true,
+                user_home_guard: Some(fake_home),
+                purge_images: false,
+                keep_keyring: true,
+                ..UninstallOptions::default()
+            },
+            &runner,
+            Some(&keyring),
+        )
+        .unwrap();
+
+        assert!(!outcome.purge_images_requested);
+        assert_eq!(outcome.removed_images, [] as [String; 0]);
+        assert!(outcome.keyring.kept);
+        assert_eq!(outcome.keyring.cleared_accounts, [] as [String; 0]);
+        assert!(!outcome.keyring.cleared_service);
+        assert!(keyring.cleared_accounts.lock().unwrap().is_empty());
+        assert!(!*keyring.cleared_all.lock().unwrap());
+        assert!(
+            !runner
+                .recorded_calls()
+                .iter()
+                .any(|c| { matches!(c.args.first().map(String::as_str), Some("images" | "rmi")) })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn podman_unshare_fallback_removes_validated_dir() {
+        let root = TempDir::new().unwrap();
+        let fake_home = root.path().join("home");
+        let state_dir = fake_home.join("xt/state");
+        fs::create_dir_all(state_dir.join("xsim")).unwrap();
+
+        let runner = MockRunner {
+            engines: vec![(String::from("podman"), PathBuf::from("/usr/bin/podman"))],
+            remove_on_unshare: true,
+            ..MockRunner::default()
+        };
+        let status = remove_target_root_with_op(
+            &state_dir,
+            &[RootKind::State],
+            Some(&fake_home),
+            &runner,
+            |_| Err(std::io::Error::from(ErrorKind::PermissionDenied)),
+        )
+        .unwrap();
+        assert_eq!(status, TargetRemovalStatus::RemovedViaPodmanUnshare);
+        assert!(!state_dir.exists());
+        let calls = runner.recorded_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].program, Path::new("/usr/bin/podman"));
+        assert_eq!(
+            calls[0].args,
+            vec!["unshare", "rm", "-rf", "--", state_dir.to_str().unwrap()]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn podman_unshare_never_runs_on_protected_unknown_or_symlink_targets() {
+        let root = TempDir::new().unwrap();
+        let fake_home = root.path().join("home");
+        let xt_root = fake_home.join("xt");
+        fs::create_dir_all(fake_home.join(".config/xtool")).unwrap();
+        fs::create_dir_all(fake_home.join(".swiftpm")).unwrap();
+        fs::create_dir_all(fake_home.join(".local/share")).unwrap();
+        let unknown_dir = xt_root.join("data-unknown");
+        write_atomic(&unknown_dir.join("user-notes.txt"), b"important").unwrap();
+        let real_target = root.path().join("real-target");
+        fs::create_dir_all(&real_target).unwrap();
+        let sym_target = xt_root.join("sym-state");
+        std::os::unix::fs::symlink(&real_target, &sym_target).unwrap();
+
+        let guard_runner = MockRunner {
+            engines: vec![(String::from("podman"), PathBuf::from("/usr/bin/podman"))],
+            remove_on_unshare: true,
+            ..MockRunner::default()
+        };
+        let unsafe_cases = [
+            (fake_home.clone(), RootKind::Data),
+            (fake_home.join(".config/xtool"), RootKind::Config),
+            (fake_home.join(".swiftpm"), RootKind::Data),
+            (fake_home.join(".config"), RootKind::Config),
+            (fake_home.join(".local/share"), RootKind::Data),
+            (unknown_dir.clone(), RootKind::Data),
+            (PathBuf::from("relative/xtoolbox"), RootKind::State),
+            (PathBuf::from("/tmp"), RootKind::State),
+            (sym_target.clone(), RootKind::State),
+        ];
+        for (bad_target, kind) in unsafe_cases {
+            let err = remove_dir_via_podman_unshare(
+                &bad_target,
+                &[kind],
+                Some(&fake_home),
+                &guard_runner,
+                &std::io::Error::from(ErrorKind::PermissionDenied),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, CoreError::ImplodeRefused { .. }),
+                "{bad_target:?}"
+            );
+        }
+
+        let sym_status = remove_target_root_with_op(
+            &sym_target,
+            &[RootKind::State],
+            Some(&fake_home),
+            &guard_runner,
+            |_| Err(std::io::Error::from(ErrorKind::PermissionDenied)),
+        )
+        .unwrap();
+        assert_eq!(sym_status, TargetRemovalStatus::RemovedDirect);
+        assert!(real_target.is_dir());
+        assert!(guard_runner.recorded_calls().is_empty());
+        assert!(unknown_dir.join("user-notes.txt").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uninstall_refuses_symlinked_xsim_and_rejects_flag_like_oci_tokens() {
+        let root = TempDir::new().unwrap();
+        let fake_home = root.path().join("home");
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(fake_home.join("xt")),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+
+        // Symlinked xsim binary under DATA/tools/xsim/current/xsim must never be executed.
+        let outside = root.path().join("evil-xsim");
+        write_atomic(&outside, b"#!/bin/sh\nexit 0\n").unwrap();
+        let xsim_link = paths.data_dir().join("tools/xsim/current/xsim");
+        fs::create_dir_all(xsim_link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&outside, &xsim_link).unwrap();
+
+        let runner = MockRunner {
+            engines: vec![(String::from("podman"), PathBuf::from("/usr/bin/podman"))],
+            podman_ps: String::from("-rf\n--all\nvalid_id_1\nvalid;bad\n"),
+            ..MockRunner::default()
+        };
+        let outcome = uninstall_with_hooks(
+            &paths,
+            &UninstallOptions {
+                confirmed: true,
+                user_home_guard: Some(fake_home),
+                ..UninstallOptions::default()
+            },
+            &runner,
+            None,
+        )
+        .unwrap();
+
+        assert!(!outcome.xsim_shutdown_attempted);
+        assert_eq!(outcome.removed_containers, vec!["valid_id_1"]);
+        assert_eq!(outcome.removed_container_count, 1);
+        assert!(
+            !runner
+                .recorded_calls()
+                .iter()
+                .any(|c| c.program == xsim_link || c.program == outside)
+        );
     }
 }
