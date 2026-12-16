@@ -34,7 +34,9 @@ use crate::ui::cupertino_controls::{
     cupertino_tinted_button, metadata_row, mono_code_chip, section_heading,
 };
 use crate::ui::nav::NavSection;
-use crate::ui::shell_view::{AppShellWindow, should_apply_generation};
+use crate::ui::shell_view::{
+    AppShellWindow, ComponentLogOrigin, should_apply_generation, should_show_component_log,
+};
 use crate::ui::simulators_catalog::{
     CreatorDeviceFamily, CreatorModelPickerProps, CreatorModelsExpansion,
     DEFAULT_SIM_DEVICE_TYPE_ID, SimFilterBarProps, SimStateFilter, available_creator_families,
@@ -1568,6 +1570,13 @@ impl AppShellWindow {
             }
             DaemonConnectionState::Connected(snap) => {
                 page = page.child(self.render_simulators_header_card(snap, tokens, cx));
+                if should_show_component_log(
+                    self.component_log_origin,
+                    ComponentLogOrigin::Simulators,
+                    !self.component_install_log.is_empty(),
+                ) {
+                    page = page.child(self.render_component_log_card(tokens, cx));
+                }
                 if self.sim_ui.create_open
                     && matches!(self.sim_ui.load_state, SimulatorsLoadState::Ready)
                 {
@@ -1989,7 +1998,12 @@ impl AppShellWindow {
         )
         .when(!install_locked, |btn| {
             btn.on_click(cx.listener(|this, _, window, cx| {
-                this.trigger_component_install(ComponentId::Xsim, window, cx);
+                this.trigger_component_install(
+                    ComponentId::Xsim,
+                    ComponentLogOrigin::Simulators,
+                    window,
+                    cx,
+                );
             }))
         })
     }
@@ -2321,6 +2335,11 @@ impl AppShellWindow {
                 self.typography.mono_family.clone(),
                 tokens,
             )));
+        let device_icon_color = if state_color == tokens.accent {
+            tokens.accent_text
+        } else {
+            state_color
+        };
         div()
             .flex()
             .items_center()
@@ -2331,7 +2350,7 @@ impl AppShellWindow {
                 self.icons
                     .icon(AppIcon::Simulators, phase == SimDevicePhase::Booted)
                     .size(px(16.))
-                    .text_color(state_color),
+                    .text_color(device_icon_color),
             )
             .child(label_col)
     }
@@ -3110,11 +3129,17 @@ fn render_prepared_runtimes_row(
         .iter()
         .filter(|art| art.kind == AppleArtifactKind::SimulatorRuntimeDmg)
         .count();
-    let desc = if snap.prepared_runtimes.is_empty() {
-        match dmg_count {
-            0 => String::from("None prepared yet — fetch an iOS runtime in Xcode & Runtimes"),
-            1 => String::from("1 iOS runtime archive downloaded, not prepared yet"),
-            n => format!("{n} iOS runtime archives downloaded, none prepared yet"),
+    let desc = if snap.prepared_runtimes_error.is_some() {
+        String::from("Could not inspect prepared simulator runtimes — retry connection.")
+    } else if snap.prepared_runtimes.is_empty() {
+        if snap.apple_artifacts_error.is_some() {
+            String::from("Could not inspect saved runtime archives — retry connection.")
+        } else {
+            match dmg_count {
+                0 => String::from("None prepared yet — fetch an iOS runtime in Xcode & Runtimes"),
+                1 => String::from("1 iOS runtime archive downloaded, not prepared yet"),
+                n => format!("{n} iOS runtime archives downloaded, none prepared yet"),
+            }
         }
     } else {
         let labels: Vec<String> = snap
@@ -3124,18 +3149,35 @@ fn render_prepared_runtimes_row(
             .collect();
         format!("Prepared: {}", labels.join(", "))
     };
-    let action = cupertino_button(
-        "sim-env-manage-runtimes",
-        CupertinoButtonLabel::Text("Xcode & Runtimes…"),
-        CupertinoButtonVariant::Bordered,
-        CupertinoButtonSize::Medium,
-        false,
-        tokens,
-    )
-    .on_click(cx.listener(|this, _, _, cx| {
-        this.select_section(NavSection::AppleStore, cx);
-    }))
-    .into_any_element();
+    let has_inventory_err = snap.prepared_runtimes_error.is_some()
+        || (snap.prepared_runtimes.is_empty() && snap.apple_artifacts_error.is_some());
+    let action = if has_inventory_err {
+        cupertino_button(
+            "sim-env-runtimes-retry",
+            CupertinoButtonLabel::Text("Retry"),
+            CupertinoButtonVariant::Bordered,
+            CupertinoButtonSize::Medium,
+            false,
+            tokens,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.trigger_daemon_connect(true, cx);
+        }))
+        .into_any_element()
+    } else {
+        cupertino_button(
+            "sim-env-manage-runtimes",
+            CupertinoButtonLabel::Text("Xcode & Runtimes…"),
+            CupertinoButtonVariant::Bordered,
+            CupertinoButtonSize::Medium,
+            false,
+            tokens,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.select_section(NavSection::AppleStore, cx);
+        }))
+        .into_any_element()
+    };
 
     cupertino_settings_row("iOS runtimes", &desc, action, show_divider, tokens)
 }

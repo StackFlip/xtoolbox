@@ -1,6 +1,9 @@
 //! Native Cupertino modal dialogs layered over the Setup Assistant: the Apple
 //! Developer `WebView` sign-in launcher and the guided `Xcode.xip` import dialog.
 
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
 use gpui_kit::{AnyElement, Div, FontWeight, Stateful, Window, div, prelude::*, px};
 
 use crate::daemon::{AppleWebViewAuthOutcome, run_apple_webview_sign_in};
@@ -18,9 +21,9 @@ use crate::ui::cupertino_controls::{
 use crate::ui::nav::NavSection;
 use crate::ui::shell_view::AppShellWindow;
 
-const TRUST_NOTE: &str = "Opens Apple's official Developer sign-in page in an ephemeral \
-    WebKit window (passkeys and 2FA supported). Session cookies are stored only in your \
-    OS keyring.";
+const TRUST_NOTE: &str = "Opens Apple's official Developer sign-in page in an isolated \
+    browser window (passkeys and 2FA supported). Session cookies are saved in your OS \
+    keyring, and temporary browser sign-in data is deleted when the window closes.";
 
 impl AppShellWindow {
     /// Opens the Apple Account sign-in modal.
@@ -74,6 +77,11 @@ impl AppShellWindow {
             return;
         }
         let request_gen = self.setup_ui.auth_generation;
+        let cancel = self
+            .setup_ui
+            .active_auth_cancel
+            .clone()
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         let paths = self.launch.paths.clone();
         let sandbox_home = self.launch.sandbox_root.clone();
         let current_exe = self.launch.current_exe.clone();
@@ -86,6 +94,7 @@ impl AppShellWindow {
                         sandbox_home.as_deref(),
                         current_exe.as_deref(),
                         DEFAULT_APPLE_ACCOUNT_LABEL,
+                        &cancel,
                     )
                     .map_err(|err| err.to_string())
                 })

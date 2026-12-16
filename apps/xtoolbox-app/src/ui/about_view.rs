@@ -21,9 +21,11 @@ const PRIVACY_SUMMARY: &str = "\
 xtoolbox runs on your computer. It does not collect analytics, usage metrics, \
 or crash reports, and StackFlip does not receive information about you or your \
 projects.\n\n\
-Apple Account: When you sign in, your Apple credentials and session are saved \
-in your operating system's keychain or keyring. They are sent only to Apple, \
-when xtoolbox signs in or downloads Xcode and simulator runtimes for you.\n\n\
+Apple Account: When you sign in, your Apple session cookies (never your password) \
+are saved in your operating system's keychain or keyring and temporary browser sign-in \
+data is deleted when the sign-in window closes. Your session is sent only directly to \
+Apple when downloading Xcode; iOS simulator runtimes download from Apple's CDN without \
+signing in.\n\n\
 App Store Connect: Uploads and API key sign-in talk directly to Apple's App \
 Store Connect servers. Your API keys and builds are never sent to StackFlip.\n\n\
 Updates: To check for and install tool updates, xtoolbox downloads signed \
@@ -47,11 +49,22 @@ const THIRD_PARTY_LICENSES_NOTE: &str = "\
 xtoolbox also uses open source Rust libraries. Each library and its license is \
 listed in the project's Cargo manifests and source repository.";
 
-/// Formats the Version row summary with the live `xtoolbox CLI` version.
+/// Formats the Version row summary while keeping the CLI version visible after update checks.
 #[must_use]
-fn format_version_summary(channel: &str, cli_version: &str) -> String {
+fn format_version_description(
+    summary: Option<&str>,
+    channel: &str,
+    live_cli_version: Option<&str>,
+) -> String {
     assert_ne!(channel, "");
-    format!("Ready on {channel} channel · xtoolbox CLI v{cli_version}")
+    let cli = live_cli_version.map_or_else(
+        || format!("Bundled CLI v{TOOLBOX_VERSION}"),
+        |ver| format!("xtoolbox CLI v{ver}"),
+    );
+    match summary {
+        Some(text) => format!("{text} · {cli}"),
+        None => format!("Ready on {channel} channel · {cli}"),
+    }
 }
 
 impl AppShellWindow {
@@ -152,12 +165,14 @@ impl AppShellWindow {
     }
 
     fn render_version_row(&self, tokens: &CupertinoTokens, cx: &mut Context<'_, Self>) -> Div {
-        let desc = self.last_update_summary.clone().unwrap_or_else(|| {
-            let cli_version = self
-                .daemon_snapshot()
-                .map_or(TOOLBOX_VERSION, |snap| snap.status.version.as_str());
-            format_version_summary(self.shims.channel.as_str(), cli_version)
-        });
+        let live_cli = self
+            .daemon_snapshot()
+            .map(|snap| snap.status.version.as_str());
+        let desc = format_version_description(
+            self.last_update_summary.as_deref(),
+            self.shims.channel.as_str(),
+            live_cli,
+        );
         let btn_label = if self.checking_updates {
             "Checking…"
         } else {
@@ -441,12 +456,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn version_summary_names_channel_and_xtoolbox_cli_once() {
-        let summary = format_version_summary("stable", "0.4.2");
-        assert_eq!(summary, "Ready on stable channel · xtoolbox CLI v0.4.2");
-        assert!(!summary.contains("Core CLI"));
-        assert!(!summary.contains("Desktop"));
-        assert_eq!(summary.matches("0.4.2").count(), 1);
+    fn version_summary_keeps_cli_version_when_update_summary_is_present() {
+        let initial = format_version_description(None, "stable", Some("0.4.2"));
+        assert_eq!(initial, "Ready on stable channel · xtoolbox CLI v0.4.2");
+        assert!(!initial.contains("Core CLI"));
+        assert!(!initial.contains("Desktop"));
+        assert_eq!(initial.matches("0.4.2").count(), 1);
+
+        let checked = format_version_description(
+            Some("Up to date on the stable channel."),
+            "stable",
+            Some("0.4.2"),
+        );
+        assert_eq!(
+            checked,
+            "Up to date on the stable channel. · xtoolbox CLI v0.4.2"
+        );
+        let offline = format_version_description(None, "stable", None);
+        assert!(offline.starts_with("Ready on stable channel · Bundled CLI v"));
     }
 
     #[test]
@@ -467,9 +494,11 @@ mod tests {
                 "privacy leaked '{banned}'"
             );
         }
+        assert!(PRIVACY_SUMMARY.contains("session cookies"));
         assert!(PRIVACY_SUMMARY.contains("keychain or keyring"));
         assert!(PRIVACY_SUMMARY.contains("directly to Apple"));
         assert!(PRIVACY_SUMMARY.contains("does not collect analytics"));
+        assert!(PRIVACY_SUMMARY.contains("without signing in"));
 
         for (name, license, note) in CORE_LICENSES_SUMMARY {
             assert_ne!(*name, "");

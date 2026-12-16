@@ -55,10 +55,11 @@ pub const MIN_WINDOW_WIDTH: f32 = 820.0;
 /// Minimum window height in logical pixels.
 pub const MIN_WINDOW_HEIGHT: f32 = 540.0;
 
-/// Tracks whether the shared component install log belongs to Overview or Xcode SDK setup.
+/// Tracks which workflow owns the shared component install output panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ComponentLogOrigin {
     Overview,
+    Simulators,
     XcodeSdk,
 }
 
@@ -122,6 +123,7 @@ pub struct AppShellWindow {
     pub(super) busy_component: Option<ActiveComponentOp>,
     pub(super) component_install_log: Vec<String>,
     pub(super) component_log_origin: Option<ComponentLogOrigin>,
+    pub(super) component_log_generation: u64,
     pub(super) toasts: Vec<CupertinoToast>,
     pub(super) next_toast_id: u64,
     pub(super) focus_handle: FocusHandle,
@@ -191,6 +193,7 @@ impl AppShellWindow {
             busy_component: None,
             component_install_log: Vec::new(),
             component_log_origin: None,
+            component_log_generation: 0,
             toasts: Vec::new(),
             next_toast_id: 0,
             focus_handle: cx.focus_handle(),
@@ -550,12 +553,12 @@ impl AppShellWindow {
                     window,
                     cx,
                     true,
-                    "CLI Shims",
-                    format!("{shim_name} shim {state}."),
+                    "Command Line",
+                    format!("{shim_name} command {state}."),
                 );
             }
             Err(err) => {
-                Self::push_status_toast(window, cx, false, "CLI Shims", err.to_string());
+                Self::push_status_toast(window, cx, false, "Command Line", err.to_string());
             }
         }
         cx.notify();
@@ -575,13 +578,13 @@ impl AppShellWindow {
                     window,
                     cx,
                     true,
-                    "CLI Shims",
-                    format!("Bare shims (xtool, swift, simctl) {state}."),
+                    "Command Line",
+                    format!("Direct toolchain commands (xtool, swift, simctl) {state}."),
                 );
                 self.trigger_daemon_connect(false, cx);
             }
             Err(err) => {
-                Self::push_status_toast(window, cx, false, "CLI Shims", err.to_string());
+                Self::push_status_toast(window, cx, false, "Command Line", err.to_string());
             }
         }
         cx.notify();
@@ -1353,6 +1356,16 @@ mod tests {
         assert!(should_show_component_log(
             Some(ComponentLogOrigin::XcodeSdk),
             ComponentLogOrigin::XcodeSdk,
+            true
+        ));
+        assert!(should_show_component_log(
+            Some(ComponentLogOrigin::Simulators),
+            ComponentLogOrigin::Simulators,
+            true
+        ));
+        assert!(!should_show_component_log(
+            Some(ComponentLogOrigin::Simulators),
+            ComponentLogOrigin::Overview,
             true
         ));
     }

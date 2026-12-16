@@ -45,7 +45,7 @@ use crate::setup_flow::{
     apple_storage_headroom_fraction, can_continue_core_components, classify_apple_storage,
     completion_cli_command, component_active_version, discard_resumable_apple_download,
     display_ios_runtime_short, effective_doctor, engine_cli_command, format_gigabytes,
-    format_resumable_progress, has_doctor_failure, has_enough_disk_space,
+    format_resumable_progress, format_signed_in_label, has_doctor_failure, has_enough_disk_space,
     install_all_setup_completions, ios_download_arch_arg, ios_runtime_cli_command,
     is_build_tools_ready, is_simulator_runtime_ready, is_usbmuxd_ready, keyring_cli_command,
     missing_core_install_items, pkexec_keyring_argv, pkexec_usbmuxd_argv,
@@ -867,9 +867,11 @@ impl AppShellWindow {
             label: String::from("Configuring Xcode SDK from saved archive…"),
         };
         self.component_install_log.clear();
+        self.component_log_generation = self.component_log_generation.wrapping_add(1);
         self.component_log_origin = Some(ComponentLogOrigin::XcodeSdk);
+        let log_gen = self.component_log_generation;
         let (log_tx, log_rx) = std::sync::mpsc::sync_channel(STREAMING_LOG_CHANNEL_CAPACITY);
-        Self::start_component_log_drainer(log_rx, cx);
+        Self::start_component_log_drainer(log_rx, log_gen, cx);
 
         let paths = self.launch.paths.clone();
         let sandbox_home = self.launch.sandbox_root.clone();
@@ -2626,9 +2628,20 @@ impl AppShellWindow {
     ) -> Div {
         let configured = view.readiness == XcodeReadiness::Configured;
         let needs_download = view.readiness == XcodeReadiness::NotInstalled;
-        let (glyph_icon, glyph_color, subtitle) =
-            xcode_readiness_presentation(view.readiness, view.xtool_installed, tokens);
         let probe = &self.setup_ui.host_probe;
+        let inventory_failed = !configured
+            && self
+                .daemon_snapshot()
+                .is_some_and(|snap| snap.apple_artifacts_error.is_some());
+        let (glyph_icon, glyph_color, subtitle) = if inventory_failed {
+            (
+                AppIcon::Warning,
+                tokens.warn,
+                "Could not inspect saved Xcode archives — retry connection.",
+            )
+        } else {
+            xcode_readiness_presentation(view.readiness, view.xtool_installed, tokens)
+        };
         let account_line = probe
             .apple_status
             .account()
@@ -2703,7 +2716,7 @@ impl AppShellWindow {
                 div()
                     .min_w_0()
                     .text_color(tokens.label_secondary)
-                    .child(format!("Signed in as {account}")),
+                    .child(format_signed_in_label(account)),
             )
             .child(
                 div()
@@ -3831,7 +3844,7 @@ const fn apple_storage_meta(
         AppleStorageTier::Ready => (
             "Ready",
             tokens.ok,
-            "Enough free space for Xcode (5.0 GB) and iOS Simulator Runtime (20.0 GB).",
+            "Meets preliminary minimum for Xcode and a simulator runtime (actual archives vary by version).",
         ),
         AppleStorageTier::XcodeOnly => (
             "Limited Space",
@@ -3841,7 +3854,7 @@ const fn apple_storage_meta(
         AppleStorageTier::Low if is_sandboxed => (
             "Low Space",
             tokens.err,
-            "Sandbox uses /run/user tmpfs · Xcode needs 5.0 GB, Simulator needs 20.0 GB. Run without --sandbox for full disk space.",
+            "Temporary sandbox storage is low — run without --sandbox to use full disk space.",
         ),
         AppleStorageTier::Low => (
             "Low Space",

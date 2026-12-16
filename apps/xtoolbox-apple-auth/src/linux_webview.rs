@@ -3,6 +3,8 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gtk::prelude::*;
@@ -20,12 +22,13 @@ use xtoolbox_core::apple_auth::{AppleSessionCookies, KeyringBackend as _, OsKeyr
 use crate::{
     APPLE_SIGN_IN_URL, COOKIE_PROBE_URLS, TempWebKitProfile, WebViewAuthResult,
     extract_apple_cookies, is_allowed_apple_webview_url, is_post_login_download_url,
-    merge_apple_cookies, persist_captured_cookies,
+    merge_apple_cookies, persist_captured_cookies, spawn_stdin_eof_watcher,
 };
 
 const AUTH_WINDOW_WIDTH: i32 = 520;
 const AUTH_WINDOW_HEIGHT: i32 = 680;
 const COOKIE_POLL_INTERVAL: Duration = Duration::from_millis(750);
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 struct ProbeState {
     in_flight: bool,
@@ -48,7 +51,7 @@ impl ProbeState {
 /// cookies into [`OsKeyring`] once authenticated, wipes temporary storage, and
 /// returns a non-secret [`WebViewAuthResult`].
 #[must_use]
-pub fn run_apple_webview_sign_in(account: &str) -> WebViewAuthResult {
+pub fn run_apple_webview_sign_in(account: &str, cancel_on_stdin_eof: bool) -> WebViewAuthResult {
     let availability = OsKeyring::from_process().availability();
     if !availability.available {
         return WebViewAuthResult::failure(availability.reason);
@@ -64,7 +67,7 @@ pub fn run_apple_webview_sign_in(account: &str) -> WebViewAuthResult {
         Ok(profile) => profile,
         Err(err) => return WebViewAuthResult::failure(err),
     };
-    run_gtk_session(account, &profile)
+    run_gtk_session(account, &profile, cancel_on_stdin_eof)
 }
 
 fn create_web_context(profile: &TempWebKitProfile) -> Result<WebContext, String> {
@@ -94,7 +97,11 @@ fn create_web_context(profile: &TempWebKitProfile) -> Result<WebContext, String>
     Ok(context)
 }
 
-fn run_gtk_session(account: &str, profile: &TempWebKitProfile) -> WebViewAuthResult {
+fn run_gtk_session(
+    account: &str,
+    profile: &TempWebKitProfile,
+    cancel_on_stdin_eof: bool,
+) -> WebViewAuthResult {
     let context = match create_web_context(profile) {
         Ok(context) => context,
         Err(err) => return WebViewAuthResult::failure(err),
@@ -114,6 +121,9 @@ fn run_gtk_session(account: &str, profile: &TempWebKitProfile) -> WebViewAuthRes
         &state,
     );
     attach_close_handler(&window, &state);
+    if cancel_on_stdin_eof {
+        attach_cancel_watcher(&window, &state, spawn_stdin_eof_watcher());
+    }
 
     web_view.load_uri(APPLE_SIGN_IN_URL);
     window.add(&web_view);
@@ -198,6 +208,30 @@ fn attach_close_handler(window: &gtk::Window, state: &Rc<RefCell<ProbeState>>) {
         drop(guard);
         gtk::main_quit();
         Inhibit(false)
+    });
+}
+
+fn attach_cancel_watcher(
+    window: &gtk::Window,
+    state: &Rc<RefCell<ProbeState>>,
+    cancel: Arc<AtomicBool>,
+) {
+    let win_ref = window.clone();
+    let state_ref = Rc::clone(state);
+    glib::timeout_add_local(CANCEL_POLL_INTERVAL, move || {
+        let mut guard = state_ref.borrow_mut();
+        if guard.finished {
+            return Continue(false);
+        }
+        if cancel.load(Ordering::Acquire) {
+            guard.finished = true;
+            guard.outcome = Some(WebViewAuthResult::cancelled());
+            drop(guard);
+            win_ref.close();
+            gtk::main_quit();
+            return Continue(false);
+        }
+        Continue(true)
     });
 }
 

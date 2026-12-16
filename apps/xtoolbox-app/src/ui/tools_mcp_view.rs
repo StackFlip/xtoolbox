@@ -1,8 +1,7 @@
-//! Cupertino **Settings / Tools & MCP** page: `Command Line` toggles for the
+//! Cupertino **Workspace / Tools & MCP** page: `Command Line` toggles for the
 //! `xdev`, `xsim`, and direct toolchain commands, stdio MCP client config,
-//! loopback Browser Hub commands, live `schema.list` tool catalog, `.ips` crash
-//! log symbolication (`symbolicate`), live USB/`usbmuxd` + LLDB readiness
-//! (`device.usb`), and live host diagnostics (`doctor`).
+//! loopback Browser Hub commands, live tool catalog, `.ips` crash log
+//! symbolication, live USB + LLDB readiness, and live host diagnostics.
 
 use std::path::{Path, PathBuf};
 
@@ -19,7 +18,8 @@ use xtoolbox_core::hub::DEFAULT_HUB_BIND;
 
 use crate::daemon::{
     DaemonConnectionState, DaemonShellSnapshot, SYMBOLICATE_BINARIES_MAX, SchemaCommandSummary,
-    ToolsSnapshotPayload, validate_ips_report_path, validate_macho_binary_path,
+    ToolsSnapshotPayload, sanitize_service_error_for_user, validate_ips_report_path,
+    validate_macho_binary_path,
 };
 use crate::setup_flow::should_show_resume_setup_banner;
 use crate::theme::cupertino::CupertinoTokens;
@@ -154,7 +154,7 @@ struct ToolsCopySpec {
     disabled: bool,
 }
 
-/// UI state owned by the **Settings / Tools & MCP** page (0 bools).
+/// UI state owned by the **Workspace / Tools & MCP** page (0 bools).
 #[derive(Debug, Default)]
 pub(crate) struct ToolsMcpUiState {
     pub(super) busy: Option<ToolsMcpBusy>,
@@ -369,7 +369,7 @@ impl AppShellWindow {
                 .spawn(async move {
                     client
                         .symbolicate(&report_path, &binaries)
-                        .map_err(|err| err.to_string())
+                        .map_err(|err| sanitize_service_error_for_user(&err.to_string()))
                 })
                 .await;
             drop(this.update_in(cx, |shell, window, cx| {
@@ -404,7 +404,7 @@ impl AppShellWindow {
         cx.notify();
     }
 
-    /// Renders the **Settings / Tools & MCP** page.
+    /// Renders the **Workspace / Tools & MCP** page.
     pub(super) fn render_tools_mcp_page(
         &self,
         tokens: &CupertinoTokens,

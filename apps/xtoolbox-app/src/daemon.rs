@@ -492,7 +492,7 @@ pub struct SchemaListPayload {
     pub commands: Vec<SchemaCommandSummary>,
 }
 
-/// Live refresh payload for the **Settings / Tools & MCP** page.
+/// Live refresh payload for the **Workspace / Tools & MCP** page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolsSnapshotPayload {
     /// Refreshed host diagnostic checks (`doctor`).
@@ -720,7 +720,7 @@ pub fn parse_apple_webview_auth_output(
 }
 
 /// Launches the isolated `xtoolbox-apple-auth` `WebView` helper in `paths` / `sandbox_home`
-/// and waits for session capture or user cancellation.
+/// and waits for session capture or user cancellation via `cancel`.
 ///
 /// # Errors
 ///
@@ -731,21 +731,24 @@ pub fn run_apple_webview_sign_in(
     sandbox_home: Option<&Path>,
     current_exe: Option<&Path>,
     account: &str,
+    cancel: &AtomicBool,
 ) -> Result<AppleWebViewAuthOutcome, CoreError> {
     let clean_account = validate_apple_account_operand(account)?;
     let binary = resolve_apple_auth_helper(current_exe, Some(paths));
     let mut command = Command::new(&binary);
     command
-        .args(["--account", clean_account])
-        .stdin(Stdio::null())
+        .args(["--account", clean_account, "--cancel-on-stdin-eof"])
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     isolate_toolbox_env(&mut command, paths, sandbox_home);
     strip_asc_secrets(&mut command);
-    let output = command
-        .output()
-        .map_err(|err| CoreError::io("run xtoolbox-apple-auth", &binary, &err))?;
-    parse_apple_webview_auth_output(&output.stdout, &output.stderr, output.status.code())
+    let Some((stdout, stderr, code)) =
+        run_cancellable_output(command, "run xtoolbox-apple-auth", &binary, cancel)?
+    else {
+        return Ok(AppleWebViewAuthOutcome::Cancelled);
+    };
+    parse_apple_webview_auth_output(&stdout, &stderr, code)
 }
 
 fn strip_asc_secrets(command: &mut Command) {
@@ -1130,6 +1133,30 @@ pub fn sanitize_log_line(raw: &str) -> Option<String> {
     sanitize_text_line(raw, false, MAX_LOG_LINE_CHARS)
 }
 
+/// Sanitizes a user-facing service RPC failure, redacting local `rpc.sock` paths
+/// and raw OS transport details from disconnected operations.
+#[must_use]
+pub fn sanitize_service_error_for_user(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    let is_transport = lower.contains("rpc.sock")
+        || lower.contains("connection refused")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected eof")
+        || lower.contains("connect unix")
+        || lower.contains("failed to connect")
+        || (lower.contains("os error 2") && lower.contains("socket"));
+    if is_transport {
+        return String::from(
+            "Background service is temporarily unavailable. Reconnect and try again.",
+        );
+    }
+    sanitize_log_line(raw)
+        .filter(|clean| !clean.is_empty())
+        .unwrap_or_else(|| {
+            String::from("Operation failed. Reconnect the background service and try again.")
+        })
+}
+
 /// Extracts a bounded, non-secret single-line summary from `xtoolbox` CLI stderr.
 #[must_use]
 pub fn sanitize_cli_stderr(stderr: &[u8]) -> Option<String> {
@@ -1183,6 +1210,83 @@ fn spawn_stream_pump<R: std::io::Read + Send + 'static>(
     std::thread::Builder::new()
         .spawn(move || pump_stream(reader, is_stderr, &sender))
         .ok()
+}
+
+type CapturedCommandOutput = (Vec<u8>, Vec<u8>, Option<i32>);
+
+const AUTH_OUTPUT_BYTES_MAX: u64 = 64 * 1024;
+
+fn spawn_bounded_byte_reader<R: std::io::Read + Send + 'static>(
+    stream: Option<R>,
+) -> Option<std::thread::JoinHandle<Vec<u8>>> {
+    let reader = stream?;
+    std::thread::Builder::new()
+        .spawn(move || {
+            let mut buf = Vec::new();
+            drop(reader.take(AUTH_OUTPUT_BYTES_MAX).read_to_end(&mut buf));
+            buf
+        })
+        .ok()
+}
+
+const GRACEFUL_CANCEL_TIMEOUT: Duration = Duration::from_millis(1200);
+const GRACEFUL_CANCEL_POLL: Duration = Duration::from_millis(50);
+
+fn cancel_child_gracefully(
+    child: &mut std::process::Child,
+    stdin_guard: Option<std::process::ChildStdin>,
+) {
+    if let Some(stdin) = stdin_guard {
+        drop(stdin);
+        let deadline = Instant::now() + GRACEFUL_CANCEL_TIMEOUT;
+        loop {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(GRACEFUL_CANCEL_POLL);
+        }
+    }
+    drop(child.kill());
+    drop(child.wait());
+}
+
+pub(crate) fn run_cancellable_output(
+    mut command: Command,
+    context: &'static str,
+    binary: &Path,
+    cancel: &AtomicBool,
+) -> Result<Option<CapturedCommandOutput>, CoreError> {
+    let mut child = command
+        .spawn()
+        .map_err(|err| CoreError::io(context, binary, &err))?;
+    let mut stdin_guard = child.stdin.take();
+    let out_handle = spawn_bounded_byte_reader(child.stdout.take());
+    let err_handle = spawn_bounded_byte_reader(child.stderr.take());
+    let status = loop {
+        if cancel.load(Ordering::Acquire) {
+            cancel_child_gracefully(&mut child, stdin_guard.take());
+            drop((out_handle, err_handle));
+            return Ok(None);
+        }
+        match child
+            .try_wait()
+            .map_err(|err| CoreError::io(context, binary, &err))?
+        {
+            Some(status) => break status,
+            None => std::thread::sleep(CANCEL_POLL_INTERVAL),
+        }
+    };
+    drop(stdin_guard);
+    let stdout = out_handle
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    let stderr = err_handle
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    Ok(Some((stdout, stderr, status.code())))
 }
 
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(80);
@@ -2142,9 +2246,15 @@ impl DaemonClient {
     #[must_use]
     pub fn fetch_tools_snapshot(&self) -> ToolsSnapshotPayload {
         ToolsSnapshotPayload {
-            doctor: self.doctor().map_err(|err| err.to_string()),
-            usb: self.device_usb().map_err(|err| err.to_string()),
-            schema: self.schema_list().map_err(|err| err.to_string()),
+            doctor: self
+                .doctor()
+                .map_err(|err| sanitize_service_error_for_user(&err.to_string())),
+            usb: self
+                .device_usb()
+                .map_err(|err| sanitize_service_error_for_user(&err.to_string())),
+            schema: self
+                .schema_list()
+                .map_err(|err| sanitize_service_error_for_user(&err.to_string())),
         }
     }
 
@@ -2303,10 +2413,10 @@ fn summarize_update_check(raw: &serde_json::Value) -> UpdateCheckSummary {
         }
     }
     let updates_available = updatable_components.len();
-    let message = if updates_available == 0 {
-        format!("Up to date on the {channel} channel.")
-    } else {
-        format!("{updates_available} tool update(s) available on the {channel} channel.")
+    let message = match updates_available {
+        0 => format!("Up to date on the {channel} channel."),
+        1 => format!("1 tool update available on the {channel} channel."),
+        n => format!("{n} tool updates available on the {channel} channel."),
     };
     UpdateCheckSummary {
         channel,
@@ -4809,5 +4919,79 @@ mod tests {
         assert_eq!(recorded[0].0, "sim.run");
         assert!(recorded[5].1.get("cert_path").is_none());
         assert_eq!(recorded[6].1["cert_path"], "/tmp/ca.pem");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_cancellable_output_kills_sleeping_child_promptly_on_cancel() {
+        use std::sync::Arc;
+        use std::thread;
+
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "sleep 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::clone(&cancel);
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            trigger.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let outcome = run_cancellable_output(command, "sleep test", Path::new("/bin/sh"), &cancel);
+        drop(handle.join());
+        assert_eq!(outcome.unwrap(), None);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_cancellable_output_closes_stdin_for_graceful_cleanup_before_kill() {
+        use std::sync::Arc;
+        use std::thread;
+
+        let dir = TempDir::new().unwrap();
+        let marker = dir.path().join("cleaned");
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                "cat >/dev/null; touch \"$1\"",
+                "_",
+                marker.to_str().unwrap(),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::clone(&cancel);
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            trigger.store(true, Ordering::Release);
+        });
+        let outcome = run_cancellable_output(
+            command,
+            "graceful cancel test",
+            Path::new("/bin/sh"),
+            &cancel,
+        );
+        drop(handle.join());
+        assert_eq!(outcome.unwrap(), None);
+        assert!(marker.is_file());
+    }
+
+    #[test]
+    fn sanitize_service_error_for_user_redacts_socket_paths() {
+        let sock_err = sanitize_service_error_for_user(
+            "failed to connect unix socket /run/user/1000/xtoolbox/state/rpc.sock: Connection refused",
+        );
+        assert!(!sock_err.contains("rpc.sock"));
+        assert!(!sock_err.contains("/run/user"));
+        assert!(sock_err.contains("temporarily unavailable"));
+
+        let domain_err = sanitize_service_error_for_user("Missing Mach-O executable");
+        assert_eq!(domain_err, "Missing Mach-O executable");
     }
 }

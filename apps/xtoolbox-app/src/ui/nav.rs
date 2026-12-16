@@ -38,7 +38,7 @@ pub enum NavSection {
     ToolsMcp,
     /// System/Light/Dark appearance and accent color.
     Appearance,
-    /// Version, update channel, `xdev`/`xsim` shim toggles, Welcome, and legal sheets.
+    /// Version, update channel, data folder, and legal notices.
     About,
 }
 
@@ -85,7 +85,7 @@ impl NavSection {
                 "Preflight checks, signature inspection, and App Store Connect CLI commands"
             }
             Self::ToolsMcp => "Developer helpers, AI integrations, and crash logs",
-            Self::Appearance => "Choose light or dark mode and an accent color.",
+            Self::Appearance => "Choose light or dark mode and an accent color",
             Self::About => "Application version, updates, and legal notices",
         }
     }
@@ -170,7 +170,7 @@ mod tests {
         assert!(!NavSection::Appearance.subtitle().contains("macOS"));
         assert_eq!(
             NavSection::Appearance.subtitle(),
-            "Choose light or dark mode and an accent color."
+            "Choose light or dark mode and an accent color"
         );
         assert_eq!(
             NavSection::UploadSign.subtitle(),

@@ -7,7 +7,9 @@ use gpui_kit::{Div, FontWeight, Window, div, prelude::*, px};
 use xtoolbox_core::apple_store::{AppleArtifactKind, AppleArtifactRecord};
 
 use crate::daemon::DaemonConnectionState;
-use crate::setup_flow::{AppleSignInIntent, PendingAppleDelete, format_gigabytes};
+use crate::setup_flow::{
+    AppleSignInIntent, PendingAppleDelete, format_gigabytes, format_signed_in_label,
+};
 use crate::theme::cupertino::CupertinoTokens;
 use crate::theme::icons::AppIcon;
 use crate::ui::cupertino_controls::{
@@ -124,7 +126,7 @@ impl AppShellWindow {
             Some(name) => (
                 AppIcon::ReadyOk,
                 tokens.ok,
-                format!("Signed in as {name}"),
+                format_signed_in_label(name),
                 "Session cookies remain isolated inside your OS keyring for direct Xcode downloads.",
             ),
             None => (
@@ -135,7 +137,7 @@ impl AppShellWindow {
                     tokens.warn
                 },
                 String::from("Not signed in"),
-                "Xcode SDK downloads require signing in with Apple; iOS Simulator runtimes fetch directly from Apple CDN.",
+                "Xcode SDK downloads require signing in to your Apple Account; iOS Simulator runtimes fetch directly from Apple CDN.",
             ),
         };
 
@@ -424,6 +426,9 @@ impl AppShellWindow {
             return div()
                 .px_4()
                 .py_2()
+                .when(show_divider, |this| {
+                    this.border_b_1().border_color(tokens.separator)
+                })
                 .child(Self::render_apple_delete_confirmation(pending, tokens, cx));
         }
 
@@ -532,7 +537,7 @@ impl AppShellWindow {
         let (message, action) = match &pending {
             PendingAppleDelete::Artifact { label, .. } => (
                 format!(
-                    "Remove {label}? This permanently deletes the cached file from local storage."
+                    "Remove {label}? This permanently deletes the saved file from local storage."
                 ),
                 "Remove Forever",
             ),

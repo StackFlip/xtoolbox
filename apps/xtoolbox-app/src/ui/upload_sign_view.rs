@@ -12,7 +12,8 @@ use gpui_kit::{
 
 use crate::daemon::{
     AppSignVerifyReport, CredentialReadiness, DaemonConnectionState, IpaInspectSummary,
-    SignVerifyPayload, UploadAuthReadiness, UploadPreflightPayload, validate_artifact_path,
+    SignVerifyPayload, UploadAuthReadiness, UploadPreflightPayload,
+    sanitize_service_error_for_user, validate_artifact_path,
 };
 use crate::setup_flow::{AppleKeyringScope, AppleSignInStatus, should_show_resume_setup_banner};
 use crate::theme::cupertino::CupertinoTokens;
@@ -256,7 +257,7 @@ impl AppShellWindow {
                 .spawn(async move {
                     client
                         .upload_preflight(&path, allow_unsigned)
-                        .map_err(|err| err.to_string())
+                        .map_err(|err| sanitize_service_error_for_user(&err.to_string()))
                 })
                 .await;
             drop(this.update_in(cx, |shell, window, cx| {
@@ -307,7 +308,11 @@ impl AppShellWindow {
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { client.sign_verify(&path).map_err(|err| err.to_string()) })
+                .spawn(async move {
+                    client
+                        .sign_verify(&path)
+                        .map_err(|err| sanitize_service_error_for_user(&err.to_string()))
+                })
                 .await;
             drop(this.update_in(cx, |shell, window, cx| {
                 if !should_apply_generation(shell.upload_ui.verify_generation, request_gen) {

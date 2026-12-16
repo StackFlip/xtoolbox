@@ -7,7 +7,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Deserialize;
 use xtoolbox_core::CoreError;
@@ -976,6 +976,8 @@ pub struct SetupUiState {
     pub auth_generation: u64,
     /// True while an Apple Account request is in flight.
     pub auth_busy: bool,
+    /// Cooperative cancel flag signalled when the active sign-in dialog is dismissed.
+    pub active_auth_cancel: Option<Arc<AtomicBool>>,
     /// Latest staged `.chunks.json` downloads discovered in `CACHE/downloads`.
     pub resumable_downloads: ResumableAppleDownloads,
     /// Which Apple download slot is actively streaming right now, if any.
@@ -1015,14 +1017,23 @@ impl SetupUiState {
             pending_confirm_delete: None,
             auth_generation: 0,
             auth_busy: false,
+            active_auth_cancel: None,
             resumable_downloads,
             active_apple_download: None,
             active_download_cancel: None,
         }
     }
 
+    /// Signals cancellation on any in-flight Apple `WebView` authentication child process.
+    pub fn cancel_active_auth(&mut self) {
+        if let Some(flag) = self.active_auth_cancel.take() {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
     /// Closing a dialog invalidates the helper even if another dialog opens immediately.
     pub fn close_overlay(&mut self) {
+        self.cancel_active_auth();
         self.auth_generation = self.auth_generation.wrapping_add(1);
         self.auth_busy = false;
         self.pending_confirm_delete = None;
@@ -1031,15 +1042,16 @@ impl SetupUiState {
 
     /// Starts one helper request for the currently displayed intent.
     pub fn begin_apple_sign_in(&mut self) -> bool {
-        let SetupOverlay::AppleSignIn { error, .. } = &mut self.overlay else {
-            return false;
-        };
-        if self.auth_busy {
+        if self.auth_busy || !matches!(self.overlay, SetupOverlay::AppleSignIn { .. }) {
             return false;
         }
-        *error = None;
+        self.cancel_active_auth();
+        if let SetupOverlay::AppleSignIn { error, .. } = &mut self.overlay {
+            *error = None;
+        }
         self.auth_generation = self.auth_generation.wrapping_add(1);
         self.auth_busy = true;
+        self.active_auth_cancel = Some(Arc::new(AtomicBool::new(false)));
         true
     }
 
@@ -1052,6 +1064,7 @@ impl SetupUiState {
             return None;
         };
         self.auth_busy = false;
+        self.active_auth_cancel = None;
         Some(intent)
     }
 
@@ -1120,6 +1133,22 @@ impl SetupUiState {
             self.snippets_enabled = true;
         }
         self.host_probe = probe;
+    }
+}
+
+impl Drop for SetupUiState {
+    fn drop(&mut self) {
+        self.cancel_active_auth();
+    }
+}
+
+/// Formats the Apple Account status headline without exposing the internal default label.
+#[must_use]
+pub fn format_signed_in_label(account: &str) -> String {
+    if account == DEFAULT_APPLE_ACCOUNT_LABEL {
+        String::from("Signed in")
+    } else {
+        format!("Signed in as {account}")
     }
 }
 
@@ -2112,9 +2141,12 @@ mod tests {
             error: None,
         };
         assert!(state.begin_apple_sign_in());
+        let cancel_flag = state.active_auth_cancel.clone().unwrap();
         let cancelled = state.auth_generation;
         assert!(!state.begin_apple_sign_in());
         state.close_overlay();
+        assert!(cancel_flag.load(Ordering::Acquire));
+        assert!(state.active_auth_cancel.is_none());
         assert!(!state.auth_busy);
         assert_eq!(state.finish_apple_sign_in(cancelled), None);
 

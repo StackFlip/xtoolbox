@@ -23,18 +23,18 @@ fn emit_json<T: serde::Serialize>(payload: &T) -> bool {
     write_stdout_line(&json).is_ok()
 }
 
-fn run_platform_webview(account: &str) -> WebViewAuthResult {
+fn run_platform_webview(account: &str, cancel_on_stdin_eof: bool) -> WebViewAuthResult {
     #[cfg(target_os = "linux")]
     {
-        xtoolbox_apple_auth::linux_webview::run_apple_webview_sign_in(account)
+        xtoolbox_apple_auth::linux_webview::run_apple_webview_sign_in(account, cancel_on_stdin_eof)
     }
     #[cfg(target_os = "macos")]
     {
-        xtoolbox_apple_auth::macos_webview::run_apple_webview_sign_in(account)
+        xtoolbox_apple_auth::macos_webview::run_apple_webview_sign_in(account, cancel_on_stdin_eof)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = account;
+        let _ = (account, cancel_on_stdin_eof);
         WebViewAuthResult::failure(String::from(
             "Embedded WebView sign-in helper is only supported on Linux and macOS.",
         ))
@@ -57,7 +57,7 @@ fn main() -> ExitCode {
     match args.mode {
         CliMode::Help => {
             if write_stdout_line(
-                "Usage: xtoolbox-apple-auth [--account <label>] [--dry-run] [-h|--help] [-V|--version]",
+                "Usage: xtoolbox-apple-auth [--account <label>] [--dry-run] [--cancel-on-stdin-eof] [-h|--help] [-V|--version]",
             )
             .is_ok()
             {
@@ -82,7 +82,7 @@ fn main() -> ExitCode {
             }
         }
         CliMode::Interactive => {
-            let result = run_platform_webview(&args.account);
+            let result = run_platform_webview(&args.account, args.cancel_on_stdin_eof);
             if !emit_json(&result) {
                 return ExitCode::FAILURE;
             }

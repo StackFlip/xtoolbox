@@ -648,6 +648,21 @@ pub struct CupertinoTokens {
     pub err: Hsla,
 }
 
+fn accent_hover_color(accent: Hsla, foreground: Hsla) -> Hsla {
+    let fg_hex = hsla_to_rgb_hex(foreground);
+    let mut lightened = accent;
+    lightened.l = (accent.l + 0.04).min(0.95);
+    if contrast_ratio(fg_hex, hsla_to_rgb_hex(lightened)) >= ACCENT_FOREGROUND_CONTRAST_MIN {
+        return lightened;
+    }
+    let mut darkened = accent;
+    darkened.l = (accent.l - 0.04).max(0.05);
+    if contrast_ratio(fg_hex, hsla_to_rgb_hex(darkened)) >= ACCENT_FOREGROUND_CONTRAST_MIN {
+        return darkened;
+    }
+    accent
+}
+
 fn rgba(hex: u32, alpha: f32) -> Hsla {
     let mut color: Hsla = rgb(hex).into();
     color.a = alpha;
@@ -664,8 +679,7 @@ impl CupertinoTokens {
     /// Light Cupertino `#F5F5F7` appearance palette paired with an arbitrary [`AccentPalette`].
     #[must_use]
     pub fn light_with_palette(palette: AccentPalette) -> Self {
-        let mut accent_hover = palette.accent;
-        accent_hover.l = (accent_hover.l + 0.04).min(0.95);
+        let accent_hover = accent_hover_color(palette.accent, palette.foreground);
         Self {
             window: rgb(0x00f5_f5f7).into(),
             sidebar: rgb(LIGHT_SIDEBAR_HEX).into(),
@@ -708,8 +722,7 @@ impl CupertinoTokens {
     /// Dark Sequoia `#242426` appearance palette paired with an arbitrary [`AccentPalette`].
     #[must_use]
     pub fn dark_with_palette(palette: AccentPalette) -> Self {
-        let mut accent_hover = palette.accent;
-        accent_hover.l = (accent_hover.l + 0.04).min(0.95);
+        let accent_hover = accent_hover_color(palette.accent, palette.foreground);
         Self {
             window: rgb(0x0024_2426).into(),
             sidebar: rgb(0x0020_2022).into(),
@@ -922,6 +935,11 @@ mod tests {
         assert!(
             contrast_ratio(label, accent_hex) >= ACCENT_FOREGROUND_CONTRAST_MIN,
             "label on fill: {context}"
+        );
+        assert!(
+            contrast_ratio(label, hsla_to_rgb_hex(tokens.accent_hover))
+                >= ACCENT_FOREGROUND_CONTRAST_MIN,
+            "label on hover fill: {context}"
         );
         assert!(
             contrast_ratio(label, hsla_to_rgb_hex(tokens.accent_pressed))

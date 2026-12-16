@@ -68,6 +68,8 @@ pub enum OverviewHeroState {
         /// `true` when the latest update check confirmed a cached manifest with 0 updates.
         updates_verified: bool,
     },
+    /// Saved Apple Artifact inspection failed, so Xcode archive presence is unknown.
+    InventoryUnavailable,
 }
 
 /// Distinguishes what long-running installation owns the overview hero card.
@@ -191,6 +193,11 @@ impl AppShellWindow {
         cx: &mut Context<'_, Self>,
     ) -> Div {
         let (icon, color, title, subtitle) = hero_copy(hero_state, tokens);
+        let icon_color = if color == tokens.accent {
+            tokens.accent_text
+        } else {
+            color
+        };
         let mut content = div().flex().flex_col().gap_3().px_4().py(px(14.)).child(
             div()
                 .flex()
@@ -205,10 +212,12 @@ impl AppShellWindow {
                         .min_w_0()
                         .flex_1()
                         .child(
-                            div()
-                                .flex_none()
-                                .pt(px(2.))
-                                .child(self.icons.icon(icon, true).size(px(18.)).text_color(color)),
+                            div().flex_none().pt(px(2.)).child(
+                                self.icons
+                                    .icon(icon, true)
+                                    .size(px(18.))
+                                    .text_color(icon_color),
+                            ),
                         )
                         .child(
                             div()
@@ -262,7 +271,9 @@ impl AppShellWindow {
             OverviewHeroState::Connecting => {
                 row.child(row_caption("Checking…", tokens.label_secondary))
             }
-            OverviewHeroState::Offline => row.child(hero_retry_button(tokens, cx)),
+            OverviewHeroState::Offline | OverviewHeroState::InventoryUnavailable => {
+                row.child(hero_retry_button(tokens, cx))
+            }
             OverviewHeroState::Installing(kind) => row.child(cupertino_pill(
                 installing_pill_label(*kind),
                 tokens.accent,
@@ -382,6 +393,61 @@ impl AppShellWindow {
         )
     }
 
+    fn xcode_env_row_status(
+        snap: Option<&DaemonShellSnapshot>,
+        is_macos: bool,
+        configuring_sdk: bool,
+        tokens: &CupertinoTokens,
+    ) -> (&'static str, Hsla, &'static str, bool) {
+        if snap.is_none() {
+            return (
+                "Unavailable",
+                tokens.label_secondary,
+                "Reconnect background service to inspect Xcode status",
+                false,
+            );
+        }
+        let readiness = xcode_readiness_state(snap, is_macos);
+        if readiness != XcodeReadiness::Configured
+            && snap.is_some_and(|s| s.apple_artifacts_error.is_some())
+        {
+            return (
+                "Unavailable",
+                tokens.warn,
+                "Could not inspect saved Xcode archives — retry connection",
+                false,
+            );
+        }
+        if configuring_sdk {
+            return (
+                "Configuring…",
+                tokens.accent,
+                "Configuring Xcode SDK from your saved archive…",
+                false,
+            );
+        }
+        match readiness {
+            XcodeReadiness::Configured => (
+                "Configured",
+                tokens.ok,
+                "Xcode SDK is configured for iOS app builds",
+                true,
+            ),
+            XcodeReadiness::Downloaded => (
+                "Downloaded",
+                tokens.accent,
+                "Xcode archive is saved locally; finish SDK setup to build",
+                false,
+            ),
+            XcodeReadiness::NotInstalled => (
+                "Required",
+                tokens.label_secondary,
+                "Download Xcode from Apple or import a local .xip archive",
+                false,
+            ),
+        }
+    }
+
     fn render_xcode_env_row(
         &self,
         snap: Option<&DaemonShellSnapshot>,
@@ -389,43 +455,8 @@ impl AppShellWindow {
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
-        let readiness = xcode_readiness_state(snap, is_macos);
-        let (pill_label, pill_color, detail, ready_icon) = if snap.is_none() {
-            (
-                "Unavailable",
-                tokens.label_secondary,
-                "Reconnect background service to inspect Xcode status",
-                false,
-            )
-        } else if self.is_configuring_xcode_sdk() {
-            (
-                "Configuring…",
-                tokens.accent,
-                "Configuring Xcode SDK from your saved archive…",
-                false,
-            )
-        } else {
-            match readiness {
-                XcodeReadiness::Configured => (
-                    "Configured",
-                    tokens.ok,
-                    "Xcode SDK is configured for iOS app builds",
-                    true,
-                ),
-                XcodeReadiness::Downloaded => (
-                    "Downloaded",
-                    tokens.accent,
-                    "Xcode archive is saved locally; finish SDK setup to build",
-                    false,
-                ),
-                XcodeReadiness::NotInstalled => (
-                    "Required",
-                    tokens.label_secondary,
-                    "Download Xcode from Apple or import a local .xip archive",
-                    false,
-                ),
-            }
-        };
+        let (pill_label, pill_color, detail, ready_icon) =
+            Self::xcode_env_row_status(snap, is_macos, self.is_configuring_xcode_sdk(), tokens);
 
         let manage_btn = cupertino_button(
             "overview-env-xcode-manage",
@@ -905,7 +936,12 @@ impl AppShellWindow {
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if !locked && let Some(component_id) = parsed {
-                        this.trigger_component_install(component_id, window, cx);
+                        this.trigger_component_install(
+                            component_id,
+                            ComponentLogOrigin::Overview,
+                            window,
+                            cx,
+                        );
                     }
                 })),
             );
@@ -941,6 +977,7 @@ impl AppShellWindow {
     pub(super) fn trigger_component_install(
         &mut self,
         component: ComponentId,
+        origin: ComponentLogOrigin,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
@@ -952,11 +989,13 @@ impl AppShellWindow {
             kind: ComponentOpKind::Install,
         });
         self.component_install_log.clear();
-        self.component_log_origin = Some(ComponentLogOrigin::Overview);
+        self.component_log_generation = self.component_log_generation.wrapping_add(1);
+        self.component_log_origin = Some(origin);
+        let log_gen = self.component_log_generation;
 
         let (log_tx, log_rx) =
             std::sync::mpsc::sync_channel::<String>(STREAMING_LOG_CHANNEL_CAPACITY);
-        Self::start_component_log_drainer(log_rx, cx);
+        Self::start_component_log_drainer(log_rx, log_gen, cx);
 
         let paths = self.launch.paths.clone();
         let sandbox_home = self.launch.sandbox_root.clone();
@@ -983,24 +1022,36 @@ impl AppShellWindow {
         cx.notify();
     }
 
+    fn try_apply_component_log_batch(
+        shell: &mut Self,
+        batch: Vec<String>,
+        log_gen: u64,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        if shell.component_log_generation != log_gen {
+            return false;
+        }
+        append_bounded_component_logs(&mut shell.component_install_log, batch);
+        cx.notify();
+        true
+    }
+
     pub(super) fn start_component_log_drainer(
         rx: std::sync::mpsc::Receiver<String>,
+        log_gen: u64,
         cx: &mut Context<'_, Self>,
     ) {
         cx.spawn(async move |this, cx| {
             loop {
                 let (batch, closed) = drain_log_channel(&rx);
-                if !batch.is_empty()
-                    && this
-                        .update(cx, |shell, cx| {
-                            append_bounded_component_logs(&mut shell.component_install_log, batch);
-                            cx.notify();
-                        })
-                        .is_err()
-                {
-                    break;
-                }
-                if closed {
+                let keep_going = batch.is_empty()
+                    || matches!(
+                        this.update(cx, |shell, cx| {
+                            Self::try_apply_component_log_batch(shell, batch, log_gen, cx)
+                        }),
+                        Ok(true)
+                    );
+                if !keep_going || closed {
                     break;
                 }
                 cx.background_executor().timer(LOG_POLL_INTERVAL).await;
@@ -1202,7 +1253,11 @@ pub fn resolve_overview_hero_state(
                 || has_doctor_failure(Some(snap), probe),
         };
     }
-    match xcode_readiness_state(Some(snap), probe.is_macos) {
+    let xcode_state = xcode_readiness_state(Some(snap), probe.is_macos);
+    if xcode_state != XcodeReadiness::Configured && snap.apple_artifacts_error.is_some() {
+        return OverviewHeroState::InventoryUnavailable;
+    }
+    match xcode_state {
         XcodeReadiness::NotInstalled => OverviewHeroState::XcodeNeeded,
         XcodeReadiness::Downloaded => OverviewHeroState::XcodeArchiveSaved,
         XcodeReadiness::Configured if updates_available > 0 => {
@@ -1222,6 +1277,23 @@ const fn installing_pill_label(kind: HeroInstallKind) -> &'static str {
     }
 }
 
+fn hero_ready_copy(
+    updates_verified: bool,
+    tokens: &CupertinoTokens,
+) -> (AppIcon, Hsla, &'static str, String) {
+    let detail = if updates_verified {
+        "Your iOS Build Tools are up to date, and Xcode is configured."
+    } else {
+        "Your iOS Build Tools and Xcode are configured and ready."
+    };
+    (
+        AppIcon::ReadyOk,
+        tokens.ok,
+        "iOS development is ready",
+        String::from(detail),
+    )
+}
+
 fn hero_copy(
     state: &OverviewHeroState,
     tokens: &CupertinoTokens,
@@ -1238,6 +1310,12 @@ fn hero_copy(
             tokens.warn,
             "Background service offline",
             String::from("Retry connecting before making toolchain changes."),
+        ),
+        OverviewHeroState::InventoryUnavailable => (
+            AppIcon::Warning,
+            tokens.warn,
+            "Could not check Xcode archives",
+            String::from("Retry connecting to inspect saved Xcode and Simulator files."),
         ),
         OverviewHeroState::Installing(HeroInstallKind::BuildTools) => (
             AppIcon::Download,
@@ -1283,16 +1361,7 @@ fn hero_copy(
             "Updates available",
             format_updates_ready(*count, channel),
         ),
-        OverviewHeroState::Ready { updates_verified } => (
-            AppIcon::ReadyOk,
-            tokens.ok,
-            "iOS development is ready",
-            String::from(if *updates_verified {
-                "Your iOS Build Tools are up to date, and Xcode is configured."
-            } else {
-                "Your iOS Build Tools and Xcode are configured and ready."
-            }),
-        ),
+        OverviewHeroState::Ready { updates_verified } => hero_ready_copy(*updates_verified, tokens),
     }
 }
 
@@ -1541,6 +1610,45 @@ fn build_tools_row_status(
     }
 }
 
+fn prepared_simulator_row_status(
+    data: &DaemonShellSnapshot,
+    is_macos: bool,
+    tokens: &CupertinoTokens,
+) -> (&'static str, Hsla, String, bool) {
+    let count = data.prepared_runtimes.len();
+    if is_macos {
+        return (
+            "Ready",
+            tokens.ok,
+            format!(
+                "{count} iOS Simulator {} ready",
+                plural_word(count, "runtime", "runtimes")
+            ),
+            true,
+        );
+    }
+    if is_component_installed(Some(data), "xsim") {
+        return (
+            "Ready",
+            tokens.ok,
+            format!(
+                "{count} prepared {} ready",
+                plural_word(count, "runtime", "runtimes")
+            ),
+            true,
+        );
+    }
+    (
+        "Saved",
+        tokens.accent,
+        format!(
+            "{count} saved {}",
+            plural_word(count, "runtime", "runtimes")
+        ),
+        false,
+    )
+}
+
 fn simulator_env_row_status(
     snap: Option<&DaemonShellSnapshot>,
     is_macos: bool,
@@ -1553,39 +1661,14 @@ fn simulator_env_row_status(
             String::from("Reconnect background service to inspect Simulator runtimes"),
             false,
         ),
+        Some(data) if data.prepared_runtimes_error.is_some() => (
+            "Unavailable",
+            tokens.warn,
+            String::from("Could not inspect prepared simulator runtimes — retry connection"),
+            false,
+        ),
         Some(data) if !data.prepared_runtimes.is_empty() => {
-            let count = data.prepared_runtimes.len();
-            if is_macos {
-                (
-                    "Ready",
-                    tokens.ok,
-                    format!(
-                        "{count} iOS Simulator {} ready",
-                        plural_word(count, "runtime", "runtimes")
-                    ),
-                    true,
-                )
-            } else if is_component_installed(Some(data), "xsim") {
-                (
-                    "Ready",
-                    tokens.ok,
-                    format!(
-                        "{count} prepared {} ready",
-                        plural_word(count, "runtime", "runtimes")
-                    ),
-                    true,
-                )
-            } else {
-                (
-                    "Saved",
-                    tokens.accent,
-                    format!(
-                        "{count} saved {}",
-                        plural_word(count, "runtime", "runtimes")
-                    ),
-                    false,
-                )
-            }
+            prepared_simulator_row_status(data, is_macos, tokens)
         }
         Some(data)
             if data
@@ -1600,6 +1683,12 @@ fn simulator_env_row_status(
                 false,
             )
         }
+        Some(data) if data.apple_artifacts_error.is_some() => (
+            "Unavailable",
+            tokens.warn,
+            String::from("Could not inspect saved simulator archives — retry connection"),
+            false,
+        ),
         Some(_) => (
             "Optional",
             tokens.label_secondary,
@@ -2240,5 +2329,34 @@ mod tests {
         assert_eq!(log.len(), COMPONENT_LOG_LINES_MAX);
         assert_eq!(log.first().map(String::as_str), Some("line-20"));
         assert_eq!(log.last().map(String::as_str), Some("line-99"));
+    }
+
+    #[test]
+    fn inventory_errors_surface_unavailable_states_on_linux_overview() {
+        let probe = base_probe(false);
+        let tokens = CupertinoTokens::dark(crate::theme::cupertino::AccentColor::Blue);
+
+        let mut rt_err_snap = base_snapshot(
+            vec![
+                entry("xtool", Some("1.9"), None, vec!["1.9"], None, false),
+                entry("swift", Some("6.1"), None, vec!["6.1"], None, false),
+            ],
+            vec![],
+        );
+        rt_err_snap.prepared_runtimes_error = Some(String::from("runtimes.list failed"));
+        let (pill, _, detail, ready) = simulator_env_row_status(Some(&rt_err_snap), false, &tokens);
+        assert_eq!(pill, "Unavailable");
+        assert!(detail.contains("prepared simulator runtimes"));
+        assert!(!ready);
+
+        rt_err_snap.apple_artifacts_error = Some(String::from("apple.list failed"));
+        let hero = resolve_overview_hero_state(
+            &DaemonConnectionState::Connected(Box::new(rt_err_snap)),
+            &probe,
+            None,
+            0,
+            false,
+        );
+        assert_eq!(hero, OverviewHeroState::InventoryUnavailable);
     }
 }

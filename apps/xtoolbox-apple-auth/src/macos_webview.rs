@@ -1,14 +1,22 @@
 //! macOS Safari `WKWebView` ephemeral sign-in helper (`WebKit.framework` + `AppKit`).
 
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
-use crate::{WebViewAuthResult, parse_macos_helper_output, persist_captured_cookies};
+use crate::{
+    WebViewAuthResult, parse_macos_helper_output, persist_captured_cookies, spawn_stdin_eof_watcher,
+};
 use xtoolbox_core::apple_auth::{KeyringBackend as _, OsKeyring};
 
 const MACOS_WEBVIEW_HELPER_BIN: &str = "xtoolbox-apple-auth-wkwebview";
 const APPLE_AUTH_SWIFT_SOURCE: &str = include_str!("../macos/AppleAuthWebView.swift");
+const WKWEBVIEW_OUTPUT_BYTES_MAX: u64 = 64 * 1024;
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(80);
+
+type CapturedWebViewBytes = (Vec<u8>, Vec<u8>);
 
 fn resolve_wkwebview_helper_binary() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
@@ -17,14 +25,65 @@ fn resolve_wkwebview_helper_binary() -> Option<PathBuf> {
     (meta.is_file() && !meta.is_symlink()).then_some(sibling)
 }
 
-fn spawn_wkwebview_command(helper: Option<&Path>) -> Result<std::process::Output, String> {
+fn spawn_bounded_reader<R: std::io::Read + Send + 'static>(
+    stream: Option<R>,
+) -> Option<std::thread::JoinHandle<Vec<u8>>> {
+    let reader = stream?;
+    std::thread::Builder::new()
+        .spawn(move || {
+            let mut buf = Vec::new();
+            drop(
+                reader
+                    .take(WKWEBVIEW_OUTPUT_BYTES_MAX)
+                    .read_to_end(&mut buf),
+            );
+            buf
+        })
+        .ok()
+}
+
+fn wait_wkwebview_child(
+    mut child: Child,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<CapturedWebViewBytes>, String> {
+    let out_handle = spawn_bounded_reader(child.stdout.take());
+    let err_handle = spawn_bounded_reader(child.stderr.take());
+    loop {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            drop(child.kill());
+            drop(child.wait());
+            drop((out_handle, err_handle));
+            return Ok(None);
+        }
+        match child
+            .try_wait()
+            .map_err(|err| format!("Failed waiting for macOS WKWebView sign-in: {err}"))?
+        {
+            Some(_status) => break,
+            None => std::thread::sleep(CANCEL_POLL_INTERVAL),
+        }
+    }
+    let stdout = out_handle
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    let stderr = err_handle
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    Ok(Some((stdout, stderr)))
+}
+
+fn spawn_wkwebview_command(
+    helper: Option<&Path>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<CapturedWebViewBytes>, String> {
     if let Some(binary) = helper {
-        return Command::new(binary)
+        let child = Command::new(binary)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .output()
-            .map_err(|err| format!("Failed to start macOS WKWebView helper: {err}"));
+            .spawn()
+            .map_err(|err| format!("Failed to start macOS WKWebView helper: {err}"))?;
+        return wait_wkwebview_child(child, cancel);
     }
 
     let mut child = Command::new("/usr/bin/swift")
@@ -40,30 +99,31 @@ fn spawn_wkwebview_command(helper: Option<&Path>) -> Result<std::process::Output
             .write_all(APPLE_AUTH_SWIFT_SOURCE.as_bytes())
             .map_err(|err| format!("Failed to feed macOS WKWebView script: {err}"))?;
     }
-    child
-        .wait_with_output()
-        .map_err(|err| format!("Failed waiting for macOS WKWebView sign-in: {err}"))
+    wait_wkwebview_child(child, cancel)
 }
 
 /// Opens Apple Developer Downloads inside a non-persistent macOS `WKWebView`
 /// window (`WebKit.framework` + `AppKit`), stores captured cookies solely in
 /// macOS Keychain via [`OsKeyring`], and returns a non-secret result.
 #[must_use]
-pub fn run_apple_webview_sign_in(account: &str) -> WebViewAuthResult {
+pub fn run_apple_webview_sign_in(account: &str, cancel_on_stdin_eof: bool) -> WebViewAuthResult {
     let availability = OsKeyring::from_process().availability();
     if !availability.available {
         return WebViewAuthResult::failure(availability.reason);
     }
 
     let helper = resolve_wkwebview_helper_binary();
-    let mut output = match spawn_wkwebview_command(helper.as_deref()) {
-        Ok(out) => out,
-        Err(error) => return WebViewAuthResult::failure(error),
-    };
+    let cancel = cancel_on_stdin_eof.then(spawn_stdin_eof_watcher);
+    let (mut stdout, mut stderr) =
+        match spawn_wkwebview_command(helper.as_deref(), cancel.as_deref()) {
+            Ok(Some(captured)) => captured,
+            Ok(None) => return WebViewAuthResult::cancelled(),
+            Err(error) => return WebViewAuthResult::failure(error),
+        };
 
-    let parsed = parse_macos_helper_output(&output.stdout);
-    output.stdout.fill(0);
-    output.stderr.fill(0);
+    let parsed = parse_macos_helper_output(&stdout);
+    stdout.fill(0);
+    stderr.fill(0);
 
     let mut cookies = match parsed {
         Ok(Some(captured)) => captured,
@@ -71,15 +131,11 @@ pub fn run_apple_webview_sign_in(account: &str) -> WebViewAuthResult {
         Err(error) => return WebViewAuthResult::failure(error),
     };
 
-    let mut redacted_presence = cookies.presence();
     let outcome = persist_captured_cookies(account, &mut cookies);
     drop(cookies);
 
     match outcome {
-        Ok(presence) => {
-            redacted_presence = presence;
-            WebViewAuthResult::success(account.to_owned(), redacted_presence)
-        }
+        Ok(presence) => WebViewAuthResult::success(account.to_owned(), presence),
         Err(error) => WebViewAuthResult::failure(error),
     }
 }

@@ -8,10 +8,12 @@
 //! status JSON on stdout.
 
 use std::collections::BTreeMap;
+use std::io::Read as _;
 #[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -163,6 +165,8 @@ pub struct CliArgs {
     pub account: String,
     /// Requested execution mode.
     pub mode: CliMode,
+    /// Exit cleanly when stdin reaches EOF (for example when parent cancels sign-in).
+    pub cancel_on_stdin_eof: bool,
 }
 
 /// Non-secret machine-readable output emitted on stdout when sign-in finishes,
@@ -263,12 +267,14 @@ where
 {
     let mut mode = CliMode::Interactive;
     let mut account = String::from(DEFAULT_APPLE_ACCOUNT_LABEL);
+    let mut cancel_on_stdin_eof = false;
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
         match arg.as_ref() {
             "-h" | "--help" => mode = CliMode::Help,
             "-V" | "--version" => mode = CliMode::Version,
             "--dry-run" => mode = CliMode::DryRun,
+            "--cancel-on-stdin-eof" => cancel_on_stdin_eof = true,
             "--account" => {
                 let value = iter
                     .next()
@@ -278,7 +284,34 @@ where
             unknown => return Err(format!("unknown option '{unknown}'")),
         }
     }
-    Ok(CliArgs { account, mode })
+    Ok(CliArgs {
+        account,
+        mode,
+        cancel_on_stdin_eof,
+    })
+}
+
+/// Spawns a detached watcher thread that sets the returned flag to `true`
+/// when stdin reaches EOF or errors (for example, when the parent closes
+/// its stdin pipe on cancel or exit).
+#[must_use]
+pub fn spawn_stdin_eof_watcher() -> Arc<AtomicBool> {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&cancelled);
+    drop(std::thread::Builder::new().spawn(move || {
+        let mut stdin = std::io::stdin();
+        let mut buf = [0u8; 64];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) | Err(_) => {
+                    flag.store(true, Ordering::Release);
+                    break;
+                }
+                Ok(_) => {}
+            }
+        }
+    }));
+    cancelled
 }
 
 /// Returns the allowed host in lowercase when `url` is a valid HTTPS URL
@@ -486,13 +519,20 @@ mod tests {
             Ok(CliArgs {
                 account: String::from(DEFAULT_APPLE_ACCOUNT_LABEL),
                 mode: CliMode::Interactive,
+                cancel_on_stdin_eof: false,
             })
         );
         assert_eq!(
-            parse_args(["--account", "dev@example.com", "--dry-run"]),
+            parse_args([
+                "--account",
+                "dev@example.com",
+                "--dry-run",
+                "--cancel-on-stdin-eof"
+            ]),
             Ok(CliArgs {
                 account: String::from("dev@example.com"),
                 mode: CliMode::DryRun,
+                cancel_on_stdin_eof: true,
             })
         );
         assert_eq!(parse_args(["--help"]).map(|a| a.mode), Ok(CliMode::Help));
