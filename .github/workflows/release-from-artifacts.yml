@@ -1,0 +1,414 @@
+name: Release From Verified Build Artifacts
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_run_id:
+        description: "Numeric GitHub Actions run ID whose built CLI and desktop artifacts to sign and publish"
+        required: true
+        type: string
+      channel:
+        description: "Target release channel"
+        required: true
+        default: "nightly"
+        type: choice
+        options:
+          - nightly
+          - stable
+      version:
+        description: "Strict SemVer 2.0.0 version matching an existing v<version> tag"
+        required: true
+        type: string
+      targets:
+        description: "Comma-separated subset of supported xtoolbox CLI targets to include"
+        required: true
+        default: "linux-x86_64,linux-aarch64,macos-x86_64,macos-aarch64"
+        type: string
+      spec_path:
+        description: "Path to release spec JSON"
+        required: true
+        default: "release/components.template.json"
+        type: string
+      publish_github_release:
+        description: "Create the GitHub Release for tag v<version>"
+        required: true
+        default: false
+        type: boolean
+      publish_to_cdn:
+        description: "Also publish the signed release bundle to xtoolbox.dev R2 CDN"
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  sign-and-verify:
+    name: Sign Manifest & Verify Release Artifacts
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      build_run_id: ${{ steps.meta.outputs.build_run_id }}
+      channel: ${{ steps.meta.outputs.channel }}
+      version: ${{ steps.meta.outputs.version }}
+      targets: ${{ steps.meta.outputs.targets }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate inputs and tag commit match
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_BUILD_RUN_ID: ${{ inputs.build_run_id }}
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_TARGETS: ${{ inputs.targets }}
+          INPUT_SPEC_PATH: ${{ inputs.spec_path }}
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+          import sys
+          import tomllib
+
+          repo_root = pathlib.Path.cwd().resolve()
+
+          build_run_id = os.environ.get("INPUT_BUILD_RUN_ID", "").strip()
+          if not re.match(r"\A[1-9][0-9]*\Z", build_run_id):
+              sys.exit(
+                  f"build_run_id must be a positive numeric GitHub Actions run ID: {build_run_id!r}"
+              )
+
+          channel = os.environ.get("INPUT_CHANNEL", "")
+          if channel not in ("stable", "nightly"):
+              sys.exit(f"invalid release channel: {channel!r}")
+
+          version = os.environ.get("INPUT_VERSION", "").strip()
+          semver_re = re.compile(
+              r"\A(?P<major>0|[1-9][0-9]*)\.(?P<minor>0|[1-9][0-9]*)\.(?P<patch>0|[1-9][0-9]*)"
+              r"(?:-(?P<pre>(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?"
+              r"(?:\+(?P<build>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?\Z"
+          )
+          if any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in version):
+              sys.exit(f"invalid release version (expected single-line SemVer): {version!r}")
+          match = semver_re.match(version)
+          if not match:
+              sys.exit(f"invalid release version (expected strict SemVer 2.0.0): {version!r}")
+
+          pre = match.group("pre")
+          has_prerelease = pre is not None
+          if pre == "dev":
+              sys.exit(
+                  f"exact '-dev' version '{version}' is reserved for local builds "
+                  "and cannot be published"
+              )
+          if channel == "stable" and has_prerelease:
+              sys.exit(f"prerelease version '{version}' cannot be published on the 'stable' channel")
+
+          supported_targets = ("linux-x86_64", "linux-aarch64", "macos-x86_64", "macos-aarch64")
+          raw_targets = os.environ.get("INPUT_TARGETS", "")
+          parsed_targets = [part.strip() for part in raw_targets.split(",") if part.strip()]
+          if not parsed_targets:
+              sys.exit(f"targets must list at least one supported CLI target: {raw_targets!r}")
+          for target in parsed_targets:
+              if target not in supported_targets:
+                  sys.exit(
+                      f"unsupported CLI target '{target}' "
+                      f"(expected subset of {', '.join(supported_targets)})"
+                  )
+          deduped_targets = sorted(set(parsed_targets))
+
+          spec_path = os.environ.get("INPUT_SPEC_PATH", "")
+          if (
+              not spec_path
+              or any(ord(ch) < 0x20 or ch in ("\n", "\r") for ch in spec_path)
+          ):
+              sys.exit(f"invalid spec_path: {spec_path!r}")
+
+          spec_candidate = pathlib.Path(spec_path)
+          if spec_candidate.is_absolute() or spec_candidate.is_symlink():
+              sys.exit(f"spec_path must be a relative non-symlink file: {spec_path!r}")
+          resolved_spec = (repo_root / spec_candidate).resolve()
+          try:
+              resolved_spec.relative_to(repo_root)
+          except ValueError:
+              sys.exit(f"spec_path escapes repository root: {spec_path!r}")
+          if not resolved_spec.is_file():
+              sys.exit(f"spec_path does not exist: {spec_path!r}")
+
+          manifest_checks = [
+              ("Cargo.toml", ("workspace", "package", "version")),
+              ("apps/xtoolbox-app/Cargo.toml", ("package", "version")),
+              ("apps/xtoolbox-apple-auth/Cargo.toml", ("package", "version")),
+          ]
+          for rel_path, key_path in manifest_checks:
+              with open(repo_root / rel_path, "rb") as fh:
+                  parsed_toml = tomllib.load(fh)
+              actual = parsed_toml
+              for key in key_path:
+                  actual = actual[key]
+              if actual != version:
+                  sys.exit(
+                      f"release version '{version}' does not match {rel_path} "
+                      f"[{'.'.join(key_path[:-1])}].{key_path[-1]} '{actual}'"
+                  )
+
+          out_path = os.environ["GITHUB_OUTPUT"]
+          with open(out_path, "a", encoding="utf-8") as fh:
+              fh.write(f"build_run_id={build_run_id}\n")
+              fh.write(f"channel={channel}\n")
+              fh.write(f"version={version}\n")
+              fh.write(f"targets={','.join(deduped_targets)}\n")
+              fh.write(f"spec_path={spec_path}\n")
+          PY
+
+          BUILD_RUN_ID="$(printf '%s' "${INPUT_BUILD_RUN_ID}" | tr -d '[:space:]')"
+          VERSION="$(printf '%s' "${INPUT_VERSION}" | tr -d '[:space:]')"
+          TAG_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/commits/v${VERSION}" --jq '.sha')"
+          RUN_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${BUILD_RUN_ID}" --jq '.head_sha')"
+          if [ -z "${TAG_SHA}" ] || [ "${TAG_SHA}" != "${RUN_SHA}" ]; then
+            echo "Tag v${VERSION} commit (${TAG_SHA}) does not match run ${BUILD_RUN_ID} head_sha (${RUN_SHA})" >&2
+            exit 1
+          fi
+
+      - name: Download built CLI tarballs from build run
+        uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ steps.meta.outputs.build_run_id }}
+          github-token: ${{ github.token }}
+          pattern: tarball-*
+          path: artifacts-raw
+          merge-multiple: true
+
+      - name: Download built desktop tarballs from build run
+        uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ steps.meta.outputs.build_run_id }}
+          github-token: ${{ github.token }}
+          pattern: desktop-tarball-*
+          path: desktop-artifacts
+          merge-multiple: false
+
+      - name: Select requested CLI target artifacts
+        env:
+          TARGETS: ${{ steps.meta.outputs.targets }}
+        run: |
+          set -eu
+          mkdir -p artifacts
+          IFS=','
+          for target in ${TARGETS}; do
+            [ -n "${target}" ] || continue
+            tarball="artifacts-raw/xtoolbox-${target}.tar.gz"
+            zsync="artifacts-raw/xtoolbox-${target}.tar.gz.zsync"
+            if [ ! -f "${tarball}" ] || [ -L "${tarball}" ]; then
+              echo "Missing regular CLI tarball for requested target '${target}': ${tarball}" >&2
+              exit 1
+            fi
+            if [ ! -f "${zsync}" ] || [ -L "${zsync}" ]; then
+              echo "Missing regular CLI zsync sidecar for requested target '${target}': ${zsync}" >&2
+              exit 1
+            fi
+            cp "${tarball}" artifacts/
+            cp "${zsync}" artifacts/
+          done
+
+      - name: Verify per-target desktop checksums and stage archives
+        run: |
+          set -eu
+          mkdir -p desktop-staged
+          count=0
+          for d in desktop-artifacts/desktop-tarball-*; do
+            [ -d "$d" ] || continue
+            (cd "$d" && sha256sum -c SHA256SUMS)
+            for f in "$d"/xtoolbox-app-*.tar.gz; do
+              [ -f "$f" ] || continue
+              cp "$f" desktop-staged/
+              count=$((count + 1))
+            done
+          done
+          if [ "${count}" -ne 4 ]; then
+            echo "Expected 4 desktop archives, found ${count}" >&2
+            exit 1
+          fi
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Build xtoolbox-release signer without signing secret
+        run: |
+          cargo build --manifest-path tools/xtoolbox-release/Cargo.toml --release --locked
+
+      - name: Materialize release spec JSON
+        env:
+          SPEC_PATH: ${{ steps.meta.outputs.spec_path }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          TARGETS: ${{ steps.meta.outputs.targets }}
+        run: |
+          set -eu
+          mkdir -p build-meta
+          python3 - "${SPEC_PATH}" "build-meta/spec.json" "${RELEASE_VERSION}" "${TARGETS}" <<'PY'
+          import json
+          import sys
+
+          src, dst, ver, targets_csv = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+          with open(src, "r", encoding="utf-8") as fh:
+              data = json.load(fh)
+          data["version"] = ver
+          data["xtoolbox_targets"] = [t for t in targets_csv.split(",") if t]
+          with open(dst, "w", encoding="utf-8") as fh:
+              json.dump(data, fh, indent=2)
+              fh.write("\n")
+          PY
+
+      - name: Build, sign, and verify CLI and desktop release bundles against compiled-in production pubkey
+        env:
+          XTOOLBOX_MINISIGN_SECRET_KEY: ${{ secrets.XTOOLBOX_MINISIGN_SECRET_KEY }}
+          CHANNEL: ${{ steps.meta.outputs.channel }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -eu
+          if [ -z "${XTOOLBOX_MINISIGN_SECRET_KEY}" ]; then
+            echo "XTOOLBOX_MINISIGN_SECRET_KEY secret is not configured" >&2
+            exit 1
+          fi
+
+          ./tools/xtoolbox-release/target/release/xtoolbox-release build-manifest \
+            --spec build-meta/spec.json \
+            --channel "${CHANNEL}" \
+            --out-dir release-out \
+            --artifacts-dir artifacts \
+            --secret-key-env XTOOLBOX_MINISIGN_SECRET_KEY \
+            --require-production-pubkey \
+            --json
+
+          ./tools/xtoolbox-release/target/release/xtoolbox-release verify-release \
+            --dir release-out \
+            --channel "${CHANNEL}" \
+            --use-production-pubkey \
+            --verify-binary-format \
+            --require-static-linux \
+            --json
+
+          ./tools/xtoolbox-release/target/release/xtoolbox-release sign-desktop \
+            --artifacts-dir desktop-staged \
+            --out-dir desktop-out \
+            --version "${RELEASE_VERSION}" \
+            --secret-key-env XTOOLBOX_MINISIGN_SECRET_KEY \
+            --require-production-pubkey \
+            --require-all-targets \
+            --json
+
+          ./tools/xtoolbox-release/target/release/xtoolbox-release verify-desktop \
+            --dir desktop-out \
+            --expected-version "${RELEASE_VERSION}" \
+            --use-production-pubkey \
+            --require-all-targets \
+            --json
+
+          # ADR-002 guardrail: never bundle Apple .xip or .dmg artifacts in release assets.
+          if find release-out desktop-out -type f \( -iname '*.xip' -o -iname '*.dmg' \) | grep -q .; then
+            echo "Refusing release bundle containing Apple artifacts (.xip/.dmg)" >&2
+            exit 1
+          fi
+
+      - name: Upload verified release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle-${{ steps.meta.outputs.channel }}-${{ steps.meta.outputs.version }}
+          path: release-out/
+          if-no-files-found: error
+
+      - name: Upload verified desktop bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-bundle-${{ steps.meta.outputs.channel }}-${{ steps.meta.outputs.version }}
+          path: desktop-out/
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [sign-and-verify]
+    if: inputs.publish_github_release == true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: release-bundle-${{ needs.sign-and-verify.outputs.channel }}-${{ needs.sign-and-verify.outputs.version }}
+          path: release-out
+
+      - name: Download verified desktop bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: desktop-bundle-${{ needs.sign-and-verify.outputs.channel }}-${{ needs.sign-and-verify.outputs.version }}
+          path: desktop-out
+
+      - name: Publish GitHub Release for verified tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANNEL: ${{ needs.sign-and-verify.outputs.channel }}
+          VERSION: ${{ needs.sign-and-verify.outputs.version }}
+        run: |
+          set -eu
+          set --
+          for f in release-out/xtoolbox-*.tar.gz release-out/xtoolbox-*.tar.gz.zsync; do
+            [ -f "$f" ] || continue
+            set -- "$@" "$f"
+          done
+          if [ "$#" -eq 0 ]; then
+            echo "No CLI release tarballs found in release-out/" >&2
+            exit 1
+          fi
+          prerelease_flag=""
+          if [ "${CHANNEL}" = "nightly" ]; then
+            prerelease_flag="--prerelease"
+          fi
+          gh release create "v${VERSION}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            "$@" \
+            release-out/SHA256SUMS \
+            release-out/SHA256SUMS.minisig \
+            release-out/manifest.json \
+            release-out/manifest.json.minisig \
+            desktop-out/xtoolbox-app-linux-x86_64.tar.gz \
+            desktop-out/xtoolbox-app-linux-aarch64.tar.gz \
+            desktop-out/xtoolbox-app-macos-x86_64.tar.gz \
+            desktop-out/xtoolbox-app-macos-aarch64.tar.gz \
+            desktop-out/xtoolbox-app-SHA256SUMS \
+            desktop-out/xtoolbox-app-SHA256SUMS.minisig \
+            "release-out/${CHANNEL}/latest" \
+            --title "xtoolbox ${VERSION}" \
+            --generate-notes \
+            ${prerelease_flag}
+
+  publish-cdn:
+    name: Publish Release to xtoolbox.dev CDN
+    needs: [sign-and-verify, publish]
+    if: inputs.publish_github_release == true && inputs.publish_to_cdn == true
+    uses: ./.github/workflows/publish-cdn.yml
+    with:
+      artifact_name: release-bundle-${{ needs.sign-and-verify.outputs.channel }}-${{ needs.sign-and-verify.outputs.version }}
+      desktop_artifact_name: desktop-bundle-${{ needs.sign-and-verify.outputs.channel }}-${{ needs.sign-and-verify.outputs.version }}
+      channel: ${{ needs.sign-and-verify.outputs.channel }}
+      publish_install_sh: true
+    secrets:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      CLOUDFLARE_ZONE_ID: ${{ secrets.CLOUDFLARE_ZONE_ID }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
