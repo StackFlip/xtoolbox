@@ -52,6 +52,13 @@ pub const MIN_WINDOW_WIDTH: f32 = 820.0;
 /// Minimum window height in logical pixels.
 pub const MIN_WINDOW_HEIGHT: f32 = 540.0;
 
+/// Signal driving startup Setup Assistant reconciliation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StartupSyncSignal {
+    HostProbeArrived,
+    SnapshotArrived,
+}
+
 /// Tracks whether startup Setup Assistant auto-reconciliation is still pending.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StartupSetupSync {
@@ -509,16 +516,10 @@ impl AppShellWindow {
         cx.notify();
     }
 
-    pub(super) fn try_reconcile_startup(
-        &mut self,
-        host_probe_arrived: bool,
-        snapshot_arrived: bool,
-    ) {
-        let (next_sync, should_reconcile) = advance_startup_sync(
-            self.startup_setup_sync,
-            host_probe_arrived,
-            snapshot_arrived,
-        );
+    pub(super) fn try_reconcile_startup(&mut self, signal: StartupSyncSignal) {
+        let has_live_snapshot = self.daemon_snapshot().is_some();
+        let (next_sync, should_reconcile) =
+            advance_startup_sync(self.startup_setup_sync, signal, has_live_snapshot);
         self.startup_setup_sync = next_sync;
         if should_reconcile && let Some(snap) = self.daemon_snapshot() {
             let setup_state = load_setup_state(&self.launch.paths).unwrap_or_default();
@@ -569,7 +570,7 @@ impl AppShellWindow {
                 let connected = matches!(next_state, DaemonConnectionState::Connected(_));
                 shell.daemon_state = next_state;
                 if connected {
-                    shell.try_reconcile_startup(false, true);
+                    shell.try_reconcile_startup(StartupSyncSignal::SnapshotArrived);
                 }
                 cx.notify();
             }));
@@ -990,8 +991,8 @@ pub fn run_app(launch: ResolvedLaunch) {
 
 pub(super) const fn advance_startup_sync(
     current: StartupSetupSync,
-    host_probe_arrived: bool,
-    snapshot_arrived: bool,
+    signal: StartupSyncSignal,
+    has_live_snapshot: bool,
 ) -> (StartupSetupSync, bool) {
     match current {
         StartupSetupSync::Settled => (StartupSetupSync::Settled, false),
@@ -999,8 +1000,11 @@ pub(super) const fn advance_startup_sync(
             host_probe_ready,
             snapshot_ready,
         } => {
-            let next_probe = host_probe_ready || host_probe_arrived;
-            let next_snap = snapshot_ready || snapshot_arrived;
+            let next_probe =
+                host_probe_ready || matches!(signal, StartupSyncSignal::HostProbeArrived);
+            let next_snap = (snapshot_ready
+                || matches!(signal, StartupSyncSignal::SnapshotArrived))
+                && has_live_snapshot;
             if next_probe && next_snap {
                 (StartupSetupSync::Settled, true)
             } else {
@@ -1147,7 +1151,8 @@ mod tests {
             host_probe_ready: false,
             snapshot_ready: false,
         };
-        let (after_snap, fire) = advance_startup_sync(initial, false, true);
+        let (after_snap, fire) =
+            advance_startup_sync(initial, StartupSyncSignal::SnapshotArrived, true);
         assert!(!fire);
         assert!(matches!(
             after_snap,
@@ -1156,19 +1161,60 @@ mod tests {
                 snapshot_ready: true
             }
         ));
-        let (done_1, fire_1) = advance_startup_sync(after_snap, true, false);
+        let (done_1, fire_1) =
+            advance_startup_sync(after_snap, StartupSyncSignal::HostProbeArrived, true);
         assert!(fire_1);
         assert_eq!(done_1, StartupSetupSync::Settled);
 
-        let (after_probe, fire_p) = advance_startup_sync(initial, true, false);
+        let (after_probe, fire_p) =
+            advance_startup_sync(initial, StartupSyncSignal::HostProbeArrived, false);
         assert!(!fire_p);
-        let (done_2, fire_2) = advance_startup_sync(after_probe, false, true);
+        let (done_2, fire_2) =
+            advance_startup_sync(after_probe, StartupSyncSignal::SnapshotArrived, true);
         assert!(fire_2);
         assert_eq!(done_2, StartupSetupSync::Settled);
 
         assert_eq!(
-            advance_startup_sync(StartupSetupSync::Settled, true, true),
+            advance_startup_sync(
+                StartupSetupSync::Settled,
+                StartupSyncSignal::HostProbeArrived,
+                true,
+            ),
             (StartupSetupSync::Settled, false)
         );
+    }
+
+    #[test]
+    fn advance_startup_sync_stays_waiting_when_host_probe_arrives_during_reconnect() {
+        let initial = StartupSetupSync::Waiting {
+            host_probe_ready: false,
+            snapshot_ready: false,
+        };
+        let (after_snap, fire_snap) =
+            advance_startup_sync(initial, StartupSyncSignal::SnapshotArrived, true);
+        assert!(!fire_snap);
+        assert!(matches!(
+            after_snap,
+            StartupSetupSync::Waiting {
+                host_probe_ready: false,
+                snapshot_ready: true
+            }
+        ));
+
+        let (during_reconnect, fire_probe) =
+            advance_startup_sync(after_snap, StartupSyncSignal::HostProbeArrived, false);
+        assert!(!fire_probe);
+        assert_eq!(
+            during_reconnect,
+            StartupSetupSync::Waiting {
+                host_probe_ready: true,
+                snapshot_ready: false,
+            }
+        );
+
+        let (settled, fire_retry) =
+            advance_startup_sync(during_reconnect, StartupSyncSignal::SnapshotArrived, true);
+        assert!(fire_retry);
+        assert_eq!(settled, StartupSetupSync::Settled);
     }
 }

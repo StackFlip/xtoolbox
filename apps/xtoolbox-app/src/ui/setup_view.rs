@@ -65,7 +65,7 @@ use crate::ui::cupertino_controls::{
     tabular_font,
 };
 use crate::ui::nav::NavSection;
-use crate::ui::shell_view::{AppShellWindow, StartupSetupSync};
+use crate::ui::shell_view::{AppShellWindow, StartupSetupSync, StartupSyncSignal};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(180);
 const APPLE_DOWNLOAD_POLL_INTERVAL: Duration = Duration::from_millis(300);
@@ -166,7 +166,7 @@ impl AppShellWindow {
             drop(this.update(cx, |shell, cx| {
                 shell.setup_ui.apply_host_probe(probe);
                 shell.setup_ui.resumable_downloads = partials;
-                shell.try_reconcile_startup(true, false);
+                shell.try_reconcile_startup(StartupSyncSignal::HostProbeArrived);
                 cx.notify();
             }));
         })
