@@ -1411,34 +1411,12 @@ fn verify_promoted_dir(
     })
 }
 
-fn commit_promoted_stage_dir(
-    stage_guard: &mut TempDirGuard,
-    out_dir: &Path,
-    tarballs: &[DiscoveredTarball],
-) -> Result<(), ReleaseError> {
-    refuse_symlink_if_present(out_dir, "promoted output directory")?;
-    if !out_dir.exists() {
-        fs::rename(stage_guard.path(), out_dir)
-            .map_err(|err| ReleaseError::io("commit promoted directory", out_dir, &err))?;
-        stage_guard.disarm();
-        sync_dir(parent_dir(out_dir)?);
-        return Ok(());
-    }
-    if !out_dir.is_dir() {
-        return Err(ReleaseError::PathUnsafe {
-            path: out_dir.to_path_buf(),
-            reason: String::from("promoted output path must be a directory"),
-        });
-    }
-    let out_channel_dir = out_dir.join(Channel::Stable.as_str());
-    refuse_symlink_if_present(&out_channel_dir, "channel directory")?;
-    if out_channel_dir.exists() && !out_channel_dir.is_dir() {
-        return Err(ReleaseError::PathUnsafe {
-            path: out_channel_dir,
-            reason: String::from("promoted channel path must be a directory"),
-        });
-    }
+struct CommittedFile {
+    rel: PathBuf,
+    had_previous: bool,
+}
 
+fn build_promoted_rel_files(tarballs: &[DiscoveredTarball]) -> Vec<PathBuf> {
     let mut rel_files = Vec::new();
     for item in tarballs {
         rel_files.push(PathBuf::from(&item.filename));
@@ -1455,8 +1433,28 @@ fn commit_promoted_stage_dir(
         rel_files.push(PathBuf::from(name));
     }
     rel_files.push(Path::new(Channel::Stable.as_str()).join("latest"));
+    rel_files
+}
 
-    for rel in &rel_files {
+fn preflight_existing_dir_commit(
+    out_dir: &Path,
+    out_channel_dir: &Path,
+    rel_files: &[PathBuf],
+) -> Result<(), ReleaseError> {
+    if !out_dir.is_dir() {
+        return Err(ReleaseError::PathUnsafe {
+            path: out_dir.to_path_buf(),
+            reason: String::from("promoted output path must be a directory"),
+        });
+    }
+    refuse_symlink_if_present(out_channel_dir, "channel directory")?;
+    if out_channel_dir.exists() && !out_channel_dir.is_dir() {
+        return Err(ReleaseError::PathUnsafe {
+            path: out_channel_dir.to_path_buf(),
+            reason: String::from("promoted channel path must be a directory"),
+        });
+    }
+    for rel in rel_files {
         let dest = out_dir.join(rel);
         refuse_symlink_if_present(&dest, "promoted destination file")?;
         if dest.is_dir() {
@@ -1466,15 +1464,106 @@ fn commit_promoted_stage_dir(
             });
         }
     }
-    ensure_dir(&out_channel_dir)?;
-    for rel in &rel_files {
-        let dest = out_dir.join(rel);
-        fs::rename(stage_guard.path().join(rel), &dest)
-            .map_err(|err| ReleaseError::io("commit promoted file", &dest, &err))?;
+    Ok(())
+}
+
+fn rollback_existing_dir_commit(
+    out_dir: &Path,
+    backup_dir: &Path,
+    committed: &[CommittedFile],
+    created_channel_dir: bool,
+) {
+    for entry in committed.iter().rev() {
+        let dest = out_dir.join(&entry.rel);
+        if entry.had_previous {
+            if let Err(_err) = fs::rename(backup_dir.join(&entry.rel), &dest) {}
+        } else {
+            remove_file_best_effort(&dest);
+        }
+    }
+    if created_channel_dir && let Err(_err) = fs::remove_dir(out_dir.join(Channel::Stable.as_str()))
+    {
+    }
+    sync_dir(out_dir);
+}
+
+fn commit_files_into_existing_dir<F>(
+    stage_dir: &Path,
+    out_dir: &Path,
+    rel_files: &[PathBuf],
+    rename_fn: F,
+) -> Result<(), ReleaseError>
+where
+    F: Fn(&Path, &Path) -> std::io::Result<()>,
+{
+    let out_channel_dir = out_dir.join(Channel::Stable.as_str());
+    preflight_existing_dir_commit(out_dir, &out_channel_dir, rel_files)?;
+    let backup_guard = TempDirGuard::create_in(parent_dir(out_dir)?, "promote-backup.tmp")?;
+    ensure_dir(&backup_guard.path().join(Channel::Stable.as_str()))?;
+
+    let created_channel_dir = !out_channel_dir.exists();
+    if created_channel_dir {
+        fs::create_dir(&out_channel_dir)
+            .map_err(|err| ReleaseError::io("create channel directory", &out_channel_dir, &err))?;
+    }
+    let mut committed = Vec::with_capacity(rel_files.len());
+    for rel in rel_files {
+        let (src, dest, backup) = (
+            stage_dir.join(rel),
+            out_dir.join(rel),
+            backup_guard.path().join(rel),
+        );
+        let had_previous = fs::symlink_metadata(&dest).is_ok();
+        if had_previous && let Err(err) = rename_fn(&dest, &backup) {
+            rollback_existing_dir_commit(
+                out_dir,
+                backup_guard.path(),
+                &committed,
+                created_channel_dir,
+            );
+            return Err(ReleaseError::io(
+                "backup existing promoted file",
+                &dest,
+                &err,
+            ));
+        }
+        if let Err(err) = rename_fn(&src, &dest) {
+            if had_previous && let Err(_err) = fs::rename(&backup, &dest) {}
+            rollback_existing_dir_commit(
+                out_dir,
+                backup_guard.path(),
+                &committed,
+                created_channel_dir,
+            );
+            return Err(ReleaseError::io("commit promoted file", &dest, &err));
+        }
+        committed.push(CommittedFile {
+            rel: rel.clone(),
+            had_previous,
+        });
     }
     sync_dir(&out_channel_dir);
     sync_dir(out_dir);
     Ok(())
+}
+
+fn commit_promoted_stage_dir(
+    stage_guard: &mut TempDirGuard,
+    out_dir: &Path,
+    tarballs: &[DiscoveredTarball],
+) -> Result<(), ReleaseError> {
+    refuse_symlink_if_present(out_dir, "promoted output directory")?;
+    if !out_dir.exists() {
+        fs::rename(stage_guard.path(), out_dir)
+            .map_err(|err| ReleaseError::io("commit promoted directory", out_dir, &err))?;
+        stage_guard.disarm();
+        sync_dir(parent_dir(out_dir)?);
+        return Ok(());
+    }
+    let rel_files = build_promoted_rel_files(tarballs);
+    commit_files_into_existing_dir(stage_guard.path(), out_dir, &rel_files, |src, dst| {
+        fs::rename(src, dst)
+    })
 }
 
 fn validate_promote_dirs(from_dir: &Path, out_dir: &Path) -> Result<(), ReleaseError> {
@@ -5077,6 +5166,139 @@ cmp "$8" "$RELEASE_DIR/SHA256SUMS.minisig"
             !dir_entry_names(dir.path())
                 .iter()
                 .any(|n| n.contains("promote.tmp"))
+        );
+    }
+
+    fn four_target_rel_files() -> Vec<PathBuf> {
+        let tarballs = RELEASE_TARGETS
+            .iter()
+            .map(|target| DiscoveredTarball {
+                filename: format!("xtoolbox-{target}.tar.gz"),
+                source_path: PathBuf::new(),
+                sha256: String::new(),
+                zsync_source_path: Some(PathBuf::new()),
+            })
+            .collect::<Vec<_>>();
+        build_promoted_rel_files(&tarballs)
+    }
+
+    #[test]
+    fn promote_existing_dir_rolls_back_on_late_rename_failure() {
+        let dir = TempDir::new().unwrap();
+        let keys = run_keygen(&KeygenOptions {
+            out_dir: dir.path().join("keys"),
+            force: false,
+        })
+        .unwrap();
+        let nightly = dir.path().join("nightly");
+        build_four_target_nightly_fixture(dir.path(), &keys, &nightly);
+        let stage_dir = dir.path().join("staged");
+        run_promote_release(&rotated_promote_opts(
+            &nightly,
+            &stage_dir,
+            &keys.public_key_base64,
+            &keys.secret_key_path,
+        ))
+        .unwrap();
+
+        let existing_out = dir.path().join("existing-out");
+        fs::create_dir_all(&existing_out).unwrap();
+        fs::write(existing_out.join("keep.txt"), b"preserve-me").unwrap();
+        fs::write(existing_out.join("manifest.json"), b"old-manifest").unwrap();
+
+        let rel_files = four_target_rel_files();
+        let err =
+            commit_files_into_existing_dir(&stage_dir, &existing_out, &rel_files, |src, dst| {
+                if dst.ends_with("latest") {
+                    return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+                }
+                fs::rename(src, dst)
+            })
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ReleaseError::Io {
+                operation: "commit promoted file",
+                ..
+            }
+        ));
+        assert_eq!(
+            dir_entry_names(&existing_out),
+            vec![String::from("keep.txt"), String::from("manifest.json")]
+        );
+        assert_eq!(
+            fs::read(existing_out.join("manifest.json")).unwrap(),
+            b"old-manifest"
+        );
+        assert_eq!(
+            fs::read(existing_out.join("keep.txt")).unwrap(),
+            b"preserve-me"
+        );
+        assert!(
+            !dir_entry_names(dir.path())
+                .iter()
+                .any(|n| n.contains("promote.tmp") || n.contains("promote-backup.tmp"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn promote_existing_dir_rolls_back_on_readonly_channel_subdir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let keys = run_keygen(&KeygenOptions {
+            out_dir: dir.path().join("keys"),
+            force: false,
+        })
+        .unwrap();
+        let nightly = dir.path().join("nightly");
+        build_four_target_nightly_fixture(dir.path(), &keys, &nightly);
+
+        let ro_out = dir.path().join("ro-out");
+        let ro_stable = ro_out.join("stable");
+        fs::create_dir_all(&ro_stable).unwrap();
+        fs::write(ro_out.join("keep.txt"), b"preserve-me").unwrap();
+        fs::write(ro_out.join("manifest.json"), b"old-manifest").unwrap();
+        fs::set_permissions(&ro_stable, fs::Permissions::from_mode(0o555)).unwrap();
+        if File::create(ro_stable.join("probe")).is_ok() {
+            fs::set_permissions(&ro_stable, fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let err = run_promote_release(&rotated_promote_opts(
+            &nightly,
+            &ro_out,
+            &keys.public_key_base64,
+            &keys.secret_key_path,
+        ))
+        .unwrap_err();
+        fs::set_permissions(&ro_stable, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(matches!(
+            err,
+            ReleaseError::Io {
+                operation: "commit promoted file",
+                ..
+            }
+        ));
+        assert_eq!(
+            dir_entry_names(&ro_out),
+            vec![
+                String::from("keep.txt"),
+                String::from("manifest.json"),
+                String::from("stable")
+            ]
+        );
+        assert_eq!(
+            fs::read(ro_out.join("manifest.json")).unwrap(),
+            b"old-manifest"
+        );
+        assert_eq!(fs::read(ro_out.join("keep.txt")).unwrap(), b"preserve-me");
+        assert_eq!(dir_entry_names(&ro_stable), Vec::<String>::new());
+        assert!(
+            !dir_entry_names(dir.path())
+                .iter()
+                .any(|n| n.contains("promote.tmp") || n.contains("promote-backup.tmp"))
         );
     }
 

@@ -366,7 +366,11 @@ and sidecars unchanged, preserves `SHA256SUMS` unchanged and reuses verified
 `SHA256SUMS.minisig` when signing with the same key (re-signing only on key
 rotation), preserves `xtoolbox`, `components` (including `xsim.oci`) and
 `compat`, sets `channel` to `stable`, refreshes `published_at`, writes
-`stable/latest`, re-signs `manifest.json`, and self-verifies `stable-out/`.
+`stable/latest`, re-signs `manifest.json`, stages and self-verifies the
+promoted bundle in a temporary directory before committing `stable-out/`
+(with transactional rollback when committing into a pre-existing directory). Use
+a fresh or empty `stable-out/` if running standalone `verify-release` on it
+afterward, since `verify-release` rejects unrelated entries.
 
 ### Direct Stable Tagging (`release.yml`)
 

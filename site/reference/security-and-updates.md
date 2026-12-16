@@ -67,7 +67,7 @@ For large `xtool` AppImage upgrades, `xtoolbox` layers a clean-room **RFC 1320 M
 
 ## Release Gates & Verification Transparency
 
-All workspace crates (`434` tests), `tools/xtoolbox-release` (`53` tests), `spikes/asc-upload-spike` (`27` tests), `apps/xtoolbox-app` (`189` headless tests), `apps/xtoolbox-apple-auth` (`8` tests), `actions/setup-xsim` (`10` tests), and `infra/cloudflare-worker` (`21` tests) pass offline and loopback verification (`742` total tests via `just check`).
+All workspace crates (`434` tests), `tools/xtoolbox-release` (`55` tests), `spikes/asc-upload-spike` (`27` tests), `apps/xtoolbox-app` (`189` headless tests), `apps/xtoolbox-apple-auth` (`8` tests), `actions/setup-xsim` (`10` tests), and `infra/cloudflare-worker` (`21` tests) pass offline and loopback verification (`744` total tests via `just check`).
 
 Before the first public `v1.0` tag is cut, the following external gates remain tracked in `docs/roadmap.md`:
 
