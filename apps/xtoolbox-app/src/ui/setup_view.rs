@@ -18,7 +18,6 @@ use gpui_kit::{
     AnyElement, ClipboardItem, Div, FontWeight, Hsla, KeyDownEvent, PathPromptOptions,
     SharedString, Stateful, Window, div, prelude::*, px, relative,
 };
-use xtoolbox_core::apple_store::DEFAULT_DISK_SPACE_FLOOR_BYTES;
 use xtoolbox_core::completions::CompletionShell;
 use xtoolbox_core::doctor::CheckStatus;
 use xtoolbox_core::setup::load_setup_state;
@@ -38,20 +37,21 @@ use crate::prefs::{
     set_setup_dismissed, sync_cli_shims,
 };
 use crate::setup_flow::{
-    ActiveAppleDownloadKind, AppleSignInStatus, AppleStorageTier, CMD_COMPLETIONS, CMD_CORE,
-    CMD_ENGINE, CMD_SHELL, CMD_SIMULATOR, CMD_XCODE, CoreInstallItem,
-    IOS_RUNTIME_DOWNLOAD_REQUIRED_BYTES, ResumableAppleDownload, ResumableAppleDownloads, RootMode,
-    SetupHostProbe, SetupPane, TaskStatus, XCODE_DOWNLOAD_REQUIRED_BYTES, XcodeReadiness,
-    all_completions_installed, apple_download_has_enough_space, apple_storage_headroom_fraction,
-    can_continue_core_components, classify_apple_storage, completion_cli_command,
-    component_active_version, discard_resumable_apple_download, display_ios_runtime_short,
-    effective_doctor, engine_cli_command, format_gigabytes, format_resumable_progress,
-    has_doctor_failure, has_enough_disk_space, install_all_setup_completions,
-    ios_download_arch_arg, ios_runtime_cli_command, is_build_tools_ready,
-    is_simulator_runtime_ready, is_usbmuxd_ready, keyring_cli_command, missing_core_install_items,
-    pkexec_keyring_argv, pkexec_usbmuxd_argv, poll_component_download_progress,
-    resumable_download_fraction, resume_pane_for_state, scan_resumable_apple_downloads,
-    shell_source_command, usbmuxd_cli_command, xcode_readiness_state,
+    ActiveAppleDownloadKind, AppleSignInIntent, AppleSignInStatus, AppleStorageTier,
+    CMD_COMPLETIONS, CMD_CORE, CMD_ENGINE, CMD_SHELL, CMD_SIMULATOR, CMD_XCODE, CoreInstallItem,
+    IOS_RUNTIME_DOWNLOAD_REQUIRED_BYTES, PendingAppleDelete, ResumableAppleDownload,
+    ResumableAppleDownloads, RootMode, SetupHostProbe, SetupPane, TaskStatus,
+    XCODE_DOWNLOAD_REQUIRED_BYTES, XcodeReadiness, all_completions_installed,
+    apple_storage_headroom_fraction, can_continue_core_components, classify_apple_storage,
+    completion_cli_command, component_active_version, discard_resumable_apple_download,
+    display_ios_runtime_short, effective_doctor, engine_cli_command, format_gigabytes,
+    format_resumable_progress, has_doctor_failure, has_enough_disk_space,
+    install_all_setup_completions, ios_download_arch_arg, ios_runtime_cli_command,
+    is_build_tools_ready, is_simulator_runtime_ready, is_usbmuxd_ready, keyring_cli_command,
+    missing_core_install_items, pkexec_keyring_argv, pkexec_usbmuxd_argv,
+    poll_component_download_progress, resumable_download_fraction, resume_pane_for_state,
+    scan_resumable_apple_downloads, shell_source_command, usbmuxd_cli_command,
+    xcode_readiness_state,
 };
 use crate::theme::cupertino::CupertinoTokens;
 use crate::theme::icons::AppIcon;
@@ -66,6 +66,7 @@ use crate::ui::cupertino_controls::{
 };
 use crate::ui::nav::NavSection;
 use crate::ui::shell_view::{AppShellWindow, StartupSetupSync, StartupSyncSignal};
+use crate::ui::upload_sign_view::shell_quote_arg;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(180);
 const APPLE_DOWNLOAD_POLL_INTERVAL: Duration = Duration::from_millis(300);
@@ -152,6 +153,7 @@ impl AppShellWindow {
     }
 
     pub(super) fn trigger_host_probe(&mut self, cx: &mut Context<'_, Self>) {
+        self.setup_ui.pending_confirm_delete = None;
         let paths = self.launch.paths.clone();
         let is_sandboxed = self.launch.sandbox_root.is_some();
         cx.spawn(async move |this, cx| {
@@ -204,6 +206,7 @@ impl AppShellWindow {
             }
             self.active_section = NavSection::Components;
         }
+        self.setup_ui.pending_confirm_delete = None;
         self.root_mode = RootMode::Workspace;
         cx.notify();
     }
@@ -226,8 +229,11 @@ impl AppShellWindow {
             return;
         }
         if self.is_setup_overlay_open() {
-            // Dismissing a modal also wipes the password and 2FA inputs.
             self.close_setup_overlay(window, cx);
+            return;
+        }
+        if self.setup_ui.pending_confirm_delete.take().is_some() {
+            cx.notify();
             return;
         }
         if self.root_mode == RootMode::Workspace
@@ -367,7 +373,7 @@ impl AppShellWindow {
                         true,
                         "Terminal PATH",
                         String::from(
-                            "Wrote CONFIG/env and CONFIG/env.fish. Source one from your shell profile to finish.",
+                            "Wrote shell environment scripts. Source the matching script from your shell profile to finish.",
                         ),
                     );
                 }
@@ -386,6 +392,10 @@ impl AppShellWindow {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if self.setup_ui.active_apple_download == Some(ActiveAppleDownloadKind::IosRuntime) {
+            return;
+        }
+        self.setup_ui.pending_confirm_delete = None;
         match set_preferred_ios_runtime(&self.launch.paths, version) {
             Ok(normalized) => {
                 self.setup_ui.selected_ios_runtime.clone_from(&normalized);
@@ -606,7 +616,7 @@ impl AppShellWindow {
             return;
         }
         self.setup_ui.task_status = TaskStatus::Running {
-            label: String::from("Installing Podman & usbmuxd via pkexec…"),
+            label: String::from("Installing Podman and USB device support…"),
         };
         let paths = self.launch.paths.clone();
         cx.spawn_in(window, async move |this, cx| {
@@ -626,14 +636,14 @@ impl AppShellWindow {
                     Ok(()) => {
                         shell.setup_ui.selected_engine = ContainerEngine::Podman;
                         shell.setup_ui.task_status = TaskStatus::Succeeded {
-                            message: String::from("Podman & usbmuxd installed cleanly."),
+                            message: String::from("Installed Podman and USB device support."),
                         };
                         Self::push_status_toast(
                             window,
                             cx,
                             true,
                             "Container Engine",
-                            String::from("Podman & usbmuxd installed."),
+                            String::from("Installed Podman and USB device support."),
                         );
                         shell.trigger_host_probe(cx);
                         shell.trigger_daemon_connect(false, cx);
@@ -710,12 +720,37 @@ impl AppShellWindow {
         .detach();
     }
 
+    fn can_start_apple_download(
+        &mut self,
+        kind: ActiveAppleDownloadKind,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        if self.is_apple_action_locked() || self.setup_ui.auth_busy {
+            return false;
+        }
+        self.setup_ui.refresh_download_space(&self.launch.paths);
+        if !self.setup_ui.download_has_space(kind) {
+            cx.notify();
+            Self::push_status_toast(
+                window,
+                cx,
+                false,
+                "Download",
+                String::from("Free up more disk space, then refresh and try again."),
+            );
+            return false;
+        }
+        self.setup_ui.pending_confirm_delete = None;
+        true
+    }
+
     pub(super) fn trigger_ios_runtime_download(
         &mut self,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if self.is_apple_action_locked() {
+        if !self.can_start_apple_download(ActiveAppleDownloadKind::IosRuntime, window, cx) {
             return;
         }
         let version = self.setup_ui.selected_ios_runtime.clone();
@@ -829,8 +864,7 @@ impl AppShellWindow {
             label: String::from("Configuring Xcode SDK from saved archive…"),
         };
         self.component_install_log.clear();
-        let (log_tx, log_rx) =
-            std::sync::mpsc::sync_channel::<String>(STREAMING_LOG_CHANNEL_CAPACITY);
+        let (log_tx, log_rx) = std::sync::mpsc::sync_channel(STREAMING_LOG_CHANNEL_CAPACITY);
         Self::start_component_log_drainer(log_rx, cx);
 
         let paths = self.launch.paths.clone();
@@ -921,7 +955,7 @@ impl AppShellWindow {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if self.is_apple_action_locked() {
+        if !self.can_start_apple_download(ActiveAppleDownloadKind::Xcode, window, cx) {
             return;
         }
         let Some(account) = self
@@ -978,14 +1012,23 @@ impl AppShellWindow {
 
     pub(super) fn discard_partial_apple_download(
         &mut self,
-        dir_name: &str,
+        kind: ActiveAppleDownloadKind,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
         if self.setup_ui.active_apple_download.is_some() {
             return;
         }
-        match discard_resumable_apple_download(&self.launch.paths, dir_name) {
+        let partial = match kind {
+            ActiveAppleDownloadKind::Xcode => self.setup_ui.resumable_downloads.xcode.as_ref(),
+            ActiveAppleDownloadKind::IosRuntime => {
+                self.setup_ui.resumable_downloads.simulator.as_ref()
+            }
+        };
+        let Some(partial) = partial else {
+            return;
+        };
+        match discard_resumable_apple_download(&self.launch.paths, &partial.dir_name) {
             Ok(()) => {
                 self.setup_ui.resumable_downloads =
                     scan_resumable_apple_downloads(&self.launch.paths);
@@ -1135,7 +1178,6 @@ impl AppShellWindow {
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
-        let skip_label = if reentry { "Close" } else { "Skip setup" };
         div()
             .flex_1()
             .w_full()
@@ -1169,41 +1211,48 @@ impl AppShellWindow {
                     .text_color(tokens.label_secondary)
                     .child(SetupPane::Greeting.subtitle(self.setup_ui.host_probe.is_macos)),
             )
+            .child(Self::render_greeting_actions(reentry, tokens, cx))
+    }
+
+    fn render_greeting_actions(
+        reentry: bool,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let skip_label = if reentry { "Close" } else { "Skip setup" };
+        div()
+            .mt(px(24.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_2()
             .child(
-                div()
-                    .mt(px(24.))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        cupertino_button(
-                            "setup-greeting-start",
-                            CupertinoButtonLabel::Text("Get Started"),
-                            CupertinoButtonVariant::Filled,
-                            CupertinoButtonSize::Large,
-                            false,
-                            tokens,
-                        )
-                        .min_w(px(136.))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.advance_setup_pane(window, cx);
-                        })),
-                    )
-                    .child(
-                        cupertino_button(
-                            "setup-greeting-skip",
-                            CupertinoButtonLabel::Text(skip_label),
-                            CupertinoButtonVariant::Borderless,
-                            CupertinoButtonSize::Medium,
-                            false,
-                            tokens,
-                        )
-                        .text_color(tokens.label_secondary)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.skip_or_finish_setup(window, cx);
-                        })),
-                    ),
+                cupertino_button(
+                    "setup-greeting-start",
+                    CupertinoButtonLabel::Text("Get Started"),
+                    CupertinoButtonVariant::Filled,
+                    CupertinoButtonSize::Large,
+                    false,
+                    tokens,
+                )
+                .min_w(px(136.))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.advance_setup_pane(window, cx);
+                })),
+            )
+            .child(
+                cupertino_button(
+                    "setup-greeting-skip",
+                    CupertinoButtonLabel::Text(skip_label),
+                    CupertinoButtonVariant::Borderless,
+                    CupertinoButtonSize::Medium,
+                    false,
+                    tokens,
+                )
+                .text_color(tokens.label_secondary)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.skip_or_finish_setup(window, cx);
+                })),
             )
     }
 
@@ -1674,7 +1723,6 @@ impl AppShellWindow {
         } else {
             IconName::ChevronRight
         };
-        let full_log = queue.log_lines.join("\n");
         let has_lines = !queue.log_lines.is_empty();
 
         div()
@@ -1683,26 +1731,7 @@ impl AppShellWindow {
             .items_center()
             .gap(px(2.))
             .when(has_lines, |this| {
-                this.child(
-                    cupertino_button(
-                        "setup-copy-install-log",
-                        CupertinoButtonLabel::icon(self.icons.icon(AppIcon::Copy, false)),
-                        CupertinoButtonVariant::Borderless,
-                        CupertinoButtonSize::Medium,
-                        false,
-                        tokens,
-                    )
-                    .text_color(tokens.label_secondary)
-                    .on_click(cx.listener(move |_, _, window, cx| {
-                        Self::copy_command_with_toast(
-                            full_log.clone(),
-                            "Copied Log",
-                            String::from("Copied install terminal output."),
-                            window,
-                            cx,
-                        );
-                    })),
-                )
+                this.child(self.render_copy_install_log(tokens, cx))
             })
             .when(!queue.is_active() && has_lines, |this| {
                 this.child(
@@ -1739,6 +1768,31 @@ impl AppShellWindow {
                     cx.notify();
                 })),
             )
+    }
+
+    fn render_copy_install_log(
+        &self,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Stateful<Div> {
+        cupertino_button(
+            "setup-copy-install-log",
+            CupertinoButtonLabel::icon(self.icons.icon(AppIcon::Copy, false)),
+            CupertinoButtonVariant::Borderless,
+            CupertinoButtonSize::Medium,
+            false,
+            tokens,
+        )
+        .text_color(tokens.label_secondary)
+        .on_click(cx.listener(|this, _, window, cx| {
+            Self::copy_command_with_toast(
+                this.setup_ui.install_queue.log_lines.join("\n"),
+                "Copied Log",
+                String::from("Copied install terminal output."),
+                window,
+                cx,
+            );
+        }))
     }
 
     fn render_install_log_console(&self, tokens: &CupertinoTokens) -> Div {
@@ -2113,8 +2167,10 @@ impl AppShellWindow {
             probe.engines.docker_daemon_reachable,
         ) {
             (true, _) => "Podman detected on PATH (rootless containers ready)",
-            (false, true) => "Docker daemon reachable · Podman not installed yet",
-            (false, false) => "Optional for running Linux iOS Simulator containers",
+            (false, true) => {
+                "Docker is available. Installing Podman also installs USB device support (usbmuxd)."
+            }
+            (false, false) => "Installs Podman and USB device support (usbmuxd).",
         };
         let heading = div()
             .flex()
@@ -2193,9 +2249,8 @@ impl AppShellWindow {
                 tokens,
             ))
             .child(row_detail(
-                "Writes CONFIG/env and CONFIG/env.fish and enables the default xtoolbox, \
-                 xdev, and xsim CLI shims on PATH. Open Show command below to source it \
-                 from your shell profile; xtoolbox never edits ~/.zshrc or ~/.bashrc for you.",
+                "Writes shell environment scripts and adds the xtoolbox, xdev, and xsim shims to PATH. \
+                 Select Show command to see what to add to your shell profile. Your profile stays unchanged.",
                 tokens,
             ))
             .child(Self::render_command_toggle_link(
@@ -2222,7 +2277,10 @@ impl AppShellWindow {
                     .child(div().flex_none().pt(px(1.)).child(switch)),
             )
             .when(drawer_open, |this| {
-                let cmd = shell_source_command(&self.launch.paths);
+                let cmd = shell_source_command(
+                    &self.launch.paths,
+                    self.setup_ui.host_probe.detected_shell,
+                );
                 this.child(self.render_drawer_box(CMD_SHELL, cmd, tokens, cx))
             })
     }
@@ -2327,7 +2385,7 @@ impl AppShellWindow {
             .when_some(self.render_apple_storage_card(tokens, cx), ParentElement::child)
             .child(
                 cupertino_settings_group(tokens)
-                    .child(self.render_xcode_required_row(tokens, cx))
+                    .child(self.render_xcode_required_row(true, tokens, cx))
                     .child(self.render_ios_runtime_optional_row(tokens, cx)),
             )
             .when(!self.component_install_log.is_empty(), |this| {
@@ -2474,11 +2532,11 @@ impl AppShellWindow {
 
     pub(super) fn render_xcode_required_row(
         &self,
+        show_account: bool,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
-        let configuring_sdk = self.is_configuring_xcode_sdk();
-        let readiness = if configuring_sdk {
+        let readiness = if self.is_configuring_xcode_sdk() {
             XcodeReadiness::Downloaded
         } else {
             xcode_readiness_state(self.daemon_snapshot(), self.setup_ui.host_probe.is_macos)
@@ -2491,18 +2549,15 @@ impl AppShellWindow {
         );
         let view = XcodeRowView {
             readiness,
-            has_space: apple_download_has_enough_space(
-                self.setup_ui.host_probe.disk_space,
-                XCODE_DOWNLOAD_REQUIRED_BYTES,
-                DEFAULT_DISK_SPACE_FLOOR_BYTES,
-                partial,
-            ),
+            has_space: self
+                .setup_ui
+                .download_has_space(ActiveAppleDownloadKind::Xcode),
             xtool_installed: component_active_version(self.daemon_snapshot(), "xtool").is_some(),
             drawer_open: self.setup_ui.is_command_open(CMD_XCODE),
             phase,
         };
         let trailing = self.render_xcode_actions(&view, tokens, cx);
-        let label_col = self.render_xcode_label_col(&view, tokens, cx);
+        let label_col = self.render_xcode_label_col(&view, show_account, tokens, cx);
 
         div()
             .flex()
@@ -2520,6 +2575,10 @@ impl AppShellWindow {
                     .child(label_col)
                     .child(trailing),
             )
+            .when_some(
+                self.render_partial_confirmation(ActiveAppleDownloadKind::Xcode, tokens, cx),
+                ParentElement::child,
+            )
             .when(view.drawer_open, |this| {
                 let mut commands = xcode_cli_commands(&self.setup_ui.host_probe.apple_status);
                 if view.readiness == XcodeReadiness::Downloaded {
@@ -2533,9 +2592,19 @@ impl AppShellWindow {
             })
     }
 
+    fn download_row_icon(&self, icon: AppIcon, active: bool, color: Hsla) -> Div {
+        div().flex_none().pt(px(2.)).child(
+            self.icons
+                .icon(icon, active)
+                .size(px(15.))
+                .text_color(color),
+        )
+    }
+
     fn render_xcode_label_col(
         &self,
         view: &XcodeRowView<'_>,
+        show_account: bool,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
@@ -2543,15 +2612,15 @@ impl AppShellWindow {
         let needs_download = view.readiness == XcodeReadiness::NotInstalled;
         let (glyph_icon, glyph_color, subtitle) =
             xcode_readiness_presentation(view.readiness, view.xtool_installed, tokens);
-        let account_line = self
-            .setup_ui
-            .host_probe
+        let probe = &self.setup_ui.host_probe;
+        let account_line = probe
             .apple_status
             .account()
+            .filter(|_| show_account)
             .map(|account| Self::render_apple_account_line(account, tokens, cx));
-        let space_note = (needs_download && !view.has_space && !view.phase.is_active())
-            .then_some(self.setup_ui.host_probe.disk_space)
-            .flatten()
+        let space_note = probe
+            .disk_space
+            .filter(|_| needs_download && !view.has_space && !view.phase.is_active())
             .map(|stats| {
                 render_low_space_note(
                     XCODE_DOWNLOAD_REQUIRED_BYTES,
@@ -2563,7 +2632,7 @@ impl AppShellWindow {
             .then(|| self.render_apple_download_progress("xcode", view.phase, tokens, cx))
             .flatten();
 
-        let xcode_heading = if self.setup_ui.host_probe.is_macos {
+        let xcode_heading = if probe.is_macos {
             "Xcode"
         } else {
             "Xcode SDK Archive"
@@ -2574,14 +2643,7 @@ impl AppShellWindow {
             .gap(px(10.))
             .min_w_0()
             .flex_1()
-            .child(
-                div().flex_none().pt(px(2.)).child(
-                    self.icons
-                        .icon(glyph_icon, configured)
-                        .size(px(15.))
-                        .text_color(glyph_color),
-                ),
-            )
+            .child(self.download_row_icon(glyph_icon, configured, glyph_color))
             .child(
                 div()
                     .flex()
@@ -2758,7 +2820,7 @@ impl AppShellWindow {
                 if signed_in {
                     this.trigger_xcode_download(window, cx);
                 } else {
-                    this.open_apple_sign_in(window, cx);
+                    this.open_apple_sign_in(AppleSignInIntent::SignInAndDownloadXcode, window, cx);
                 }
             }
         }))
@@ -2782,12 +2844,9 @@ impl AppShellWindow {
         let view = IosRuntimeRowView {
             short_label: display_ios_runtime_short(selected),
             ready: is_simulator_runtime_ready(self.daemon_snapshot(), selected),
-            has_space: apple_download_has_enough_space(
-                self.setup_ui.host_probe.disk_space,
-                IOS_RUNTIME_DOWNLOAD_REQUIRED_BYTES,
-                IOS_RUNTIME_DOWNLOAD_REQUIRED_BYTES,
-                partial,
-            ),
+            has_space: self
+                .setup_ui
+                .download_has_space(ActiveAppleDownloadKind::IosRuntime),
             is_27: selected.starts_with("27."),
             phase,
         };
@@ -2810,6 +2869,10 @@ impl AppShellWindow {
                     .child(label_col)
                     .child(controls),
             )
+            .when_some(
+                self.render_partial_confirmation(ActiveAppleDownloadKind::IosRuntime, tokens, cx),
+                ParentElement::child,
+            )
             .when(drawer_open, |this| {
                 let cmd = ios_runtime_cli_command(selected, &self.setup_ui.host_probe.host_arch);
                 this.child(div().pl(px(25.)).child(self.render_drawer_box(
@@ -2828,17 +2891,17 @@ impl AppShellWindow {
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
-        let is_macos = self.setup_ui.host_probe.is_macos;
+        let probe = &self.setup_ui.host_probe;
         let subcopy = format!(
             "iOS {} · {}",
             view.short_label,
             ios_runtime_subcopy(
-                is_macos,
-                &self.setup_ui.host_probe.host_arch,
-                &self.setup_ui.selected_ios_runtime,
+                probe.is_macos,
+                &probe.host_arch,
+                &self.setup_ui.selected_ios_runtime
             )
         );
-        let (glyph_icon, glyph_color, icon_active) = if view.ready && is_macos {
+        let (glyph_icon, glyph_color, icon_active) = if view.ready && probe.is_macos {
             (AppIcon::ReadyOk, tokens.ok, true)
         } else if view.ready {
             (AppIcon::Download, tokens.accent, false)
@@ -2846,7 +2909,7 @@ impl AppShellWindow {
             (AppIcon::Download, tokens.label_tertiary, false)
         };
         let space_note = ios_runtime_space_note(
-            &self.setup_ui.host_probe,
+            probe,
             view.ready,
             view.has_space || view.phase.is_active(),
             tokens,
@@ -2854,21 +2917,13 @@ impl AppShellWindow {
         let progress_block = (!view.ready)
             .then(|| self.render_apple_download_progress("ios-runtime", view.phase, tokens, cx))
             .flatten();
-
         div()
             .flex()
             .items_start()
             .gap(px(10.))
             .min_w_0()
             .flex_1()
-            .child(
-                div().flex_none().pt(px(2.)).child(
-                    self.icons
-                        .icon(glyph_icon, icon_active)
-                        .size(px(15.))
-                        .text_color(glyph_color),
-                ),
-            )
+            .child(self.download_row_icon(glyph_icon, icon_active, glyph_color))
             .child(
                 div()
                     .flex()
@@ -2921,7 +2976,7 @@ impl AppShellWindow {
             .flex_none()
             .items_center()
             .gap_2()
-            .child(switcher)
+            .child(switcher.when(view.phase.is_active(), |bar| bar.opacity(0.45)))
             .child(action_el)
     }
 
@@ -2975,6 +3030,24 @@ impl AppShellWindow {
         }
     }
 
+    fn render_partial_confirmation(
+        &self,
+        slot: ActiveAppleDownloadKind,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<Div> {
+        let pending = self.setup_ui.pending_confirm_delete.as_ref()?;
+        if matches!(pending, PendingAppleDelete::PartialDownload { kind, .. } if *kind == slot) {
+            Some(Self::render_apple_delete_confirmation(
+                pending.clone(),
+                tokens,
+                cx,
+            ))
+        } else {
+            None
+        }
+    }
+
     fn render_apple_download_progress(
         &self,
         id_prefix: &'static str,
@@ -2998,7 +3071,7 @@ impl AppShellWindow {
                 tokens,
             )),
             DownloadRowPhase::Paused(partial) => {
-                let dir_name = partial.dir_name.clone();
+                let pending = partial_delete_target(partial, &self.setup_ui.selected_ios_runtime);
                 let hover_err = tokens.err;
                 let bar = inline_progress_bar(
                     Some(resumable_download_fraction(partial)),
@@ -3006,6 +3079,11 @@ impl AppShellWindow {
                     mono,
                     tokens,
                 );
+                if self.setup_ui.pending_confirm_delete.as_ref() == Some(&pending)
+                    || self.setup_ui.active_apple_download.is_some()
+                {
+                    return Some(bar);
+                }
                 Some(
                     div().flex().flex_col().gap(px(2.)).child(bar).child(
                         div()
@@ -3017,8 +3095,9 @@ impl AppShellWindow {
                             .text_color(tokens.label_tertiary)
                             .hover(move |style| style.text_color(hover_err))
                             .child("Discard partial download")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.discard_partial_apple_download(&dir_name, window, cx);
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.setup_ui.pending_confirm_delete = Some(pending.clone());
+                                cx.notify();
                             })),
                     ),
                 )
@@ -3031,12 +3110,14 @@ impl AppShellWindow {
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
+        let locked =
+            self.setup_ui.active_apple_download == Some(ActiveAppleDownloadKind::IosRuntime);
         let action = cupertino_button(
             "setup-use-ios-26",
             CupertinoButtonLabel::Text("Use 26.5"),
             CupertinoButtonVariant::Bordered,
             CupertinoButtonSize::Medium,
-            false,
+            locked,
             tokens,
         )
         .on_click(cx.listener(|this, _, window, cx| {
@@ -3044,7 +3125,7 @@ impl AppShellWindow {
         }))
         .into_any_element();
         let message = if self.setup_ui.host_probe.is_macos {
-            "iOS 27.x is ARM64-only and runs via emulation on Intel. iOS 26.5 runs natively on x86_64."
+            "iOS 27.x uses an ARM64 archive. Choose iOS 26.5 for an Intel Mac."
         } else {
             "iOS 27.x is ARM64-only. On x86_64 hosts, iOS 26.5 is the x86_64 simulator runtime archive."
         };
@@ -3508,6 +3589,29 @@ pub(super) fn clear_finished_task_status(status: &mut TaskStatus) {
     }
 }
 
+fn partial_delete_target(partial: &ResumableAppleDownload, selected: &str) -> PendingAppleDelete {
+    use crate::setup_flow::ResumableDownloadKind;
+    let (kind, label) = match partial.kind {
+        ResumableDownloadKind::XcodeXip => {
+            (ActiveAppleDownloadKind::Xcode, String::from("Xcode.xip"))
+        }
+        ResumableDownloadKind::IosSimulatorDmg => {
+            let version = partial
+                .filename
+                .strip_prefix("iOS_")
+                .and_then(|name| name.strip_suffix(".dmg"))
+                .and_then(|name| name.split('_').next())
+                .filter(|name| name.starts_with(|c: char| c.is_ascii_digit()))
+                .unwrap_or(selected);
+            (
+                ActiveAppleDownloadKind::IosRuntime,
+                format!("iOS {version} Simulator runtime ({})", partial.filename),
+            )
+        }
+    };
+    PendingAppleDelete::PartialDownload { kind, label }
+}
+
 /// Platform-honest iOS runtime row subtitle avoiding Stage 3 execution claims on Linux.
 fn ios_runtime_subcopy(is_macos: bool, host_arch: &str, selected_runtime: &str) -> &'static str {
     if !is_macos {
@@ -3522,7 +3626,7 @@ fn ios_runtime_subcopy(is_macos: bool, host_arch: &str, selected_runtime: &str) 
     match (is_arm64, is_27) {
         (false, false) => "native x86_64 · direct Apple CDN",
         (true, true) => "native ARM64 · direct Apple CDN",
-        (false, true) => "ARM64-only · runs via emulation",
+        (false, true) => "ARM64 archive · direct Apple CDN",
         (true, false) => "legacy runtime · direct Apple CDN",
     }
 }
@@ -3689,7 +3793,12 @@ fn core_cli_commands(snap: Option<&DaemonShellSnapshot>, probe: &SetupHostProbe)
 fn xcode_cli_commands(status: &AppleSignInStatus) -> Vec<String> {
     let first = status.account().map_or_else(
         || String::from("xtoolbox apple login"),
-        |account| format!("xtoolbox apple download latest --kind xip --account {account}"),
+        |account| {
+            format!(
+                "xtoolbox apple download latest --kind xip --account {}",
+                shell_quote_arg(account)
+            )
+        },
     );
     vec![
         first,
@@ -3709,9 +3818,9 @@ const fn apple_storage_meta(
             "Enough free space for Xcode (5.0 GB) and iOS Simulator Runtime (20.0 GB).",
         ),
         AppleStorageTier::XcodeOnly => (
-            "Xcode Only",
+            "Limited Space",
             tokens.warn,
-            "Ready for Xcode (5.0 GB). iOS Simulator Runtime needs 20.0 GB free.",
+            "Enough space for Xcode (additional space needed for Simulator)",
         ),
         AppleStorageTier::Low if is_sandboxed => (
             "Low Space",
@@ -3787,6 +3896,51 @@ mod tests {
     }
 
     #[test]
+    fn partial_confirmation_names_the_saved_archive_even_after_switching_versions() {
+        use crate::setup_flow::ResumableDownloadKind;
+        let mut partial = ResumableAppleDownload {
+            dir_name: String::from("download"),
+            filename: String::from("iOS_26.5_arm64.dmg"),
+            kind: ResumableDownloadKind::IosSimulatorDmg,
+            completed_bytes: 1,
+            total_bytes: 2,
+            completed_chunks: 1,
+            total_chunks: 2,
+            part_allocated_bytes: 1,
+        };
+        assert_eq!(
+            partial_delete_target(&partial, "27.0"),
+            PendingAppleDelete::PartialDownload {
+                kind: ActiveAppleDownloadKind::IosRuntime,
+                label: String::from("iOS 26.5 Simulator runtime (iOS_26.5_arm64.dmg)"),
+            }
+        );
+        partial.kind = ResumableDownloadKind::XcodeXip;
+        partial.filename = String::from("Xcode.xip");
+        assert_eq!(
+            partial_delete_target(&partial, "27.0"),
+            PendingAppleDelete::PartialDownload {
+                kind: ActiveAppleDownloadKind::Xcode,
+                label: String::from("Xcode.xip"),
+            }
+        );
+    }
+
+    #[test]
+    fn xcode_command_quotes_shell_metacharacters_as_one_account() {
+        let commands = xcode_cli_commands(&AppleSignInStatus::SignedIn {
+            account: String::from("o'neil$(id);@example.com"),
+            scope: crate::setup_flow::AppleKeyringScope::DownloadOnly,
+        });
+        assert_eq!(
+            commands.first().map(String::as_str),
+            Some(
+                r"xtoolbox apple download latest --kind xip --account 'o'\''neil$(id);@example.com'"
+            )
+        );
+    }
+
+    #[test]
     fn stage_subtitle_overrides_only_environment_and_apple() {
         for is_macos in [false, true] {
             assert!(stage_subtitle(SetupPane::Environment, is_macos).contains("terminal PATH"));
@@ -3835,7 +3989,10 @@ mod tests {
         );
         assert!(!ios_runtime_subcopy(false, "x86_64", "27.0").contains("emulation"));
         assert!(!ios_runtime_subcopy(false, "x86_64", "26.5").contains("native"));
-        assert!(ios_runtime_subcopy(true, "x86_64", "27.0").contains("emulation"));
+        assert_eq!(
+            ios_runtime_subcopy(true, "x86_64", "27.0"),
+            "ARM64 archive · direct Apple CDN"
+        );
 
         let tokens = CupertinoTokens::dark(crate::theme::cupertino::AccentColor::Blue);
         let (_, _, missing_xtool) =

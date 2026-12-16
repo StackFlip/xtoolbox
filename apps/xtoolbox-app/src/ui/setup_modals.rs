@@ -1,13 +1,13 @@
 //! Native Cupertino modal dialogs layered over the Setup Assistant: the Apple
 //! Developer `WebView` sign-in launcher and the guided `Xcode.xip` import dialog.
 
-use gpui_kit::component::input::Input;
 use gpui_kit::{AnyElement, Div, FontWeight, Stateful, Window, div, prelude::*, px};
 
 use crate::daemon::{AppleWebViewAuthOutcome, run_apple_webview_sign_in};
 use crate::setup_flow::{
-    APPLE_DOWNLOADS_URL, AppleKeyringScope, AppleSignInStatus, SetupOverlay,
-    execute_apple_sign_out, persist_webview_apple_account, resolve_apple_account_label,
+    APPLE_DOWNLOADS_URL, AppleKeyringScope, AppleSignInIntent, AppleSignInStatus,
+    DEFAULT_APPLE_ACCOUNT_LABEL, RootMode, SetupOverlay, SetupPane, execute_apple_sign_out,
+    persist_webview_apple_account,
 };
 use crate::theme::cupertino::CupertinoTokens;
 use crate::theme::icons::AppIcon;
@@ -15,6 +15,7 @@ use crate::ui::cupertino_controls::{
     CupertinoButtonLabel, CupertinoButtonSize, CupertinoButtonVariant, cupertino_button,
     cupertino_inline_error, cupertino_modal_backdrop, cupertino_modal_card,
 };
+use crate::ui::nav::NavSection;
 use crate::ui::shell_view::AppShellWindow;
 
 const TRUST_NOTE: &str = "Opens Apple's official Developer sign-in page in an ephemeral \
@@ -23,15 +24,30 @@ const TRUST_NOTE: &str = "Opens Apple's official Developer sign-in page in an ep
 
 impl AppShellWindow {
     /// Opens the Apple Account sign-in modal.
-    pub(super) fn open_apple_sign_in(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        self.setup_ui.overlay = SetupOverlay::AppleSignIn { error: None };
-        self.apple_email_input
-            .update(cx, |input, cx| input.focus(window, cx));
+    pub(super) fn open_apple_sign_in(
+        &mut self,
+        intent: AppleSignInIntent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.setup_ui.auth_busy {
+            return;
+        }
+        self.setup_ui.pending_confirm_delete = None;
+        self.setup_ui.overlay = SetupOverlay::AppleSignIn {
+            intent,
+            error: None,
+        };
+        self.focus_handle.focus(window, cx);
         cx.notify();
     }
 
     /// Opens the guided `Xcode.xip` import dialog.
     pub(super) fn open_xcode_import_overlay(&mut self, cx: &mut Context<'_, Self>) {
+        if self.setup_ui.auth_busy {
+            return;
+        }
+        self.setup_ui.pending_confirm_delete = None;
         self.setup_ui.overlay = SetupOverlay::XcodeImport;
         cx.notify();
     }
@@ -43,7 +59,7 @@ impl AppShellWindow {
 
     /// Closes the active modal and returns keyboard focus to the window root.
     pub(super) fn close_setup_overlay(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        self.setup_ui.overlay = SetupOverlay::None;
+        self.setup_ui.close_overlay();
         self.focus_handle.focus(window, cx);
         cx.notify();
     }
@@ -54,23 +70,10 @@ impl AppShellWindow {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if !matches!(self.setup_ui.overlay, SetupOverlay::AppleSignIn { .. }) {
+        if !self.setup_ui.begin_apple_sign_in() {
             return;
         }
-        if self.setup_ui.auth_busy {
-            return;
-        }
-        let raw_label = self.apple_email_input.read(cx).value().to_string();
-        let account = match resolve_apple_account_label(&raw_label) {
-            Ok(valid) => valid,
-            Err(error) => {
-                self.setup_ui.overlay = SetupOverlay::AppleSignIn { error: Some(error) };
-                cx.notify();
-                return;
-            }
-        };
-        self.setup_ui.auth_busy = true;
-        self.setup_ui.overlay = SetupOverlay::AppleSignIn { error: None };
+        let request_gen = self.setup_ui.auth_generation;
         let paths = self.launch.paths.clone();
         let sandbox_home = self.launch.sandbox_root.clone();
         let current_exe = self.launch.current_exe.clone();
@@ -82,13 +85,13 @@ impl AppShellWindow {
                         &paths,
                         sandbox_home.as_deref(),
                         current_exe.as_deref(),
-                        &account,
+                        DEFAULT_APPLE_ACCOUNT_LABEL,
                     )
                     .map_err(|err| err.to_string())
                 })
                 .await;
             drop(this.update_in(cx, |shell, window, cx| {
-                shell.finish_apple_webview_sign_in(outcome, window, cx);
+                shell.finish_apple_webview_sign_in(request_gen, outcome, window, cx);
             }));
         })
         .detach();
@@ -97,45 +100,56 @@ impl AppShellWindow {
 
     fn finish_apple_webview_sign_in(
         &mut self,
+        request_gen: u64,
         outcome: Result<AppleWebViewAuthOutcome, String>,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        self.setup_ui.auth_busy = false;
-        let dialog_open = matches!(self.setup_ui.overlay, SetupOverlay::AppleSignIn { .. });
-        match outcome {
+        let Some(intent) = self.setup_ui.finish_apple_sign_in(request_gen) else {
+            return;
+        };
+        let result = match outcome {
             Ok(AppleWebViewAuthOutcome::SignedIn { account }) => {
-                if let Err(err) = persist_webview_apple_account(&self.launch.paths, &account) {
-                    Self::push_status_toast(window, cx, false, "Apple Account", err);
-                }
-                if dialog_open {
-                    self.close_setup_overlay(window, cx);
-                }
-                self.apple_email_input
-                    .update(cx, |input, cx| input.set_value("", window, cx));
-                Self::push_status_toast(
-                    window,
-                    cx,
-                    true,
-                    "Apple Account",
-                    format!("Signed in as {account}. Starting Xcode download…"),
-                );
+                persist_webview_apple_account(&self.launch.paths, &account)
+            }
+            Ok(AppleWebViewAuthOutcome::Cancelled) => {
+                Err(String::from("Sign-in window was closed before completing."))
+            }
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(account) => {
+                self.close_setup_overlay(window, cx);
+                self.prefs.apple_account = Some(account.clone());
                 self.setup_ui.host_probe.apple_status = AppleSignInStatus::SignedIn {
                     account,
                     scope: AppleKeyringScope::DownloadOnly,
                 };
                 self.trigger_host_probe(cx);
-                self.trigger_xcode_download(window, cx);
+                if intent == AppleSignInIntent::SignInAndDownloadXcode {
+                    self.setup_ui.refresh_download_space(&self.launch.paths);
+                }
+                let download = self.setup_ui.should_download_xcode(intent);
+                let message = match intent {
+                    AppleSignInIntent::SignInOnly => "Signed in to Apple Account.",
+                    AppleSignInIntent::SignInAndDownloadXcode if download => {
+                        "Signed in. Starting Xcode download…"
+                    }
+                    AppleSignInIntent::SignInAndDownloadXcode => {
+                        "Signed in. Free up more disk space to download Xcode."
+                    }
+                };
+                Self::push_status_toast(window, cx, true, "Apple Account", message.to_owned());
+                if download {
+                    self.trigger_xcode_download(window, cx);
+                }
             }
-            Ok(AppleWebViewAuthOutcome::Cancelled) if dialog_open => {
+            Err(error) => {
                 self.setup_ui.overlay = SetupOverlay::AppleSignIn {
-                    error: Some(String::from("Sign-in window was closed before completing.")),
+                    intent,
+                    error: Some(error),
                 };
             }
-            Err(error) if dialog_open => {
-                self.setup_ui.overlay = SetupOverlay::AppleSignIn { error: Some(error) };
-            }
-            Ok(AppleWebViewAuthOutcome::Cancelled) | Err(_) => {}
         }
         cx.notify();
     }
@@ -146,6 +160,9 @@ impl AppShellWindow {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if self.setup_ui.auth_busy || self.is_apple_action_locked() {
+            return;
+        }
         let Some(account) = self
             .setup_ui
             .host_probe
@@ -155,6 +172,8 @@ impl AppShellWindow {
         else {
             return;
         };
+        self.setup_ui.auth_busy = true;
+        cx.notify();
         let paths = self.launch.paths.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
@@ -162,8 +181,11 @@ impl AppShellWindow {
                 .spawn(async move { execute_apple_sign_out(&paths, &account) })
                 .await;
             drop(this.update_in(cx, |shell, window, cx| {
+                shell.setup_ui.auth_busy = false;
                 match result {
                     Ok(()) => {
+                        shell.prefs.apple_account = None;
+                        shell.trigger_host_probe(cx);
                         shell.setup_ui.host_probe.apple_status = AppleSignInStatus::SignedOut;
                         Self::push_status_toast(
                             window,
@@ -177,7 +199,6 @@ impl AppShellWindow {
                         Self::push_status_toast(window, cx, false, "Apple Account", error);
                     }
                 }
-                shell.trigger_host_probe(cx);
                 cx.notify();
             }));
         })
@@ -186,14 +207,27 @@ impl AppShellWindow {
 
     /// Renders the active Setup modal above the window content, if any.
     pub(super) fn render_setup_overlay(
-        &self,
+        &mut self,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Option<Stateful<Div>> {
+        // This layer is rendered on every section, including after sidebar navigation.
+        let apple_visible = match self.root_mode {
+            RootMode::Setup { pane, .. } => pane == SetupPane::Apple,
+            RootMode::Workspace => self.active_section == NavSection::AppleStore,
+        };
+        if !apple_visible
+            || matches!(
+                self.daemon_state,
+                crate::daemon::DaemonConnectionState::Connecting
+            )
+        {
+            self.setup_ui.pending_confirm_delete = None;
+        }
         let card = match &self.setup_ui.overlay {
             SetupOverlay::None => return None,
-            SetupOverlay::AppleSignIn { error } => {
-                self.render_apple_sign_in_card(error.as_deref(), tokens, cx)
+            SetupOverlay::AppleSignIn { intent, error } => {
+                self.render_apple_sign_in_card(*intent, error.as_deref(), tokens, cx)
             }
             SetupOverlay::XcodeImport => self.render_xcode_import_card(tokens, cx),
         };
@@ -258,6 +292,7 @@ impl AppShellWindow {
 
     fn render_apple_sign_in_card(
         &self,
+        intent: AppleSignInIntent,
         error: Option<&str>,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
@@ -266,21 +301,27 @@ impl AppShellWindow {
         let submit_label = if busy {
             "Waiting for Sign-In…"
         } else {
-            "Sign in with Apple…"
+            "Continue to Apple Sign-In…"
+        };
+        let heading = match intent {
+            AppleSignInIntent::SignInOnly => "Sign in to Apple Account",
+            AppleSignInIntent::SignInAndDownloadXcode => "Sign in to Download Xcode",
         };
         cupertino_modal_card(tokens)
-            .child(self.render_modal_header(
-                AppIcon::AppleKeyring,
-                "Sign in to Download Xcode",
-                tokens,
-            ))
+            .child(self.render_modal_header(AppIcon::AppleKeyring, heading, tokens))
             .child(modal_body_text(TRUST_NOTE, tokens))
-            .child(Input::new(&self.apple_email_input).disabled(busy))
             .when_some(self.render_modal_error(error, tokens), ParentElement::child)
-            .child(Self::render_auth_footer(submit_label, busy, tokens, cx))
+            .child(Self::render_auth_footer(
+                intent,
+                submit_label,
+                busy,
+                tokens,
+                cx,
+            ))
     }
 
     fn render_auth_footer(
+        intent: AppleSignInIntent,
         submit_label: &'static str,
         busy: bool,
         tokens: &CupertinoTokens,
@@ -315,9 +356,11 @@ impl AppShellWindow {
             .pt_1()
             .flex()
             .items_center()
-            .justify_between()
+            .flex_col()
             .gap_2()
-            .child(switch_import)
+            .when(intent == AppleSignInIntent::SignInAndDownloadXcode, |row| {
+                row.child(switch_import)
+            })
             .child(
                 div()
                     .flex()
@@ -446,7 +489,7 @@ fn import_step(number: &'static str, text: &'static str, tokens: &CupertinoToken
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::setup_flow::resolve_apple_account_label;
 
     #[test]
     fn apple_account_label_defaults_when_blank_and_validates_non_empty_inputs() {

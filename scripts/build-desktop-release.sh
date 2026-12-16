@@ -4,6 +4,8 @@ set -eu
 export LC_ALL=C TZ=UTC COPYFILE_DISABLE=1
 root=$(CDPATH='' cd "$(dirname "$0")/.." && pwd)
 app="$root/apps/xtoolbox-app"
+auth="$root/apps/xtoolbox-apple-auth"
+target_dir=${CARGO_TARGET_DIR:-"$app/target"}
 entry=dev.stackflip.xtoolbox.desktop
 desktop="$root/packaging/linux/$entry"
 icon_name=dev.stackflip.xtoolbox.svg
@@ -31,10 +33,11 @@ asset_key() {
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --target|--out-dir|--expected-version)
+        --target|--target-dir|--out-dir|--expected-version)
             case "${2:-}" in ''|-*) die "$1 requires a value" ;; esac
             case "$1" in
                 --target) target=$2 ;;
+                --target-dir) target_dir=$2 ;;
                 --out-dir) out=$2 ;;
                 --expected-version) expected=$2 ;;
             esac
@@ -42,7 +45,8 @@ while [ "$#" -gt 0 ]; do
         --dry-run-matrix) matrix=1; shift ;;
         -h|--help)
             cat <<'HELP'
-Usage: scripts/build-desktop-release.sh [--target <triple>] [--out-dir <dir>]
+Usage: scripts/build-desktop-release.sh [--target <triple>] [--target-dir <dir>]
+       [--out-dir <dir>]
        [--expected-version <ver>] [--dry-run-matrix] [-h|--help]
 Build for the host by default and write to dist-desktop.
 Use --dry-run-matrix to list supported dynamic targets and check inputs offline.
@@ -72,8 +76,8 @@ if [ "$matrix" -eq 1 ]; then
     exit 0
 fi
 
-target_dir=${CARGO_TARGET_DIR:-"$app/target"}
-set -- --manifest-path "$app/Cargo.toml" --release --locked --bin xtoolbox-app
+# Both standalone crates must use the same target and output directory.
+set -- --release --locked --target-dir "$target_dir"
 if [ -n "$target" ]; then
     set -- "$@" --target "$target"
     target_dir="$target_dir/$target"
@@ -82,8 +86,11 @@ else
     key=$(asset_key "$host")
 fi
 export CARGO_INCREMENTAL=0 SOURCE_DATE_EPOCH=0
-cargo build "$@"
+cargo build --manifest-path "$app/Cargo.toml" --bin xtoolbox-app "$@"
+cargo build --manifest-path "$auth/Cargo.toml" --bin xtoolbox-apple-auth "$@"
 binary="$target_dir/release/xtoolbox-app"
+helper="$target_dir/release/xtoolbox-apple-auth"
+[ -f "$helper" ] && [ -x "$helper" ] && [ ! -L "$helper" ] || die "missing or invalid Apple sign-in helper"
 [ -f "$binary" ] && [ -x "$binary" ] && [ ! -L "$binary" ] || die "missing or invalid desktop binary"
 if [ -n "$expected" ]; then
     actual=$("$binary" --version) || die "could not run desktop version check"
@@ -104,8 +111,9 @@ trap 'exit 1' HUP INT TERM
 
 # Only these explicitly named files can enter the archive.
 cp "$binary" "$tmp/xtoolbox-app"
-chmod 755 "$tmp/xtoolbox-app"
-set -- xtoolbox-app
+cp "$helper" "$tmp/xtoolbox-apple-auth"
+chmod 755 "$tmp/xtoolbox-app" "$tmp/xtoolbox-apple-auth"
+set -- xtoolbox-app xtoolbox-apple-auth
 case "$key" in
     linux-*)
         cp "$desktop" "$tmp/$entry"

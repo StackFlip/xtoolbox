@@ -105,8 +105,12 @@ pub struct DaemonShellSnapshot {
     pub doctor: DoctorReport,
     /// Stored Apple Artifacts in `DATA/apple`.
     pub apple_artifacts: Vec<AppleArtifactRecord>,
+    /// Sanitized failure from `apple.list` when the inventory is unavailable.
+    pub apple_artifacts_error: Option<String>,
     /// Discovered prepared iOS runtimes under `DATA/runtimes`.
     pub prepared_runtimes: Vec<PreparedRuntimeInfo>,
+    /// Sanitized failure from `runtimes.list` when the inventory is unavailable.
+    pub prepared_runtimes_error: Option<String>,
 }
 
 /// Supported `CoreSimulator` device type descriptor parsed from `sim.runtimes`.
@@ -2154,14 +2158,16 @@ impl DaemonClient {
         let status = self.status()?;
         let components = self.components_list()?;
         let doctor = self.doctor()?;
-        let apple_artifacts = self.apple_list().unwrap_or_default();
-        let prepared_runtimes = self.runtimes_list().unwrap_or_default();
+        let (apple_artifacts, apple_artifacts_error) = inventory_result(self.apple_list());
+        let (prepared_runtimes, prepared_runtimes_error) = inventory_result(self.runtimes_list());
         Ok(DaemonShellSnapshot {
             status,
             components,
             doctor,
             apple_artifacts,
+            apple_artifacts_error,
             prepared_runtimes,
+            prepared_runtimes_error,
         })
     }
 
@@ -2246,6 +2252,17 @@ fn offline_probe_report(
     }
 }
 
+fn inventory_result<T>(result: Result<Vec<T>, CoreError>) -> (Vec<T>, Option<String>) {
+    match result {
+        Ok(items) => (items, None),
+        Err(error) => {
+            let message = sanitize_cli_stderr(error.to_string().as_bytes())
+                .unwrap_or_else(|| String::from("Inventory unavailable."));
+            (Vec::new(), Some(message))
+        }
+    }
+}
+
 fn summarize_update_check(raw: &serde_json::Value) -> UpdateCheckSummary {
     let channel = raw
         .get("channel")
@@ -2281,8 +2298,7 @@ fn summarize_update_check(raw: &serde_json::Value) -> UpdateCheckSummary {
             .get("component")
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default();
-        if update_available && !skipped && installed && component != "xsim" && !component.is_empty()
-        {
+        if update_available && !skipped && installed && !component.is_empty() {
             updatable_components.insert(component.to_owned());
         }
     }
@@ -3264,7 +3280,7 @@ pub(crate) fn validate_macho_binary_path(path: &Path) -> Result<&str, CoreError>
         if ext.eq_ignore_ascii_case("dsym") {
             return Err(CoreError::ConfigInvalid {
                 message: String::from(
-                    ".dSYM bundles are post-v1; choose the Mach-O executable file inside the bundle",
+                    "dSYM bundles are not supported yet; choose the Mach-O executable file inside the bundle",
                 ),
             });
         }
@@ -3695,6 +3711,27 @@ mod tests {
     }
 
     #[test]
+    fn inventory_errors_are_distinct_from_empty_lists_and_sanitized() {
+        assert_eq!(inventory_result(Ok(vec![1])), (vec![1], None));
+        assert_eq!(inventory_result::<u8>(Ok(Vec::new())), (Vec::new(), None));
+        let error = CoreError::ConfigInvalid {
+            message: String::from("myacinfo=secret"),
+        };
+        let (items, message) = inventory_result::<u8>(Err(error));
+        assert_eq!(items, Vec::<u8>::new());
+        assert!(!message.unwrap().contains("secret"));
+        let error = CoreError::ConfigInvalid {
+            message: String::from("index unavailable"),
+        };
+        assert!(
+            inventory_result::<u8>(Err(error))
+                .1
+                .unwrap()
+                .contains("index unavailable")
+        );
+    }
+
+    #[test]
     fn summarize_update_check_parses_updates_array_and_handles_missing_manifest() {
         let missing = summarize_update_check(&json!({ "channel": "stable", "updates": null }));
         assert!(!missing.manifest_cached);
@@ -3720,10 +3757,10 @@ mod tests {
             ]
         }));
         assert!(available.manifest_cached);
-        assert_eq!(available.updates_available(), 1);
+        assert_eq!(available.updates_available(), 2);
         assert_eq!(
             available.updatable_components,
-            BTreeSet::from([String::from("xtool")])
+            BTreeSet::from([String::from("xtool"), String::from("xsim")])
         );
         assert!(available.message.contains("nightly channel"));
         assert!(!available.message.contains("track"));
@@ -4100,7 +4137,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             dsym_err,
-            CoreError::ConfigInvalid { ref message } if message.contains(".dSYM")
+            CoreError::ConfigInvalid { ref message } if message.contains("dSYM bundles are not supported yet")
         ));
 
         let app_err = client
@@ -4202,16 +4239,9 @@ mod tests {
         assert_eq!(runtimes.len(), 1);
         assert_eq!(runtimes[0].supported_device_types.len(), 2);
         assert_eq!(runtimes[0].supported_device_types[0], iphone);
-        assert_eq!(
-            runtimes[0].supported_device_types[1].name,
-            "iPad Air (11-inch) (M3)"
-        );
-        assert_eq!(
-            runtimes[0].supported_device_types[1]
-                .product_family
-                .as_deref(),
-            Some("iPad")
-        );
+        let tablet = &runtimes[0].supported_device_types[1];
+        assert_eq!(tablet.name, "iPad Air (11-inch) (M3)");
+        assert_eq!(tablet.product_family.as_deref(), Some("iPad"));
     }
 
     #[test]

@@ -12,7 +12,9 @@ use std::sync::atomic::AtomicBool;
 use serde::Deserialize;
 use xtoolbox_core::CoreError;
 use xtoolbox_core::apple_auth::{KeyringBackend as _, KeyringProbeEnv, OsKeyring};
-use xtoolbox_core::apple_store::{AppleArtifactKind, DiskSpaceStats, disk_space_stats_bytes};
+use xtoolbox_core::apple_store::{
+    AppleArtifactKind, DEFAULT_DISK_SPACE_FLOOR_BYTES, DiskSpaceStats, disk_space_stats_bytes,
+};
 use xtoolbox_core::artifact_downloader::CHUNK_STATE_BYTES_MAX;
 use xtoolbox_core::atomic::read_bounded;
 use xtoolbox_core::completions::{
@@ -73,9 +75,11 @@ pub const XCODE_DOWNLOAD_REQUIRED_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 /// Minimum free space required before enabling the iOS Simulator Runtime
 /// download (`MOBILE_ASSET_DISK_FLOOR_BYTES`).
 pub const IOS_RUNTIME_DOWNLOAD_REQUIRED_BYTES: u64 = MOBILE_ASSET_DISK_FLOOR_BYTES;
+const COMBINED_DOWNLOAD_REQUIRED_BYTES: u64 =
+    XCODE_DOWNLOAD_REQUIRED_BYTES.saturating_add(IOS_RUNTIME_DOWNLOAD_REQUIRED_BYTES);
 /// Maximum number of sanitized terminal lines retained for the collapsible Install Output drawer.
 pub const MAX_INSTALL_LOG_LINES: usize = 200;
-/// Default non-secret keyring label used when signing in via the `WebView` modal without typing an email.
+/// Default non-secret keyring label used when signing in via the `WebView` modal.
 pub const DEFAULT_APPLE_ACCOUNT_LABEL: &str = "apple-developer";
 
 /// Five user-facing Setup Assistant panes mapped over the core 7 `SetupStep`s.
@@ -424,6 +428,15 @@ impl AppleSignInStatus {
     }
 }
 
+/// Action explicitly requested before opening Apple sign-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppleSignInIntent {
+    /// Save the session without starting a transfer.
+    SignInOnly,
+    /// Download Xcode once authentication succeeds and space permits.
+    SignInAndDownloadXcode,
+}
+
 /// Modal overlay presented on top of the Setup Assistant window.
 #[derive(Debug, Default, Clone)]
 pub enum SetupOverlay {
@@ -432,6 +445,8 @@ pub enum SetupOverlay {
     None,
     /// Native ephemeral `WebKit` Apple Developer sign-in dialog.
     AppleSignIn {
+        /// Action to take after a successful sign-in.
+        intent: AppleSignInIntent,
         /// Redacted non-secret error message from the last attempt, if any.
         error: Option<String>,
     },
@@ -552,7 +567,7 @@ impl SetupHostProbe {
 pub enum AppleStorageTier {
     /// Enough free space for both `Xcode.xip` (`>= 5 GiB`) and iOS runtimes (`>= 20 GiB`).
     Ready,
-    /// Enough free space for `Xcode.xip` (`>= 5 GiB`) but below the `20 GiB` simulator floor.
+    /// Enough free space for `Xcode.xip` (`>= 5 GiB`) but below the combined budget.
     XcodeOnly,
     /// Below the `5 GiB` minimum required even for `Xcode.xip`.
     Low,
@@ -591,7 +606,7 @@ pub const fn classify_apple_storage(stats: Option<DiskSpaceStats>) -> AppleStora
     let Some(value) = stats else {
         return AppleStorageTier::Ready;
     };
-    if value.available_bytes >= IOS_RUNTIME_DOWNLOAD_REQUIRED_BYTES {
+    if value.available_bytes >= COMBINED_DOWNLOAD_REQUIRED_BYTES {
         AppleStorageTier::Ready
     } else if value.available_bytes >= XCODE_DOWNLOAD_REQUIRED_BYTES {
         AppleStorageTier::XcodeOnly
@@ -607,11 +622,11 @@ pub fn format_gigabytes(bytes: u64) -> String {
     format!("{}.{} GB", tenths / 10, tenths % 10)
 }
 
-/// Maps free space relative to [`IOS_RUNTIME_DOWNLOAD_REQUIRED_BYTES`] onto `0.0..=1.0`.
+/// Maps free space relative to the combined Xcode and Simulator budget onto `0.0..=1.0`.
 #[must_use]
 pub fn apple_storage_headroom_fraction(stats: DiskSpaceStats) -> f32 {
     let scaled = u128::from(stats.available_bytes).saturating_mul(1_000)
-        / u128::from(IOS_RUNTIME_DOWNLOAD_REQUIRED_BYTES);
+        / u128::from(COMBINED_DOWNLOAD_REQUIRED_BYTES);
     let clamped = u16::try_from(scaled.min(1_000)).unwrap_or(1_000);
     f32::from(clamped) / 1_000.0
 }
@@ -635,6 +650,18 @@ pub enum ActiveAppleDownloadKind {
     Xcode,
     /// Downloading an iOS Simulator Runtime `.dmg`.
     IosRuntime,
+}
+
+/// A local deletion awaiting explicit confirmation in the corresponding row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingAppleDelete {
+    /// A stored, unreferenced Apple Artifact.
+    Artifact { sha256: String, label: String },
+    /// Staged files from a paused transfer.
+    PartialDownload {
+        kind: ActiveAppleDownloadKind,
+        label: String,
+    },
 }
 
 /// Metadata parsed safely from `<CACHE>/downloads/<fingerprint>/*.chunks.json`.
@@ -943,7 +970,11 @@ pub struct SetupUiState {
     pub overlay: SetupOverlay,
     /// User-dismissed flag for the `Components` `"Resume Setup"` banner in Workspace mode.
     pub banner_dismissed: bool,
-    /// True while an Apple IDMSA sign-in or 2FA submission is in flight.
+    /// The one destructive action currently awaiting confirmation.
+    pub pending_confirm_delete: Option<PendingAppleDelete>,
+    /// Changes when a sign-in starts or the dialog closes.
+    pub auth_generation: u64,
+    /// True while an Apple Account request is in flight.
     pub auth_busy: bool,
     /// Latest staged `.chunks.json` downloads discovered in `CACHE/downloads`.
     pub resumable_downloads: ResumableAppleDownloads,
@@ -981,11 +1012,79 @@ impl SetupUiState {
             install_queue: CoreInstallQueueState::default(),
             overlay: SetupOverlay::None,
             banner_dismissed: false,
+            pending_confirm_delete: None,
+            auth_generation: 0,
             auth_busy: false,
             resumable_downloads,
             active_apple_download: None,
             active_download_cancel: None,
         }
+    }
+
+    /// Closing a dialog invalidates the helper even if another dialog opens immediately.
+    pub fn close_overlay(&mut self) {
+        self.auth_generation = self.auth_generation.wrapping_add(1);
+        self.auth_busy = false;
+        self.pending_confirm_delete = None;
+        self.overlay = SetupOverlay::None;
+    }
+
+    /// Starts one helper request for the currently displayed intent.
+    pub fn begin_apple_sign_in(&mut self) -> bool {
+        let SetupOverlay::AppleSignIn { error, .. } = &mut self.overlay else {
+            return false;
+        };
+        if self.auth_busy {
+            return false;
+        }
+        *error = None;
+        self.auth_generation = self.auth_generation.wrapping_add(1);
+        self.auth_busy = true;
+        true
+    }
+
+    /// Only the current request may release the busy state or act on its result.
+    pub fn finish_apple_sign_in(&mut self, request_gen: u64) -> Option<AppleSignInIntent> {
+        if request_gen != self.auth_generation || !self.auth_busy {
+            return None;
+        }
+        let SetupOverlay::AppleSignIn { intent, .. } = self.overlay else {
+            return None;
+        };
+        self.auth_busy = false;
+        Some(intent)
+    }
+
+    /// Recheck the filesystems after a potentially long sign-in or idle period.
+    pub fn refresh_download_space(&mut self, paths: &ToolboxPaths) {
+        if let Some(stats) = probe_download_disk_space(paths) {
+            self.host_probe.disk_space = Some(stats);
+        }
+    }
+
+    /// Apply the same per-transfer budget to row actions and automatic downloads.
+    #[must_use]
+    pub const fn download_has_space(&self, kind: ActiveAppleDownloadKind) -> bool {
+        let (required, floor, partial) = match kind {
+            ActiveAppleDownloadKind::Xcode => (
+                XCODE_DOWNLOAD_REQUIRED_BYTES,
+                DEFAULT_DISK_SPACE_FLOOR_BYTES,
+                self.resumable_downloads.xcode.as_ref(),
+            ),
+            ActiveAppleDownloadKind::IosRuntime => (
+                IOS_RUNTIME_DOWNLOAD_REQUIRED_BYTES,
+                IOS_RUNTIME_DOWNLOAD_REQUIRED_BYTES,
+                self.resumable_downloads.simulator.as_ref(),
+            ),
+        };
+        apple_download_has_enough_space(self.host_probe.disk_space, required, floor, partial)
+    }
+
+    /// A standalone Apple Account login must never start a download.
+    #[must_use]
+    pub const fn should_download_xcode(&self, intent: AppleSignInIntent) -> bool {
+        matches!(intent, AppleSignInIntent::SignInAndDownloadXcode)
+            && self.download_has_space(ActiveAppleDownloadKind::Xcode)
     }
 
     /// Toggles visibility of an inline `$ command` drawer identified by `key`.
@@ -1003,10 +1102,13 @@ impl SetupUiState {
 
     /// Applies a completed asynchronous host probe, syncing runtime/engine/shell defaults.
     pub fn apply_host_probe(&mut self, probe: SetupHostProbe) {
+        self.pending_confirm_delete = None;
         if let Some(engine) = probe.configured_engine {
             self.selected_engine = engine;
         }
-        if let Some(runtime) = &probe.configured_runtime {
+        if self.active_apple_download != Some(ActiveAppleDownloadKind::IosRuntime)
+            && let Some(runtime) = &probe.configured_runtime
+        {
             self.selected_ios_runtime.clone_from(runtime);
         }
         if self.host_probe.detected_shell.is_none()
@@ -1345,10 +1447,19 @@ pub fn persist_webview_apple_account(
 ///
 /// # Errors
 ///
-/// Returns a non-secret error message only if updating `<CONFIG>/desktop.toml` fails.
+/// Returns a non-secret error message if clearing the session or updating `<CONFIG>/desktop.toml` fails.
 pub fn execute_apple_sign_out(paths: &ToolboxPaths, account: &str) -> Result<(), String> {
-    let keyring = OsKeyring::from_process();
-    drop(keyring.clear_session(account));
+    sign_out_with_keyring(paths, account, &OsKeyring::from_process())
+}
+
+fn sign_out_with_keyring(
+    paths: &ToolboxPaths,
+    account: &str,
+    keyring: &OsKeyring,
+) -> Result<(), String> {
+    keyring
+        .clear_session(account)
+        .map_err(|err| err.to_string())?;
     set_apple_account(paths, None).map_err(|err| err.to_string())?;
     Ok(())
 }
@@ -1663,10 +1774,22 @@ pub fn engine_cli_command(
     format!("xtoolbox setup --engine {}", engine.as_str())
 }
 
-/// Returns the user-copyable CLI command to source `CONFIG/env`.
+/// Returns a command to source the matching shell environment script.
 #[must_use]
-pub fn shell_source_command(paths: &ToolboxPaths) -> String {
-    format!("source \"{}\"", paths.env_sh_path().display())
+pub fn shell_source_command(
+    paths: &ToolboxPaths,
+    detected_shell: Option<CompletionShell>,
+) -> String {
+    let escaped = if detected_shell == Some(CompletionShell::Fish) {
+        paths
+            .env_fish_path()
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('\'', "\\'")
+    } else {
+        paths.env_sh_path().to_string_lossy().replace('\'', "'\\''")
+    };
+    format!("source '{escaped}'")
 }
 
 /// Returns the `--arch` flag argument for `xtoolbox apple download` given runtime selection and host arch.
@@ -1706,7 +1829,6 @@ mod tests {
     use std::collections::BTreeMap;
 
     use tempfile::TempDir;
-    use xtoolbox_core::apple_store::DEFAULT_DISK_SPACE_FLOOR_BYTES;
     use xtoolbox_core::atomic::ensure_dir;
     use xtoolbox_core::paths::EnvSnapshot;
     use xtoolbox_core::setup::StepRecord;
@@ -1981,6 +2103,116 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_sign_in_cannot_complete_or_clear_a_new_request() {
+        let (_dir, paths) = temp_paths();
+        let mut state = SetupUiState::from_paths(&paths);
+        assert_eq!(state.auth_generation, 0);
+        state.overlay = SetupOverlay::AppleSignIn {
+            intent: AppleSignInIntent::SignInAndDownloadXcode,
+            error: None,
+        };
+        assert!(state.begin_apple_sign_in());
+        let cancelled = state.auth_generation;
+        assert!(!state.begin_apple_sign_in());
+        state.close_overlay();
+        assert!(!state.auth_busy);
+        assert_eq!(state.finish_apple_sign_in(cancelled), None);
+
+        state.overlay = SetupOverlay::AppleSignIn {
+            intent: AppleSignInIntent::SignInOnly,
+            error: None,
+        };
+        assert!(state.begin_apple_sign_in());
+        let current = state.auth_generation;
+        assert_ne!(cancelled, current);
+        assert_eq!(state.finish_apple_sign_in(cancelled), None);
+        assert!(state.auth_busy);
+        assert_eq!(
+            state.finish_apple_sign_in(current),
+            Some(AppleSignInIntent::SignInOnly)
+        );
+        assert!(!state.auth_busy);
+        assert_eq!(state.finish_apple_sign_in(current), None);
+    }
+
+    #[test]
+    fn only_explicit_xcode_sign_in_can_start_a_download_with_space() {
+        let (_dir, paths) = temp_paths();
+        let mut state = SetupUiState::from_paths(&paths);
+        for (free, enough) in [
+            (XCODE_DOWNLOAD_REQUIRED_BYTES - 1, false),
+            (XCODE_DOWNLOAD_REQUIRED_BYTES, true),
+        ] {
+            state.host_probe.disk_space = Some(DiskSpaceStats {
+                available_bytes: free,
+                total_bytes: u64::MAX,
+            });
+            assert!(!state.should_download_xcode(AppleSignInIntent::SignInOnly));
+            assert_eq!(
+                state.should_download_xcode(AppleSignInIntent::SignInAndDownloadXcode),
+                enough
+            );
+            assert!(!state.download_has_space(ActiveAppleDownloadKind::IosRuntime));
+        }
+    }
+
+    #[test]
+    fn failed_keyring_clear_preserves_account_preference() {
+        let (_dir, paths) = temp_paths();
+        let account = DEFAULT_APPLE_ACCOUNT_LABEL;
+        persist_webview_apple_account(&paths, account).unwrap();
+        let keyring = OsKeyring::new(
+            KeyringProbeEnv {
+                os: String::from("linux"),
+                dbus_session_bus_address: None,
+                xdg_runtime_dir: None,
+            },
+            None,
+        );
+        assert!(sign_out_with_keyring(&paths, account, &keyring).is_err());
+        assert_eq!(
+            DesktopPrefs::load(&paths).unwrap().apple_account.as_deref(),
+            Some(account)
+        );
+    }
+
+    #[test]
+    fn shell_source_command_matches_detected_shell() {
+        let (_dir, paths) = temp_paths();
+        assert_eq!(
+            shell_source_command(&paths, Some(CompletionShell::Fish)),
+            format!("source '{}'", paths.env_fish_path().display())
+        );
+        for shell in [
+            None,
+            Some(CompletionShell::Bash),
+            Some(CompletionShell::Zsh),
+        ] {
+            assert_eq!(
+                shell_source_command(&paths, shell),
+                format!("source '{}'", paths.env_sh_path().display())
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_selection_is_stable_during_download_and_reload_cancels_deletion() {
+        let (_dir, paths) = temp_paths();
+        let mut state = SetupUiState::from_paths(&paths);
+        state.pending_confirm_delete = Some(PendingAppleDelete::PartialDownload {
+            kind: ActiveAppleDownloadKind::Xcode,
+            label: String::from("Xcode.xip"),
+        });
+        state.selected_ios_runtime = String::from("26.5");
+        state.active_apple_download = Some(ActiveAppleDownloadKind::IosRuntime);
+        let mut probe = state.host_probe.clone();
+        probe.configured_runtime = Some(String::from("27.0"));
+        state.apply_host_probe(probe);
+        assert_eq!(state.selected_ios_runtime, "26.5");
+        assert_eq!(state.pending_confirm_delete, None);
+    }
+
+    #[test]
     fn apple_storage_thresholds_fraction_and_formatting_behave_deterministically() {
         assert!(has_enough_disk_space(
             None,
@@ -2001,17 +2233,26 @@ mod tests {
                 "0.0 GB",
                 0.0_f32,
             ),
-            (31, AppleStorageTier::Low, false, false, "3.1 GB", 0.155),
-            (50, AppleStorageTier::XcodeOnly, true, false, "5.0 GB", 0.25),
+            (31, AppleStorageTier::Low, false, false, "3.1 GB", 0.124),
+            (50, AppleStorageTier::XcodeOnly, true, false, "5.0 GB", 0.2),
             (
                 120,
                 AppleStorageTier::XcodeOnly,
                 true,
                 false,
                 "12.0 GB",
-                0.6,
+                0.48,
             ),
-            (200, AppleStorageTier::Ready, true, true, "20.0 GB", 1.0),
+            (200, AppleStorageTier::XcodeOnly, true, true, "20.0 GB", 0.8),
+            (
+                249,
+                AppleStorageTier::XcodeOnly,
+                true,
+                true,
+                "24.9 GB",
+                0.996,
+            ),
+            (250, AppleStorageTier::Ready, true, true, "25.0 GB", 1.0),
             (5_000, AppleStorageTier::Ready, true, true, "500.0 GB", 1.0),
         ];
         for (tenths, tier, xcode_ok, sim_ok, text, frac) in cases {
@@ -2132,7 +2373,9 @@ mod tests {
                 checks,
             },
             apple_artifacts: artifacts,
+            apple_artifacts_error: None,
             prepared_runtimes: Vec::new(),
+            prepared_runtimes_error: None,
         }
     }
 
@@ -2439,16 +2682,19 @@ mod tests {
             None,
             &fast_local_linux,
         );
-        // Before host_probe finishes, fast_local has keyring_ready=false, which would hit CoreComponents.
-        assert_eq!(
+        let reconcile = |probe: &SetupHostProbe| {
             reconcile_startup_root_mode(
                 offline,
                 EntryMode::FromInstaller,
                 &prefs,
                 &persisted,
                 &snap,
-                &fast_local_linux,
-            ),
+                probe,
+            )
+        };
+        // Before host_probe finishes, fast_local has keyring_ready=false, which would hit CoreComponents.
+        assert_eq!(
+            reconcile(&fast_local_linux),
             RootMode::Setup {
                 pane: SetupPane::CoreComponents,
                 reentry: false,
@@ -2458,14 +2704,7 @@ mod tests {
         let mut probed_linux = fast_local_linux;
         probed_linux.keyring_ready = true;
         assert_eq!(
-            reconcile_startup_root_mode(
-                offline,
-                EntryMode::FromInstaller,
-                &prefs,
-                &persisted,
-                &snap,
-                &probed_linux,
-            ),
+            reconcile(&probed_linux),
             RootMode::Setup {
                 pane: SetupPane::Apple,
                 reentry: false,

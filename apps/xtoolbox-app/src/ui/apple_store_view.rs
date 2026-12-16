@@ -7,13 +7,13 @@ use gpui_kit::{Div, FontWeight, Window, div, prelude::*, px};
 use xtoolbox_core::apple_store::{AppleArtifactKind, AppleArtifactRecord};
 
 use crate::daemon::DaemonConnectionState;
-use crate::setup_flow::format_gigabytes;
+use crate::setup_flow::{AppleSignInIntent, PendingAppleDelete, format_gigabytes};
 use crate::theme::cupertino::CupertinoTokens;
 use crate::theme::icons::AppIcon;
 use crate::ui::cupertino_controls::{
     CupertinoButtonLabel, CupertinoButtonSize, CupertinoButtonVariant, cupertino_button,
-    cupertino_pill, cupertino_settings_group, cupertino_warning_callout, section_heading,
-    tabular_font,
+    cupertino_pill, cupertino_settings_group, cupertino_tinted_button, cupertino_warning_callout,
+    section_heading, tabular_font,
 };
 use crate::ui::shell_view::AppShellWindow;
 
@@ -89,13 +89,16 @@ impl AppShellWindow {
                 }
             }))
             .into_any_element();
-            card = card.child(
-                div().px_4().pb(px(12.)).child(cupertino_warning_callout(
-                    "OS keyring unavailable (secret-tool on Linux, Keychain on macOS). Install OS keyring support to save Apple sign-in sessions, or import a local .xip archive.",
-                    import_action,
-                    tokens,
-                )),
-            );
+            let message = if self.setup_ui.host_probe.is_macos {
+                "Unlock macOS Keychain to save Apple sign-in sessions, or import a local .xip archive."
+            } else {
+                "Install secret-tool and enable Secret Service to save Apple sign-in sessions, or import a local .xip archive."
+            };
+            card = card.child(div().px_4().pb(px(12.)).child(cupertino_warning_callout(
+                message,
+                import_action,
+                tokens,
+            )));
         }
 
         div()
@@ -203,7 +206,7 @@ impl AppShellWindow {
             )
             .on_click(cx.listener(move |this, _, window, cx| {
                 if !disabled {
-                    this.open_apple_sign_in(window, cx);
+                    this.open_apple_sign_in(AppleSignInIntent::SignInOnly, window, cx);
                 }
             }))
         };
@@ -222,7 +225,7 @@ impl AppShellWindow {
             .child(section_heading("Direct Downloads & Import", tokens))
             .child(
                 cupertino_settings_group(tokens)
-                    .child(self.render_xcode_required_row(tokens, cx))
+                    .child(self.render_xcode_required_row(false, tokens, cx))
                     .child(self.render_ios_runtime_optional_row(tokens, cx)),
             )
     }
@@ -247,6 +250,15 @@ impl AppShellWindow {
             DaemonConnectionState::Offline(_) => {
                 group = group.child(render_artifact_status_row(
                     "Background service unavailable.",
+                    Some("Retry"),
+                    tokens,
+                    cx,
+                ));
+            }
+            DaemonConnectionState::Connected(snap) if snap.apple_artifacts_error.is_some() => {
+                let error = snap.apple_artifacts_error.as_deref().unwrap_or_default();
+                group = group.child(render_artifact_status_row(
+                    &format!("Could not load saved downloads. {error}"),
                     Some("Retry"),
                     tokens,
                     cx,
@@ -285,6 +297,9 @@ impl AppShellWindow {
     fn render_artifacts_header(&self, tokens: &CupertinoTokens, cx: &mut Context<'_, Self>) -> Div {
         let busy = self.busy_artifact_sha.is_some() || self.is_apple_action_locked();
         let subtitle = match &self.daemon_state {
+            DaemonConnectionState::Connected(snap) if snap.apple_artifacts_error.is_some() => {
+                String::from("Saved downloads unavailable")
+            }
             DaemonConnectionState::Connected(snap) => {
                 let count = snap.apple_artifacts.len();
                 let bytes = artifact_total_bytes(&snap.apple_artifacts);
@@ -393,8 +408,19 @@ impl AppShellWindow {
         } else {
             "Remove"
         };
-        let sha_for_click = record.sha256.clone();
-        let display_name = record.original_filename.clone();
+        let pending = PendingAppleDelete::Artifact {
+            sha256: record.sha256.clone(),
+            label: record.version.as_ref().map_or_else(
+                || record.original_filename.clone(),
+                |version| format!("{} (version {version})", record.original_filename),
+            ),
+        };
+        if removable && self.setup_ui.pending_confirm_delete.as_ref() == Some(&pending) {
+            return div()
+                .px_4()
+                .py_2()
+                .child(Self::render_apple_delete_confirmation(pending, tokens, cx));
+        }
 
         div()
             .flex()
@@ -416,14 +442,10 @@ impl AppShellWindow {
                     !removable,
                     tokens,
                 )
-                .on_click(cx.listener(move |this, _, window, cx| {
+                .on_click(cx.listener(move |this, _, _, cx| {
                     if removable {
-                        this.trigger_apple_artifact_remove(
-                            sha_for_click.clone(),
-                            display_name.clone(),
-                            window,
-                            cx,
-                        );
+                        this.setup_ui.pending_confirm_delete = Some(pending.clone());
+                        cx.notify();
                     }
                 })),
             )
@@ -434,7 +456,7 @@ impl AppShellWindow {
         record: &AppleArtifactRecord,
         tokens: &CupertinoTokens,
     ) -> Div {
-        let kind_label = artifact_kind_label(record.kind);
+        let mono = tabular_font(self.typography.mono_family.clone(), FontWeight::NORMAL);
         let version_text = record.version.as_deref().unwrap_or("unversioned");
         let short_hash = format!("sha256:{}", short_sha256(&record.sha256));
         let heading = div()
@@ -448,7 +470,7 @@ impl AppShellWindow {
                     .text_size(px(13.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(tokens.label)
-                    .child(kind_label),
+                    .child(artifact_kind_label(record.kind)),
             )
             .child(cupertino_pill(
                 version_text.to_owned(),
@@ -458,10 +480,7 @@ impl AppShellWindow {
             .child(
                 div()
                     .text_size(px(11.5))
-                    .font(tabular_font(
-                        self.typography.mono_family.clone(),
-                        FontWeight::NORMAL,
-                    ))
+                    .font(mono.clone())
                     .text_color(tokens.label_secondary)
                     .child(format_gigabytes(record.bytes)),
             );
@@ -481,37 +500,107 @@ impl AppShellWindow {
             .child(
                 div()
                     .text_size(px(11.))
-                    .font(tabular_font(
-                        self.typography.mono_family.clone(),
-                        FontWeight::NORMAL,
-                    ))
+                    .font(mono)
                     .text_color(tokens.label_tertiary)
                     .child(short_hash),
             );
 
-        let mut col = div()
+        div()
             .flex()
             .flex_col()
             .gap(px(4.))
             .min_w_0()
             .flex_1()
             .child(heading)
-            .child(meta_line);
-
-        if let Some(refs_row) = render_artifact_refs(&record.references, tokens) {
-            col = col.child(refs_row);
-        }
-        col
+            .child(meta_line)
+            .when_some(
+                render_artifact_refs(&record.references, tokens),
+                ParentElement::child,
+            )
     }
 
-    pub(super) fn trigger_apple_artifact_remove(
+    pub(super) fn render_apple_delete_confirmation(
+        pending: PendingAppleDelete,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let (message, action) = match &pending {
+            PendingAppleDelete::Artifact { label, .. } => (
+                format!(
+                    "Remove {label}? This permanently deletes the cached file from local storage."
+                ),
+                "Remove Forever",
+            ),
+            PendingAppleDelete::PartialDownload { label, .. } => (
+                format!(
+                    "Discard {label}? This deletes the partial download and all saved progress."
+                ),
+                "Discard",
+            ),
+        };
+        let cancel = cupertino_button(
+            "apple-delete-cancel",
+            CupertinoButtonLabel::Text("Cancel"),
+            CupertinoButtonVariant::Bordered,
+            CupertinoButtonSize::Medium,
+            false,
+            tokens,
+        )
+        .on_click(cx.listener(|shell, _, _, cx| {
+            shell.setup_ui.pending_confirm_delete = None;
+            cx.notify();
+        }));
+        let confirm =
+            cupertino_tinted_button("apple-delete-confirm", action, tokens.err, false, tokens)
+                .on_click(cx.listener(move |shell, _, window, cx| {
+                    if shell.setup_ui.pending_confirm_delete.as_ref() != Some(&pending) {
+                        return;
+                    }
+                    shell.setup_ui.pending_confirm_delete = None;
+                    cx.notify();
+                    match &pending {
+                        PendingAppleDelete::Artifact { sha256, label } => {
+                            shell.trigger_apple_artifact_remove(
+                                sha256.clone(),
+                                label.clone(),
+                                window,
+                                cx,
+                            );
+                        }
+                        PendingAppleDelete::PartialDownload { kind, .. } => {
+                            shell.discard_partial_apple_download(*kind, window, cx);
+                        }
+                    }
+                }));
+        let actions = div()
+            .flex()
+            .flex_none()
+            .gap_2()
+            .child(cancel)
+            .child(confirm);
+        cupertino_warning_callout(message, actions.into_any_element(), tokens)
+    }
+
+    fn trigger_apple_artifact_remove(
         &mut self,
         sha256: String,
         label: String,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if self.busy_artifact_sha.is_some() || self.is_apple_action_locked() {
+        let Some(record) = self.daemon_snapshot().and_then(|snapshot| {
+            snapshot
+                .apple_artifacts
+                .iter()
+                .find(|item| item.sha256 == sha256)
+        }) else {
+            return;
+        };
+        if !artifact_can_remove(
+            record,
+            self.busy_artifact_sha.as_deref(),
+            self.is_apple_action_locked(),
+        ) {
             return;
         }
         self.busy_artifact_sha = Some(sha256.clone());
@@ -560,6 +649,9 @@ fn render_artifact_status_row(
         .gap_3()
         .px_4()
         .py(px(14.))
+        .when(reconnect_label.is_some(), |row| {
+            row.bg(tokens.err.opacity(0.08))
+        })
         .child(
             div()
                 .min_w_0()
@@ -580,6 +672,7 @@ fn render_artifact_status_row(
                 tokens,
             )
             .on_click(cx.listener(|this, _, _, cx| {
+                this.setup_ui.pending_confirm_delete = None;
                 this.trigger_daemon_connect(true, cx);
             })),
         );
@@ -593,14 +686,27 @@ fn render_artifact_refs(references: &[String], tokens: &CupertinoTokens) -> Opti
     }
     let mut refs_row = div().flex().flex_wrap().items_center().gap(px(6.));
     for reference in references {
-        let label = if reference == "xtool-sdk" || reference.starts_with("xtool-sdk-") {
-            String::from("In use by Xcode SDK")
-        } else {
-            format!("In use: {reference}")
-        };
+        let label = humanize_artifact_reference(reference);
         refs_row = refs_row.child(cupertino_pill(label, tokens.label_secondary, tokens));
     }
     Some(refs_row)
+}
+
+fn humanize_artifact_reference(reference: &str) -> String {
+    if reference.starts_with("xtool-sdk") {
+        return String::from("In use by Xcode SDK");
+    }
+    if let Some(version) = reference.strip_prefix("xsim-runtime-")
+        && version
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return format!("In use by iOS {version} Simulator");
+    }
+    if reference.starts_with("xsim-") {
+        return String::from("In use by iOS Simulator");
+    }
+    String::from("In use by another component")
 }
 
 fn short_sha256(sha256: &str) -> &str {
@@ -645,6 +751,20 @@ mod tests {
             bytes,
             imported_at_unix: 1_700_000_000,
             references: references.into_iter().map(str::to_owned).collect(),
+        }
+    }
+
+    #[test]
+    fn humanize_artifact_reference_uses_product_names_and_hides_unknown_ids() {
+        for (reference, label) in [
+            ("xtool-sdk", "In use by Xcode SDK"),
+            ("xtool-sdk-16.3", "In use by Xcode SDK"),
+            ("xsim-runtime-26.5", "In use by iOS 26.5 Simulator"),
+            ("xsim-runtime-", "In use by iOS Simulator"),
+            ("xsim-other", "In use by iOS Simulator"),
+            ("unrecognized-id", "In use by another component"),
+        ] {
+            assert_eq!(humanize_artifact_reference(reference), label);
         }
     }
 
