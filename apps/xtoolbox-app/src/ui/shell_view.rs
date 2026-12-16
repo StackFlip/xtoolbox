@@ -159,6 +159,7 @@ impl AppShellWindow {
         let accent_picker_state =
             cx.new(|cx| ColorPickerState::new(window, cx).default_value(initial_accent));
         let sim_ui = SimulatorsUiState::new(window, cx);
+        let tools_ui = ToolsMcpUiState::for_platform(setup_ui.host_probe.is_macos);
         let brand_icon = PreloadedBrandIcon::preload(cx);
         let shell = Self {
             launch,
@@ -179,7 +180,7 @@ impl AppShellWindow {
             setup_ui,
             sim_ui,
             upload_ui: UploadSignUiState::default(),
-            tools_ui: ToolsMcpUiState::default(),
+            tools_ui,
             active_section: NavSection::Components,
             checking_updates: false,
             last_update_summary: None,

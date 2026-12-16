@@ -1375,6 +1375,8 @@ impl Clone for DaemonClient {
     }
 }
 
+pub(crate) const SYMBOLICATE_BINARIES_MAX: usize = 64;
+
 impl DaemonClient {
     /// Creates a client bound to `socket_path`.
     #[must_use]
@@ -1806,7 +1808,6 @@ impl DaemonClient {
         report_path: &Path,
         binaries: &[PathBuf],
     ) -> Result<IpsSymbolicationReport, CoreError> {
-        const SYMBOLICATE_BINARIES_MAX: usize = 64;
         let clean_report = validate_ips_report_path(report_path)?;
         if binaries.len() > SYMBOLICATE_BINARIES_MAX {
             return Err(CoreError::ConfigInvalid {
@@ -2315,16 +2316,21 @@ pub(crate) fn validate_ips_report_path(path: &Path) -> Result<&str, CoreError> {
 
 pub(crate) fn validate_macho_binary_path(path: &Path) -> Result<&str, CoreError> {
     let clean = validate_safe_absolute_path(path)?;
-    if path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("dsym"))
-    {
-        return Err(CoreError::ConfigInvalid {
-            message: String::from(
-                ".dSYM bundles are post-v1; choose the Mach-O executable file inside the bundle",
-            ),
-        });
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if ext.eq_ignore_ascii_case("dsym") {
+            return Err(CoreError::ConfigInvalid {
+                message: String::from(
+                    ".dSYM bundles are post-v1; choose the Mach-O executable file inside the bundle",
+                ),
+            });
+        }
+        if ext.eq_ignore_ascii_case("app") {
+            return Err(CoreError::ConfigInvalid {
+                message: String::from(
+                    "choose the Mach-O executable file inside the .app bundle (not the .app directory)",
+                ),
+            });
+        }
     }
     Ok(clean)
 }
@@ -2333,11 +2339,13 @@ pub(crate) fn validate_macho_binary_path(path: &Path) -> Result<&str, CoreError>
 ///
 /// # Errors
 ///
-/// Returns [`CoreError::Json`] if expected fields are missing, malformed, or `count` disagrees with `commands.len()`.
+/// Returns [`CoreError::Json`] if expected fields are missing, malformed, `format` is not `"all"`,
+/// or `count` disagrees with `commands.len()`.
 pub fn parse_schema_list_json(value: &serde_json::Value) -> Result<SchemaListPayload, CoreError> {
     #[derive(Deserialize)]
     struct RawSchemaList {
         schema_version: u32,
+        format: String,
         count: u64,
         commands: Vec<SchemaCommandSummary>,
     }
@@ -2346,6 +2354,15 @@ pub fn parse_schema_list_json(value: &serde_json::Value) -> Result<SchemaListPay
             context: "decode schema.list",
             message: err.to_string(),
         })?;
+    if raw.format != "all" {
+        return Err(CoreError::Json {
+            context: "decode schema.list",
+            message: format!(
+                "unexpected schema.list format '{}' (expected 'all')",
+                raw.format
+            ),
+        });
+    }
     if u64::try_from(raw.commands.len()) != Ok(raw.count) {
         return Err(CoreError::Json {
             context: "decode schema.list",
@@ -3097,15 +3114,27 @@ mod tests {
         assert!(decoded.commands[0].read_only);
 
         assert!(
+            parse_schema_list_json(&json!({
+                "schema_version": 1, "format": "rpc", "count": 1, "commands": valid["commands"]
+            }))
+            .is_err()
+        );
+        assert!(
             parse_schema_list_json(
-                &json!({ "schema_version": 1, "count": 2, "commands": valid["commands"] })
+                &json!({ "schema_version": 1, "format": "all", "count": 2, "commands": valid["commands"] })
             )
             .is_err()
         );
         assert!(
-            parse_schema_list_json(&json!({ "count": 1, "commands": valid["commands"] })).is_err()
+            parse_schema_list_json(
+                &json!({ "format": "all", "count": 1, "commands": valid["commands"] })
+            )
+            .is_err()
         );
-        assert!(parse_schema_list_json(&json!({ "schema_version": 1, "count": 0 })).is_err());
+        assert!(
+            parse_schema_list_json(&json!({ "schema_version": 1, "format": "all", "count": 0 }))
+                .is_err()
+        );
     }
 
     #[test]
@@ -3128,6 +3157,17 @@ mod tests {
         assert!(matches!(
             dsym_err,
             CoreError::ConfigInvalid { ref message } if message.contains(".dSYM")
+        ));
+
+        let app_err = client
+            .symbolicate(
+                Path::new("/tmp/Crash.ips"),
+                &[PathBuf::from("/tmp/Sample.app")],
+            )
+            .unwrap_err();
+        assert!(matches!(
+            app_err,
+            CoreError::ConfigInvalid { ref message } if message.contains(".app")
         ));
 
         let too_many: Vec<PathBuf> = (0..65)

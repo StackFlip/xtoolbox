@@ -9,13 +9,15 @@ use gpui_kit::{
     AnyElement, ClipboardItem, Div, FontWeight, Hsla, PathPromptOptions, SharedString, Window, div,
     prelude::*, px,
 };
-use xtoolbox_core::dev_onboarding::{DeviceWorkflowReport, IpsSymbolicationReport};
+use xtoolbox_core::dev_onboarding::{
+    DeviceWorkflowReport, FrameSymbolSource, IpsSymbolicationReport, SymbolicatedFrame,
+};
 use xtoolbox_core::doctor::{CheckStatus, DoctorCheck, DoctorReport};
 use xtoolbox_core::hub::DEFAULT_HUB_BIND;
 
 use crate::daemon::{
-    DaemonConnectionState, SchemaCommandSummary, ToolsSnapshotPayload, validate_ips_report_path,
-    validate_macho_binary_path,
+    DaemonConnectionState, SYMBOLICATE_BINARIES_MAX, SchemaCommandSummary, ToolsSnapshotPayload,
+    validate_ips_report_path, validate_macho_binary_path,
 };
 use crate::setup_flow::should_show_resume_setup_banner;
 use crate::theme::cupertino::CupertinoTokens;
@@ -29,7 +31,6 @@ use crate::ui::cupertino_controls::{
 use crate::ui::shell_view::{AppShellWindow, should_apply_generation};
 use crate::ui::upload_sign_view::shell_quote_arg;
 
-const MAX_MACH_O_BINARIES: usize = 64;
 const BACKTRACE_PREVIEW_FRAMES_MAX: usize = 40;
 const DIGEST_PREFIX_CHARS: usize = 16;
 
@@ -135,6 +136,19 @@ pub(crate) struct ToolsMcpUiState {
 }
 
 impl ToolsMcpUiState {
+    /// Initializes host-appropriate command defaults (`USB Plan` on macOS, `LLDB Shadow` on Linux).
+    #[must_use]
+    pub(super) fn for_platform(is_macos: bool) -> Self {
+        Self {
+            device_cli_mode: if is_macos {
+                DeviceCliMode::UsbPlan
+            } else {
+                DeviceCliMode::LldbShadow
+            },
+            ..Self::default()
+        }
+    }
+
     /// Cancels in-flight tasks and clears live daemon-derived state on reconnect/offline.
     pub(super) fn invalidate_for_daemon_reconnect(&mut self) {
         self.refresh_generation = self.refresh_generation.wrapping_add(1);
@@ -268,13 +282,13 @@ impl AppShellWindow {
                     Self::push_status_toast(window, cx, false, "Mach-O Binary", err.to_string());
                     return;
                 }
-                if self.tools_ui.binary_paths.len() >= MAX_MACH_O_BINARIES {
+                if self.tools_ui.binary_paths.len() >= SYMBOLICATE_BINARIES_MAX {
                     Self::push_status_toast(
                         window,
                         cx,
                         false,
                         "Mach-O Binary",
-                        format!("At most {MAX_MACH_O_BINARIES} binaries can be attached."),
+                        format!("At most {SYMBOLICATE_BINARIES_MAX} binaries can be attached."),
                     );
                     return;
                 }
@@ -343,12 +357,7 @@ impl AppShellWindow {
         self.tools_ui.busy = None;
         match result {
             Ok(report) => {
-                let frame_count = report.faulting_thread_frames.len();
-                let frame_word = if frame_count == 1 { "frame" } else { "frames" };
-                let msg = format!(
-                    "Symbolicated {frame_count} {frame_word} for {}.",
-                    report.app_name
-                );
+                let msg = format_symbolication_toast(&report);
                 self.tools_ui.symbolicate_outcome = Some(Ok(report));
                 Self::push_status_toast(window, cx, true, "Crash Symbolicator", msg);
             }
@@ -446,7 +455,11 @@ impl AppShellWindow {
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
+        let hint = hub_cli_hint(self.tools_ui.hub_mode);
         div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
             .px_4()
             .pb(px(12.))
             .border_b_1()
@@ -468,6 +481,14 @@ impl AppShellWindow {
                 ),
                 tokens,
             ))
+            .when_some(hint, |this, text| {
+                this.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(tokens.label_secondary)
+                        .child(text),
+                )
+            })
     }
 
     fn render_schema_catalog_row(
@@ -729,7 +750,30 @@ impl AppShellWindow {
                 false,
                 tokens,
             ))
-            .child(div().px_4().pb(px(12.)).child(command_drawer_well(
+            .child(self.render_device_command_well(device_cmd, tokens, cx));
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(section_heading("Physical Device & LLDB", tokens))
+            .child(group)
+    }
+
+    fn render_device_command_well(
+        &self,
+        device_cmd: String,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let hint = device_cli_hint(self.tools_ui.device_cli_mode);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .px_4()
+            .pb(px(12.))
+            .child(command_drawer_well(
                 device_cmd.clone(),
                 self.typography.mono_family.clone(),
                 tools_copy_button(
@@ -745,14 +789,15 @@ impl AppShellWindow {
                     cx,
                 ),
                 tokens,
-            )));
-
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(section_heading("Physical Device & LLDB", tokens))
-            .child(group)
+            ))
+            .when_some(hint, |this, text| {
+                this.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(tokens.label_secondary)
+                        .child(text),
+                )
+            })
     }
 
     fn render_host_diagnostics_section(
@@ -761,15 +806,70 @@ impl AppShellWindow {
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
+        let doctor_err = self
+            .tools_ui
+            .snapshot
+            .as_ref()
+            .and_then(|snap| snap.doctor.as_ref().err());
         let report = self
             .tools_ui
             .snapshot
             .as_ref()
             .and_then(|snap| snap.doctor.as_ref().ok())
             .unwrap_or(fallback_doctor);
+        let header_controls = self.render_doctor_header_controls(report, tokens, cx);
+
+        let mut group = cupertino_settings_group(tokens).child(cupertino_settings_row(
+            "Host target",
+            &format!("{} ({})", report.os, report.arch),
+            header_controls.into_any_element(),
+            true,
+            tokens,
+        ));
+
+        if let Some(err) = doctor_err {
+            group = group.child(
+                div()
+                    .px_4()
+                    .py(px(10.))
+                    .border_b_1()
+                    .border_color(tokens.separator)
+                    .child(cupertino_inline_error(
+                        format_doctor_refresh_error(err),
+                        self.icons.icon(AppIcon::Error, true),
+                        tokens,
+                    )),
+            );
+        }
+
+        group = group.child(div().px_4().child(render_doctor_summary_pills(
+            report,
+            doctor_err.is_some(),
+            tokens,
+        )));
+
+        let total = report.checks.len();
+        for (idx, check) in report.checks.iter().enumerate() {
+            group = group.child(render_doctor_check_row(check, idx + 1 < total, tokens));
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(section_heading("Host Diagnostics", tokens))
+            .child(group)
+    }
+
+    fn render_doctor_header_controls(
+        &self,
+        report: &DoctorReport,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
         let refreshing = self.tools_ui.busy == Some(ToolsMcpBusy::Refreshing);
         let any_busy = self.tools_ui.busy.is_some();
-        let header_controls = div()
+        div()
             .flex()
             .flex_none()
             .items_center()
@@ -804,33 +904,7 @@ impl AppShellWindow {
                         this.trigger_tools_refresh(true, cx);
                     }))
                 }),
-            );
-
-        let mut group = cupertino_settings_group(tokens)
-            .child(cupertino_settings_row(
-                "Host target",
-                &format!("{} ({})", report.os, report.arch),
-                header_controls.into_any_element(),
-                true,
-                tokens,
-            ))
-            .child(
-                div()
-                    .px_4()
-                    .child(render_doctor_summary_pills(report, tokens)),
-            );
-
-        let total = report.checks.len();
-        for (idx, check) in report.checks.iter().enumerate() {
-            group = group.child(render_doctor_check_row(check, idx + 1 < total, tokens));
-        }
-
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(section_heading("Host Diagnostics", tokens))
-            .child(group)
+            )
     }
 }
 
@@ -989,7 +1063,7 @@ fn render_schema_command_row(
                 .text_size(px(12.))
                 .line_height(px(16.))
                 .text_color(tokens.label_secondary)
-                .child(cmd.summary.clone()),
+                .child(sanitize_catalog_summary(&cmd.summary)),
         )
 }
 
@@ -1046,7 +1120,7 @@ fn render_binary_picker_controls(
     tokens: &CupertinoTokens,
     cx: &mut Context<'_, AppShellWindow>,
 ) -> Div {
-    let at_limit = binaries.len() >= MAX_MACH_O_BINARIES;
+    let at_limit = binaries.len() >= SYMBOLICATE_BINARIES_MAX;
     div()
         .flex()
         .flex_none()
@@ -1113,12 +1187,19 @@ fn render_symbolicate_cta(
     })
 }
 
-fn render_symbolication_report_block(
+fn render_symbolication_header_pills(
     report: &IpsSymbolicationReport,
-    mono_family: &str,
     tokens: &CupertinoTokens,
-    cx: &mut Context<'_, AppShellWindow>,
 ) -> Div {
+    let total = report.faulting_thread_frames.len();
+    let resolved = count_resolved_frames(report);
+    let resolved_color = if total == 0 {
+        tokens.label_secondary
+    } else if resolved == total {
+        tokens.ok
+    } else {
+        tokens.warn
+    };
     let mut header_pills = div()
         .flex()
         .flex_wrap()
@@ -1133,6 +1214,11 @@ fn render_symbolication_report_block(
             report.bundle_id.clone(),
             tokens.label_secondary,
             tokens,
+        ))
+        .child(cupertino_pill(
+            format!("{resolved}/{total} resolved"),
+            resolved_color,
+            tokens,
         ));
     if let Some(exc) = &report.exception {
         let detail = exc.signal.as_deref().map_or_else(
@@ -1141,7 +1227,30 @@ fn render_symbolication_report_block(
         );
         header_pills = header_pills.child(cupertino_pill(detail, tokens.warn, tokens));
     }
+    header_pills
+}
 
+fn format_symbolication_warnings_preview(warnings: &[String]) -> String {
+    const WARNINGS_PREVIEW_MAX: usize = 3;
+    let preview: Vec<&str> = warnings
+        .iter()
+        .take(WARNINGS_PREVIEW_MAX)
+        .map(String::as_str)
+        .collect();
+    if warnings.len() > WARNINGS_PREVIEW_MAX {
+        let extra = warnings.len().saturating_sub(WARNINGS_PREVIEW_MAX);
+        format!("{} (+{extra} more in copied report)", preview.join(" · "))
+    } else {
+        preview.join(" · ")
+    }
+}
+
+fn render_symbolication_report_block(
+    report: &IpsSymbolicationReport,
+    mono_family: &str,
+    tokens: &CupertinoTokens,
+    cx: &mut Context<'_, AppShellWindow>,
+) -> Div {
     let mut block = div()
         .flex()
         .flex_col()
@@ -1158,7 +1267,7 @@ fn render_symbolication_report_block(
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .child(header_pills)
+                .child(render_symbolication_header_pills(report, tokens))
                 .child(tools_copy_button(
                     ToolsCopySpec {
                         id: "tools-copy-backtrace",
@@ -1179,7 +1288,7 @@ fn render_symbolication_report_block(
                 .text_size(px(11.5))
                 .line_height(px(16.))
                 .text_color(tokens.warn)
-                .child(report.warnings.join(" · ")),
+                .child(format_symbolication_warnings_preview(&report.warnings)),
         );
     }
 
@@ -1195,14 +1304,17 @@ fn render_backtrace_frames_well(
         .faulting_thread_frames
         .iter()
         .take(BACKTRACE_PREVIEW_FRAMES_MAX)
-        .map(|frame| frame.rendered.clone())
+        .map(format_symbolicated_frame_line)
         .collect();
     if lines.is_empty() {
         lines.push(String::from(
             "No faulting thread frames present in crash report.",
         ));
     } else if report.faulting_thread_frames.len() > BACKTRACE_PREVIEW_FRAMES_MAX {
-        let hidden = report.faulting_thread_frames.len() - BACKTRACE_PREVIEW_FRAMES_MAX;
+        let hidden = report
+            .faulting_thread_frames
+            .len()
+            .saturating_sub(BACKTRACE_PREVIEW_FRAMES_MAX);
         lines.push(format!(
             "… +{hidden} more frames (use Copy Backtrace for the full report)"
         ));
@@ -1214,7 +1326,13 @@ fn render_backtrace_frames_well(
             .take(4)
             .map(|uuid| short_uuid_prefix(uuid))
             .collect();
-        lines.push(format!("Loaded LC_UUIDs: {}", uuids.join(", ")));
+        let extra = report.loaded_binary_uuids.len().saturating_sub(4);
+        let suffix = if extra > 0 {
+            format!(" (+{extra} more)")
+        } else {
+            String::new()
+        };
+        lines.push(format!("Loaded LC_UUIDs: {}{suffix}", uuids.join(", ")));
     }
 
     div()
@@ -1263,7 +1381,7 @@ fn render_usb_readiness_block(
                 .gap_2()
                 .child(cupertino_pill(pill_label, pill_color, tokens))
                 .child(cupertino_pill(
-                    format!("Mode: {}", usb.mode),
+                    format!("Mode: {}", format_usb_mode_label(&usb.mode)),
                     tokens.label_secondary,
                     tokens,
                 )),
@@ -1331,7 +1449,11 @@ fn render_device_mode_bar(
     bar
 }
 
-fn render_doctor_summary_pills(report: &DoctorReport, tokens: &CupertinoTokens) -> Div {
+fn render_doctor_summary_pills(
+    report: &DoctorReport,
+    is_stale: bool,
+    tokens: &CupertinoTokens,
+) -> Div {
     let mut ok_count = 0_u64;
     let mut warn_count = 0_u64;
     let mut fail_count = 0_u64;
@@ -1342,6 +1464,11 @@ fn render_doctor_summary_pills(report: &DoctorReport, tokens: &CupertinoTokens) 
             CheckStatus::Fail => fail_count += 1,
         }
     }
+    let warn_word = if warn_count == 1 {
+        "Warning"
+    } else {
+        "Warnings"
+    };
 
     div()
         .flex()
@@ -1358,7 +1485,7 @@ fn render_doctor_summary_pills(report: &DoctorReport, tokens: &CupertinoTokens) 
         ))
         .when(warn_count > 0, |this| {
             this.child(cupertino_pill(
-                format!("{warn_count} Warnings"),
+                format!("{warn_count} {warn_word}"),
                 tokens.warn,
                 tokens,
             ))
@@ -1369,6 +1496,9 @@ fn render_doctor_summary_pills(report: &DoctorReport, tokens: &CupertinoTokens) 
                 tokens.err,
                 tokens,
             ))
+        })
+        .when(is_stale, |this| {
+            this.child(cupertino_pill("Stale", tokens.warn, tokens))
         })
 }
 
@@ -1533,18 +1663,99 @@ pub(crate) fn format_symbolication_backtrace_text(report: &IpsSymbolicationRepor
         lines.push(desc);
     }
     for frame in &report.faulting_thread_frames {
-        lines.push(frame.rendered.clone());
+        lines.push(format_symbolicated_frame_line(frame));
     }
     if !report.last_exception_backtrace.is_empty() {
         lines.push(String::from("Last Exception Backtrace:"));
         for frame in &report.last_exception_backtrace {
-            lines.push(frame.rendered.clone());
+            lines.push(format_symbolicated_frame_line(frame));
         }
     }
     if !report.warnings.is_empty() {
         lines.push(format!("Warnings: {}", report.warnings.join("; ")));
     }
     lines.join("\n")
+}
+
+/// Counts faulting-thread frames whose symbol resolved locally or came pre-symbolicated.
+#[must_use]
+pub(crate) fn count_resolved_frames(report: &IpsSymbolicationReport) -> usize {
+    report
+        .faulting_thread_frames
+        .iter()
+        .filter(|frame| {
+            matches!(
+                frame.source,
+                FrameSymbolSource::AlreadySymbolicated | FrameSymbolSource::ResolvedLocally
+            )
+        })
+        .count()
+}
+
+/// Formats the symbolication completion toast without overclaiming unresolved frames.
+#[must_use]
+pub(crate) fn format_symbolication_toast(report: &IpsSymbolicationReport) -> String {
+    let total = report.faulting_thread_frames.len();
+    if total == 0 {
+        return format!(
+            "Parsed crash report for {} (0 faulting frames).",
+            report.app_name
+        );
+    }
+    let resolved = count_resolved_frames(report);
+    let word = if total == 1 { "frame" } else { "frames" };
+    format!(
+        "Processed {total} {word} for {} ({resolved}/{total} resolved).",
+        report.app_name
+    )
+}
+
+/// Prepends `frame_index` cleanly before backend `SymbolicatedFrame::rendered` text.
+#[must_use]
+pub(crate) fn format_symbolicated_frame_line(frame: &SymbolicatedFrame) -> String {
+    format!("{:<3} {}", frame.frame_index, frame.rendered)
+}
+
+/// Maps backend `device.usb` wire mode literals into clean UI pill labels.
+#[must_use]
+pub(crate) fn format_usb_mode_label(raw_mode: &str) -> String {
+    match raw_mode {
+        "plan_only" => String::from("Plan Only"),
+        other => other.to_owned(),
+    }
+}
+
+/// Replaces internal `daemon` terminology inside `schema.list` summaries cleanly.
+#[must_use]
+pub(crate) fn sanitize_catalog_summary(raw: &str) -> String {
+    raw.replace("Daemon", "Background Service")
+        .replace("daemon", "background service")
+}
+
+/// Formats the inline banner displayed above preserved diagnostics when a re-run fails.
+#[must_use]
+pub(crate) fn format_doctor_refresh_error(err: &str) -> String {
+    format!("Could not refresh host diagnostics ({err}). Showing last known results below.")
+}
+
+/// Returns a shell-setup hint when `HubCliMode::TokenAuth` is selected.
+#[must_use]
+pub(crate) const fn hub_cli_hint(mode: HubCliMode) -> Option<&'static str> {
+    match mode {
+        HubCliMode::Loopback => None,
+        HubCliMode::TokenAuth => Some("Export XTOOLBOX_HUB_TOKEN in your shell before running."),
+    }
+}
+
+/// Returns an address replacement note when `DeviceCliMode::TailnetPlan` is selected.
+#[must_use]
+pub(crate) const fn device_cli_hint(mode: DeviceCliMode) -> Option<&'static str> {
+    match mode {
+        DeviceCliMode::TailnetPlan => {
+            Some("Replace 100.64.0.2 with your iOS device's Tailnet address.")
+        }
+        DeviceCliMode::LldbShadow | DeviceCliMode::UsbPlan => None,
+    }
 }
 
 /// Formats a complete copyable plain-text host diagnostic report from `doctor`.
@@ -1632,7 +1843,7 @@ fn render_mcp_config_preview(
 
 #[cfg(test)]
 mod tests {
-    use xtoolbox_core::dev_onboarding::{FrameSymbolSource, IpsExceptionInfo, SymbolicatedFrame};
+    use xtoolbox_core::dev_onboarding::IpsExceptionInfo;
 
     use super::*;
 
@@ -1721,7 +1932,7 @@ mod tests {
     }
 
     #[test]
-    fn diagnostics_and_backtrace_formatters_render_cleanly() {
+    fn symbolication_metrics_and_backtrace_formatters_behave_cleanly() {
         let crash = IpsSymbolicationReport {
             app_name: String::from("Sample"),
             app_version: String::from("1.0"),
@@ -1737,25 +1948,74 @@ mod tests {
             thread_count: 1,
             thread_scope: String::from("faulting_only"),
             faulting_thread_index: Some(0),
-            faulting_thread_frames: vec![SymbolicatedFrame {
-                frame_index: 0,
-                image_name: String::from("Sample"),
-                image_uuid: None,
-                image_offset: Some(16),
-                symbol: Some(String::from("main")),
-                symbol_offset: Some(0),
-                source: FrameSymbolSource::ResolvedLocally,
-                rendered: String::from("0   Sample   main + 0"),
-            }],
+            faulting_thread_frames: vec![
+                SymbolicatedFrame {
+                    frame_index: 0,
+                    image_name: String::from("Sample"),
+                    image_uuid: None,
+                    image_offset: Some(16),
+                    symbol: Some(String::from("main")),
+                    symbol_offset: Some(0),
+                    source: FrameSymbolSource::ResolvedLocally,
+                    rendered: String::from("Sample  main+0x0 [resolved locally]"),
+                },
+                SymbolicatedFrame {
+                    frame_index: 1,
+                    image_name: String::from("UIKitCore"),
+                    image_uuid: None,
+                    image_offset: Some(32),
+                    symbol: None,
+                    symbol_offset: None,
+                    source: FrameSymbolSource::MissingBinary,
+                    rendered: String::from("UIKitCore  +0x20 [missing binary]"),
+                },
+            ],
             threads: Vec::new(),
             last_exception_backtrace: Vec::new(),
             loaded_binary_uuids: Vec::new(),
             warnings: vec![String::from("No local symbols for UIKitCore")],
         };
+        assert_eq!(count_resolved_frames(&crash), 1);
+        assert_eq!(
+            format_symbolication_toast(&crash),
+            "Processed 2 frames for Sample (1/2 resolved)."
+        );
         let bt = format_symbolication_backtrace_text(&crash);
         assert!(bt.contains("EXC_BAD_ACCESS (SIGSEGV)"));
-        assert!(bt.contains("0   Sample   main + 0"));
+        assert!(bt.contains("0   Sample  main+0x0 [resolved locally]"));
+        assert!(bt.contains("1   UIKitCore  +0x20 [missing binary]"));
         assert!(bt.contains("Warnings: No local symbols for UIKitCore"));
+    }
+
+    #[test]
+    fn tools_ui_state_invalidation_and_helpers_behave_deterministically() {
+        assert_eq!(
+            ToolsMcpUiState::for_platform(false).device_cli_mode,
+            DeviceCliMode::LldbShadow
+        );
+        let mut state = ToolsMcpUiState::for_platform(true);
+        assert_eq!(state.device_cli_mode, DeviceCliMode::UsbPlan);
+        state.ips_path = Some(PathBuf::from("/tmp/Crash.ips"));
+        state.binary_paths.push(PathBuf::from("/tmp/Runner"));
+        state.schema_filter = SchemaCategoryFilter::Simulator;
+        state.busy = Some(ToolsMcpBusy::Refreshing);
+        state.symbolicate_outcome = Some(Err(String::from("old")));
+        state.invalidate_for_daemon_reconnect();
+        assert_eq!(state.refresh_generation, 1);
+        assert_eq!(state.symbolicate_generation, 1);
+        assert!(state.busy.is_none());
+        assert!(state.snapshot.is_none());
+        assert!(state.symbolicate_outcome.is_none());
+        assert_eq!(state.ips_path.as_deref(), Some(Path::new("/tmp/Crash.ips")));
+        assert_eq!(state.binary_paths.len(), 1);
+        assert_eq!(state.schema_filter, SchemaCategoryFilter::Simulator);
+
+        assert_eq!(format_usb_mode_label("plan_only"), "Plan Only");
+        assert_eq!(
+            sanitize_catalog_summary("Stop RPC daemon"),
+            "Stop RPC background service"
+        );
+        assert!(format_doctor_refresh_error("offline").contains("last known results"));
 
         let doc = DoctorReport {
             ok: false,
@@ -1768,7 +2028,6 @@ mod tests {
                 detail: String::from("ok"),
             }],
         };
-        let doc_text = format_doctor_report_text(&doc);
-        assert!(doc_text.contains("[WARN] fuse: /dev/fuse present"));
+        assert!(format_doctor_report_text(&doc).contains("[WARN] fuse: /dev/fuse present"));
     }
 }
