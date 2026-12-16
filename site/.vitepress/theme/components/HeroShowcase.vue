@@ -1,6 +1,8 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { trackEvent } from '../analytics'
+
+const AUTOPLAY_MS = 6000
 
 type SlideId = 'build' | 'live'
 
@@ -65,15 +67,135 @@ const slideSrcs = computed<Record<SlideId, string>>(() => ({
 
 const activeId = ref<SlideId>('build')
 const tabButtons = ref<HTMLButtonElement[]>([])
+const showcaseRef = ref<HTMLElement | null>(null)
+
+const mounted = ref(false)
+const manualPaused = ref(false)
+const isHovered = ref(false)
+const isFocused = ref(false)
+const isPageHidden = ref(false)
+const isInView = ref(true)
+const prefersReducedMotion = ref(false)
+const cycleKey = ref(0)
 
 const activeSlide = computed(() => slides.find((s) => s.id === activeId.value) ?? slides[0])
 const otherSlide = computed(() => slides.find((s) => s.id !== activeId.value) ?? slides[1])
+const autoplayAvailable = computed(() => mounted.value && !prefersReducedMotion.value)
+const isPaused = computed(
+  () =>
+    !autoplayAvailable.value ||
+    manualPaused.value ||
+    isHovered.value ||
+    isFocused.value ||
+    isPageHidden.value ||
+    !isInView.value,
+)
+
+let timer: ReturnType<typeof setTimeout> | undefined
+let remainingMs = AUTOPLAY_MS
+let startedAt = 0
+let motionMedia: MediaQueryList | undefined
+let intersectionObserver: IntersectionObserver | undefined
+
+function clearTimer() {
+  if (timer !== undefined) {
+    clearTimeout(timer)
+    timer = undefined
+  }
+}
+
+function startTimer() {
+  if (timer !== undefined || isPaused.value) return
+  startedAt = Date.now()
+  timer = setTimeout(advanceAuto, Math.max(50, remainingMs))
+}
+
+function pauseTimer() {
+  if (timer === undefined) return
+  clearTimer()
+  remainingMs = Math.max(0, remainingMs - (Date.now() - startedAt))
+}
+
+function resetCycle() {
+  clearTimer()
+  remainingMs = AUTOPLAY_MS
+  cycleKey.value += 1
+  if (!isPaused.value) {
+    startTimer()
+  }
+}
+
+function advanceAuto() {
+  clearTimer()
+  activeId.value = otherSlide.value.id
+  resetCycle()
+}
 
 function selectSlide(id: SlideId) {
-  if (id === activeId.value) return
-  activeId.value = id
-  trackEvent('hero_showcase_switched', { slide: id })
+  if (id !== activeId.value) {
+    activeId.value = id
+    trackEvent('hero_showcase_switched', { slide: id })
+  }
+  resetCycle()
 }
+
+function toggleManualPause() {
+  manualPaused.value = !manualPaused.value
+}
+
+function onFocusOut(event: FocusEvent) {
+  const next = event.relatedTarget as Node | null
+  if (!next || !showcaseRef.value?.contains(next)) {
+    isFocused.value = false
+  }
+}
+
+function onVisibilityChange() {
+  isPageHidden.value = document.hidden
+}
+
+function onMotionChange(event: MediaQueryListEvent) {
+  prefersReducedMotion.value = event.matches
+}
+
+watch(isPaused, (paused) => {
+  if (paused) {
+    pauseTimer()
+  } else {
+    startTimer()
+  }
+})
+
+onMounted(() => {
+  mounted.value = true
+  isPageHidden.value = document.hidden
+  motionMedia = window.matchMedia('(prefers-reduced-motion: reduce)')
+  prefersReducedMotion.value = motionMedia.matches
+  motionMedia.addEventListener('change', onMotionChange)
+  document.addEventListener('visibilitychange', onVisibilityChange)
+
+  if (typeof IntersectionObserver !== 'undefined' && showcaseRef.value) {
+    intersectionObserver = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0]
+        if (entry) {
+          isInView.value = entry.isIntersecting
+        }
+      },
+      { threshold: 0.25 },
+    )
+    intersectionObserver.observe(showcaseRef.value)
+  }
+
+  startTimer()
+})
+
+onBeforeUnmount(() => {
+  clearTimer()
+  motionMedia?.removeEventListener('change', onMotionChange)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+  intersectionObserver?.disconnect()
+})
 
 function onTabKeydown(event: KeyboardEvent, index: number) {
   let nextIndex: number | null = null
@@ -96,7 +218,14 @@ function onTabKeydown(event: KeyboardEvent, index: number) {
 </script>
 
 <template>
-  <figure class="xt-hero-showcase">
+  <figure
+    ref="showcaseRef"
+    class="xt-hero-showcase"
+    @mouseenter="isHovered = true"
+    @mouseleave="isHovered = false"
+    @focusin="isFocused = true"
+    @focusout="onFocusOut"
+  >
     <div class="xt-showcase-window">
       <div class="xt-showcase-bar">
         <div class="xt-showcase-tabs" role="tablist" aria-label="Linux simulator showcase views">
@@ -120,7 +249,48 @@ function onTabKeydown(event: KeyboardEvent, index: number) {
           </button>
         </div>
 
-        <span class="xt-showcase-meta">{{ activeSlide.meta }}</span>
+        <div class="xt-showcase-right">
+          <span class="xt-showcase-meta">{{ activeSlide.meta }}</span>
+          <button
+            v-if="autoplayAvailable"
+            type="button"
+            class="xt-showcase-playpause"
+            :aria-pressed="manualPaused"
+            :aria-label="manualPaused ? 'Resume slideshow autoplay' : 'Pause slideshow autoplay'"
+            :title="manualPaused ? 'Resume autoplay' : 'Pause autoplay'"
+            @click="toggleManualPause"
+          >
+            <svg
+              v-if="!manualPaused"
+              width="11"
+              height="11"
+              viewBox="0 0 24 24"
+              fill="currentColor"
+              aria-hidden="true"
+            >
+              <rect x="6" y="5" width="4" height="14" rx="1" />
+              <rect x="14" y="5" width="4" height="14" rx="1" />
+            </svg>
+            <svg
+              v-else
+              width="11"
+              height="11"
+              viewBox="0 0 24 24"
+              fill="currentColor"
+              aria-hidden="true"
+            >
+              <polygon points="7,5 20,12 7,19" />
+            </svg>
+          </button>
+        </div>
+
+        <div v-if="autoplayAvailable" class="xt-showcase-progress" aria-hidden="true">
+          <span
+            :key="cycleKey"
+            class="xt-showcase-progress-fill"
+            :class="{ paused: isPaused }"
+          />
+        </div>
       </div>
 
       <div class="xt-showcase-viewport">
@@ -186,6 +356,7 @@ function onTabKeydown(event: KeyboardEvent, index: number) {
 }
 
 .xt-showcase-bar {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -194,6 +365,74 @@ function onTabKeydown(event: KeyboardEvent, index: number) {
   padding: 7px 14px 7px 10px;
   background: var(--xt-surface);
   border-bottom: 1px solid var(--xt-hairline);
+}
+
+.xt-showcase-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.xt-showcase-playpause {
+  appearance: none;
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--xt-hairline);
+  background: var(--xt-surface-elevated);
+  color: var(--vp-c-text-2);
+  cursor: pointer;
+  transition:
+    background-color 0.15s ease,
+    border-color 0.15s ease,
+    color 0.15s ease,
+    transform 100ms ease-out;
+}
+
+.xt-showcase-playpause:hover {
+  color: var(--vp-c-text-1);
+  background: var(--xt-surface-hover);
+  border-color: var(--xt-hairline-strong);
+}
+
+.xt-showcase-playpause:active {
+  transform: scale(0.95);
+}
+
+.xt-showcase-progress {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.xt-showcase-progress-fill {
+  display: block;
+  width: 100%;
+  height: 100%;
+  background: var(--vp-c-brand-1);
+  opacity: 0.72;
+  transform-origin: left center;
+  animation: xt-showcase-progress 6000ms linear forwards;
+}
+
+.xt-showcase-progress-fill.paused {
+  animation-play-state: paused;
+}
+
+@keyframes xt-showcase-progress {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(1);
+  }
 }
 
 .xt-showcase-tabs {
@@ -358,6 +597,7 @@ function onTabKeydown(event: KeyboardEvent, index: number) {
 }
 
 .xt-showcase-tab:focus-visible,
+.xt-showcase-playpause:focus-visible,
 .xt-showcase-swap:focus-visible {
   outline: 2px solid var(--vp-c-brand-1);
   outline-offset: 2px;
@@ -388,13 +628,19 @@ function onTabKeydown(event: KeyboardEvent, index: number) {
   .xt-showcase-tab,
   .xt-showcase-step,
   .xt-showcase-panel,
+  .xt-showcase-playpause,
   .xt-showcase-swap {
     transition: none !important;
   }
 
   .xt-showcase-tab:active,
+  .xt-showcase-playpause:active,
   .xt-showcase-swap:active {
     transform: none !important;
+  }
+
+  .xt-showcase-progress {
+    display: none;
   }
 }
 </style>
