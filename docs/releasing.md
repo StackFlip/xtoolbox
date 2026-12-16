@@ -336,3 +336,73 @@ Alternatively, to cut a `stable` release directly from a git tag:
    `xtoolbox-release verify-release --dir <dir> --channel stable --use-production-pubkey --verify-binary-format --require-static-linux`
    before updating `https://xtoolbox.dev/manifests/stable/` and
    `https://xtoolbox.dev/releases/stable/latest`.
+
+---
+
+## 6. Deploying to `xtoolbox.dev` (Cloudflare Pages + R2 + Edge Worker)
+
+`xtoolbox.dev` pairs **Cloudflare Pages** (VitePress docs in `site/`) with a
+route-scoped **Cloudflare Worker** (`infra/cloudflare-worker/`) backed by an R2
+bucket (`xtoolbox-releases`) for `/install.sh`, `/releases/*`, `/manifests/*`,
+and the cookieless EU PostHog reverse proxy (`/e/*`).
+
+### One-Time Cloudflare Provisioning
+
+1. Add `xtoolbox.dev` to Cloudflare DNS (proxied) and verify HTTPS is active
+   (`.dev` requires HSTS/TLS everywhere).
+2. Create the R2 bucket, Pages project, and deploy the Worker:
+   ```sh
+   npx wrangler login
+   npx wrangler r2 bucket create xtoolbox-releases
+   npx wrangler pages project create xtoolbox-dev --production-branch=main
+   npx wrangler deploy --config infra/cloudflare-worker/wrangler.toml
+   ```
+3. Attach the custom domain `xtoolbox.dev` to the `xtoolbox-dev` Pages project
+   in the Cloudflare dashboard (**Workers & Pages -> xtoolbox-dev -> Custom
+   domains**). Because `wrangler.toml` scopes Worker routes strictly to
+   `/install.sh`, `/releases/*`, `/manifests/*`, and `/e/*`, all other paths go
+   directly to Cloudflare Pages.
+4. Create a scoped Cloudflare API token with permissions:
+   - **Account -> Workers R2 Storage: Edit**
+   - **Account -> Workers Scripts: Edit**
+   - **Account -> Cloudflare Pages: Edit**
+   - **Zone -> Cache Purge: Purge** (scoped to `xtoolbox.dev`)
+5. Configure GitHub repository settings (**Settings -> Secrets and variables ->
+   Actions**):
+   - **Secrets:** `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`,
+     `CLOUDFLARE_ZONE_ID`
+   - **Variables:** `VITE_POSTHOG_KEY` (public `phc_...` token from the EU
+     `xtoolbox-web` PostHog project; optional—analytics stay disabled when unset)
+
+### Automated Publishing & Ordering
+
+- **Docs & Edge Worker (`.github/workflows/deploy-site.yml`):** Automatically
+  verifies and deploys `site/.vitepress/dist` and `infra/cloudflare-worker` on
+  pushes to `main` once Cloudflare secrets are configured. Use
+  `workflow_dispatch` with `sync_install_sh: true` to push a standalone
+  `install.sh` update.
+- **Release & Promotion CDN Publish (`.github/workflows/publish-cdn.yml` &
+  `infra/cloudflare-worker/scripts/publish-r2.mjs`):** Called automatically by
+  `.github/workflows/promote.yml` (when `publish_to_cdn` is enabled) and
+  invocable standalone via `workflow_dispatch` for any verified GitHub Release
+  tag. Uploads strictly in order (`releases/<version>/*` -> `install.sh` ->
+  `manifests/<channel>/manifest.json{.minisig}` -> `releases/<channel>/latest`)
+  and purges only the mutable URLs from Cloudflare edge cache.
+
+### Live Verification After First Publish
+
+```sh
+# 1. Installer reachable at both canonical and setup-xsim paths
+curl -fsSI https://xtoolbox.dev/install.sh
+curl -fsSI https://xtoolbox.dev/releases/install.sh
+
+# 2. HTTP Range (206), Content-Range, strong ETag, no Content-Encoding
+curl -fsSI -H 'Range: bytes=0-4095' \
+  https://xtoolbox.dev/releases/<ver>/xtoolbox-linux-x86_64.tar.gz
+
+# 3. Signed manifest pair + ADR-002 guardrail (must return 403)
+curl -fsSI https://xtoolbox.dev/manifests/stable/manifest.json
+curl -fsSI https://xtoolbox.dev/manifests/stable/manifest.json.minisig
+curl -sS -o /dev/null -w '%{http_code}\n' \
+  https://xtoolbox.dev/releases/<ver>/Xcode.xip
+```

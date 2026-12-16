@@ -1,0 +1,21 @@
+name = "xtoolbox-edge"
+main = "src/worker.mjs"
+compatibility_date = "2025-10-01"
+workers_dev = false
+
+[vars]
+POSTHOG_HOST = "eu.i.posthog.com"
+POSTHOG_ASSETS_HOST = "eu-assets.i.posthog.com"
+
+[[r2_buckets]]
+binding = "RELEASES_BUCKET"
+bucket_name = "xtoolbox-releases"
+
+# Scoped routes so normal xtoolbox.dev/* docs requests go straight to
+# Cloudflare Pages without invoking the Worker.
+routes = [
+  { pattern = "xtoolbox.dev/install.sh", zone_name = "xtoolbox.dev" },
+  { pattern = "xtoolbox.dev/releases/*", zone_name = "xtoolbox.dev" },
+  { pattern = "xtoolbox.dev/manifests/*", zone_name = "xtoolbox.dev" },
+  { pattern = "xtoolbox.dev/e/*", zone_name = "xtoolbox.dev" },
+]

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { trackEvent } from '../analytics'
 
 type ChannelId = 'stable' | 'nightly'
 
@@ -104,6 +105,10 @@ async function copyCommand() {
   copied.value = didCopy
   if (resetTimer) clearTimeout(resetTimer)
   if (didCopy) {
+    trackEvent('install_command_copied', {
+      channel: channel.value,
+      strict_minisign: strictMinisign.value,
+    })
     resetTimer = setTimeout(() => {
       copied.value = false
     }, 1800)

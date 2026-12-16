@@ -12,6 +12,11 @@ on:
         required: true
         default: true
         type: boolean
+      publish_to_cdn:
+        description: "Publish promoted stable bundle to xtoolbox.dev R2 and purge cache"
+        required: true
+        default: true
+        type: boolean
 
 permissions:
   contents: read
@@ -23,6 +28,8 @@ jobs:
   promote:
     name: Promote Nightly Release to Stable
     runs-on: ubuntu-latest
+    outputs:
+      nightly_tag: ${{ steps.meta.outputs.nightly_tag }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -102,3 +109,17 @@ jobs:
           name: promoted-stable-${{ steps.meta.outputs.nightly_tag }}
           path: stable-out
           if-no-files-found: error
+
+  publish-cdn:
+    name: Publish Promoted Stable to xtoolbox.dev
+    needs: promote
+    if: inputs.publish_to_cdn
+    uses: ./.github/workflows/publish-cdn.yml
+    with:
+      artifact_name: promoted-stable-${{ needs.promote.outputs.nightly_tag }}
+      channel: stable
+      publish_install_sh: true
+    secrets:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      CLOUDFLARE_ZONE_ID: ${{ secrets.CLOUDFLARE_ZONE_ID }}

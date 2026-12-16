@@ -1,0 +1,145 @@
+name: Publish Release to xtoolbox.dev CDN
+
+on:
+  workflow_call:
+    inputs:
+      artifact_name:
+        description: "Verified workflow artifact containing release-out/ or stable-out/"
+        required: true
+        type: string
+      channel:
+        description: "Target release channel (stable or nightly)"
+        required: true
+        type: string
+      publish_install_sh:
+        description: "Also publish install.sh and purge /install.sh + /releases/install.sh"
+        required: false
+        default: true
+        type: boolean
+      dry_run:
+        description: "Validate and print upload plan without writing to R2"
+        required: false
+        default: false
+        type: boolean
+    secrets:
+      CLOUDFLARE_API_TOKEN:
+        required: false
+      CLOUDFLARE_ACCOUNT_ID:
+        required: false
+      CLOUDFLARE_ZONE_ID:
+        required: false
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Verified GitHub Release tag to publish (e.g. v0.1.0-nightly.1 or v0.1.0)"
+        required: true
+        type: string
+      channel:
+        description: "Target release channel"
+        required: true
+        default: "nightly"
+        type: choice
+        options:
+          - nightly
+          - stable
+      publish_install_sh:
+        description: "Also publish install.sh and purge /install.sh + /releases/install.sh"
+        required: true
+        default: true
+        type: boolean
+      dry_run:
+        description: "Validate and print upload plan without writing to R2"
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-cdn-${{ inputs.channel }}
+  cancel-in-progress: false
+
+jobs:
+  publish-r2:
+    name: Publish ${{ inputs.channel }} to R2 & Purge Cache
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Download verified workflow artifact (workflow_call)
+        if: github.event_name == 'workflow_call'
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: bundle-in
+
+      - name: Download GitHub Release bundle (workflow_dispatch)
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          CHANNEL: ${{ inputs.channel }}
+        run: |
+          set -eu
+          mkdir -p "bundle-in/${CHANNEL}"
+          gh release download "${RELEASE_TAG}" --dir bundle-in
+          if [ -f bundle-in/latest ]; then
+            mv bundle-in/latest "bundle-in/${CHANNEL}/latest"
+          elif [ ! -f "bundle-in/${CHANNEL}/latest" ]; then
+            printf '%s\n' "${RELEASE_TAG#v}" > "bundle-in/${CHANNEL}/latest"
+          fi
+
+      - name: Install Rust toolchain (for standalone tag verification)
+        if: github.event_name == 'workflow_dispatch'
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Verify downloaded GitHub Release against compiled-in production pubkey
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          CHANNEL: ${{ inputs.channel }}
+        run: |
+          set -eu
+          cargo run --manifest-path tools/xtoolbox-release/Cargo.toml --release --locked -- \
+            verify-release \
+              --dir bundle-in \
+              --channel "${CHANNEL}" \
+              --use-production-pubkey \
+              --verify-binary-format \
+              --require-static-linux \
+              --json
+
+      - name: Publish ordered release assets to R2 and purge mutable cache URLs
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_ZONE_ID: ${{ secrets.CLOUDFLARE_ZONE_ID }}
+          CHANNEL: ${{ inputs.channel }}
+          PUBLISH_INSTALL_SH: ${{ inputs.publish_install_sh }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -eu
+          set -- \
+            infra/cloudflare-worker/scripts/publish-r2.mjs \
+            --dir bundle-in \
+            --channel "${CHANNEL}" \
+            --bucket xtoolbox-releases \
+            --site-url https://xtoolbox.dev \
+            --json
+          if [ "${PUBLISH_INSTALL_SH}" = "true" ]; then
+            set -- "$@" --install-sh install.sh
+          fi
+          if [ "${DRY_RUN}" = "true" ]; then
+            set -- "$@" --dry-run
+          fi
+          node "$@"

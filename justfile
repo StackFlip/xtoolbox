@@ -47,6 +47,10 @@ apple-auth-check:
 actions-check:
     node --test actions/setup-xsim/scripts/setup-xsim.test.mjs
 
+# Check Cloudflare Worker and R2 publisher tests offline
+worker-check:
+    node --test infra/cloudflare-worker/test/*.test.mjs
+
 # Verify POSIX shell scripts and lint-suppression hygiene
 scripts-check:
     sh -n install.sh
@@ -56,4 +60,4 @@ scripts-check:
     ! grep -rn '#\[allow(' crates/ apps/xtoolbox-app/src/ apps/xtoolbox-apple-auth/src/ spikes/asc-upload-spike/src/ tools/xtoolbox-release/src/
 
 # Run full offline verification suite
-check: rust-check tools-check spike-check app-check apple-auth-check actions-check scripts-check
+check: rust-check tools-check spike-check app-check apple-auth-check actions-check worker-check scripts-check

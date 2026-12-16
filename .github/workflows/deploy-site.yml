@@ -1,0 +1,179 @@
+name: Deploy Site & Edge Worker
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "site/**"
+      - "infra/cloudflare-worker/**"
+      - ".github/workflows/deploy-site.yml"
+  pull_request:
+    paths:
+      - "site/**"
+      - "infra/cloudflare-worker/**"
+      - ".github/workflows/deploy-site.yml"
+  workflow_dispatch:
+    inputs:
+      deploy_pages:
+        description: "Deploy VitePress docs to Cloudflare Pages"
+        required: true
+        default: true
+        type: boolean
+      deploy_worker:
+        description: "Deploy xtoolbox-edge Cloudflare Worker"
+        required: true
+        default: true
+        type: boolean
+      sync_install_sh:
+        description: "Also publish install.sh to R2 and purge /install.sh + /releases/install.sh"
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-site-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify Docs & Edge Worker
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: "9"
+
+      - name: Run Cloudflare Worker and R2 publisher tests
+        run: |
+          node --test infra/cloudflare-worker/test/*.test.mjs
+          node infra/cloudflare-worker/scripts/publish-r2.mjs --install-sh-only install.sh --dry-run --json
+
+      - name: Install VitePress dependencies
+        run: pnpm --dir site install --frozen-lockfile
+
+      - name: Build VitePress production bundle
+        env:
+          VITE_POSTHOG_KEY: ${{ vars.VITE_POSTHOG_KEY }}
+        run: pnpm --dir site run build
+
+      - name: Upload static Pages bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: xtoolbox-pages-dist
+          path: site/.vitepress/dist
+          if-no-files-found: error
+
+  deploy-pages:
+    name: Deploy Cloudflare Pages (xtoolbox.dev)
+    needs: verify
+    if: >-
+      github.event_name != 'pull_request' &&
+      (github.event_name != 'workflow_dispatch' || inputs.deploy_pages)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download built Pages bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: xtoolbox-pages-dist
+          path: site-dist
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Deploy to Cloudflare Pages
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -eu
+          if [ -z "${CLOUDFLARE_API_TOKEN}" ] || [ -z "${CLOUDFLARE_ACCOUNT_ID}" ]; then
+            if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+              echo "CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID secrets are required" >&2
+              exit 1
+            fi
+            echo "::notice::Skipping Cloudflare Pages deploy until CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID are configured."
+            exit 0
+          fi
+          npx --yes wrangler pages deploy site-dist \
+            --project-name=xtoolbox-dev \
+            --branch=main
+
+  deploy-worker:
+    name: Deploy Cloudflare Worker (xtoolbox-edge)
+    needs: verify
+    if: >-
+      github.event_name != 'pull_request' &&
+      (github.event_name != 'workflow_dispatch' || inputs.deploy_worker)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Deploy Worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -eu
+          if [ -z "${CLOUDFLARE_API_TOKEN}" ] || [ -z "${CLOUDFLARE_ACCOUNT_ID}" ]; then
+            if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+              echo "CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID secrets are required" >&2
+              exit 1
+            fi
+            echo "::notice::Skipping Cloudflare Worker deploy until CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID are configured."
+            exit 0
+          fi
+          npx --yes wrangler deploy --config infra/cloudflare-worker/wrangler.toml
+
+  sync-installer:
+    name: Publish install.sh to R2
+    needs: deploy-worker
+    if: github.event_name == 'workflow_dispatch' && inputs.sync_install_sh
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Publish install.sh to R2 and purge cache
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_ZONE_ID: ${{ secrets.CLOUDFLARE_ZONE_ID }}
+        run: |
+          set -eu
+          node infra/cloudflare-worker/scripts/publish-r2.mjs \
+            --install-sh-only install.sh \
+            --bucket xtoolbox-releases \
+            --json

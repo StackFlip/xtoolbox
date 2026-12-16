@@ -91,8 +91,10 @@ jobs:
           cargo test --locked
           RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items --locked
 
-      - name: Check actions/setup-xsim tests
-        run: node --test actions/setup-xsim/scripts/setup-xsim.test.mjs
+      - name: Check actions/setup-xsim and Cloudflare Worker tests
+        run: |
+          node --test actions/setup-xsim/scripts/setup-xsim.test.mjs
+          node --test infra/cloudflare-worker/test/*.test.mjs
 
       - name: Verify POSIX shell scripts and lint discipline
         run: |

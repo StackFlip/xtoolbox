@@ -12,5 +12,8 @@
   },
   "devDependencies": {
     "vitepress": "^1.6.3"
+  },
+  "dependencies": {
+    "posthog-js": "^1.464.0"
   }
 }

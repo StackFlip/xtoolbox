@@ -51,16 +51,32 @@ Configure the Cloudflare Pages project for `xtoolbox.dev` with either option bel
 
 ## Coexistence with Cloudflare Worker + R2 Routes
 
-On `xtoolbox.dev`, a Cloudflare Worker backed by R2 serves distribution endpoints on the same domain while Cloudflare Pages serves the documentation site:
+On `xtoolbox.dev`, the Cloudflare Worker in `infra/cloudflare-worker/` backed by R2 (`xtoolbox-releases`) serves distribution endpoints and reverse-proxies cookieless EU PostHog analytics on the same domain while Cloudflare Pages serves the documentation site:
 
 | Route Pattern | Origin | Purpose |
 | --- | --- | --- |
-| `xtoolbox.dev/install.sh` | Cloudflare Worker + R2 | POSIX bootstrap installer script. |
-| `xtoolbox.dev/releases/*` | Cloudflare Worker + R2 | `<channel>/latest`, `<ver>/SHA256SUMS`, `SHA256SUMS.minisig`, `xtoolbox-<os>-<arch>.tar.gz`, and `.zsync` sidecars. |
-| `xtoolbox.dev/manifests/*` | Cloudflare Worker + R2 | `<channel>/manifest.json` and `manifest.json.minisig`. |
+| `xtoolbox.dev/install.sh` | Cloudflare Worker + R2 | POSIX bootstrap installer script (`text/plain`, 5-minute TTL). |
+| `xtoolbox.dev/releases/install.sh` | Cloudflare Worker + R2 | Same bootstrap installer path used by `actions/setup-xsim`. |
+| `xtoolbox.dev/releases/*` | Cloudflare Worker + R2 | `<channel>/latest` (60s TTL), `<ver>/SHA256SUMS`, `SHA256SUMS.minisig`, `xtoolbox-<os>-<arch>.tar.gz`, and `.zsync` sidecars (immutable, HTTP Range `206`, strong `ETag`, `If-Match`, `no-transform`). |
+| `xtoolbox.dev/manifests/*` | Cloudflare Worker + R2 | `<channel>/manifest.json` and `manifest.json.minisig` (60s TTL, purged on release). |
+| `xtoolbox.dev/e/*` | Cloudflare Worker → PostHog EU | Cookieless reverse proxy to `eu.i.posthog.com` and `eu-assets.i.posthog.com` (strips cookies). |
 | `xtoolbox.dev/*` (all other routes) | Cloudflare Pages (`site/.vitepress/dist`) | Static documentation, local search index, brand icons, and Open Graph assets. |
 
-Because `site/public/` intentionally contains **no** `install.sh`, `releases/`, or `manifests/` files, Worker routes take precedence cleanly in production and never collide with static Pages assets.
+Because `site/public/` intentionally contains **no** `install.sh`, `releases/`, `manifests/`, or `e/` files, Worker routes take precedence cleanly in production and never collide with static Pages assets.
+
+## Optional Cookieless EU PostHog Analytics
+
+Set the public build environment variable `VITE_POSTHOG_KEY` (`phc_...` from the EU `xtoolbox-web` project) in Cloudflare Pages (and GitHub repository variables for `.github/workflows/deploy-site.yml`). When `VITE_POSTHOG_KEY` is unset, in local `vitepress dev`, or when the browser sends `Do Not Track`, analytics remain completely inactive. In production, `posthog-js` runs in memory-only cookieless mode (`persistence: 'memory'`, `person_profiles: 'identified_only'`) via `https://xtoolbox.dev/e`.
+
+## Publishing Release Artifacts to R2
+
+Release and promotion jobs publish through `infra/cloudflare-worker/scripts/publish-r2.mjs`, which enforces ADR-002 (hard-failing on any `.xip` or `.dmg` file) and uploads in strict order so clients never observe a 404 or mismatched signature:
+
+1. Immutable `releases/<version>/*` (`SHA256SUMS*`, tarballs, `.zsync` sidecars)
+2. Optional `install.sh`
+3. Mutable `manifests/<channel>/manifest.json.minisig` and `manifest.json`
+4. Mutable `releases/<channel>/latest` (last)
+5. Cloudflare zone cache purge for all updated mutable URLs
 
 ## Local Development & Schema Sync
 
