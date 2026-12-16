@@ -162,6 +162,14 @@ import ScreenshotPlaceholder from './ScreenshotPlaceholder.vue'
           <a href="/getting-started/quickstart" class="xt-btn xt-btn-secondary">
             Quickstart Guide
           </a>
+          <a
+            href="https://discord.gg/DMDtXZbm6T"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="xt-btn xt-btn-secondary"
+          >
+            Join Discord
+          </a>
         </div>
       </div>
     </section>

@@ -11,16 +11,17 @@ description: Install xtoolbox on Linux (x86_64, aarch64) or macOS (Apple Silicon
 
 ::: code-group
 
-```sh [Stable (Default)]
-curl -fsSL https://xtoolbox.dev/install.sh | sh
-```
-
-```sh [Nightly]
+```sh [Nightly (Developer Preview)]
 curl -fsSL https://xtoolbox.dev/install.sh | XTOOLBOX_CHANNEL=nightly sh
 ```
 
-```sh [Strict minisign]
-curl -fsSL https://xtoolbox.dev/install.sh | XTOOLBOX_REQUIRE_SIGNATURE=1 sh
+```sh [Strict minisign (Nightly)]
+curl -fsSL https://xtoolbox.dev/install.sh | XTOOLBOX_CHANNEL=nightly XTOOLBOX_REQUIRE_SIGNATURE=1 sh
+```
+
+```sh [Stable (Coming in v1.0)]
+# Stable is not published yet; use Nightly for Developer Preview
+curl -fsSL https://xtoolbox.dev/install.sh | sh
 ```
 
 :::

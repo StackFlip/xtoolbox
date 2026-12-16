@@ -71,6 +71,7 @@ export default defineConfig({
 
     socialLinks: [
       { icon: 'github', link: 'https://github.com/StackFlip/xtoolbox' },
+      { icon: 'discord', link: 'https://discord.gg/DMDtXZbm6T' },
     ],
 
     sidebar: [
@@ -116,7 +117,7 @@ export default defineConfig({
     },
 
     footer: {
-      message: 'Built by StackFlip · Zero redistribution of Apple files',
+      message: 'Built by StackFlip · Zero redistribution of Apple files · <a href="https://discord.gg/DMDtXZbm6T" target="_blank" rel="noopener noreferrer">Discord</a>',
       copyright: 'xtoolbox.dev · MIT License',
     },
 

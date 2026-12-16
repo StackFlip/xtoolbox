@@ -4,7 +4,7 @@ import { trackEvent } from '../analytics'
 
 type ChannelId = 'stable' | 'nightly'
 
-const channel = ref<ChannelId>('stable')
+const channel = ref<ChannelId>('nightly')
 const strictMinisign = ref(false)
 const copied = ref(false)
 const codeWrapRef = ref<HTMLElement | null>(null)
@@ -49,16 +49,13 @@ const command = computed(() => {
 
 const note = computed(() => {
   if (strictMinisign.value) {
-    return channel.value === 'nightly'
-      ? 'Nightly channel · fails closed unless minisign is on PATH and SHA256SUMS.minisig verifies.'
-      : 'Stable channel · fails closed unless minisign is on PATH and SHA256SUMS.minisig verifies.'
+    return 'Developer Preview (Nightly) · fails closed unless minisign is on PATH and SHA256SUMS.minisig verifies.'
   }
-  return channel.value === 'nightly'
-    ? 'Nightly builds from main · static musl on Linux (x86_64, aarch64) · native macOS.'
-    : 'Static musl on Linux (x86_64, aarch64) · native macOS (Apple Silicon & Intel).'
+  return 'Developer Preview (Nightly) · static musl on Linux (x86_64, aarch64) · native macOS · Stable ships with v1.0.'
 })
 
 function setChannel(next: ChannelId) {
+  if (next === 'stable') return
   channel.value = next
   copied.value = false
 }
@@ -123,20 +120,21 @@ async function copyCommand() {
         <button
           type="button"
           class="xt-install-tab"
-          :aria-pressed="channel === 'stable'"
-          :class="{ active: channel === 'stable' }"
-          @click="setChannel('stable')"
-        >
-          Stable
-        </button>
-        <button
-          type="button"
-          class="xt-install-tab"
           :aria-pressed="channel === 'nightly'"
           :class="{ active: channel === 'nightly' }"
           @click="setChannel('nightly')"
         >
           Nightly
+        </button>
+        <button
+          type="button"
+          class="xt-install-tab"
+          disabled
+          aria-disabled="true"
+          title="Stable ships with v1.0; use Nightly for Developer Preview"
+          @click="setChannel('stable')"
+        >
+          Stable (soon)
         </button>
       </div>
 
@@ -270,12 +268,17 @@ async function copyCommand() {
   transition: background-color 0.16s ease, color 0.16s ease, transform 100ms ease-out;
 }
 
-.xt-install-tab:hover {
+.xt-install-tab:hover:not(:disabled) {
   color: var(--vp-c-text-1);
 }
 
-.xt-install-tab:active {
+.xt-install-tab:active:not(:disabled) {
   transform: scale(0.97);
+}
+
+.xt-install-tab:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .xt-install-tab.active {
