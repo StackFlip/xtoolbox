@@ -63,7 +63,7 @@ function renderMarkdown(payload) {
     '<!-- Auto-generated from `xtoolbox schema --format all --json`. Do not edit by hand. -->',
     '<!-- Regenerate with: `pnpm --dir site run sync:schema` -->',
     '',
-    `The unified \`COMMAND_TABLE\` (schema version \`${payload.schema_version}\`) currently defines **${payload.count} typed commands** shared identically across \`xtoolbox schema\`, \`STATE/rpc.sock\`, \`xtoolbox mcp\`, \`xtoolbox hub\`, and \`xtoolbox-desktop\`. Required parameters are marked with \`*\`.`,
+    `The unified \`COMMAND_TABLE\` (schema version \`${payload.schema_version}\`) currently defines **${payload.count} typed commands** shared identically across \`xtoolbox schema\`, \`STATE/rpc.sock\`, \`xtoolbox mcp\`, \`xtoolbox hub\`, and \`xtoolbox-app\`. Required parameters are marked with \`*\`.`,
     '',
   ]
 

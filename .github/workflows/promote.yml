@@ -62,13 +62,19 @@ jobs:
 
           raw_version = os.environ["INPUT_VERSION"].strip()
           version = raw_version[1:] if raw_version.startswith("v") else raw_version
-          if "-" in version:
+          semver_re = re.compile(
+              r"\A(?P<major>0|[1-9][0-9]*)\.(?P<minor>0|[1-9][0-9]*)\.(?P<patch>0|[1-9][0-9]*)"
+              r"(?:-(?P<pre>(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?"
+              r"(?:\+(?P<build>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?\Z"
+          )
+          match = semver_re.match(version)
+          if not match:
+              sys.exit(
+                  f"version must be a valid SemVer 2.0.0 string (X.Y.Z): {raw_version!r}"
+              )
+          if match.group("pre") is not None:
               sys.exit(
                   f"prerelease version '{version}' cannot be promoted to the 'stable' channel"
-              )
-          if not re.match(r"\A[0-9]+\.[0-9]+\.[0-9]+(\+[0-9A-Za-z.-]+)?\Z", version):
-              sys.exit(
-                  f"version must be a non-prerelease SemVer string (X.Y.Z): {raw_version!r}"
               )
 
           out_path = os.environ["GITHUB_OUTPUT"]
@@ -126,8 +132,10 @@ jobs:
             --require-production-pubkey \
             ${extra_flags} \
             --json
+          PROMOTED_VERSION="$(tr -d '\r\n' < stable-out/stable/latest)"
           ./tools/xtoolbox-release/target/release/xtoolbox-release verify-desktop \
             --dir desktop-in \
+            --expected-version "${PROMOTED_VERSION}" \
             --use-production-pubkey \
             --require-all-targets \
             --json

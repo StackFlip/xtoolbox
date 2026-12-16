@@ -183,7 +183,7 @@ test("plans all four build-desktop-release matrix archives and SHA256SUMS", () =
     );
     fs.writeFileSync(
       path.join(desktopDir, "xtoolbox-app-SHA256SUMS.minisig"),
-      "untrusted comment: sig\n",
+      "untrusted comment: desktop\nsig\ntrusted comment: xtoolbox-desktop:0.1.0\ngsig\n",
     );
     const plan = buildPublishPlan({ dir, desktopDir, channel: "stable" });
     const keys = plan.uploads.map((u) => u.key);
@@ -192,6 +192,28 @@ test("plans all four build-desktop-release matrix archives and SHA256SUMS", () =
     }
     assert.ok(keys.includes("releases/0.1.0/xtoolbox-app-SHA256SUMS"));
     assert.ok(keys.includes("releases/0.1.0/xtoolbox-app-SHA256SUMS.minisig"));
+
+    fs.writeFileSync(
+      path.join(desktopDir, "xtoolbox-app-SHA256SUMS.minisig"),
+      "untrusted comment: desktop\nsig\ntrusted comment: xtoolbox-desktop:0.2.0\ngsig\n",
+    );
+    assert.throws(
+      () => buildPublishPlan({ dir, desktopDir, channel: "stable" }),
+      /does not match release version '0\.1\.0'/,
+    );
+    fs.writeFileSync(
+      path.join(desktopDir, "xtoolbox-app-SHA256SUMS.minisig"),
+      "untrusted comment: sig\n",
+    );
+    assert.throws(
+      () => buildPublishPlan({ dir, desktopDir, channel: "stable" }),
+      /missing trusted comment metadata/,
+    );
+    fs.unlinkSync(path.join(desktopDir, "xtoolbox-app-SHA256SUMS.minisig"));
+    assert.throws(
+      () => buildPublishPlan({ dir, desktopDir, channel: "stable" }),
+      /missing required xtoolbox-app-SHA256SUMS\.minisig/,
+    );
 
     assert.throws(
       () => buildPublishPlan({ dir, desktopDir: emptyDesktopDir, channel: "stable" }),
@@ -225,11 +247,16 @@ test("GitHub release, promote, and CDN workflows enforce input switches, desktop
   assert.match(publishCdn, /inputs\.artifact_name != ''/);
   assert.match(publishCdn, /inputs\.desktop_artifact_name != ''/);
   assert.match(publishCdn, /inputs\.artifact_name == '' && inputs\.release_tag != ''/);
+  assert.match(publishCdn, /--expected-version "\$\{CLI_VERSION\}"/);
   assert.match(publishCdn, /--desktop-dir desktop-in/);
 
   assert.match(releaseYml, /needs:\s*\[prepare,\s*build,\s*build-desktop\]/);
+  assert.equal(releaseYml.includes("0.1.0-nightly."), false);
+  assert.match(releaseYml, /enforce_version = "true"/);
   assert.match(releaseYml, /xtoolbox-release sign-desktop/);
+  assert.match(releaseYml, /--version "\$\{RELEASE_VERSION\}"/);
   assert.match(releaseYml, /xtoolbox-release verify-desktop/);
+  assert.match(releaseYml, /--expected-version "\$\{RELEASE_VERSION\}"/);
   assert.match(releaseYml, /desktop-out\/xtoolbox-app-SHA256SUMS\.minisig/);
   assert.match(releaseYml, /desktop_artifact_name:\s*desktop-bundle-/);
 
@@ -237,7 +264,34 @@ test("GitHub release, promote, and CDN workflows enforce input switches, desktop
   assert.equal(promoteYml.includes("nightly_tag"), false);
   assert.match(promoteYml, /cannot be promoted to the 'stable' channel/);
   assert.match(promoteYml, /xtoolbox-release verify-desktop/);
+  assert.match(promoteYml, /--expected-version "\$\{PROMOTED_VERSION\}"/);
   assert.match(promoteYml, /desktop_artifact_name:\s*promoted-desktop-/);
+
+  // Exercise the exact strict SemVer 2.0.0 regex embedded in both workflows via Python.
+  const pyOut = execFileSync(
+    "python3",
+    [
+      "-c",
+      [
+        "import re, pathlib",
+        "for wf in ('.github/workflows/release.yml', '.github/workflows/promote.yml'):",
+        "  text = pathlib.Path(wf).read_text()",
+        "  m = re.search(r'semver_re = re\\.compile\\((.*?)\\n\\s*\\)', text, re.S)",
+        "  assert m, f'missing semver_re in {wf}'",
+        "  ns = {'re': re}",
+        "  exec('semver_re = re.compile(' + m.group(1) + ')', ns)",
+        "  rx = ns['semver_re']",
+        "  assert (g := rx.match('0.1.0')) and g.group('pre') is None",
+        "  assert (g := rx.match('0.1.0-rc.1')) and g.group('pre') == 'rc.1'",
+        "  assert (g := rx.match('1.2.3+ci-linux')) and g.group('pre') is None",
+        "  assert rx.match('01.2.3') is None",
+        "  assert rx.match('1.2.3+abc..foo') is None",
+        "print('semver_ok')",
+      ].join("\n"),
+    ],
+    { cwd: repoRoot, encoding: "utf8" },
+  );
+  assert.equal(pyOut.trim(), "semver_ok");
 });
 
 test("remaps desktop SHA256SUMS and SHA256SUMS.minisig to xtoolbox-app-SHA256SUMS*", () => {
@@ -249,7 +303,10 @@ test("remaps desktop SHA256SUMS and SHA256SUMS.minisig to xtoolbox-app-SHA256SUM
       path.join(remapDesktopDir, "SHA256SUMS"),
       "0".repeat(64) + "  xtoolbox-app-linux-x86_64.tar.gz\n",
     );
-    fs.writeFileSync(path.join(remapDesktopDir, "SHA256SUMS.minisig"), "untrusted comment: sig\n");
+    fs.writeFileSync(
+      path.join(remapDesktopDir, "SHA256SUMS.minisig"),
+      "untrusted comment: desktop\nsig\ntrusted comment: xtoolbox-desktop:0.1.0\ngsig\n",
+    );
     const plan = buildPublishPlan({ dir, desktopDir: remapDesktopDir, channel: "stable" });
     const keys = plan.uploads.map((u) => u.key);
     assert.ok(keys.includes("releases/0.1.0/xtoolbox-app-linux-x86_64.tar.gz"));

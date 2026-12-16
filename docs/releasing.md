@@ -257,31 +257,33 @@ XTOOLBOX_SKIP_SETUP=1 \
 1. Trigger **Actions -> Release -> Run workflow** (`workflow_dispatch`) with
    `channel: nightly`, or push a prerelease tag such as `v0.1.0-nightly.1`.
 2. `.github/workflows/release.yml` runs six jobs:
-   - `prepare` (`contents: read`): resolves and validates single-line SemVer
-     `version`, `channel`, and `spec_path` (rejecting prerelease versions on
-     `stable`; on `v*` tags and non-prerelease `workflow_dispatch` runs,
-     asserts `[workspace.package].version` in `Cargo.toml`,
-     `apps/xtoolbox-app/Cargo.toml`, and `apps/xtoolbox-apple-auth/Cargo.toml`
-     all match `version`).
+   - `prepare` (`contents: read`): resolves and validates strict SemVer 2.0.0
+     `version` (defaulting an empty `workflow_dispatch` version to
+     `Cargo.toml`'s `[workspace.package].version`), `channel`, and `spec_path`
+     (rejecting prerelease versions on `stable`), and always asserts
+     `Cargo.toml` (`[workspace.package].version`), `apps/xtoolbox-app/Cargo.toml`,
+     and `apps/xtoolbox-apple-auth/Cargo.toml` all match `version`.
    - `build` (`contents: read`): builds all four static/Darwin CLI targets
      (`x86_64-unknown-linux-musl` on `ubuntu-latest`, native
      `aarch64-unknown-linux-musl` on `ubuntu-24.04-arm`, and
      `x86_64-apple-darwin` / `aarch64-apple-darwin` on `macos-latest`), passing
-     `--expected-version` on tag/enforced builds.
+     `--expected-version` on every build.
    - `build-desktop` (`contents: read`): builds all four `xtoolbox-app` +
      `xtoolbox-apple-auth` desktop archives (`linux-x86_64` on `ubuntu-22.04`,
      `linux-aarch64` on `ubuntu-22.04-arm`, `macos-x86_64` on `macos-15-intel`,
      `macos-aarch64` on `macos-latest`) via `scripts/build-desktop-release.sh`
-     and uploads each per-target archive + `SHA256SUMS`.
+     with `--expected-version` and uploads each per-target archive + `SHA256SUMS`.
    - `sign-and-verify` (`contents: read`): pre-builds `tools/xtoolbox-release`
      without the signing secret, verifies per-target desktop checksums and
      stages all four desktop tarballs, then invokes the built binary with
      `XTOOLBOX_MINISIGN_SECRET_KEY`, `--require-production-pubkey`,
      `verify-release --use-production-pubkey --verify-binary-format --require-static-linux`,
-     `sign-desktop --require-production-pubkey --require-all-targets`, and
-     `verify-desktop --use-production-pubkey --require-all-targets` against
-     compiled-in `PRODUCTION_MINISIGN_PUBKEY`, and uploads both verified
-     `release-bundle` and `desktop-bundle` artifacts.
+     `sign-desktop --version <ver> --require-production-pubkey --require-all-targets`,
+     and `verify-desktop --expected-version <ver> --use-production-pubkey --require-all-targets`
+     against compiled-in `PRODUCTION_MINISIGN_PUBKEY`, and uploads both verified
+     `release-bundle` and `desktop-bundle` artifacts. `release/components.template.json`
+     keeps `min_version_to_apply: "0.1.0-0"` so `0.1.0-nightly.*` releases can
+     install and self-update cleanly.
    - `publish` (`contents: write`, `refs/tags/v*` only): downloads both
      verified bundles and creates the GitHub Release (attaching CLI tarballs,
      `.zsync` sidecars, `SHA256SUMS{.minisig}`, `manifest.json{.minisig}`,
@@ -300,8 +302,10 @@ XTOOLBOX_SKIP_SETUP=1 \
 
 ### Promoting to `stable`
 
-Promote only non-prerelease release-candidate builds (`X.Y.Z`, never
-`X.Y.Z-...` prereleases) that have soaked on `nightly`.
+A `stable` release can be cut either by **direct `vX.Y.Z` tag push** (below)
+or by promoting a **soaked, non-prerelease (`X.Y.Z`) `nightly` release-candidate**
+via `.github/workflows/promote.yml`. Strict SemVer prereleases (`X.Y.Z-...`) are
+always rejected on `stable`.
 
 ### Automated Promotion (`xtoolbox-release promote` & `.github/workflows/promote.yml`)
 
@@ -313,12 +317,15 @@ Promote only non-prerelease release-candidate builds (`X.Y.Z`, never
    artifacts can soak before promotion.
 2. Trigger `.github/workflows/promote.yml` via `workflow_dispatch` with
    `release_run_id` (the verified `release.yml` run ID) and the same
-   non-prerelease `version` (`X.Y.Z`). The workflow rejects prerelease versions,
-   downloads both artifacts with `gh run download`, promotes `nightly-in` to
-   `stable-out`, runs `verify-desktop --use-production-pubkey --require-all-targets`
-   on `desktop-in`, enforces the ADR-002 zero-`.xip`/`.dmg` check, and (when
-   `publish_to_cdn` is enabled) invokes `.github/workflows/publish-cdn.yml` with
-   both `artifact_name` and `desktop_artifact_name`.
+   non-prerelease `version` (`X.Y.Z`). The workflow validates strict SemVer
+   2.0.0 and rejects prerelease versions, downloads both artifacts with
+   `gh run download`, promotes `nightly-in` to `stable-out`, runs
+   `verify-desktop --expected-version <ver> --use-production-pubkey --require-all-targets`
+   on `desktop-in` (and `publish-r2.mjs` independently asserts the desktop
+   `.minisig` trusted comment matches `xtoolbox-desktop:<version>`), enforces the
+   ADR-002 zero-`.xip`/`.dmg` check, and (when `publish_to_cdn` is enabled) invokes
+   `.github/workflows/publish-cdn.yml` with both `artifact_name` and
+   `desktop_artifact_name`.
 3. To run the CLI promotion step locally, stage `manifest.json`,
    `manifest.json.minisig`, `SHA256SUMS`, `SHA256SUMS.minisig`, the tarballs,
    their `.zsync` sidecars and `nightly/latest` in `nightly-in/`. With the

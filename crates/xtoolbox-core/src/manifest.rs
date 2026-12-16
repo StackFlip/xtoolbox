@@ -89,6 +89,12 @@ pub fn is_prerelease_version(version: &str) -> bool {
     Version::parse(version).is_ok_and(|version| !version.pre.is_empty())
 }
 
+/// Returns whether `version` parses as strict SemVer 2.0.0.
+#[must_use]
+pub fn is_valid_semver(version: &str) -> bool {
+    Version::parse(version).is_ok()
+}
+
 /// Versioned component managed by `xtoolbox`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -507,6 +513,37 @@ pub fn host_asset_key() -> String {
     format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
 }
 
+/// Verifies a detached minisign signature against `payload_bytes` and `public_key`
+/// and returns its cryptographically authenticated `trusted comment` text.
+///
+/// Rejects legacy (unhashed) signatures, wrong key IDs, tampered bytes or trusted
+/// comments, and oversized inputs.
+///
+/// # Errors
+///
+/// Returns [`CoreError::ManifestSignatureInvalid`] if verification fails.
+pub fn verify_minisign_and_extract_trusted_comment(
+    payload_bytes: &[u8],
+    signature_text: &str,
+    public_key: &str,
+) -> Result<String, CoreError> {
+    if (payload_bytes.len() as u64) > MANIFEST_BYTES_MAX {
+        return Err(CoreError::ManifestSignatureInvalid {
+            message: format!("manifest exceeds {MANIFEST_BYTES_MAX}-byte cap"),
+        });
+    }
+    let pk = decode_public_key(public_key)?;
+    let sig =
+        Signature::decode(signature_text).map_err(|err| CoreError::ManifestSignatureInvalid {
+            message: format!("malformed minisign signature: {err}"),
+        })?;
+    pk.verify(payload_bytes, &sig, false)
+        .map_err(|err| CoreError::ManifestSignatureInvalid {
+            message: err.to_string(),
+        })?;
+    Ok(sig.trusted_comment().to_owned())
+}
+
 /// Verifies a detached minisign signature against `manifest_bytes` and `public_key`.
 ///
 /// Rejects legacy (unhashed) signatures, wrong key IDs, tampered bytes, and
@@ -520,20 +557,9 @@ pub fn verify_manifest_signature(
     signature_text: &str,
     public_key: &str,
 ) -> Result<(), CoreError> {
-    if (manifest_bytes.len() as u64) > MANIFEST_BYTES_MAX {
-        return Err(CoreError::ManifestSignatureInvalid {
-            message: format!("manifest exceeds {MANIFEST_BYTES_MAX}-byte cap"),
-        });
-    }
-    let pk = decode_public_key(public_key)?;
-    let sig =
-        Signature::decode(signature_text).map_err(|err| CoreError::ManifestSignatureInvalid {
-            message: format!("malformed minisign signature: {err}"),
-        })?;
-    pk.verify(manifest_bytes, &sig, false)
-        .map_err(|err| CoreError::ManifestSignatureInvalid {
-            message: err.to_string(),
-        })
+    let _ =
+        verify_minisign_and_extract_trusted_comment(manifest_bytes, signature_text, public_key)?;
+    Ok(())
 }
 
 /// Verifies the minisign signature first, then parses and validates Schema v1.
@@ -818,11 +844,19 @@ fn validate_manifest(
             ),
         });
     }
-    Version::parse(&manifest.xtoolbox.min_version_to_apply).map_err(|err| {
+    let min_ver = Version::parse(&manifest.xtoolbox.min_version_to_apply).map_err(|err| {
         CoreError::ManifestInvalid {
             message: format!("xtoolbox.min_version_to_apply is not valid SemVer: {err}"),
         }
     })?;
+    if xtoolbox_ver < min_ver {
+        return Err(CoreError::ManifestInvalid {
+            message: format!(
+                "xtoolbox.version '{}' is older than xtoolbox.min_version_to_apply '{}'",
+                manifest.xtoolbox.version, manifest.xtoolbox.min_version_to_apply
+            ),
+        });
+    }
     validate_assets(&manifest.xtoolbox.assets, allow_loopback_http)?;
 
     for entry in [
@@ -1238,6 +1272,56 @@ pub(crate) mod tests {
         manifest.channel = Channel::Nightly;
         manifest.xtoolbox.version = "0.1.0-preview.1".to_owned();
         validate_manifest(&manifest, false)?;
+        Ok(())
+    }
+
+    #[test]
+    fn validate_manifest_rejects_version_below_min_version_to_apply() -> TestResult {
+        let mut manifest: SignedManifest = serde_json::from_slice(&sample_manifest_json("0.1.0"))?;
+        manifest.channel = Channel::Nightly;
+        manifest.xtoolbox.version = "0.1.0-nightly.1".to_owned();
+        assert!(matches!(
+            validate_manifest(&manifest, false),
+            Err(CoreError::ManifestInvalid { message })
+                if message.contains("0.1.0-nightly.1") && message.contains("0.1.0")
+        ));
+
+        manifest.xtoolbox.min_version_to_apply = "0.1.0-0".to_owned();
+        validate_manifest(&manifest, false)?;
+        manifest.check_min_version("0.1.0-nightly.1")?;
+        assert!(is_valid_semver("1.2.3+ci-linux"));
+        assert!(!is_valid_semver("01.2.3"));
+        Ok(())
+    }
+
+    #[test]
+    fn verify_minisign_extracts_authenticated_trusted_comment() -> TestResult {
+        let keypair = minisign::KeyPair::generate_unencrypted_keypair()?;
+        let payload = b"hash  xtoolbox-app-linux-x86_64.tar.gz\n";
+        let sig_text = minisign::sign(
+            Some(&keypair.pk),
+            &keypair.sk,
+            Cursor::new(payload),
+            Some("xtoolbox-desktop:0.1.0-nightly.1"),
+            Some("desktop checksums"),
+        )?
+        .to_string();
+        let comment = verify_minisign_and_extract_trusted_comment(
+            payload,
+            &sig_text,
+            &keypair.pk.to_base64(),
+        )?;
+        assert_eq!(comment, "xtoolbox-desktop:0.1.0-nightly.1");
+
+        let tampered_sig = sig_text.replace("0.1.0-nightly.1", "0.2.0");
+        assert!(matches!(
+            verify_minisign_and_extract_trusted_comment(
+                payload,
+                &tampered_sig,
+                &keypair.pk.to_base64(),
+            ),
+            Err(CoreError::ManifestSignatureInvalid { .. })
+        ));
         Ok(())
     }
 

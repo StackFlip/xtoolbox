@@ -169,9 +169,11 @@ jobs:
               --require-static-linux \
               --json
           if [ -d desktop-in ] && [ -n "$(ls -A desktop-in)" ]; then
+            CLI_VERSION="$(tr -d '\r\n' < "bundle-in/${CHANNEL}/latest")"
             ./tools/xtoolbox-release/target/release/xtoolbox-release \
               verify-desktop \
                 --dir desktop-in \
+                --expected-version "${CLI_VERSION}" \
                 --use-production-pubkey \
                 --require-all-targets \
                 --json

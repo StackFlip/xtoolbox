@@ -15,7 +15,7 @@ Every release artifact and Manifest is authenticated with Ed25519 **minisign** s
 
 - `xtoolbox-release` signs `SHA256SUMS` and publishes `SHA256SUMS.minisig` alongside release tarballs under `https://xtoolbox.dev/releases/<version>/`.
 - `install.sh` verifies `SHA256SUMS.minisig` automatically whenever `minisign` is on `PATH` (using StackFlip's embedded public key or `XTOOLBOX_MINISIGN_PUBKEY`), aborting on any invalid or missing signature. Set `XTOOLBOX_REQUIRE_SIGNATURE=1` to fail closed if `minisign` is absent rather than falling back to HTTPS + SHA-256.
-- After staging the binary, `install.sh` hands off to `xtoolbox setup --from-installer`, where pure-Rust Ed25519 verification takes over for `manifest.json`.
+- After staging the binary, `install.sh` hands off to `xtoolbox setup --from-installer` on Linux, while skipping automatic setup on macOS until live macOS provisioning (ADR-0006) is enabled; pure-Rust Ed25519 verification guards every fetched `manifest.json`.
 
 ### 2. Runtime Manifests (`manifest.json.minisig`)
 
@@ -67,7 +67,7 @@ For large `xtool` AppImage upgrades, `xtoolbox` layers a clean-room **RFC 1320 M
 
 ## Release Gates & Verification Transparency
 
-All workspace crates (`430` tests), `tools/xtoolbox-release` (`47` tests), `spikes/asc-upload-spike` (`27` tests), `apps/xtoolbox-app` (`187` headless tests), `apps/xtoolbox-apple-auth` (`8` tests), `actions/setup-xsim` (`10` tests), and `infra/cloudflare-worker` (`17` tests) pass offline and loopback verification (`726` total tests via `just check`).
+All workspace crates (`432` tests), `tools/xtoolbox-release` (`49` tests), `spikes/asc-upload-spike` (`27` tests), `apps/xtoolbox-app` (`187` headless tests), `apps/xtoolbox-apple-auth` (`8` tests), `actions/setup-xsim` (`10` tests), and `infra/cloudflare-worker` (`17` tests) pass offline and loopback verification (`730` total tests via `just check`).
 
 Before the first public `v1.0` tag is cut, the following external gates remain tracked in `docs/roadmap.md`:
 

@@ -1978,6 +1978,12 @@ fn enforce_manifest_policy(manifest: &SignedManifest) -> Result<(), ReleaseError
             manifest.xtoolbox.version
         )));
     }
+    if let Err(err) = manifest.check_min_version(&manifest.xtoolbox.version) {
+        return Err(ReleaseError::SpecInvalid(format!(
+            "published xtoolbox version '{}' cannot satisfy min_version_to_apply '{}': {err}",
+            manifest.xtoolbox.version, manifest.xtoolbox.min_version_to_apply
+        )));
+    }
     if let Some(xsim) = &manifest.components.xsim {
         validate_xsim_policy(xsim)?;
     }
@@ -3668,6 +3674,81 @@ cmp "$8" "$RELEASE_DIR/SHA256SUMS.minisig"
             require_static_linux: false,
         })
         .unwrap();
+    }
+
+    #[test]
+    fn nightly_template_release_applies_to_itself_and_rejects_higher_minimum() {
+        let dir = TempDir::new().unwrap();
+        let (keys, artifacts) = setup_nightly_tarballs_fixture(dir.path());
+        let template_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../release/components.template.json");
+        let mut spec: serde_json::Value =
+            serde_json::from_slice(&read_bounded(&template_path, RELEASE_SPEC_BYTES_MAX).unwrap())
+                .unwrap();
+        spec["version"] = serde_json::json!("0.1.0-nightly.1");
+
+        let valid_spec = dir.path().join("nightly-spec.json");
+        fs::write(&valid_spec, serde_json::to_vec(&spec).unwrap()).unwrap();
+        let out_dir = dir.path().join("out-nightly");
+        run_build_manifest(&BuildManifestOptions {
+            spec_path: valid_spec,
+            channel: Channel::Nightly,
+            out_dir: out_dir.clone(),
+            artifacts_dir: Some(artifacts.clone()),
+            secret_key: SecretKeySource::File(keys.secret_key_path.clone()),
+            allow_loopback_http: false,
+            require_production_pubkey: false,
+        })
+        .unwrap();
+        run_verify_release(&VerifyReleaseOptions {
+            dir: out_dir.clone(),
+            channel: Channel::Nightly,
+            pubkey: keys.public_key_base64,
+            allow_loopback_http: false,
+            verify_binary_format: false,
+            require_static_linux: false,
+        })
+        .unwrap();
+        let manifest: SignedManifest = serde_json::from_slice(
+            &read_bounded(&out_dir.join("manifest.json"), MANIFEST_BYTES_MAX).unwrap(),
+        )
+        .unwrap();
+        manifest.check_min_version("0.1.0-nightly.1").unwrap();
+
+        spec["min_version_to_apply"] = serde_json::json!("0.1.0");
+        let bad_spec = dir.path().join("bad-nightly-spec.json");
+        fs::write(&bad_spec, serde_json::to_vec(&spec).unwrap()).unwrap();
+        let err = run_build_manifest(&BuildManifestOptions {
+            spec_path: bad_spec,
+            channel: Channel::Nightly,
+            out_dir: dir.path().join("out-bad"),
+            artifacts_dir: Some(artifacts),
+            secret_key: SecretKeySource::File(keys.secret_key_path),
+            allow_loopback_http: false,
+            require_production_pubkey: false,
+        })
+        .unwrap_err();
+        assert!(matches!(err, ReleaseError::SpecInvalid(msg) if msg.contains("0.1.0-nightly.1")));
+    }
+
+    fn setup_nightly_tarballs_fixture(root: &Path) -> (KeygenReport, PathBuf) {
+        let keys = run_keygen(&KeygenOptions {
+            out_dir: root.join("keys"),
+            force: false,
+        })
+        .unwrap();
+        let artifacts = root.join("artifacts");
+        fs::create_dir_all(&artifacts).unwrap();
+        let bin = root.join("bin");
+        write_fake_binary(&bin, b"#!/bin/sh\necho ok\n");
+        for target in RELEASE_TARGETS {
+            run_package_tarball(&PackageTarballOptions {
+                bin_path: bin.clone(),
+                out_path: artifacts.join(format!("xtoolbox-{target}.tar.gz")),
+            })
+            .unwrap();
+        }
+        (keys, artifacts)
     }
 
     fn assert_specs_rejected(cases: &[serde_json::Value]) {

@@ -13,12 +13,15 @@ use std::path::{Path, PathBuf};
 use minisign::PublicKey;
 use serde::{Deserialize, Serialize};
 use xtoolbox_core::atomic::{ensure_dir, read_bounded, write_atomic};
-use xtoolbox_core::manifest::{MINISIG_BYTES_MAX, PRODUCTION_MINISIGN_PUBKEY, is_valid_sha256_hex};
+use xtoolbox_core::manifest::{
+    MINISIG_BYTES_MAX, PRODUCTION_MINISIGN_PUBKEY, is_valid_semver, is_valid_sha256_hex,
+    verify_minisign_and_extract_trusted_comment,
+};
 
 use crate::{
     RELEASE_TARGETS, RedactedSecretKey, ReleaseError, SHA256SUMS_BYTES_MAX, SecretKeySource,
     copy_artifact_if_needed, hash_file_streaming, load_unencrypted_secret_key,
-    refuse_symlink_if_present, verify_sha256sums_signature,
+    refuse_symlink_if_present, validate_version_str,
 };
 
 /// Maximum compressed `.tar.gz` desktop release archive size accepted (512 MiB).
@@ -26,6 +29,7 @@ pub const DESKTOP_TARBALL_BYTES_MAX: u64 = 512 * 1024 * 1024;
 
 const DESKTOP_SUMS_FILENAME: &str = "xtoolbox-app-SHA256SUMS";
 const DESKTOP_SUMS_SIG_FILENAME: &str = "xtoolbox-app-SHA256SUMS.minisig";
+const DESKTOP_TRUSTED_COMMENT_PREFIX: &str = "xtoolbox-desktop:";
 const DESKTOP_DIR_ENTRIES_MAX: usize = 256;
 
 /// Options for [`run_sign_desktop`].
@@ -35,6 +39,8 @@ pub struct SignDesktopOptions {
     pub artifacts_dir: PathBuf,
     /// Destination directory where archives and signed checksums are written.
     pub out_dir: PathBuf,
+    /// Target release `SemVer` version cryptographically bound into the desktop signature.
+    pub version: String,
     /// Unencrypted minisign secret key source used to sign `xtoolbox-app-SHA256SUMS`.
     pub secret_key: SecretKeySource,
     /// When `true`, verifies the derived public key matches `PRODUCTION_MINISIGN_PUBKEY`.
@@ -48,6 +54,8 @@ pub struct SignDesktopOptions {
 pub struct SignDesktopReport {
     /// Verified output directory containing archives and signed checksum files.
     pub out_dir: PathBuf,
+    /// Release `SemVer` version cryptographically bound into the desktop signature.
+    pub version: String,
     /// Sorted list of platform targets included in `xtoolbox-app-SHA256SUMS`.
     pub targets: Vec<String>,
     /// Path to the generated `xtoolbox-app-SHA256SUMS` file.
@@ -65,6 +73,8 @@ pub struct SignDesktopReport {
 pub struct VerifyDesktopOptions {
     /// Directory containing desktop archives, `xtoolbox-app-SHA256SUMS`, and its signature.
     pub dir: PathBuf,
+    /// Expected release `SemVer` version bound inside `xtoolbox-app-SHA256SUMS.minisig`.
+    pub expected_version: String,
     /// Base64 minisign public key used to verify `xtoolbox-app-SHA256SUMS.minisig`.
     pub pubkey: String,
     /// When `true`, requires all four canonical platform targets to be present.
@@ -76,6 +86,8 @@ pub struct VerifyDesktopOptions {
 pub struct VerifyDesktopReport {
     /// Verified desktop directory.
     pub dir: PathBuf,
+    /// Authenticated release `SemVer` version from `xtoolbox-app-SHA256SUMS.minisig`.
+    pub version: String,
     /// Sorted list of verified platform targets.
     pub verified_targets: Vec<String>,
     /// Number of archive entries recorded in `xtoolbox-app-SHA256SUMS`.
@@ -102,16 +114,27 @@ fn is_forbidden_apple_artifact(name: &str) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("xip") || ext.eq_ignore_ascii_case("dmg"))
 }
 
+fn validate_desktop_version(version: &str) -> Result<(), ReleaseError> {
+    validate_version_str(version)?;
+    if !is_valid_semver(version) {
+        return Err(ReleaseError::InvalidArgument(format!(
+            "desktop release version '{version}' is not valid SemVer"
+        )));
+    }
+    Ok(())
+}
+
 /// Aggregates `xtoolbox-app-<os>-<arch>.tar.gz` archives from `options.artifacts_dir`,
-/// writes `xtoolbox-app-SHA256SUMS` + `xtoolbox-app-SHA256SUMS.minisig` into
-/// `options.out_dir`, and self-verifies the output directory.
+/// writes `xtoolbox-app-SHA256SUMS` + version-bound `xtoolbox-app-SHA256SUMS.minisig`
+/// into `options.out_dir`, and self-verifies the output directory.
 ///
 /// # Errors
 ///
-/// Returns [`ReleaseError`] on unsafe symlinks, Apple `.xip`/`.dmg` artifacts,
-/// unexpected files, missing targets, 0-byte or oversized archives, key loading or
-/// signing errors, or self-verification failures.
+/// Returns [`ReleaseError`] on invalid `SemVer`, unsafe symlinks, Apple `.xip`/`.dmg`
+/// artifacts, unexpected files, missing targets, 0-byte or oversized archives, key
+/// loading or signing errors, or self-verification failures.
 pub fn run_sign_desktop(options: &SignDesktopOptions) -> Result<SignDesktopReport, ReleaseError> {
+    validate_desktop_version(&options.version)?;
     refuse_symlink_if_present(&options.artifacts_dir, "desktop artifacts directory")?;
     refuse_symlink_if_present(&options.out_dir, "desktop output directory")?;
 
@@ -123,6 +146,7 @@ pub fn run_sign_desktop(options: &SignDesktopOptions) -> Result<SignDesktopRepor
     let (signature_text, public_key_base64, verify_key) = sign_desktop_sums(
         &secret_key,
         sums_text.as_bytes(),
+        &options.version,
         options.require_production_pubkey,
     )?;
 
@@ -135,12 +159,14 @@ pub fn run_sign_desktop(options: &SignDesktopOptions) -> Result<SignDesktopRepor
 
     let verified = run_verify_desktop(&VerifyDesktopOptions {
         dir: options.out_dir.clone(),
+        expected_version: options.version.clone(),
         pubkey: verify_key,
         require_all_targets: options.require_all_targets,
     })?;
 
     Ok(SignDesktopReport {
         out_dir: options.out_dir.clone(),
+        version: verified.version,
         targets: verified.verified_targets,
         sha256sums_path,
         sha256sums_signature_path,
@@ -150,19 +176,22 @@ pub fn run_sign_desktop(options: &SignDesktopOptions) -> Result<SignDesktopRepor
 }
 
 /// Verifies a desktop release directory containing `xtoolbox-app-<os>-<arch>.tar.gz`
-/// archives, `xtoolbox-app-SHA256SUMS`, and `xtoolbox-app-SHA256SUMS.minisig`.
+/// archives, `xtoolbox-app-SHA256SUMS`, and version-bound `xtoolbox-app-SHA256SUMS.minisig`.
 ///
 /// # Errors
 ///
-/// Returns [`ReleaseError`] on symlinks, unexpected files, invalid or mismatched
-/// signatures, malformed checksums, missing targets, or archive digest mismatches.
+/// Returns [`ReleaseError`] on invalid expected `SemVer`, symlinks, unexpected files,
+/// invalid or version-mismatched signatures, malformed checksums, missing targets,
+/// or archive digest mismatches.
 pub fn run_verify_desktop(
     options: &VerifyDesktopOptions,
 ) -> Result<VerifyDesktopReport, ReleaseError> {
+    validate_desktop_version(&options.expected_version)?;
     refuse_symlink_if_present(&options.dir, "desktop release directory")?;
 
     let dir_archives = scan_desktop_verify_dir(&options.dir)?;
-    let sums = read_and_verify_desktop_sums(&options.dir, &options.pubkey)?;
+    let (version, sums) =
+        read_and_verify_desktop_sums(&options.dir, &options.pubkey, &options.expected_version)?;
 
     let sum_archives: BTreeSet<String> = sums.keys().cloned().collect();
     if dir_archives != sum_archives {
@@ -177,6 +206,7 @@ pub fn run_verify_desktop(
     let verified_targets = verify_desktop_tarballs(&options.dir, &sums)?;
     Ok(VerifyDesktopReport {
         dir: options.dir.clone(),
+        version,
         verified_targets,
         sha256sums_entries: sums.len(),
         sha256sums_signature_path: options.dir.join(DESKTOP_SUMS_SIG_FILENAME),
@@ -276,6 +306,7 @@ fn build_desktop_sums(
 fn sign_desktop_sums(
     secret_key: &RedactedSecretKey,
     sums: &[u8],
+    version: &str,
     require_production_pubkey: bool,
 ) -> Result<(String, String, String), ReleaseError> {
     let pk = PublicKey::from_secret_key(&secret_key.0)
@@ -286,11 +317,12 @@ fn sign_desktop_sums(
             "signing key public key does not match compiled-in PRODUCTION_MINISIGN_PUBKEY",
         )));
     }
+    let trusted_comment = format!("{DESKTOP_TRUSTED_COMMENT_PREFIX}{version}");
     let sig_text = minisign::sign(
         Some(&pk),
         &secret_key.0,
         Cursor::new(sums),
-        Some("xtoolbox desktop SHA256SUMS"),
+        Some(&trusted_comment),
         Some("xtoolbox desktop checksum signature"),
     )
     .map_err(|err| ReleaseError::Crypto(format!("sign {DESKTOP_SUMS_FILENAME}: {err}")))?
@@ -301,8 +333,36 @@ fn sign_desktop_sums(
     } else {
         pubkey_b64.clone()
     };
-    verify_sha256sums_signature(sums, &sig_text, &verify_key)?;
+    verify_desktop_sums_signature(sums, &sig_text, &verify_key, version)?;
     Ok((sig_text, pubkey_b64, verify_key))
+}
+
+fn verify_desktop_sums_signature(
+    sums: &[u8],
+    signature: &str,
+    pubkey: &str,
+    expected_version: &str,
+) -> Result<String, ReleaseError> {
+    if !signature.starts_with("untrusted comment: ") || signature.lines().count() != 4 {
+        return Err(ReleaseError::VerificationFailed(format!(
+            "malformed {DESKTOP_SUMS_SIG_FILENAME}"
+        )));
+    }
+    let comment =
+        verify_minisign_and_extract_trusted_comment(sums, signature, pubkey).map_err(|err| {
+            ReleaseError::VerificationFailed(format!("invalid {DESKTOP_SUMS_SIG_FILENAME}: {err}"))
+        })?;
+    let Some(signed_ver) = comment.strip_prefix(DESKTOP_TRUSTED_COMMENT_PREFIX) else {
+        return Err(ReleaseError::VerificationFailed(String::from(
+            "desktop signature missing version-bound trusted comment",
+        )));
+    };
+    if signed_ver != expected_version {
+        return Err(ReleaseError::VerificationFailed(format!(
+            "desktop signature version '{signed_ver}' does not match expected release version '{expected_version}'"
+        )));
+    }
+    Ok(signed_ver.to_owned())
 }
 
 fn write_desktop_bundle(
@@ -393,7 +453,8 @@ fn classify_desktop_verify_entry(
 fn read_and_verify_desktop_sums(
     dir: &Path,
     pubkey: &str,
-) -> Result<BTreeMap<String, String>, ReleaseError> {
+    expected_version: &str,
+) -> Result<(String, BTreeMap<String, String>), ReleaseError> {
     let sums_path = dir.join(DESKTOP_SUMS_FILENAME);
     let sig_path = dir.join(DESKTOP_SUMS_SIG_FILENAME);
     refuse_symlink_if_present(&sums_path, DESKTOP_SUMS_FILENAME)?;
@@ -406,8 +467,10 @@ fn read_and_verify_desktop_sums(
     let sig_text = std::str::from_utf8(&sig_bytes).map_err(|err| {
         ReleaseError::VerificationFailed(format!("{DESKTOP_SUMS_SIG_FILENAME} is not UTF-8: {err}"))
     })?;
-    verify_sha256sums_signature(&sums_bytes, sig_text, pubkey)?;
-    parse_desktop_sha256sums(&sums_bytes)
+    let signed_version =
+        verify_desktop_sums_signature(&sums_bytes, sig_text, pubkey, expected_version)?;
+    let map = parse_desktop_sha256sums(&sums_bytes)?;
+    Ok((signed_version, map))
 }
 
 fn parse_desktop_sha256sums(bytes: &[u8]) -> Result<BTreeMap<String, String>, ReleaseError> {
@@ -514,7 +577,10 @@ mod tests {
         }
     }
 
-    fn setup_signed_four_target_bundle(root: &Path) -> (KeygenReport, PathBuf, PathBuf) {
+    fn setup_signed_four_target_bundle(
+        root: &Path,
+        version: &str,
+    ) -> (KeygenReport, PathBuf, PathBuf) {
         let keys = run_keygen(&KeygenOptions {
             out_dir: root.join("keys"),
             force: false,
@@ -526,26 +592,30 @@ mod tests {
         let report = run_sign_desktop(&SignDesktopOptions {
             artifacts_dir: staged.clone(),
             out_dir: out.clone(),
+            version: version.to_owned(),
             secret_key: SecretKeySource::File(keys.secret_key_path.clone()),
             require_production_pubkey: false,
             require_all_targets: true,
         })
         .unwrap();
         assert!(report.ok);
+        assert_eq!(report.version, version);
         (keys, staged, out)
     }
 
     #[test]
     fn sign_and_verify_desktop_four_target_roundtrip() {
         let dir = TempDir::new().unwrap();
-        let (keys, _staged, out) = setup_signed_four_target_bundle(dir.path());
+        let (keys, _staged, out) = setup_signed_four_target_bundle(dir.path(), "0.1.0-nightly.1");
         let verified = run_verify_desktop(&VerifyDesktopOptions {
             dir: out.clone(),
+            expected_version: String::from("0.1.0-nightly.1"),
             pubkey: keys.public_key_base64,
             require_all_targets: true,
         })
         .unwrap();
         assert!(verified.ok);
+        assert_eq!(verified.version, "0.1.0-nightly.1");
         assert_eq!(verified.sha256sums_entries, 4);
         assert_eq!(
             verified.verified_targets,
@@ -573,6 +643,7 @@ mod tests {
         let err = run_sign_desktop(&SignDesktopOptions {
             artifacts_dir: partial.clone(),
             out_dir: dir.path().join("out"),
+            version: String::from("0.1.0"),
             secret_key: SecretKeySource::File(keys.secret_key_path.clone()),
             require_production_pubkey: false,
             require_all_targets: true,
@@ -584,6 +655,7 @@ mod tests {
         let dmg_err = run_sign_desktop(&SignDesktopOptions {
             artifacts_dir: partial,
             out_dir: dir.path().join("out2"),
+            version: String::from("0.1.0"),
             secret_key: SecretKeySource::File(keys.secret_key_path),
             require_production_pubkey: false,
             require_all_targets: false,
@@ -595,7 +667,7 @@ mod tests {
     #[test]
     fn verify_desktop_rejects_tampering_wrong_pubkey_stray_file_and_missing_target() {
         let dir = TempDir::new().unwrap();
-        let (keys, _staged, out) = setup_signed_four_target_bundle(dir.path());
+        let (keys, _staged, out) = setup_signed_four_target_bundle(dir.path(), "0.1.0");
         let other = run_keygen(&KeygenOptions {
             out_dir: dir.path().join("other-keys"),
             force: false,
@@ -604,6 +676,7 @@ mod tests {
 
         let wrong_key = run_verify_desktop(&VerifyDesktopOptions {
             dir: out.clone(),
+            expected_version: String::from("0.1.0"),
             pubkey: other.public_key_base64,
             require_all_targets: true,
         })
@@ -615,6 +688,7 @@ mod tests {
         fs::write(stray.join("unexpected.txt"), b"x").unwrap();
         let stray_err = run_verify_desktop(&VerifyDesktopOptions {
             dir: stray,
+            expected_version: String::from("0.1.0"),
             pubkey: keys.public_key_base64.clone(),
             require_all_targets: false,
         })
@@ -626,6 +700,7 @@ mod tests {
         fs::write(out.join("xtoolbox-app-linux-x86_64.tar.gz"), b"tampered").unwrap();
         let tamper_err = run_verify_desktop(&VerifyDesktopOptions {
             dir: out,
+            expected_version: String::from("0.1.0"),
             pubkey: keys.public_key_base64,
             require_all_targets: true,
         })
@@ -636,7 +711,7 @@ mod tests {
     }
 
     #[test]
-    fn verify_desktop_rejects_partial_signed_bundle_when_all_targets_required() {
+    fn verify_desktop_rejects_partial_signed_bundle_and_version_replay() {
         let dir = TempDir::new().unwrap();
         let keys = run_keygen(&KeygenOptions {
             out_dir: dir.path().join("keys"),
@@ -649,6 +724,7 @@ mod tests {
         let report = run_sign_desktop(&SignDesktopOptions {
             artifacts_dir: partial,
             out_dir: out.clone(),
+            version: String::from("0.1.0"),
             secret_key: SecretKeySource::File(keys.secret_key_path),
             require_production_pubkey: false,
             require_all_targets: false,
@@ -656,8 +732,22 @@ mod tests {
         .unwrap();
         assert_eq!(report.targets, vec!["linux-x86_64", "macos-aarch64"]);
 
+        let replay_err = run_verify_desktop(&VerifyDesktopOptions {
+            dir: out.clone(),
+            expected_version: String::from("0.2.0"),
+            pubkey: keys.public_key_base64.clone(),
+            require_all_targets: false,
+        })
+        .unwrap_err();
+        assert!(matches!(
+            replay_err,
+            ReleaseError::VerificationFailed(msg)
+                if msg.contains("0.1.0") && msg.contains("0.2.0")
+        ));
+
         let err = run_verify_desktop(&VerifyDesktopOptions {
             dir: out,
+            expected_version: String::from("0.1.0"),
             pubkey: keys.public_key_base64,
             require_all_targets: true,
         })
@@ -665,5 +755,40 @@ mod tests {
         assert!(
             matches!(err, ReleaseError::VerificationFailed(msg) if msg.contains("linux-aarch64"))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_desktop_rejects_dmg_and_symlink_entries() {
+        let dir = TempDir::new().unwrap();
+        let (keys, _staged, out) = setup_signed_four_target_bundle(dir.path(), "0.1.0");
+
+        let dmg_dir = dir.path().join("dmg-dir");
+        fs::create_dir_all(&dmg_dir).unwrap();
+        fs::write(dmg_dir.join("Simulator.dmg"), b"apple").unwrap();
+        let dmg_err = run_verify_desktop(&VerifyDesktopOptions {
+            dir: dmg_dir,
+            expected_version: String::from("0.1.0"),
+            pubkey: keys.public_key_base64.clone(),
+            require_all_targets: false,
+        })
+        .unwrap_err();
+        assert!(
+            matches!(dmg_err, ReleaseError::VerificationFailed(msg) if msg.contains("ADR-002"))
+        );
+
+        std::os::unix::fs::symlink(
+            out.join("xtoolbox-app-linux-x86_64.tar.gz"),
+            out.join("link.tar.gz"),
+        )
+        .unwrap();
+        let sym_err = run_verify_desktop(&VerifyDesktopOptions {
+            dir: out,
+            expected_version: String::from("0.1.0"),
+            pubkey: keys.public_key_base64,
+            require_all_targets: true,
+        })
+        .unwrap_err();
+        assert!(matches!(sym_err, ReleaseError::PathUnsafe { .. }));
     }
 }

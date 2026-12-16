@@ -21,6 +21,7 @@ const BUCKET_RE = /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/;
 const INSTALL_SH_MAX_BYTES = 262_144;
 const LATEST_MAX_BYTES = 1_024;
 const MANIFEST_MAX_BYTES = 1_048_576;
+const MINISIG_MAX_BYTES = 4_096;
 
 const IMMUTABLE_CC = "public, max-age=31536000, immutable, no-transform";
 const MANIFEST_CC = "public, max-age=60, must-revalidate, no-transform";
@@ -104,6 +105,29 @@ function matchDesktopFile(name) {
     }
   }
   return null;
+}
+
+function assertDesktopSignatureVersion(sigPath, statSize, expectedVersion) {
+  if (statSize === 0 || statSize > MINISIG_MAX_BYTES) {
+    throw new Error(`Desktop signature '${sigPath}' size ${statSize} is out of bounds`);
+  }
+  const text = fs.readFileSync(sigPath, "utf8");
+  const trimmed = text.replace(/\r?\n$/, "");
+  const lines = trimmed.split(/\r?\n/);
+  if (
+    lines.length !== 4 ||
+    !lines[0].startsWith("untrusted comment: ") ||
+    !lines[2].startsWith("trusted comment: ")
+  ) {
+    throw new Error(`Desktop signature '${sigPath}' is missing trusted comment metadata`);
+  }
+  const commentLine = lines[2];
+  const expectedLine = `trusted comment: xtoolbox-desktop:${expectedVersion}`;
+  if (commentLine !== expectedLine) {
+    throw new Error(
+      `Desktop signature '${sigPath}' metadata '${commentLine}' does not match release version '${expectedVersion}'`,
+    );
+  }
 }
 
 function validateVersion(version) {
@@ -293,6 +317,9 @@ export function buildPublishPlan({
       }
       const localPath = path.join(resolvedDesktopDir, entry.name);
       const stat = assertRegularFile(localPath, entry.name);
+      if (matched.remoteName === "xtoolbox-app-SHA256SUMS.minisig") {
+        assertDesktopSignatureVersion(localPath, stat.size, version);
+      }
       uploads.push({
         phase: "immutable",
         key: `releases/${version}/${matched.remoteName}`,
@@ -304,6 +331,16 @@ export function buildPublishPlan({
     }
     if (desktopTarballCount === 0) {
       throw new Error(`No desktop tarballs found in '${resolvedDesktopDir}'`);
+    }
+    if (!seenDesktopKeys.has("xtoolbox-app-SHA256SUMS")) {
+      throw new Error(
+        `Desktop directory '${resolvedDesktopDir}' is missing required xtoolbox-app-SHA256SUMS`,
+      );
+    }
+    if (!seenDesktopKeys.has("xtoolbox-app-SHA256SUMS.minisig")) {
+      throw new Error(
+        `Desktop directory '${resolvedDesktopDir}' is missing required xtoolbox-app-SHA256SUMS.minisig`,
+      );
     }
   }
 

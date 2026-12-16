@@ -1,6 +1,6 @@
 {
   "version": "0.1.0",
-  "min_version_to_apply": "0.1.0",
+  "min_version_to_apply": "0.1.0-0",
   "published_at": null,
   "release_base_url": "https://xtoolbox.dev/releases",
   "xtoolbox_targets": [

@@ -34,10 +34,10 @@ Usage:
   xtoolbox-release verify-release --dir <release-dir> --channel <stable|nightly>
       (--pubkey <base64> | --use-production-pubkey)
       [--verify-binary-format] [--require-static-linux] [--allow-loopback-http] [--json]
-  xtoolbox-release sign-desktop --artifacts-dir <dir> --out-dir <dir>
+  xtoolbox-release sign-desktop --artifacts-dir <dir> --out-dir <dir> --version <semver>
       (--secret-key <path> | --secret-key-env <VAR>)
       [--require-production-pubkey] [--require-all-targets] [--json]
-  xtoolbox-release verify-desktop --dir <desktop-dir>
+  xtoolbox-release verify-desktop --dir <desktop-dir> --expected-version <semver>
       (--pubkey <base64> | --use-production-pubkey)
       [--require-all-targets] [--json]
   xtoolbox-release promote --from-dir <nightly-dir> --out-dir <stable-dir>
@@ -241,7 +241,8 @@ fn execute_sign_desktop(
 ) -> Result<(), ReleaseError> {
     let report = run_sign_desktop(options)?;
     let text = format!(
-        "signed desktop bundle ({} targets) -> {}",
+        "signed desktop bundle {} ({} targets) -> {}",
+        report.version,
         report.targets.len(),
         report.sha256sums_signature_path.display()
     );
@@ -255,7 +256,8 @@ fn execute_verify_desktop(
 ) -> Result<(), ReleaseError> {
     let report = run_verify_desktop(options)?;
     let text = format!(
-        "verified desktop bundle ({} archives, signed xtoolbox-app-SHA256SUMS) in {}",
+        "verified desktop bundle {} ({} archives, signed xtoolbox-app-SHA256SUMS) in {}",
+        report.version,
         report.verified_targets.len(),
         report.dir.display()
     );
@@ -655,7 +657,7 @@ fn parse_verify_release(args: &[String]) -> Result<ParsedCommand, ReleaseError> 
     finish_verify_release(
         dir,
         channel,
-        resolve_verify_pubkey(pubkey, use_production_pubkey)?,
+        resolve_verify_pubkey("verify-release", pubkey, use_production_pubkey)?,
         &flags,
         json,
     )
@@ -665,6 +667,7 @@ fn parse_verify_release(args: &[String]) -> Result<ParsedCommand, ReleaseError> 
 struct SignDesktopFlags {
     artifacts_dir: Option<PathBuf>,
     out_dir: Option<PathBuf>,
+    version: Option<String>,
     secret_key_file: Option<PathBuf>,
     secret_key_env: Option<String>,
     require_production_pubkey: bool,
@@ -685,6 +688,7 @@ fn parse_sign_desktop(args: &[String]) -> Result<ParsedCommand, ReleaseError> {
                 b.artifacts_dir = Some(PathBuf::from(next_flag_value(args, &mut idx, arg)?));
             }
             "--out-dir" => b.out_dir = Some(PathBuf::from(next_flag_value(args, &mut idx, arg)?)),
+            "--version" => b.version = Some(next_flag_value(args, &mut idx, arg)?.to_owned()),
             "--secret-key" => {
                 b.secret_key_file = Some(PathBuf::from(next_flag_value(args, &mut idx, arg)?));
             }
@@ -713,11 +717,17 @@ fn finish_sign_desktop(b: SignDesktopFlags) -> Result<ParsedCommand, ReleaseErro
             "sign-desktop requires --out-dir <dir>",
         )));
     };
+    let Some(version) = b.version else {
+        return Err(ReleaseError::InvalidArgument(String::from(
+            "sign-desktop requires --version <semver>",
+        )));
+    };
     let secret_key = resolve_secret_key("sign-desktop", b.secret_key_file, b.secret_key_env)?;
     Ok(ParsedCommand::SignDesktop {
         options: SignDesktopOptions {
             artifacts_dir,
             out_dir,
+            version,
             secret_key,
             require_production_pubkey: b.require_production_pubkey,
             require_all_targets: b.require_all_targets,
@@ -728,6 +738,7 @@ fn finish_sign_desktop(b: SignDesktopFlags) -> Result<ParsedCommand, ReleaseErro
 
 fn parse_verify_desktop(args: &[String]) -> Result<ParsedCommand, ReleaseError> {
     let mut dir: Option<PathBuf> = None;
+    let mut expected_version: Option<String> = None;
     let mut pubkey: Option<String> = None;
     let mut use_production_pubkey = false;
     let mut require_all_targets = false;
@@ -741,6 +752,9 @@ fn parse_verify_desktop(args: &[String]) -> Result<ParsedCommand, ReleaseError> 
             "--require-all-targets" => require_all_targets = true,
             "--json" => json = true,
             "--dir" => dir = Some(PathBuf::from(next_flag_value(args, &mut idx, arg)?)),
+            "--expected-version" => {
+                expected_version = Some(next_flag_value(args, &mut idx, arg)?.to_owned());
+            }
             "--pubkey" => pubkey = Some(next_flag_value(args, &mut idx, arg)?.to_owned()),
             other => {
                 return Err(ReleaseError::InvalidArgument(format!(
@@ -756,10 +770,16 @@ fn parse_verify_desktop(args: &[String]) -> Result<ParsedCommand, ReleaseError> 
             "verify-desktop requires --dir <desktop-dir>",
         )));
     };
-    let resolved_pubkey = resolve_verify_pubkey(pubkey, use_production_pubkey)?;
+    let Some(expected_version) = expected_version else {
+        return Err(ReleaseError::InvalidArgument(String::from(
+            "verify-desktop requires --expected-version <semver>",
+        )));
+    };
+    let resolved_pubkey = resolve_verify_pubkey("verify-desktop", pubkey, use_production_pubkey)?;
     Ok(ParsedCommand::VerifyDesktop {
         options: VerifyDesktopOptions {
             dir,
+            expected_version,
             pubkey: resolved_pubkey,
             require_all_targets,
         },
@@ -785,6 +805,7 @@ fn resolve_secret_key(
 }
 
 fn resolve_verify_pubkey(
+    command: &str,
     explicit: Option<String>,
     use_production: bool,
 ) -> Result<String, ReleaseError> {
@@ -794,8 +815,8 @@ fn resolve_verify_pubkey(
         (Some(_), true) => Err(ReleaseError::InvalidArgument(String::from(
             "pass either --pubkey or --use-production-pubkey, not both",
         ))),
-        (None, false) => Err(ReleaseError::InvalidArgument(String::from(
-            "verify-release requires --pubkey <base64> or --use-production-pubkey",
+        (None, false) => Err(ReleaseError::InvalidArgument(format!(
+            "{command} requires --pubkey <base64> or --use-production-pubkey"
         ))),
     }
 }
@@ -961,7 +982,7 @@ fn finish_promote(b: PromoteFlags) -> Result<ParsedCommand, ReleaseError> {
             "promote requires --out-dir <stable-dir>",
         )));
     };
-    let verify_pubkey = resolve_verify_pubkey(b.pubkey, b.use_production_pubkey)?;
+    let verify_pubkey = resolve_verify_pubkey("promote", b.pubkey, b.use_production_pubkey)?;
     let secret_key = resolve_secret_key("promote", b.secret_key_file, b.secret_key_env)?;
     Ok(ParsedCommand::Promote {
         options: PromoteReleaseOptions {
@@ -1489,22 +1510,45 @@ mod tests {
             staged.to_str().unwrap(),
             "--out-dir",
             out_dir.to_str().unwrap(),
+            "--version",
+            "0.1.0-nightly.1",
             "--secret-key",
             kg["secret_key_path"].as_str().unwrap(),
             "--require-all-targets",
             "--json",
         ]);
         assert_eq!(signed["ok"], true);
+        assert_eq!(signed["version"], "0.1.0-nightly.1");
         let verified = run_json_ok(&[
             "verify-desktop",
             "--dir",
             out_dir.to_str().unwrap(),
+            "--expected-version",
+            "0.1.0-nightly.1",
             "--pubkey",
             kg["public_key_base64"].as_str().unwrap(),
             "--require-all-targets",
             "--json",
         ]);
         assert_eq!(verified["ok"], true);
+        assert_eq!(verified["version"], "0.1.0-nightly.1");
         assert_eq!(verified["sha256sums_entries"], 4);
+
+        let mut bad_out = Vec::new();
+        let mut bad_err = Vec::new();
+        let code = run_args(
+            &vec_args(&[
+                "verify-desktop",
+                "--dir",
+                out_dir.to_str().unwrap(),
+                "--expected-version",
+                "0.2.0",
+                "--pubkey",
+                kg["public_key_base64"].as_str().unwrap(),
+            ]),
+            &mut bad_out,
+            &mut bad_err,
+        );
+        assert_eq!(code, ExitCode::FAILURE);
     }
 }
