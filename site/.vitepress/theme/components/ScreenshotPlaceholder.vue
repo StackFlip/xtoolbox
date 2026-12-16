@@ -94,7 +94,7 @@ const shortDropPath = computed(() => `site/screenshots/${props.slug}.png`)
         :loading="eager ? 'eager' : 'lazy'"
         :fetchpriority="eager ? 'high' : 'auto'"
         class="xt-shot-img"
-        :style="{ aspectRatio: aspect }"
+        :style="{ aspectRatio: `${intrinsicWidth} / ${intrinsicHeight}` }"
       />
 
       <div v-else class="xt-shot-stage" :style="{ aspectRatio: aspect }">
