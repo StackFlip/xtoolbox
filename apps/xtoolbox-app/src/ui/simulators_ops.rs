@@ -285,15 +285,13 @@ pub fn effective_apps_filter(
     explicit.unwrap_or_else(|| default_apps_filter(apps))
 }
 
-/// Applies the result of `sim.listapps` without clobbering an explicit filter choice in `apps_filter`.
+/// Applies the result of `sim.listapps` without touching the user's explicit filter choice.
 pub fn apply_apps_load_result(
     apps_state: &mut DeviceAppsLoadState,
-    apps_filter: &mut Option<InstalledAppsFilter>,
     result: Result<Vec<SimInstalledApp>, String>,
 ) {
     match result {
         Ok(apps) => {
-            let _ = apps_filter;
             *apps_state = DeviceAppsLoadState::Ready(apps);
         }
         Err(err) => {
@@ -1043,25 +1041,19 @@ mod tests {
             installed_app("com.apple.Preferences", "Settings", SimAppType::System),
         ];
 
-        let mut explicit_filter: Option<InstalledAppsFilter> = None;
         let mut apps_state = DeviceAppsLoadState::Loading;
-        apply_apps_load_result(
-            &mut apps_state,
-            &mut explicit_filter,
-            Ok(user_only.to_vec()),
-        );
+        apply_apps_load_result(&mut apps_state, Ok(user_only.to_vec()));
         assert_eq!(
-            effective_apps_filter(explicit_filter, &user_only),
+            effective_apps_filter(None, &user_only),
             InstalledAppsFilter::All
         );
         assert_eq!(
-            effective_apps_filter(explicit_filter, &mixed),
+            effective_apps_filter(None, &mixed),
             InstalledAppsFilter::User
         );
 
-        explicit_filter = Some(InstalledAppsFilter::All);
-        apply_apps_load_result(&mut apps_state, &mut explicit_filter, Ok(mixed.to_vec()));
-        assert_eq!(explicit_filter, Some(InstalledAppsFilter::All));
+        let explicit_filter = Some(InstalledAppsFilter::All);
+        apply_apps_load_result(&mut apps_state, Ok(mixed.to_vec()));
         assert_eq!(
             effective_apps_filter(explicit_filter, &mixed),
             InstalledAppsFilter::All

@@ -40,7 +40,7 @@ use crate::ui::simulators_catalog::{
     creator_models_for_family, filter_sim_devices, pool_contains_lease,
     render_dynamic_device_model_picker, render_filtered_empty_card, render_pool_section_rows,
     render_pool_unavailable_row, render_sim_filter_bar, resolve_creator_device_models,
-    resolve_new_simulator_name_for_model, resolve_selected_creator_model, visible_creator_models,
+    resolve_new_simulator_name_for_model, resolve_selected_creator_model,
 };
 use crate::ui::simulators_ops::{
     AppsPostRunAction, CloneDrawerProps, DeviceAppsLoadState, DeviceDrawer, InstalledAppsFilter,
@@ -299,9 +299,9 @@ impl AppShellWindow {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    client.fetch_simulators_snapshot(is_macos).map_err(|err| {
-                        format_sim_error_for_user(&SimErrorContext::DeviceAction, &err)
-                    })
+                    client
+                        .fetch_simulators_snapshot(is_macos)
+                        .map_err(|err| format_sim_error_for_user(&SimErrorContext::Devices, &err))
                 })
                 .await;
             drop(this.update(cx, |shell, cx| {
@@ -652,9 +652,9 @@ impl AppShellWindow {
                 .background_executor()
                 .spawn(async move {
                     if let Some(parent) = output_path.parent()
-                        && let Err(err) = std::fs::create_dir_all(parent)
+                        && std::fs::create_dir_all(parent).is_err()
                     {
-                        return Err(format!("Cannot prepare screenshots folder: {err}"));
+                        return Err(String::from("Could not prepare the screenshots folder."));
                     }
                     client.sim_screenshot(&udid, &output_path).map_err(|err| {
                         format_sim_error_for_user(&SimErrorContext::Screenshot, &err)
@@ -1106,11 +1106,7 @@ impl AppShellWindow {
                 if !still_open {
                     return;
                 }
-                apply_apps_load_result(
-                    &mut shell.sim_ui.apps_state,
-                    &mut shell.sim_ui.apps_filter,
-                    result,
-                );
+                apply_apps_load_result(&mut shell.sim_ui.apps_state, result);
                 cx.notify();
             }));
         })
@@ -1340,7 +1336,11 @@ impl AppShellWindow {
         cx.spawn_in(window, async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { client.engine_set(engine).map_err(|err| err.to_string()) })
+                .spawn(async move {
+                    client.engine_set(engine).map_err(|err| {
+                        format_sim_error_for_user(&SimErrorContext::ContainerEngine, &err)
+                    })
+                })
                 .await;
             drop(this.update_in(cx, |shell, window, cx| {
                 shell.finish_container_engine_update(res, window, cx);
@@ -1422,25 +1422,7 @@ impl AppShellWindow {
     pub(super) fn toggle_creator_models_expansion(&mut self, cx: &mut Context<'_, Self>) {
         self.sim_ui.creator_models_expansion = match self.sim_ui.creator_models_expansion {
             CreatorModelsExpansion::Compact => CreatorModelsExpansion::Expanded,
-            CreatorModelsExpansion::Expanded => {
-                let models = resolve_creator_device_models(
-                    &self.sim_ui.runtimes,
-                    self.sim_ui.selected_runtime_id.as_deref(),
-                );
-                let family_models = creator_models_for_family(&models, self.sim_ui.creator_family);
-                let compact =
-                    visible_creator_models(&family_models, CreatorModelsExpansion::Compact);
-                if !compact
-                    .iter()
-                    .any(|model| model.identifier == self.sim_ui.selected_device_type_id)
-                    && let Some(first) = compact.first()
-                {
-                    self.sim_ui
-                        .selected_device_type_id
-                        .clone_from(&first.identifier);
-                }
-                CreatorModelsExpansion::Compact
-            }
+            CreatorModelsExpansion::Expanded => CreatorModelsExpansion::Compact,
         };
         cx.notify();
     }
@@ -2469,7 +2451,12 @@ fn render_sim_service_card(
     cx: &mut Context<'_, AppShellWindow>,
 ) -> Div {
     let (title, detail) = match offline_err {
-        Some(err) => ("Background Service Unavailable", err.to_owned()),
+        Some(_) => (
+            "Background Service Unavailable",
+            String::from(
+                "Could not reach the local simulator service. Click Reconnect to try again.",
+            ),
+        ),
         None => (
             "Connecting to Background Service…",
             String::from("Waiting for the local service before querying simulators."),
@@ -3643,6 +3630,14 @@ mod tests {
         assert_eq!(
             classify_sim_unavailable(false, "socket connection refused"),
             SimUnavailableKind::BackendError
+        );
+        assert_eq!(
+            classify_sim_unavailable(false, "Could not load simulator devices."),
+            SimUnavailableKind::BackendError
+        );
+        assert_eq!(
+            classify_sim_unavailable(false, "xsim is not installed yet."),
+            SimUnavailableKind::LinuxEngineMissing
         );
     }
 

@@ -301,6 +301,10 @@ pub enum SimPoolState {
 /// Context classifying a simulator RPC error for bounded, user-facing diagnostics (`0` bools).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SimErrorContext {
+    /// Listing simulator devices (`sim.devices`).
+    Devices,
+    /// Saving Linux container engine preference (`engine.set`).
+    ContainerEngine,
     /// Installing and launching a `.app` bundle (`sim.run`).
     RunApp,
     /// Cloning a simulator device (`sim.clone`).
@@ -2532,28 +2536,38 @@ fn format_sim_config_error(context: &SimErrorContext, message: &str) -> String {
 }
 
 fn is_safe_client_validation_message(message: &str) -> bool {
-    message.starts_with("invalid simulator ")
-        || message.starts_with("unsupported file type (expected ")
-        || message.starts_with("certificate path is required for sim.keychain")
-        || message.starts_with("certificate path is not accepted for sim.keychain")
-        || matches!(
-            message,
-            "artifact path must be valid UTF-8"
-                | "invalid artifact path"
-                | "simulator bundle_id must not contain whitespace"
-                | "URL must not contain whitespace"
-                | "URL must include a scheme (for example https://)"
-                | "URL has an invalid or empty scheme"
-        )
+    matches!(
+        message,
+        "invalid simulator name"
+            | "invalid simulator device_type"
+            | "invalid simulator runtime"
+            | "invalid simulator device"
+            | "invalid simulator output_path"
+            | "invalid simulator new_name"
+            | "invalid simulator lease_id"
+            | "invalid simulator url"
+            | "invalid simulator bundle_id"
+            | "invalid simulator identifier"
+            | "unsupported file type (expected .app)"
+            | "unsupported file type (expected .cer or .crt or .pem or .der)"
+            | "certificate path is required for sim.keychain 'add-root-cert'"
+            | "certificate path is required for sim.keychain 'add-cert'"
+            | "certificate path is not accepted for sim.keychain 'reset'"
+            | "artifact path must be valid UTF-8"
+            | "invalid artifact path"
+            | "simulator bundle_id must not contain whitespace"
+            | "URL must not contain whitespace"
+            | "URL must include a scheme (for example https://)"
+            | "URL has an invalid or empty scheme"
+    )
 }
 
 fn is_missing_xsim_error(lower: &str) -> bool {
-    lower.contains("cannot locate xsim")
+    lower.starts_with("xsim is not installed")
+        || lower.contains("cannot locate xsim")
         || lower.contains("noactiveversion")
-        || (lower.contains("xsim")
-            && (lower.contains("not installed")
-                || lower.contains("no active 'xsim'")
-                || lower.contains("missing component 'xsim'")))
+        || lower.contains("no active 'xsim'")
+        || lower.contains("missing component 'xsim'")
 }
 
 fn is_unsupported_pool_error(lower: &str) -> bool {
@@ -2594,6 +2608,10 @@ fn format_sim_state_error(context: &SimErrorContext, lower: &str) -> Option<Stri
 
 fn sim_error_fallback(context: &SimErrorContext) -> String {
     match context {
+        SimErrorContext::Devices => String::from("Could not load simulator devices."),
+        SimErrorContext::ContainerEngine => {
+            String::from("Could not save container engine preference.")
+        }
         SimErrorContext::RunApp => {
             String::from("Could not install or launch that .app bundle on the simulator.")
         }
@@ -2857,12 +2875,9 @@ fn parse_sim_app_entry(
     )
     .unwrap_or(&bundle_id)
     .to_owned();
-    let version = non_empty_display_value(
-        app_obj
-            .get("CFBundleShortVersionString")
-            .or_else(|| app_obj.get("CFBundleVersion"))
-            .or_else(|| app_obj.get("version")),
-    );
+    let version = non_empty_display_value(app_obj.get("CFBundleShortVersionString"))
+        .or_else(|| non_empty_display_value(app_obj.get("CFBundleVersion")))
+        .or_else(|| non_empty_display_value(app_obj.get("version")));
     let app_type = match non_empty_str(
         app_obj
             .get("ApplicationType")
@@ -2976,25 +2991,25 @@ fn match_expected_field(
             message: format!("missing '{field_label}' in {context}"),
         });
     }
-    if let Some((key, value)) = keys
-        .iter()
-        .find_map(|key| obj.get(*key).filter(|v| !v.is_null()).map(|v| (*key, v)))
-    {
-        let returned = value
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| CoreError::Json {
-                context,
-                message: format!("'{key}' must be a non-empty string"),
-            })?;
-        if returned != clean_expected {
-            return Err(CoreError::Json {
-                context,
-                message: format!("mismatched '{key}' in response"),
-            });
+    for &key in keys {
+        if let Some(value) = obj.get(key)
+            && !value.is_null()
+        {
+            let returned = value
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| CoreError::Json {
+                    context,
+                    message: format!("'{key}' must be a non-empty string"),
+                })?;
+            if returned != clean_expected {
+                return Err(CoreError::Json {
+                    context,
+                    message: format!("mismatched '{key}' in response"),
+                });
+            }
         }
-        return Ok(returned.to_owned());
     }
     Ok(clean_expected.to_owned())
 }
@@ -4396,6 +4411,7 @@ mod tests {
             json!({ "lease_id": "L-9", "released": false }),
             json!({ "lease_id": "L-9" }),
             json!({ "lease_id": "L-9", "released": true }),
+            json!({ "lease_id": "L-1", "leaseId": "L-OTHER", "released": true }),
         ] {
             assert!(parse_sim_pool_release_json(&bad, "L-1").is_err(), "{bad}");
         }
@@ -4415,6 +4431,7 @@ mod tests {
             json!({ "terminated": false, "device": "U1", "bundle_id": "dev.Demo" }),
             json!({ "terminated": true, "device": "OTHER", "bundle_id": "dev.Demo" }),
             json!({ "terminated": true, "device": "U1", "bundle_id": "other.App" }),
+            json!({ "terminated": true, "device": "U1", "bundle_id": "dev.Demo", "bundleId": "other.App" }),
         ] {
             assert!(parse_sim_terminate_json(&bad, "U1", "dev.Demo").is_err());
         }
@@ -4442,23 +4459,30 @@ mod tests {
                     "ApplicationType": "User",
                     "CFBundleDisplayName": "NumVer",
                     "CFBundleVersion": 18
+                },
+                "dev.stackflip.EmptyShort": {
+                    "ApplicationType": "User",
+                    "CFBundleDisplayName": "EmptyShort",
+                    "CFBundleShortVersionString": "",
+                    "CFBundleVersion": 24
                 }
             }
         }))
         .unwrap();
-        assert_eq!(apps.len(), 1);
-        assert_eq!(apps[0].version.as_deref(), Some("18"));
+        assert_eq!(apps.len(), 2);
+        assert_eq!(apps[0].version.as_deref(), Some("24"));
+        assert_eq!(apps[1].version.as_deref(), Some("18"));
     }
 
     #[test]
     fn format_sim_error_for_user_sanitizes_internal_paths_and_tokens() {
         let leaked = CoreError::ConfigInvalid {
             message: String::from(
-                "/mnt/DATA/xsim/prefix Cookie: myacinfo=SECRET https://auth.apple.com?t=abc",
+                "/var/lib/private/internal/prefix Cookie: myacinfo=SECRET https://auth.apple.com?t=abc",
             ),
         };
         let msg = format_sim_error_for_user(&SimErrorContext::RunApp, &leaked);
-        assert!(!msg.contains("/mnt/DATA"));
+        assert!(!msg.contains("/var/lib/private"));
         assert!(!msg.contains("myacinfo"));
         assert!(!msg.contains("SECRET"));
         assert!(!msg.to_ascii_lowercase().contains("daemon"));
@@ -4495,13 +4519,50 @@ mod tests {
             "URL must include a scheme (for example https://)"
         );
         let rt_msg = format_sim_error_for_user(&SimErrorContext::Runtimes, &leaked);
-        assert!(!rt_msg.contains("/mnt/DATA") && rt_msg.contains("runtimes"));
+        assert!(!rt_msg.contains("/var/lib/private") && rt_msg.contains("runtimes"));
         let locate_missing = CoreError::ConfigInvalid {
             message: String::from("Cannot locate xsim executable in component root"),
         };
         assert_eq!(
             format_sim_error_for_user(&SimErrorContext::DeviceAction, &locate_missing),
             "xsim is not installed yet."
+        );
+    }
+
+    #[test]
+    fn format_sim_error_for_user_blocks_prefix_spoofing_and_false_missing_xsim() {
+        let spoofed = CoreError::ConfigInvalid {
+            message: String::from("invalid simulator device /var/lib/private token=SECRET"),
+        };
+        let spoof_msg = format_sim_error_for_user(&SimErrorContext::DeviceAction, &spoofed);
+        assert!(!spoof_msg.contains("/var/lib/private"));
+        assert!(!spoof_msg.contains("SECRET"));
+        assert_eq!(spoof_msg, "Could not update simulator state.");
+
+        let runtime_missing = CoreError::ConfigInvalid {
+            message: String::from(
+                "xsim simctl list exited with 1: runtime iOS 17.5 is not installed",
+            ),
+        };
+        assert_eq!(
+            format_sim_error_for_user(&SimErrorContext::Devices, &runtime_missing),
+            "Could not load simulator devices."
+        );
+
+        let engine_missing = CoreError::ConfigInvalid {
+            message: String::from("xsim is not installed. Run 'xtoolbox install xsim'."),
+        };
+        assert_eq!(
+            format_sim_error_for_user(&SimErrorContext::Devices, &engine_missing),
+            "xsim is not installed yet."
+        );
+
+        let engine_err = CoreError::ConfigInvalid {
+            message: String::from("/var/lib/private/engine.toml permission denied"),
+        };
+        assert_eq!(
+            format_sim_error_for_user(&SimErrorContext::ContainerEngine, &engine_err),
+            "Could not save container engine preference."
         );
     }
 

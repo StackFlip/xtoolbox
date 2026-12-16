@@ -500,20 +500,31 @@ pub(super) struct CreatorModelPickerProps<'a> {
     pub(super) locked: bool,
 }
 
-/// Returns the creator model slice visible under `expansion`.
+/// Returns the creator model slice visible under `expansion`, keeping `selected_id` visible.
 #[must_use]
 pub(crate) fn visible_creator_models<'a>(
     models: &[&'a SimDeviceTypeInfo],
+    selected_id: &str,
     expansion: CreatorModelsExpansion,
 ) -> Vec<&'a SimDeviceTypeInfo> {
-    match expansion {
-        CreatorModelsExpansion::Compact => models
+    if expansion == CreatorModelsExpansion::Expanded || models.len() <= CREATOR_MODELS_COMPACT_MAX {
+        return models.to_vec();
+    }
+    let mut compact: Vec<&'a SimDeviceTypeInfo> = models
+        .iter()
+        .copied()
+        .take(CREATOR_MODELS_COMPACT_MAX)
+        .collect();
+    if !compact.iter().any(|model| model.identifier == selected_id)
+        && let Some(selected_model) = models
             .iter()
             .copied()
-            .take(CREATOR_MODELS_COMPACT_MAX)
-            .collect(),
-        CreatorModelsExpansion::Expanded => models.to_vec(),
+            .find(|model| model.identifier == selected_id)
+    {
+        let _ = compact.pop();
+        compact.push(selected_model);
     }
+    compact
 }
 
 /// Renders the optional `All | iPhone | iPad` family switcher and bounded model chips.
@@ -532,7 +543,7 @@ pub(super) fn render_dynamic_device_model_picker(
             .child("No supported device models");
     }
 
-    let shown_models = visible_creator_models(&family_models, props.expansion);
+    let shown_models = visible_creator_models(&family_models, props.selected_id, props.expansion);
     let overflows = family_models.len() > CREATOR_MODELS_COMPACT_MAX;
     let chips =
         render_creator_model_chips(&shown_models, props.selected_id, props.locked, tokens, cx);
@@ -1371,12 +1382,12 @@ mod tests {
             })
             .collect();
         let refs: Vec<&SimDeviceTypeInfo> = catalog.iter().collect();
+        let selected_late = "com.apple.CoreSimulator.SimDeviceType.iPhone-15";
+        let compact = visible_creator_models(&refs, selected_late, CreatorModelsExpansion::Compact);
+        assert_eq!(compact.len(), CREATOR_MODELS_COMPACT_MAX);
+        assert!(compact.iter().any(|m| m.identifier == selected_late));
         assert_eq!(
-            visible_creator_models(&refs, CreatorModelsExpansion::Compact).len(),
-            CREATOR_MODELS_COMPACT_MAX
-        );
-        assert_eq!(
-            visible_creator_models(&refs, CreatorModelsExpansion::Expanded).len(),
+            visible_creator_models(&refs, selected_late, CreatorModelsExpansion::Expanded).len(),
             18
         );
     }
