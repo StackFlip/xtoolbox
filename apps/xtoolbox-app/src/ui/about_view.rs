@@ -58,11 +58,11 @@ fn format_version_description(
 ) -> String {
     assert_ne!(channel, "");
     let cli = live_cli_version.map_or_else(
-        || format!("Bundled CLI v{TOOLBOX_VERSION}"),
+        || format!("Built with xtoolbox core v{TOOLBOX_VERSION}"),
         |ver| format!("xtoolbox CLI v{ver}"),
     );
     match summary {
-        Some(text) => format!("{text} · {cli}"),
+        Some(text) => format!("{} · {cli}", text.trim_end_matches('.')),
         None => format!("Ready on {channel} channel · {cli}"),
     }
 }
@@ -309,7 +309,7 @@ impl AppShellWindow {
                 cupertino_settings_group(tokens)
                     .child(cupertino_settings_row(
                         "Privacy",
-                        "Runs locally with no analytics; Apple credentials stay in your keychain",
+                        "Runs locally with no analytics; Apple session cookies stay in your keychain",
                         privacy_btn,
                         true,
                         tokens,
@@ -470,10 +470,10 @@ mod tests {
         );
         assert_eq!(
             checked,
-            "Up to date on the stable channel. · xtoolbox CLI v0.4.2"
+            "Up to date on the stable channel · xtoolbox CLI v0.4.2"
         );
         let offline = format_version_description(None, "stable", None);
-        assert!(offline.starts_with("Ready on stable channel · Bundled CLI v"));
+        assert!(offline.starts_with("Ready on stable channel · Built with xtoolbox core v"));
     }
 
     #[test]

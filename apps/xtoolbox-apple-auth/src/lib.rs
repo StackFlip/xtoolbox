@@ -14,11 +14,12 @@ use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::mpsc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use xtoolbox_core::apple_auth::{
-    AppleSessionCookies, CookiePresence, KeyringBackend as _, OsKeyring, SecretString,
+    AppleSessionCookies, CookiePresence, KeyringBackend, OsKeyring, SecretString,
     persist_session_if_supported,
 };
 use xtoolbox_core::apple_catalog::{DEFAULT_APPLE_DOWNLOADS_URL, fetch_xcode_catalog_with_session};
@@ -42,6 +43,9 @@ pub const COOKIE_PROBE_URLS: [&str; 3] = [
 ];
 
 const MAX_ACCOUNT_LABEL_BYTES: usize = 256;
+const STDIN_EOF_READ_MAX_CHUNKS: usize = 1024;
+const CATALOG_EXCHANGE_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const CATALOG_EXCHANGE_MAX_POLLS: usize = 700;
 static TEMP_PROFILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Private `0700` temporary directory tree holding transient `WebKit` session
@@ -294,24 +298,29 @@ where
 /// Spawns a detached watcher thread that sets the returned flag to `true`
 /// when stdin reaches EOF or errors (for example, when the parent closes
 /// its stdin pipe on cancel or exit).
-#[must_use]
-pub fn spawn_stdin_eof_watcher() -> Arc<AtomicBool> {
+///
+/// # Errors
+///
+/// Returns an error if the monitor thread cannot be started so callers fail
+/// closed rather than running without cancellation monitoring.
+pub fn spawn_stdin_eof_watcher() -> Result<Arc<AtomicBool>, String> {
     let cancelled = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&cancelled);
-    drop(std::thread::Builder::new().spawn(move || {
-        let mut stdin = std::io::stdin();
-        let mut buf = [0u8; 64];
-        loop {
-            match stdin.read(&mut buf) {
-                Ok(0) | Err(_) => {
-                    flag.store(true, Ordering::Release);
-                    break;
+    std::thread::Builder::new()
+        .name(String::from("stdin-eof-watch"))
+        .spawn(move || {
+            let mut stdin = std::io::stdin();
+            let mut buf = [0u8; 64];
+            for _ in 0..STDIN_EOF_READ_MAX_CHUNKS {
+                match stdin.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
                 }
-                Ok(_) => {}
             }
-        }
-    }));
-    cancelled
+            flag.store(true, Ordering::Release);
+        })
+        .map_err(|err| format!("Failed to start cancellation monitor: {err}"))?;
+    Ok(cancelled)
 }
 
 /// Returns the allowed host in lowercase when `url` is a valid HTTPS URL
@@ -416,34 +425,121 @@ pub fn merge_apple_cookies(target: &mut AppleSessionCookies, incoming: AppleSess
     }
 }
 
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+}
+
+fn run_cancellable_adc_exchange<F>(
+    cookies: &mut AppleSessionCookies,
+    cancel: Option<&AtomicBool>,
+    exchange_adc: F,
+) -> bool
+where
+    F: FnOnce(&mut AppleSessionCookies) + Send + 'static,
+{
+    if cookies.adc_download_auth.is_some() {
+        return !is_cancelled(cancel);
+    }
+    let mut worker_cookies = cookies.clone();
+    let (tx, rx) = mpsc::sync_channel::<AppleSessionCookies>(1);
+    if std::thread::Builder::new()
+        .name(String::from("adc-exchange"))
+        .spawn(move || {
+            exchange_adc(&mut worker_cookies);
+            drop(tx.send(worker_cookies));
+        })
+        .is_err()
+    {
+        return !is_cancelled(cancel);
+    }
+    for _ in 0..CATALOG_EXCHANGE_MAX_POLLS {
+        if is_cancelled(cancel) {
+            return false;
+        }
+        match rx.recv_timeout(CATALOG_EXCHANGE_POLL_INTERVAL) {
+            Ok(updated) => {
+                *cookies = updated;
+                break;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    !is_cancelled(cancel)
+}
+
 /// Exchanges/validates `myacinfo` for `ADCDownloadAuth` when absent and persists
-/// captured session cookies exclusively in [`OsKeyring`].
+/// captured session cookies via `keyring`, aborting cleanly if `cancel` flips
+/// before storage.
 ///
 /// # Errors
 ///
 /// Returns a redacted non-secret error if no download-capable cookie is held
-/// or if the host OS keyring refuses persistence.
-pub fn persist_captured_cookies(
+/// or if `keyring` refuses persistence.
+pub fn persist_captured_cookies_with<K, F>(
+    keyring: &K,
     account: &str,
     cookies: &mut AppleSessionCookies,
-) -> Result<CookiePresence, String> {
+    cancel: Option<&AtomicBool>,
+    exchange_adc: F,
+) -> Result<Option<CookiePresence>, String>
+where
+    K: KeyringBackend,
+    F: FnOnce(&mut AppleSessionCookies) + Send + 'static,
+{
+    if is_cancelled(cancel) {
+        return Ok(None);
+    }
     if !cookies.has_download_auth() {
         return Err(String::from(
             "No Apple Developer session cookie was issued by sign-in.",
         ));
     }
-    if cookies.adc_download_auth.is_none() {
-        // Best-effort catalog fetch lets developer.apple.com mint ADCDownloadAuth
-        // via Set-Cookie when the WebView session holds myacinfo.
+    if !run_cancellable_adc_exchange(cookies, cancel, exchange_adc) {
+        return Ok(None);
+    }
+    if is_cancelled(cancel) {
+        return Ok(None);
+    }
+    persist_session_if_supported(keyring, account, cookies).map_err(|err| err.to_string())?;
+    Ok(Some(cookies.presence()))
+}
+
+/// Cancellable entrypoint exchanging/validates `myacinfo` for `ADCDownloadAuth`
+/// when absent and persisting captured session cookies exclusively in [`OsKeyring`].
+///
+/// # Errors
+///
+/// Returns a redacted non-secret error if no download-capable cookie is held
+/// or if the host OS keyring refuses persistence.
+pub fn persist_captured_cookies_cancellable(
+    account: &str,
+    cookies: &mut AppleSessionCookies,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<CookiePresence>, String> {
+    let keyring = OsKeyring::from_process();
+    persist_captured_cookies_with(&keyring, account, cookies, cancel, |session| {
         drop(fetch_xcode_catalog_with_session(
             DEFAULT_APPLE_DOWNLOADS_URL,
-            cookies,
+            session,
             false,
         ));
-    }
-    let keyring = OsKeyring::from_process();
-    persist_session_if_supported(&keyring, account, cookies).map_err(|err| err.to_string())?;
-    Ok(cookies.presence())
+    })
+}
+
+/// Exchanges/validates `myacinfo` for `ADCDownloadAuth` when absent and persists
+/// captured session cookies exclusively in [`OsKeyring`].
+///
+/// # Errors
+///
+/// Returns a redacted non-secret error if no download-capable cookie is held,
+/// if persistence is cancelled, or if the host OS keyring refuses persistence.
+pub fn persist_captured_cookies(
+    account: &str,
+    cookies: &mut AppleSessionCookies,
+) -> Result<CookiePresence, String> {
+    persist_captured_cookies_cancellable(account, cookies, None)?
+        .ok_or_else(|| String::from("Sign-in cancelled before saving session."))
 }
 
 #[derive(Deserialize)]
@@ -692,5 +788,81 @@ mod tests {
         let bad_payload = b"not json secret-token-value";
         let err = parse_macos_helper_output(bad_payload).unwrap_err();
         assert!(!err.contains("secret-token-value"));
+    }
+
+    #[derive(Debug, Default)]
+    struct MockKeyring {
+        stores: std::sync::atomic::AtomicUsize,
+    }
+
+    impl KeyringBackend for MockKeyring {
+        fn availability(&self) -> xtoolbox_core::apple_auth::KeyringAvailability {
+            xtoolbox_core::apple_auth::KeyringAvailability {
+                available: true,
+                backend: "mock",
+                reason: String::from("ok"),
+            }
+        }
+
+        fn store_session(
+            &self,
+            _account: &str,
+            _cookies: &AppleSessionCookies,
+        ) -> Result<(), xtoolbox_core::CoreError> {
+            self.stores.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn load_session(
+            &self,
+            _account: &str,
+        ) -> Result<Option<AppleSessionCookies>, xtoolbox_core::CoreError> {
+            Ok(None)
+        }
+
+        fn clear_session(&self, _account: &str) -> Result<(), xtoolbox_core::CoreError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unit test creates isolated temp directory for TempWebKitProfile cleanup"
+    )]
+    fn persist_captured_cookies_aborts_before_keyring_and_after_profile_wipe_when_cancelled() {
+        let base =
+            std::env::temp_dir().join(format!("xtoolbox-auth-cancel-test-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let profile = TempWebKitProfile::create_in(&base).unwrap();
+        let root = profile.root().to_path_buf();
+        std::fs::write(profile.cookies_file(), b"sqlite-cookies").unwrap();
+        drop(profile);
+        assert!(!root.exists());
+
+        let keyring = MockKeyring::default();
+        let mut cookies = extract_apple_cookies([("myacinfo", "secret-myac")]);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::clone(&cancel);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            trigger.store(true, Ordering::Release);
+        });
+        let started = std::time::Instant::now();
+        let res =
+            persist_captured_cookies_with(&keyring, "dev", &mut cookies, Some(&cancel), |_| {
+                std::thread::sleep(Duration::from_millis(600));
+            });
+        drop(handle.join());
+        assert_eq!(res, Ok(None));
+        assert!(started.elapsed() < Duration::from_millis(450));
+        assert_eq!(keyring.stores.load(Ordering::Relaxed), 0);
+
+        let ok = persist_captured_cookies_with(&keyring, "dev", &mut cookies, None, |session| {
+            session.adc_download_auth = Some(SecretString::new("secret-adc"));
+        });
+        assert!(matches!(ok, Ok(Some(_))));
+        assert_eq!(keyring.stores.load(Ordering::Relaxed), 1);
+        drop(std::fs::remove_dir_all(&base));
     }
 }

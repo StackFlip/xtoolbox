@@ -6,7 +6,7 @@
 use gpui_kit::{Div, FontWeight, Window, div, prelude::*, px};
 use xtoolbox_core::apple_store::{AppleArtifactKind, AppleArtifactRecord};
 
-use crate::daemon::DaemonConnectionState;
+use crate::daemon::{DaemonConnectionState, format_service_error_for_user};
 use crate::setup_flow::{
     AppleSignInIntent, PendingAppleDelete, format_gigabytes, format_signed_in_label,
 };
@@ -618,7 +618,11 @@ impl AppShellWindow {
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { client.apple_remove(&sha256).map_err(|err| err.to_string()) })
+                .spawn(async move {
+                    client
+                        .apple_remove(&sha256)
+                        .map_err(|err| format_service_error_for_user(&err))
+                })
                 .await;
             drop(this.update_in(cx, |shell, window, cx| {
                 shell.busy_artifact_sha = None;

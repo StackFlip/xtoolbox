@@ -18,7 +18,7 @@ use xtoolbox_core::hub::DEFAULT_HUB_BIND;
 
 use crate::daemon::{
     DaemonConnectionState, DaemonShellSnapshot, SYMBOLICATE_BINARIES_MAX, SchemaCommandSummary,
-    ToolsSnapshotPayload, sanitize_service_error_for_user, validate_ips_report_path,
+    ToolsSnapshotPayload, format_service_error_for_user, validate_ips_report_path,
     validate_macho_binary_path,
 };
 use crate::setup_flow::should_show_resume_setup_banner;
@@ -369,7 +369,7 @@ impl AppShellWindow {
                 .spawn(async move {
                     client
                         .symbolicate(&report_path, &binaries)
-                        .map_err(|err| sanitize_service_error_for_user(&err.to_string()))
+                        .map_err(|err| format_service_error_for_user(&err))
                 })
                 .await;
             drop(this.update_in(cx, |shell, window, cx| {

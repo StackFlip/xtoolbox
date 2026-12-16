@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::{
-    WebViewAuthResult, parse_macos_helper_output, persist_captured_cookies, spawn_stdin_eof_watcher,
+    WebViewAuthResult, parse_macos_helper_output, persist_captured_cookies_cancellable,
+    spawn_stdin_eof_watcher,
 };
 use xtoolbox_core::apple_auth::{KeyringBackend as _, OsKeyring};
 
@@ -15,6 +16,7 @@ const MACOS_WEBVIEW_HELPER_BIN: &str = "xtoolbox-apple-auth-wkwebview";
 const APPLE_AUTH_SWIFT_SOURCE: &str = include_str!("../macos/AppleAuthWebView.swift");
 const WKWEBVIEW_OUTPUT_BYTES_MAX: u64 = 64 * 1024;
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(80);
+const WKWEBVIEW_MAX_WAIT_POLLS: usize = 45_000;
 
 type CapturedWebViewBytes = (Vec<u8>, Vec<u8>);
 
@@ -32,11 +34,12 @@ fn spawn_bounded_reader<R: std::io::Read + Send + 'static>(
     std::thread::Builder::new()
         .spawn(move || {
             let mut buf = Vec::new();
-            drop(
-                reader
-                    .take(WKWEBVIEW_OUTPUT_BYTES_MAX)
-                    .read_to_end(&mut buf),
-            );
+            let mut limited = reader.take(WKWEBVIEW_OUTPUT_BYTES_MAX);
+            drop(limited.read_to_end(&mut buf));
+            drop(std::io::copy(
+                &mut limited.into_inner(),
+                &mut std::io::sink(),
+            ));
             buf
         })
         .ok()
@@ -48,7 +51,8 @@ fn wait_wkwebview_child(
 ) -> Result<Option<CapturedWebViewBytes>, String> {
     let out_handle = spawn_bounded_reader(child.stdout.take());
     let err_handle = spawn_bounded_reader(child.stderr.take());
-    loop {
+    let mut exited = false;
+    for _ in 0..WKWEBVIEW_MAX_WAIT_POLLS {
         if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             drop(child.kill());
             drop(child.wait());
@@ -59,9 +63,18 @@ fn wait_wkwebview_child(
             .try_wait()
             .map_err(|err| format!("Failed waiting for macOS WKWebView sign-in: {err}"))?
         {
-            Some(_status) => break,
+            Some(_status) => {
+                exited = true;
+                break;
+            }
             None => std::thread::sleep(CANCEL_POLL_INTERVAL),
         }
+    }
+    if !exited {
+        drop(child.kill());
+        drop(child.wait());
+        drop((out_handle, err_handle));
+        return Err(String::from("Apple sign-in timed out before completing."));
     }
     let stdout = out_handle
         .and_then(|handle| handle.join().ok())
@@ -94,10 +107,13 @@ fn spawn_wkwebview_command(
         .spawn()
         .map_err(|err| format!("Failed to start /usr/bin/swift for WKWebView sign-in: {err}"))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(APPLE_AUTH_SWIFT_SOURCE.as_bytes())
-            .map_err(|err| format!("Failed to feed macOS WKWebView script: {err}"))?;
+    if let Some(mut stdin) = child.stdin.take()
+        && let Err(err) = stdin.write_all(APPLE_AUTH_SWIFT_SOURCE.as_bytes())
+    {
+        drop(stdin);
+        drop(child.kill());
+        drop(child.wait());
+        return Err(format!("Failed to feed macOS WKWebView script: {err}"));
     }
     wait_wkwebview_child(child, cancel)
 }
@@ -113,7 +129,14 @@ pub fn run_apple_webview_sign_in(account: &str, cancel_on_stdin_eof: bool) -> We
     }
 
     let helper = resolve_wkwebview_helper_binary();
-    let cancel = cancel_on_stdin_eof.then(spawn_stdin_eof_watcher);
+    let cancel = if cancel_on_stdin_eof {
+        match spawn_stdin_eof_watcher() {
+            Ok(flag) => Some(flag),
+            Err(error) => return WebViewAuthResult::failure(error),
+        }
+    } else {
+        None
+    };
     let (mut stdout, mut stderr) =
         match spawn_wkwebview_command(helper.as_deref(), cancel.as_deref()) {
             Ok(Some(captured)) => captured,
@@ -131,11 +154,12 @@ pub fn run_apple_webview_sign_in(account: &str, cancel_on_stdin_eof: bool) -> We
         Err(error) => return WebViewAuthResult::failure(error),
     };
 
-    let outcome = persist_captured_cookies(account, &mut cookies);
+    let outcome = persist_captured_cookies_cancellable(account, &mut cookies, cancel.as_deref());
     drop(cookies);
 
     match outcome {
-        Ok(presence) => WebViewAuthResult::success(account.to_owned(), presence),
+        Ok(Some(presence)) => WebViewAuthResult::success(account.to_owned(), presence),
+        Ok(None) => WebViewAuthResult::cancelled(),
         Err(error) => WebViewAuthResult::failure(error),
     }
 }

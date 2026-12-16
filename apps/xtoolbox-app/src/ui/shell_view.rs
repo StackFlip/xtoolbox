@@ -13,7 +13,9 @@ use gpui_kit::{
     size,
 };
 
-use crate::daemon::{DaemonClient, DaemonConnectionState, connect_or_start_daemon};
+use crate::daemon::{
+    DaemonClient, DaemonConnectionState, connect_or_start_daemon, format_service_error_for_user,
+};
 use crate::launch::ResolvedLaunch;
 use crate::prefs::{
     DesktopPrefs, ShimInventory, inspect_shims, save_visual_prefs, set_bare_shims_preserving_named,
@@ -708,7 +710,10 @@ impl AppShellWindow {
                         shell.trigger_daemon_connect(false, cx);
                     }
                     Err(err) => {
-                        let detail = format!("Update check skipped: {err}");
+                        let detail = format!(
+                            "Update check skipped: {}",
+                            format_service_error_for_user(&err)
+                        );
                         shell.updatable_components.clear();
                         shell.last_update_verified = false;
                         shell.last_update_summary = Some(detail.clone());

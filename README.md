@@ -226,9 +226,9 @@ See [docs/roadmap.md](docs/roadmap.md) for per-substage details, operator checkl
 just check
 ```
 
-On Linux, `just check` passed **699 offline and loopback tests** across the
-workspace (429), release tool (42), upload spike (27), `xtoolbox-app` (185),
-`xtoolbox-apple-auth` (6), and setup action (10). An earlier live Wave F
+On Linux, `just check` passed **701 offline and loopback tests** across the
+workspace (429), release tool (42), upload spike (27), `xtoolbox-app` (186),
+`xtoolbox-apple-auth` (7), and setup action (10). An earlier live Wave F
 rehearsal covered `xtoolbox`, `xtoolbox-desktop --dry-run --json`, `xdev`,
 and `xsim` on Podman iOS 26.5 (`10.4 ms` standby resume, `0/0/0` strict audit). See the
 [verification baseline](docs/roadmap.md#current-verification-baseline)

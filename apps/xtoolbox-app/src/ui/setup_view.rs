@@ -28,8 +28,9 @@ use xtoolbox_core::xsim::{
 
 use crate::daemon::{
     CancellableDownloadOutcome, DaemonShellSnapshot, connect_or_start_daemon,
-    run_component_install_streaming, run_ios_runtime_download_cancellable,
-    run_validated_pkexec_argv, run_validated_pkexec_argv_streaming, run_xcode_download_cancellable,
+    format_service_error_for_user, run_component_install_streaming,
+    run_ios_runtime_download_cancellable, run_validated_pkexec_argv,
+    run_validated_pkexec_argv_streaming, run_xcode_download_cancellable,
     run_xcode_sdk_install_streaming,
 };
 use crate::prefs::{
@@ -713,7 +714,7 @@ impl AppShellWindow {
                     client
                         .apple_import(&chosen, Some("xcode_xip"))
                         .map(|_| String::from("Xcode.xip imported and verified."))
-                        .map_err(|err| err.to_string())
+                        .map_err(|err| format_service_error_for_user(&err))
                 })
                 .await;
             drop(this.update_in(cx, |shell, window, cx| {
@@ -2913,22 +2914,29 @@ impl AppShellWindow {
             })
     }
 
-    fn render_ios_runtime_label_col(
-        &self,
+    fn ios_runtime_label_status(
         view: &IosRuntimeRowView<'_>,
-        drawer_open: bool,
+        probe: &SetupHostProbe,
+        selected: &str,
+        snap: Option<&DaemonShellSnapshot>,
         tokens: &CupertinoTokens,
-        cx: &mut Context<'_, Self>,
-    ) -> Div {
-        let probe = &self.setup_ui.host_probe;
+    ) -> (AppIcon, Hsla, bool, String) {
+        let inventory_failed = !view.ready
+            && snap.is_some_and(|data| {
+                data.prepared_runtimes_error.is_some() || data.apple_artifacts_error.is_some()
+            });
+        if inventory_failed {
+            return (
+                AppIcon::Warning,
+                tokens.warn,
+                false,
+                String::from("Could not inspect saved simulator runtimes — retry connection."),
+            );
+        }
         let subcopy = format!(
             "iOS {} · {}",
             view.short_label,
-            ios_runtime_subcopy(
-                probe.is_macos,
-                &probe.host_arch,
-                &self.setup_ui.selected_ios_runtime
-            )
+            ios_runtime_subcopy(probe.is_macos, &probe.host_arch, selected)
         );
         let (glyph_icon, glyph_color, icon_active) = if view.ready && probe.is_macos {
             (AppIcon::ReadyOk, tokens.ok, true)
@@ -2937,6 +2945,24 @@ impl AppShellWindow {
         } else {
             (AppIcon::Download, tokens.label_tertiary, false)
         };
+        (glyph_icon, glyph_color, icon_active, subcopy)
+    }
+
+    fn render_ios_runtime_label_col(
+        &self,
+        view: &IosRuntimeRowView<'_>,
+        drawer_open: bool,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let probe = &self.setup_ui.host_probe;
+        let (glyph_icon, glyph_color, icon_active, subcopy) = Self::ios_runtime_label_status(
+            view,
+            probe,
+            &self.setup_ui.selected_ios_runtime,
+            self.daemon_snapshot(),
+            tokens,
+        );
         let space_note = ios_runtime_space_note(
             probe,
             view.ready,
@@ -3849,7 +3875,7 @@ const fn apple_storage_meta(
         AppleStorageTier::XcodeOnly => (
             "Limited Space",
             tokens.warn,
-            "Enough space for Xcode (additional space needed for Simulator)",
+            "Meets preliminary minimum for Xcode (additional space needed for Simulator; actual archives vary by version).",
         ),
         AppleStorageTier::Low if is_sandboxed => (
             "Low Space",

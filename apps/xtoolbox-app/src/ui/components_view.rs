@@ -14,7 +14,7 @@ use xtoolbox_core::manifest::ComponentId;
 
 use crate::daemon::{
     ComponentEntrySummary, DaemonConnectionState, DaemonShellSnapshot,
-    run_component_install_streaming,
+    format_service_error_for_user, run_component_install_streaming,
 };
 use crate::setup_flow::{
     ActiveAppleDownloadKind, SetupHostProbe, TaskStatus, XcodeReadiness, component_active_version,
@@ -407,6 +407,14 @@ impl AppShellWindow {
                 false,
             );
         }
+        if configuring_sdk {
+            return (
+                "Configuring…",
+                tokens.accent,
+                "Configuring Xcode SDK from your saved archive…",
+                false,
+            );
+        }
         let readiness = xcode_readiness_state(snap, is_macos);
         if readiness != XcodeReadiness::Configured
             && snap.is_some_and(|s| s.apple_artifacts_error.is_some())
@@ -415,14 +423,6 @@ impl AppShellWindow {
                 "Unavailable",
                 tokens.warn,
                 "Could not inspect saved Xcode archives — retry connection",
-                false,
-            );
-        }
-        if configuring_sdk {
-            return (
-                "Configuring…",
-                tokens.accent,
-                "Configuring Xcode SDK from your saved archive…",
                 false,
             );
         }
@@ -675,6 +675,8 @@ impl AppShellWindow {
                                     if !clear_disabled {
                                         this.component_install_log.clear();
                                         this.component_log_origin = None;
+                                        this.component_log_generation =
+                                            this.component_log_generation.wrapping_add(1);
                                         clear_finished_task_status(&mut this.setup_ui.task_status);
                                         cx.notify();
                                     }
@@ -1110,7 +1112,7 @@ impl AppShellWindow {
                 .spawn(async move {
                     client
                         .components_pin(component, version.as_deref())
-                        .map_err(|err| err.to_string())
+                        .map_err(|err| format_service_error_for_user(&err))
                 })
                 .await;
             drop(this.update_in(cx, |shell, window, cx| {
@@ -1170,7 +1172,7 @@ impl AppShellWindow {
                 .spawn(async move {
                     client
                         .components_rollback(component)
-                        .map_err(|err| err.to_string())
+                        .map_err(|err| format_service_error_for_user(&err))
                 })
                 .await;
             drop(this.update_in(cx, |shell, window, cx| {

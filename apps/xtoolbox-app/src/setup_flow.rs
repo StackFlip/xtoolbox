@@ -2787,4 +2787,16 @@ mod tests {
         assert!(!is_build_tools_ready(Some(&snap), &probe));
         assert!(should_show_resume_setup_banner(Some(&snap), &probe, false));
     }
+
+    #[test]
+    fn format_signed_in_label_hides_internal_default_account() {
+        assert_eq!(
+            format_signed_in_label(DEFAULT_APPLE_ACCOUNT_LABEL),
+            "Signed in"
+        );
+        assert_eq!(
+            format_signed_in_label("dev@example.com"),
+            "Signed in as dev@example.com"
+        );
+    }
 }

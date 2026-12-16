@@ -1133,18 +1133,19 @@ pub fn sanitize_log_line(raw: &str) -> Option<String> {
     sanitize_text_line(raw, false, MAX_LOG_LINE_CHARS)
 }
 
-/// Sanitizes a user-facing service RPC failure, redacting local `rpc.sock` paths
-/// and raw OS transport details from disconnected operations.
+/// Sanitizes a user-facing service error string, redacting local `rpc.sock` paths
+/// and raw OS transport details while preserving domain errors (for example `codesign` EOF errors).
 #[must_use]
 pub fn sanitize_service_error_for_user(raw: &str) -> String {
     let lower = raw.to_ascii_lowercase();
     let is_transport = lower.contains("rpc.sock")
-        || lower.contains("connection refused")
-        || lower.contains("broken pipe")
-        || lower.contains("unexpected eof")
+        || lower.contains("connect rpc socket")
+        || lower.contains("closed connection without responding")
         || lower.contains("connect unix")
-        || lower.contains("failed to connect")
-        || (lower.contains("os error 2") && lower.contains("socket"));
+        || ((lower.contains("rpc") || lower.contains("socket"))
+            && (lower.contains("connection refused")
+                || lower.contains("broken pipe")
+                || lower.contains("os error 2")));
     if is_transport {
         return String::from(
             "Background service is temporarily unavailable. Reconnect and try again.",
@@ -1155,6 +1156,31 @@ pub fn sanitize_service_error_for_user(raw: &str) -> String {
         .unwrap_or_else(|| {
             String::from("Operation failed. Reconnect the background service and try again.")
         })
+}
+
+/// Formats a service RPC [`CoreError`] for user-facing surfaces, redacting local
+/// `rpc.sock` I/O and closed-connection errors while preserving domain errors.
+#[must_use]
+pub fn format_service_error_for_user(err: &CoreError) -> String {
+    match err {
+        CoreError::Io {
+            operation, path, ..
+        } if operation.contains("rpc")
+            || path.file_name().is_some_and(|name| name == "rpc.sock") =>
+        {
+            String::from("Background service is temporarily unavailable. Reconnect and try again.")
+        }
+        CoreError::Json {
+            context: "read RPC response",
+            message,
+        } if message
+            .to_ascii_lowercase()
+            .contains("closed connection without responding") =>
+        {
+            String::from("Background service is temporarily unavailable. Reconnect and try again.")
+        }
+        other => sanitize_service_error_for_user(&other.to_string()),
+    }
 }
 
 /// Extracts a bounded, non-secret single-line summary from `xtoolbox` CLI stderr.
@@ -1223,14 +1249,20 @@ fn spawn_bounded_byte_reader<R: std::io::Read + Send + 'static>(
     std::thread::Builder::new()
         .spawn(move || {
             let mut buf = Vec::new();
-            drop(reader.take(AUTH_OUTPUT_BYTES_MAX).read_to_end(&mut buf));
+            let mut limited = reader.take(AUTH_OUTPUT_BYTES_MAX);
+            drop(limited.read_to_end(&mut buf));
+            drop(std::io::copy(
+                &mut limited.into_inner(),
+                &mut std::io::sink(),
+            ));
             buf
         })
         .ok()
 }
 
-const GRACEFUL_CANCEL_TIMEOUT: Duration = Duration::from_millis(1200);
+const GRACEFUL_CANCEL_MAX_POLLS: usize = 24;
 const GRACEFUL_CANCEL_POLL: Duration = Duration::from_millis(50);
+const CANCELLABLE_OUTPUT_MAX_POLLS: usize = 45_000;
 
 fn cancel_child_gracefully(
     child: &mut std::process::Child,
@@ -1238,13 +1270,9 @@ fn cancel_child_gracefully(
 ) {
     if let Some(stdin) = stdin_guard {
         drop(stdin);
-        let deadline = Instant::now() + GRACEFUL_CANCEL_TIMEOUT;
-        loop {
+        for _ in 0..GRACEFUL_CANCEL_MAX_POLLS {
             if matches!(child.try_wait(), Ok(Some(_))) {
                 return;
-            }
-            if Instant::now() >= deadline {
-                break;
             }
             std::thread::sleep(GRACEFUL_CANCEL_POLL);
         }
@@ -1265,19 +1293,30 @@ pub(crate) fn run_cancellable_output(
     let mut stdin_guard = child.stdin.take();
     let out_handle = spawn_bounded_byte_reader(child.stdout.take());
     let err_handle = spawn_bounded_byte_reader(child.stderr.take());
-    let status = loop {
+    let mut status = None;
+    for _ in 0..CANCELLABLE_OUTPUT_MAX_POLLS {
         if cancel.load(Ordering::Acquire) {
             cancel_child_gracefully(&mut child, stdin_guard.take());
             drop((out_handle, err_handle));
             return Ok(None);
         }
-        match child
+        if let Some(done) = child
             .try_wait()
             .map_err(|err| CoreError::io(context, binary, &err))?
         {
-            Some(status) => break status,
-            None => std::thread::sleep(CANCEL_POLL_INTERVAL),
+            status = Some(done);
+            break;
         }
+        std::thread::sleep(CANCEL_POLL_INTERVAL);
+    }
+    let Some(exit_status) = status else {
+        cancel_child_gracefully(&mut child, stdin_guard.take());
+        drop((out_handle, err_handle));
+        let err = std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "operation timed out before completing",
+        );
+        return Err(CoreError::io(context, binary, &err));
     };
     drop(stdin_guard);
     let stdout = out_handle
@@ -1286,7 +1325,7 @@ pub(crate) fn run_cancellable_output(
     let stderr = err_handle
         .and_then(|handle| handle.join().ok())
         .unwrap_or_default();
-    Ok(Some((stdout, stderr, status.code())))
+    Ok(Some((stdout, stderr, exit_status.code())))
 }
 
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(80);
@@ -2248,13 +2287,13 @@ impl DaemonClient {
         ToolsSnapshotPayload {
             doctor: self
                 .doctor()
-                .map_err(|err| sanitize_service_error_for_user(&err.to_string())),
+                .map_err(|err| format_service_error_for_user(&err)),
             usb: self
                 .device_usb()
-                .map_err(|err| sanitize_service_error_for_user(&err.to_string())),
+                .map_err(|err| format_service_error_for_user(&err)),
             schema: self
                 .schema_list()
-                .map_err(|err| sanitize_service_error_for_user(&err.to_string())),
+                .map_err(|err| format_service_error_for_user(&err)),
         }
     }
 
@@ -4990,6 +5029,23 @@ mod tests {
         assert!(!sock_err.contains("rpc.sock"));
         assert!(!sock_err.contains("/run/user"));
         assert!(sock_err.contains("temporarily unavailable"));
+
+        let closed_err =
+            sanitize_service_error_for_user("RPC server closed connection without responding");
+        assert!(closed_err.contains("temporarily unavailable"));
+
+        let asn1_err =
+            sanitize_service_error_for_user("invalid config: unexpected EOF in ASN.1 DER");
+        assert_eq!(asn1_err, "invalid config: unexpected EOF in ASN.1 DER");
+        assert!(!asn1_err.contains("temporarily unavailable"));
+
+        let rpc_io_err = format_service_error_for_user(&CoreError::io(
+            "connect rpc socket",
+            Path::new("/run/user/1000/xtoolbox/state/rpc.sock"),
+            &std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused"),
+        ));
+        assert!(!rpc_io_err.contains("rpc.sock"));
+        assert!(rpc_io_err.contains("temporarily unavailable"));
 
         let domain_err = sanitize_service_error_for_user("Missing Mach-O executable");
         assert_eq!(domain_err, "Missing Mach-O executable");
