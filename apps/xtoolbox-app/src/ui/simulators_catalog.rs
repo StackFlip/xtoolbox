@@ -5,11 +5,12 @@ use std::collections::BTreeSet;
 
 use gpui_kit::component::Icon;
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::{Div, Entity, FontWeight, Hsla, SharedString, div, prelude::*, px};
 use xtoolbox_core::runner::SimDeviceSummary;
 
 use crate::daemon::{
-    SimDeviceTypeInfo, SimPoolSlotSummary, SimPoolStatusPayload, SimRuntimeSummary,
+    SimDeviceTypeInfo, SimPoolSlotSummary, SimPoolState, SimPoolStatusPayload, SimRuntimeSummary,
     parse_pool_slots,
 };
 use crate::theme::cupertino::CupertinoTokens;
@@ -33,6 +34,19 @@ pub(crate) const DEFAULT_SIM_DEVICE_TYPE_ID: &str =
 
 /// Maximum standby pool slot rows rendered before displaying a truncation note.
 pub(crate) const POOL_SLOTS_DISPLAY_MAX: usize = 20;
+
+/// Maximum creator device model chips rendered inline before showing the expand toggle.
+pub(crate) const CREATOR_MODELS_COMPACT_MAX: usize = 12;
+
+/// Expansion state for the Create Simulator device model selector (`0` bools).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum CreatorModelsExpansion {
+    /// Show at most [`CREATOR_MODELS_COMPACT_MAX`] leading models inline.
+    #[default]
+    Compact,
+    /// Show all compatible models inside a bounded scroll container.
+    Expanded,
+}
 
 const CURATED_FALLBACK_DEVICE_TYPE_IDS: [&str; 3] = [
     DEFAULT_SIM_DEVICE_TYPE_ID,
@@ -98,7 +112,7 @@ pub(crate) fn filter_sim_devices<'a>(
     query: &str,
     is_macos: bool,
 ) -> Vec<&'a SimDeviceSummary> {
-    let needle = query.trim().to_ascii_lowercase();
+    let needle = query.trim().to_lowercase();
     devices
         .iter()
         .filter(|device| {
@@ -121,11 +135,11 @@ fn matches_search_query(device: &SimDeviceSummary, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
     }
-    device.name.to_ascii_lowercase().contains(needle)
-        || device.udid.to_ascii_lowercase().contains(needle)
-        || device.runtime_id.to_ascii_lowercase().contains(needle)
+    device.name.to_lowercase().contains(needle)
+        || device.udid.to_lowercase().contains(needle)
+        || device.runtime_id.to_lowercase().contains(needle)
         || format_runtime_heading(&device.runtime_id)
-            .to_ascii_lowercase()
+            .to_lowercase()
             .contains(needle)
 }
 
@@ -209,9 +223,8 @@ fn render_state_filter_pills(
                 tokens,
             )
             .when(!active, |btn| {
-                btn.on_click(cx.listener(move |this, _, _, cx| {
-                    this.sim_ui.state_filter = filter;
-                    cx.notify();
+                btn.on_click(cx.listener(move |this, _, window, cx| {
+                    this.set_sim_state_filter(filter, window, cx);
                 }))
             }),
         );
@@ -473,38 +486,125 @@ pub(crate) fn resolve_new_simulator_name_for_model(
     Ok(candidate.to_owned())
 }
 
-/// Renders the optional `All | iPhone | iPad` family switcher and wrapped model chips.
+/// Borrowed view properties for [`render_dynamic_device_model_picker`].
+pub(super) struct CreatorModelPickerProps<'a> {
+    /// Device models compatible with the selected runtime (or fallback catalog).
+    pub(super) models: &'a [SimDeviceTypeInfo],
+    /// Currently active product family filter (`All | iPhone | iPad`).
+    pub(super) family: CreatorDeviceFamily,
+    /// Inline compact vs. scrollable expanded selector state.
+    pub(super) expansion: CreatorModelsExpansion,
+    /// Selected `CoreSimulator` device type identifier.
+    pub(super) selected_id: &'a str,
+    /// Locks buttons while another simulator operation is running.
+    pub(super) locked: bool,
+}
+
+/// Returns the creator model slice visible under `expansion`.
+#[must_use]
+pub(crate) fn visible_creator_models<'a>(
+    models: &[&'a SimDeviceTypeInfo],
+    expansion: CreatorModelsExpansion,
+) -> Vec<&'a SimDeviceTypeInfo> {
+    match expansion {
+        CreatorModelsExpansion::Compact => models
+            .iter()
+            .copied()
+            .take(CREATOR_MODELS_COMPACT_MAX)
+            .collect(),
+        CreatorModelsExpansion::Expanded => models.to_vec(),
+    }
+}
+
+/// Renders the optional `All | iPhone | iPad` family switcher and bounded model chips.
 #[must_use]
 pub(super) fn render_dynamic_device_model_picker(
-    models: &[SimDeviceTypeInfo],
-    family: CreatorDeviceFamily,
-    selected_id: &str,
-    locked: bool,
+    props: &CreatorModelPickerProps<'_>,
     tokens: &CupertinoTokens,
     cx: &mut Context<'_, AppShellWindow>,
 ) -> Div {
-    let families = available_creator_families(models);
-    let visible_models = creator_models_for_family(models, family);
-    if visible_models.is_empty() {
+    let families = available_creator_families(props.models);
+    let family_models = creator_models_for_family(props.models, props.family);
+    if family_models.is_empty() {
         return div()
             .text_size(px(12.))
             .text_color(tokens.label_secondary)
             .child("No supported device models");
     }
 
+    let shown_models = visible_creator_models(&family_models, props.expansion);
+    let overflows = family_models.len() > CREATOR_MODELS_COMPACT_MAX;
+    let chips =
+        render_creator_model_chips(&shown_models, props.selected_id, props.locked, tokens, cx);
     let mut stack = div().flex().flex_col().items_end().gap_2();
     if !families.is_empty() {
         stack = stack.child(render_creator_family_bar(
-            &families, family, locked, tokens, cx,
+            &families,
+            props.family,
+            props.locked,
+            tokens,
+            cx,
         ));
     }
-    stack.child(render_creator_model_chips(
-        &visible_models,
-        selected_id,
-        locked,
-        tokens,
-        cx,
-    ))
+    if overflows && props.expansion == CreatorModelsExpansion::Expanded {
+        stack = stack.child(
+            div()
+                .max_h(px(180.))
+                .child(chips)
+                .overflow_y_scrollbar()
+                .id("sim-create-models-scroll"),
+        );
+    } else {
+        stack = stack.child(chips);
+    }
+    if overflows {
+        stack = stack.child(render_creator_models_toggle(
+            family_models.len(),
+            props.expansion,
+            props.locked,
+            tokens,
+            cx,
+        ));
+    }
+    stack
+}
+
+fn render_creator_models_toggle(
+    total_count: usize,
+    expansion: CreatorModelsExpansion,
+    locked: bool,
+    tokens: &CupertinoTokens,
+    cx: &mut Context<'_, AppShellWindow>,
+) -> impl IntoElement {
+    let label = match expansion {
+        CreatorModelsExpansion::Compact => format!("Show all {total_count} models"),
+        CreatorModelsExpansion::Expanded => String::from("Show fewer"),
+    };
+    let text_color = if locked {
+        tokens.label_tertiary
+    } else {
+        tokens.accent
+    };
+    let hover_bg = tokens.fill_tertiary;
+    div()
+        .id("sim-create-models-toggle")
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(px(22.))
+        .px(px(6.))
+        .rounded(px(5.))
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(text_color)
+        .when(!locked, |btn| {
+            btn.cursor_pointer()
+                .hover(move |style| style.bg(hover_bg))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_creator_models_expansion(cx);
+                }))
+        })
+        .child(label)
 }
 
 fn render_creator_family_bar(
@@ -563,14 +663,27 @@ fn render_creator_model_chips(
     bar
 }
 
-/// Returns `true` when `pool` contains an active slot whose validated `lease_id` matches.
+/// Parses standby pool slots, placing active leases first before truncating to 20 rows.
 #[must_use]
-pub(crate) fn pool_contains_lease(pool: Option<&SimPoolStatusPayload>, lease_id: &str) -> bool {
-    let Some(pool_status) = pool else {
+pub(crate) fn visible_pool_slots(pool: &SimPoolStatusPayload) -> (Vec<SimPoolSlotSummary>, usize) {
+    let mut slots = parse_pool_slots(&pool.slots);
+    let total_slots = slots.len();
+    // Stably prioritize leased slots before unleased ready slots so active leases remain
+    // reachable for inspection and release even when unleased capacity exceeds 20 rows.
+    slots.sort_by_key(|slot| u8::from(slot.lease_id.is_none()));
+    slots.truncate(POOL_SLOTS_DISPLAY_MAX);
+    (slots, total_slots)
+}
+
+/// Returns `true` when `pool` is ready and renders an active slot whose `lease_id` matches.
+#[must_use]
+pub(crate) fn pool_contains_lease(pool: Option<&SimPoolState>, lease_id: &str) -> bool {
+    let Some(SimPoolState::Ready(pool_status)) = pool else {
         return false;
     };
-    parse_pool_slots(&pool_status.slots)
-        .into_iter()
+    let (visible, _) = visible_pool_slots(pool_status);
+    visible
+        .iter()
         .any(|slot| slot.lease_id.as_deref() == Some(lease_id))
 }
 
@@ -605,10 +718,9 @@ pub(super) fn render_pool_section_rows(
     tokens: &CupertinoTokens,
     cx: &mut Context<'_, AppShellWindow>,
 ) -> Vec<Div> {
-    let slots = parse_pool_slots(&pool.slots);
-    let total_slots = slots.len();
-    let shown_count = total_slots.min(POOL_SLOTS_DISPLAY_MAX);
-    let has_footer = total_slots > POOL_SLOTS_DISPLAY_MAX;
+    let (slots, total_slots) = visible_pool_slots(pool);
+    let shown_count = slots.len();
+    let has_footer = total_slots > shown_count;
     let mut rows = Vec::with_capacity(shown_count + 2);
     rows.push(render_pool_summary_row(
         pool,
@@ -617,7 +729,7 @@ pub(super) fn render_pool_section_rows(
         tokens,
     ));
 
-    for (idx, slot) in slots.iter().take(POOL_SLOTS_DISPLAY_MAX).enumerate() {
+    for (idx, slot) in slots.iter().enumerate() {
         let confirming_lease = slot
             .lease_id
             .as_deref()
@@ -880,6 +992,18 @@ fn render_pool_overflow_footer(total_slots: usize, tokens: &CupertinoTokens) -> 
         .child(format!(
             "Showing {POOL_SLOTS_DISPLAY_MAX} of {total_slots} pool slots"
         ))
+}
+
+/// Renders an explicit standby pool availability row when `sim.pool.status` errors or is unsupported.
+#[must_use]
+pub(super) fn render_pool_unavailable_row(reason: &str, tokens: &CupertinoTokens) -> Div {
+    cupertino_settings_row(
+        "Standby pool",
+        reason,
+        cupertino_pill(String::from("Unavailable"), tokens.warn, tokens).into_any_element(),
+        false,
+        tokens,
+    )
 }
 
 #[cfg(test)]
@@ -1193,10 +1317,68 @@ mod tests {
         assert!(parsed[1].lease_id.is_none());
         assert!(parsed[2].lease_id.is_none());
 
-        assert!(pool_contains_lease(Some(&pool), "L-101"));
-        assert!(!pool_contains_lease(Some(&pool), "-bad-flag"));
-        assert!(!pool_contains_lease(Some(&pool), "L-999"));
+        let ready_state = SimPoolState::Ready(pool);
+        assert!(pool_contains_lease(Some(&ready_state), "L-101"));
+        assert!(!pool_contains_lease(Some(&ready_state), "-bad-flag"));
+        assert!(!pool_contains_lease(Some(&ready_state), "L-999"));
+        assert!(!pool_contains_lease(
+            Some(&SimPoolState::Unavailable(String::from("unsupported"))),
+            "L-101"
+        ));
         assert!(!pool_contains_lease(None, "L-101"));
+    }
+
+    #[test]
+    fn unicode_search_prioritized_pool_slots_and_bounded_creator_models() {
+        let de_dev = dev(
+            "U-MUC",
+            "München Test",
+            "Shutdown",
+            "com.apple.CoreSimulator.SimRuntime.iOS-26-5",
+        );
+        let devices = [de_dev];
+        assert_eq!(
+            filter_sim_devices(&devices, SimStateFilter::All, "münchen", false).len(),
+            1
+        );
+        assert_eq!(
+            filter_sim_devices(&devices, SimStateFilter::All, "MÜNCHEN", false).len(),
+            1
+        );
+
+        let mut slots: Vec<serde_json::Value> = (0..22)
+            .map(|idx| json!({ "udid": format!("READY-{idx}"), "state": "ready" }))
+            .collect();
+        slots.push(json!({ "udid": "U-LATE", "lease_id": "L-LATE", "state": "leased" }));
+        let pool = SimPoolStatusPayload {
+            pool: Some(String::from("default")),
+            available: 22,
+            leased: 1,
+            slots,
+        };
+        let (visible, total) = visible_pool_slots(&pool);
+        assert_eq!(total, 23);
+        assert_eq!(visible.len(), POOL_SLOTS_DISPLAY_MAX);
+        assert_eq!(visible[0].lease_id.as_deref(), Some("L-LATE"));
+        let ready = SimPoolState::Ready(pool);
+        assert!(pool_contains_lease(Some(&ready), "L-LATE"));
+
+        let catalog: Vec<SimDeviceTypeInfo> = (0..18)
+            .map(|idx| {
+                SimDeviceTypeInfo::from_identifier(&format!(
+                    "com.apple.CoreSimulator.SimDeviceType.iPhone-{idx}"
+                ))
+            })
+            .collect();
+        let refs: Vec<&SimDeviceTypeInfo> = catalog.iter().collect();
+        assert_eq!(
+            visible_creator_models(&refs, CreatorModelsExpansion::Compact).len(),
+            CREATOR_MODELS_COMPACT_MAX
+        );
+        assert_eq!(
+            visible_creator_models(&refs, CreatorModelsExpansion::Expanded).len(),
+            18
+        );
     }
 
     #[test]
@@ -1224,5 +1406,23 @@ mod tests {
         assert_eq!(CreatorDeviceFamily::All.label(), "All");
         assert_eq!(CreatorDeviceFamily::IPhone.label(), "iPhone");
         assert_eq!(CreatorDeviceFamily::IPad.label(), "iPad");
+    }
+
+    #[test]
+    fn over_capacity_leased_pool_slots_stay_bounded_and_unconfirmable() {
+        let slots: Vec<serde_json::Value> = (0..=POOL_SLOTS_DISPLAY_MAX)
+            .map(|idx| json!({ "udid": format!("U-{idx}"), "lease_id": format!("L-{idx}"), "state": "leased" }))
+            .collect();
+        let pool = SimPoolState::Ready(SimPoolStatusPayload {
+            pool: Some(String::from("default")),
+            available: 0,
+            leased: u64::try_from(POOL_SLOTS_DISPLAY_MAX).unwrap() + 1,
+            slots,
+        });
+        assert!(pool_contains_lease(Some(&pool), "L-0"));
+        assert!(!pool_contains_lease(
+            Some(&pool),
+            &format!("L-{POOL_SLOTS_DISPLAY_MAX}")
+        ));
     }
 }

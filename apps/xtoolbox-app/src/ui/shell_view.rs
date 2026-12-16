@@ -269,9 +269,9 @@ impl AppShellWindow {
         cx.subscribe_in(
             &self.sim_ui.search_input,
             window,
-            |_this, _, event: &InputEvent, _window, cx| {
+            |this, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::Change) {
-                    cx.notify();
+                    this.on_sim_search_changed(window, cx);
                 }
             },
         )

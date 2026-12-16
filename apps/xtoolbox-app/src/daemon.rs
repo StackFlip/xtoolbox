@@ -289,6 +289,47 @@ pub struct SimPoolStatusPayload {
     pub slots: Vec<serde_json::Value>,
 }
 
+/// Standby pool snapshot state decoded for the Simulators view (`0` bools).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SimPoolState {
+    /// `sim.pool.status` succeeded and returned current slot availability.
+    Ready(SimPoolStatusPayload),
+    /// `sim.pool.status` failed or is unsupported by the active `xsim` release.
+    Unavailable(String),
+}
+
+/// Context classifying a simulator RPC error for bounded, user-facing diagnostics (`0` bools).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SimErrorContext {
+    /// Installing and launching a `.app` bundle (`sim.run`).
+    RunApp,
+    /// Cloning a simulator device (`sim.clone`).
+    Clone,
+    /// Listing installed applications (`sim.listapps`).
+    ListApps,
+    /// Terminating a running application (`sim.terminate`).
+    Terminate {
+        /// Target application `CFBundleIdentifier`.
+        bundle_id: String,
+    },
+    /// Updating or resetting the simulator keychain (`sim.keychain`).
+    Keychain,
+    /// Querying standby pool status (`sim.pool.status`).
+    PoolStatus,
+    /// Releasing a standby pool lease (`sim.pool.release`).
+    PoolRelease,
+    /// Booting, shutting down, prewarming, erasing, deleting, or launching viewer.
+    DeviceAction,
+    /// Opening a URL inside a booted simulator (`sim.openurl`).
+    OpenUrl,
+    /// Listing simulator runtimes (`sim.runtimes`).
+    Runtimes,
+    /// Creating a new simulator device (`sim.create`).
+    Create,
+    /// Capturing a simulator screenshot (`sim.screenshot`).
+    Screenshot,
+}
+
 /// Aggregated snapshot for the Workspace / Simulators view over `STATE/rpc.sock`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SimSnapshotPayload {
@@ -298,8 +339,8 @@ pub struct SimSnapshotPayload {
     pub runtimes: Vec<SimRuntimeSummary>,
     /// Non-fatal error when `sim.runtimes` failed while `sim.devices` succeeded.
     pub runtimes_error: Option<String>,
-    /// Standby pool summary (`None` on macOS or when pool status is unavailable).
-    pub pool: Option<SimPoolStatusPayload>,
+    /// Standby pool summary or unavailability status (`None` on macOS).
+    pub pool: Option<SimPoolState>,
 }
 
 /// Streaming MD5/SHA-256 digests decoded from `upload.preflight` / `sign.verify`.
@@ -1690,12 +1731,21 @@ impl DaemonClient {
         let devices = self.sim_devices()?;
         let (runtimes, runtimes_error) = match self.sim_runtimes() {
             Ok(list) => (list, None),
-            Err(err) => (Vec::new(), Some(err.to_string())),
+            Err(err) => (
+                Vec::new(),
+                Some(format_sim_error_for_user(&SimErrorContext::Runtimes, &err)),
+            ),
         };
         let pool = if is_macos {
             None
         } else {
-            self.sim_pool_status().ok()
+            Some(match self.sim_pool_status() {
+                Ok(payload) => SimPoolState::Ready(payload),
+                Err(err) => SimPoolState::Unavailable(format_sim_error_for_user(
+                    &SimErrorContext::PoolStatus,
+                    &err,
+                )),
+            })
         };
         Ok(SimSnapshotPayload {
             devices,
@@ -1898,18 +1948,16 @@ impl DaemonClient {
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] when `device` or `bundle_id` is invalid or the RPC fails.
-    pub fn sim_terminate(
-        &self,
-        device: &str,
-        bundle_id: &str,
-    ) -> Result<serde_json::Value, CoreError> {
+    /// Returns [`CoreError`] when `device` or `bundle_id` is invalid, the RPC fails,
+    /// or confirmation fails validation.
+    pub fn sim_terminate(&self, device: &str, bundle_id: &str) -> Result<(), CoreError> {
         let clean_device = validate_sim_operand(device, "device")?;
         let clean_bundle_id = validate_sim_bundle_id(bundle_id)?;
-        self.call_json(
+        let reply = self.call_json(
             "sim.terminate",
             json!({ "device": clean_device, "bundle_id": clean_bundle_id }),
-        )
+        )?;
+        parse_sim_terminate_json(&reply, clean_device, clean_bundle_id)
     }
 
     /// Adds a certificate or resets the keychain on simulator `device` via `sim.keychain`.
@@ -1917,13 +1965,13 @@ impl DaemonClient {
     /// # Errors
     ///
     /// Returns [`CoreError`] when `device` is invalid, `cert_path` fails action rules
-    /// or certificate validation, or the RPC fails.
+    /// or certificate validation, the RPC fails, or confirmation fails validation.
     pub fn sim_keychain(
         &self,
         device: &str,
         action: SimKeychainAction,
         cert_path: Option<&Path>,
-    ) -> Result<serde_json::Value, CoreError> {
+    ) -> Result<(), CoreError> {
         let clean_device = validate_sim_operand(device, "device")?;
         let params = match action {
             SimKeychainAction::AddRootCert | SimKeychainAction::AddCert => {
@@ -1956,7 +2004,8 @@ impl DaemonClient {
                 })
             }
         };
-        self.call_json("sim.keychain", params)
+        let reply = self.call_json("sim.keychain", params)?;
+        parse_sim_keychain_json(&reply, clean_device, action)
     }
 
     /// Releases an active simulator standby pool lease via `sim.pool.release`.
@@ -2444,23 +2493,158 @@ fn parse_runtime_item(item: &serde_json::Value) -> Option<SimRuntimeSummary> {
     })
 }
 
-/// Decodes a `sim.clone` RPC result into [`SimClonePayload`].
+/// Sanitizes simulator/tooling errors into bounded plain-language messages safe for the UI.
+#[must_use]
+pub fn format_sim_error_for_user(context: &SimErrorContext, err: &CoreError) -> String {
+    match err {
+        CoreError::ConfigInvalid { message } => format_sim_config_error(context, message),
+        CoreError::Io { .. } => {
+            if matches!(context, SimErrorContext::PoolStatus) {
+                String::from("Standby pool status is temporarily unavailable.")
+            } else {
+                String::from("Could not reach the local simulator service.")
+            }
+        }
+        _ => sim_error_fallback(context),
+    }
+}
+
+fn format_sim_config_error(context: &SimErrorContext, message: &str) -> String {
+    let trimmed = message.trim();
+    if is_safe_client_validation_message(trimmed) {
+        return trimmed.to_owned();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if is_missing_xsim_error(&lower) {
+        return String::from("xsim is not installed yet.");
+    }
+    if matches!(context, SimErrorContext::PoolStatus) {
+        return if is_unsupported_pool_error(&lower) {
+            String::from("Standby pool is not supported by the active xsim release.")
+        } else {
+            String::from("Standby pool status is temporarily unavailable.")
+        };
+    }
+    if let Some(state_hint) = format_sim_state_error(context, &lower) {
+        return state_hint;
+    }
+    sim_error_fallback(context)
+}
+
+fn is_safe_client_validation_message(message: &str) -> bool {
+    message.starts_with("invalid simulator ")
+        || message.starts_with("unsupported file type (expected ")
+        || message.starts_with("certificate path is required for sim.keychain")
+        || message.starts_with("certificate path is not accepted for sim.keychain")
+        || matches!(
+            message,
+            "artifact path must be valid UTF-8"
+                | "invalid artifact path"
+                | "simulator bundle_id must not contain whitespace"
+                | "URL must not contain whitespace"
+                | "URL must include a scheme (for example https://)"
+                | "URL has an invalid or empty scheme"
+        )
+}
+
+fn is_missing_xsim_error(lower: &str) -> bool {
+    lower.contains("cannot locate xsim")
+        || lower.contains("noactiveversion")
+        || (lower.contains("xsim")
+            && (lower.contains("not installed")
+                || lower.contains("no active 'xsim'")
+                || lower.contains("missing component 'xsim'")))
+}
+
+fn is_unsupported_pool_error(lower: &str) -> bool {
+    lower.contains("unsupported")
+        || lower.contains("not support")
+        || lower.contains("unknown method")
+        || lower.contains("unimplemented")
+        || lower.contains("command not found")
+        || lower.contains("unrecognized")
+}
+
+fn format_sim_state_error(context: &SimErrorContext, lower: &str) -> Option<String> {
+    if let SimErrorContext::Terminate { bundle_id } = context
+        && (lower.contains("not running")
+            || lower.contains("no matching process")
+            || lower.contains("is not open")
+            || lower.contains("unable to terminate"))
+    {
+        return Some(format!(
+            "'{bundle_id}' is not currently running on this simulator."
+        ));
+    }
+    if matches!(context, SimErrorContext::Clone)
+        && (lower.contains("shutdown") || lower.contains("only clone"))
+    {
+        return Some(String::from("Shut down the simulator before cloning."));
+    }
+    if lower.contains("must be booted")
+        || lower.contains("invalid device state")
+        || lower.contains("unable to boot")
+    {
+        return Some(String::from(
+            "Boot this simulator and wait until it is ready, then try again.",
+        ));
+    }
+    None
+}
+
+fn sim_error_fallback(context: &SimErrorContext) -> String {
+    match context {
+        SimErrorContext::RunApp => {
+            String::from("Could not install or launch that .app bundle on the simulator.")
+        }
+        SimErrorContext::Clone => String::from("Could not clone the selected simulator."),
+        SimErrorContext::ListApps => {
+            String::from("Could not load installed apps for this simulator.")
+        }
+        SimErrorContext::Terminate { bundle_id } => {
+            format!("Could not quit '{bundle_id}' on this simulator.")
+        }
+        SimErrorContext::Keychain => String::from("Could not update the simulator keychain."),
+        SimErrorContext::PoolStatus => {
+            String::from("Standby pool status is temporarily unavailable.")
+        }
+        SimErrorContext::PoolRelease => String::from("Could not release that standby pool lease."),
+        SimErrorContext::DeviceAction => String::from("Could not update simulator state."),
+        SimErrorContext::OpenUrl => String::from("Could not open that URL in the simulator."),
+        SimErrorContext::Runtimes => String::from("Could not load installed simulator runtimes."),
+        SimErrorContext::Create => String::from("Could not create the requested simulator."),
+        SimErrorContext::Screenshot => String::from("Could not save simulator screenshot."),
+    }
+}
+
+/// Decodes a `sim.clone` RPC result, verifying confirmation, target fields, and safe `udid`.
 ///
 /// # Errors
 ///
-/// Returns [`CoreError::Json`] if the payload is not a JSON object or does not confirm a clone.
+/// Returns [`CoreError::Json`] if `cloned` is false, target fields mismatch, or `udid` is unsafe.
 pub fn parse_sim_clone_json(
     value: &serde_json::Value,
     fallback_device: &str,
     fallback_new_name: &str,
 ) -> Result<SimClonePayload, CoreError> {
-    let Some(obj) = value.as_object() else {
-        return Err(CoreError::Json {
-            context: "decode sim.clone",
-            message: String::from("sim.clone response must be a JSON object"),
-        });
+    let obj = expect_json_object(value, "decode sim.clone", "sim.clone")?;
+    let udid = match obj.get("udid") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(raw)) => Some(
+            validate_sim_udid(raw)
+                .map_err(|_| CoreError::Json {
+                    context: "decode sim.clone",
+                    message: String::from("sim.clone returned an invalid cloned identifier"),
+                })?
+                .to_owned(),
+        ),
+        Some(_) => {
+            return Err(CoreError::Json {
+                context: "decode sim.clone",
+                message: String::from("'udid' must be a simulator identifier string"),
+            });
+        }
     };
-    let udid = non_empty_str(obj.get("udid")).map(str::to_owned);
     let cloned = match obj.get("cloned") {
         None | Some(serde_json::Value::Null) => udid.is_some(),
         Some(flag) => flag.as_bool().ok_or_else(|| CoreError::Json {
@@ -2474,18 +2658,94 @@ pub fn parse_sim_clone_json(
             message: String::from("sim.clone did not report cloned=true or a cloned udid"),
         });
     }
-    let device = non_empty_str(obj.get("device"))
-        .unwrap_or(fallback_device)
-        .to_owned();
-    let new_name = non_empty_str(obj.get("new_name"))
-        .unwrap_or(fallback_new_name)
-        .to_owned();
+    let device = match_expected_field(
+        obj,
+        &["device"],
+        fallback_device,
+        "decode sim.clone",
+        "device",
+    )?;
+    let new_name = match_expected_field(
+        obj,
+        &["new_name"],
+        fallback_new_name,
+        "decode sim.clone",
+        "new_name",
+    )?;
     Ok(SimClonePayload {
         device,
         new_name,
         udid,
         cloned,
     })
+}
+
+/// Validates a `sim.terminate` RPC result for confirmation and target identity.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Json`] when `terminated != true` or returned target fields mismatch.
+pub fn parse_sim_terminate_json(
+    value: &serde_json::Value,
+    expected_device: &str,
+    expected_bundle_id: &str,
+) -> Result<(), CoreError> {
+    let obj = expect_json_object(value, "decode sim.terminate", "sim.terminate")?;
+    if obj.get("terminated").and_then(serde_json::Value::as_bool) != Some(true) {
+        return Err(CoreError::Json {
+            context: "decode sim.terminate",
+            message: String::from("sim.terminate did not confirm terminated=true"),
+        });
+    }
+    let _ = match_expected_field(
+        obj,
+        &["device"],
+        expected_device,
+        "decode sim.terminate",
+        "device",
+    )?;
+    let _ = match_expected_field(
+        obj,
+        &["bundle_id", "bundleId"],
+        expected_bundle_id,
+        "decode sim.terminate",
+        "bundle_id",
+    )?;
+    Ok(())
+}
+
+/// Validates a `sim.keychain` RPC result for confirmation, device identity, and action.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Json`] when `updated != true` or returned target fields mismatch.
+pub fn parse_sim_keychain_json(
+    value: &serde_json::Value,
+    expected_device: &str,
+    expected_action: SimKeychainAction,
+) -> Result<(), CoreError> {
+    let obj = expect_json_object(value, "decode sim.keychain", "sim.keychain")?;
+    if obj.get("updated").and_then(serde_json::Value::as_bool) != Some(true) {
+        return Err(CoreError::Json {
+            context: "decode sim.keychain",
+            message: String::from("sim.keychain did not confirm updated=true"),
+        });
+    }
+    let _ = match_expected_field(
+        obj,
+        &["device"],
+        expected_device,
+        "decode sim.keychain",
+        "device",
+    )?;
+    let _ = match_expected_field(
+        obj,
+        &["action"],
+        expected_action.as_str(),
+        "decode sim.keychain",
+        "action",
+    )?;
+    Ok(())
 }
 
 /// Decodes a `sim.listapps` RPC result into sorted [`SimInstalledApp`] entries.
@@ -2597,13 +2857,12 @@ fn parse_sim_app_entry(
     )
     .unwrap_or(&bundle_id)
     .to_owned();
-    let version = non_empty_str(
+    let version = non_empty_display_value(
         app_obj
             .get("CFBundleShortVersionString")
             .or_else(|| app_obj.get("CFBundleVersion"))
             .or_else(|| app_obj.get("version")),
-    )
-    .map(str::to_owned);
+    );
     let app_type = match non_empty_str(
         app_obj
             .get("ApplicationType")
@@ -2663,46 +2922,115 @@ pub fn parse_pool_slots(slots: &[serde_json::Value]) -> Vec<SimPoolSlotSummary> 
     out
 }
 
-/// Decodes a `sim.pool.release` RPC result into [`SimPoolReleasePayload`].
+/// Validates a `sim.pool.release` RPC result, enforcing `released == true` and lease match.
 ///
 /// # Errors
 ///
-/// Returns [`CoreError::Json`] if `value` is not an object, does not report `released = true`,
-/// or omits a usable lease identifier.
+/// Returns [`CoreError::Json`] when confirmation is missing or `lease_id` mismatches.
 pub fn parse_sim_pool_release_json(
     value: &serde_json::Value,
     fallback_lease_id: &str,
 ) -> Result<SimPoolReleasePayload, CoreError> {
-    let Some(obj) = value.as_object() else {
-        return Err(CoreError::Json {
-            context: "decode sim.pool.release",
-            message: String::from("sim.pool.release response must be a JSON object"),
-        });
-    };
+    let obj = expect_json_object(value, "decode sim.pool.release", "sim.pool.release")?;
     if obj.get("released").and_then(serde_json::Value::as_bool) != Some(true) {
         return Err(CoreError::Json {
             context: "decode sim.pool.release",
             message: String::from("sim.pool.release did not report released=true"),
         });
     }
-    let lease_id = non_empty_str(obj.get("lease_id").or_else(|| obj.get("leaseId")))
-        .unwrap_or_else(|| fallback_lease_id.trim());
-    if lease_id.is_empty() {
-        return Err(CoreError::Json {
-            context: "decode sim.pool.release",
-            message: String::from("missing 'lease_id' in sim.pool.release response"),
-        });
-    }
+    let lease_id = match_expected_field(
+        obj,
+        &["lease_id", "leaseId"],
+        fallback_lease_id,
+        "decode sim.pool.release",
+        "lease_id",
+    )?;
     Ok(SimPoolReleasePayload {
-        lease_id: lease_id.to_owned(),
+        lease_id,
         released: true,
     })
+}
+
+fn expect_json_object<'a>(
+    value: &'a serde_json::Value,
+    context: &'static str,
+    label: &str,
+) -> Result<&'a serde_json::Map<String, serde_json::Value>, CoreError> {
+    value.as_object().ok_or_else(|| CoreError::Json {
+        context,
+        message: format!("{label} response must be a JSON object"),
+    })
+}
+
+fn match_expected_field(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    keys: &[&str],
+    expected: &str,
+    context: &'static str,
+    field_label: &str,
+) -> Result<String, CoreError> {
+    let clean_expected = expected.trim();
+    if clean_expected.is_empty() {
+        return Err(CoreError::Json {
+            context,
+            message: format!("missing '{field_label}' in {context}"),
+        });
+    }
+    if let Some((key, value)) = keys
+        .iter()
+        .find_map(|key| obj.get(*key).filter(|v| !v.is_null()).map(|v| (*key, v)))
+    {
+        let returned = value
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| CoreError::Json {
+                context,
+                message: format!("'{key}' must be a non-empty string"),
+            })?;
+        if returned != clean_expected {
+            return Err(CoreError::Json {
+                context,
+                message: format!("mismatched '{key}' in response"),
+            });
+        }
+        return Ok(returned.to_owned());
+    }
+    Ok(clean_expected.to_owned())
 }
 
 fn non_empty_str(val: Option<&serde_json::Value>) -> Option<&str> {
     val.and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
+}
+
+fn non_empty_display_value(val: Option<&serde_json::Value>) -> Option<String> {
+    match val? {
+        serde_json::Value::String(text) => {
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        serde_json::Value::Number(num) => Some(num.to_string()),
+        _ => None,
+    }
+}
+
+pub(crate) fn validate_sim_udid(raw: &str) -> Result<&str, CoreError> {
+    const SIM_UDID_BYTES_MAX: usize = 128;
+    let trimmed = raw.trim();
+    let valid_chars = !trimmed.is_empty()
+        && trimmed.len() <= SIM_UDID_BYTES_MAX
+        && !trimmed.starts_with('-')
+        && trimmed
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
+    if !valid_chars {
+        return Err(CoreError::ConfigInvalid {
+            message: String::from("invalid simulator identifier"),
+        });
+    }
+    Ok(trimmed)
 }
 
 fn runtime_version_key(raw: &str) -> (u8, std::cmp::Reverse<Vec<u64>>, &str) {
@@ -3878,8 +4206,8 @@ mod tests {
                 "udid": "U-CLONE",
                 "cloned": true
             }),
-            "fallback-dev",
-            "fallback-name",
+            "U1",
+            "Phone Copy",
         )
         .unwrap();
         assert_eq!(daemon_ok.device, "U1");
@@ -3889,8 +4217,8 @@ mod tests {
 
         let without_udid = parse_sim_clone_json(
             &json!({ "device": "U1", "new_name": "Phone Copy", "udid": null, "cloned": true }),
-            "fallback-dev",
-            "fallback-name",
+            "U1",
+            "Phone Copy",
         )
         .unwrap();
         assert_eq!(without_udid.udid, None);
@@ -3908,6 +4236,12 @@ mod tests {
             json!([]),
             json!({}),
             json!({ "udid": "   " }),
+            json!({ "udid": "line1\nU-RAW", "cloned": true }),
+            json!({ "udid": "Device cloned: U-RAW", "cloned": true }),
+            json!({ "udid": "-U-RAW", "cloned": true }),
+            json!({ "udid": 123, "cloned": true }),
+            json!({ "device": "OTHER", "new_name": "Copy", "udid": "U-RAW", "cloned": true }),
+            json!({ "device": "U1", "new_name": "Wrong", "udid": "U-RAW", "cloned": true }),
             json!({ "cloned": false }),
             json!({ "cloned": false, "udid": "U-RAW" }),
             json!({ "cloned": "yes", "udid": "U-RAW" }),
@@ -4048,7 +4382,7 @@ mod tests {
         assert_eq!(slots[2].state, "ready");
 
         let rel_explicit =
-            parse_sim_pool_release_json(&json!({ "lease_id": "L-9", "released": true }), "L-1")
+            parse_sim_pool_release_json(&json!({ "lease_id": "L-9", "released": true }), "L-9")
                 .unwrap();
         assert_eq!(rel_explicit.lease_id, "L-9");
         assert!(rel_explicit.released);
@@ -4061,10 +4395,114 @@ mod tests {
             json!(null),
             json!({ "lease_id": "L-9", "released": false }),
             json!({ "lease_id": "L-9" }),
+            json!({ "lease_id": "L-9", "released": true }),
         ] {
             assert!(parse_sim_pool_release_json(&bad, "L-1").is_err(), "{bad}");
         }
         assert!(parse_sim_pool_release_json(&json!({ "released": true }), "  ").is_err());
+    }
+
+    #[test]
+    fn parse_sim_terminate_and_keychain_enforce_confirmation_and_target_fields() {
+        parse_sim_terminate_json(
+            &json!({ "device": "U1", "bundle_id": "dev.Demo", "terminated": true }),
+            "U1",
+            "dev.Demo",
+        )
+        .unwrap();
+        for bad in [
+            json!({}),
+            json!({ "terminated": false, "device": "U1", "bundle_id": "dev.Demo" }),
+            json!({ "terminated": true, "device": "OTHER", "bundle_id": "dev.Demo" }),
+            json!({ "terminated": true, "device": "U1", "bundle_id": "other.App" }),
+        ] {
+            assert!(parse_sim_terminate_json(&bad, "U1", "dev.Demo").is_err());
+        }
+
+        parse_sim_keychain_json(
+            &json!({ "device": "U1", "action": "add-root-cert", "updated": true }),
+            "U1",
+            SimKeychainAction::AddRootCert,
+        )
+        .unwrap();
+        for bad in [
+            json!({ "updated": false }),
+            json!({ "updated": true, "device": "OTHER", "action": "reset" }),
+            json!({ "updated": true, "device": "U1", "action": "add-cert" }),
+        ] {
+            assert!(parse_sim_keychain_json(&bad, "U1", SimKeychainAction::Reset).is_err());
+        }
+    }
+
+    #[test]
+    fn parse_sim_listapps_json_decodes_numeric_bundle_version() {
+        let apps = parse_sim_listapps_json(&json!({
+            "apps": {
+                "dev.stackflip.NumVer": {
+                    "ApplicationType": "User",
+                    "CFBundleDisplayName": "NumVer",
+                    "CFBundleVersion": 18
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].version.as_deref(), Some("18"));
+    }
+
+    #[test]
+    fn format_sim_error_for_user_sanitizes_internal_paths_and_tokens() {
+        let leaked = CoreError::ConfigInvalid {
+            message: String::from(
+                "/mnt/DATA/xsim/prefix Cookie: myacinfo=SECRET https://auth.apple.com?t=abc",
+            ),
+        };
+        let msg = format_sim_error_for_user(&SimErrorContext::RunApp, &leaked);
+        assert!(!msg.contains("/mnt/DATA"));
+        assert!(!msg.contains("myacinfo"));
+        assert!(!msg.contains("SECRET"));
+        assert!(!msg.to_ascii_lowercase().contains("daemon"));
+
+        let missing = CoreError::ConfigInvalid {
+            message: String::from("No active 'xsim' component installed"),
+        };
+        assert_eq!(
+            format_sim_error_for_user(&SimErrorContext::PoolStatus, &missing),
+            "xsim is not installed yet."
+        );
+        let unsupported = CoreError::ConfigInvalid {
+            message: String::from("xsim error: unsupported subcommand pool"),
+        };
+        assert!(
+            format_sim_error_for_user(&SimErrorContext::PoolStatus, &unsupported)
+                .contains("not supported")
+        );
+        let not_running = CoreError::ConfigInvalid {
+            message: String::from("No matching process was found"),
+        };
+        let term_msg = format_sim_error_for_user(
+            &SimErrorContext::Terminate {
+                bundle_id: String::from("dev.Demo"),
+            },
+            &not_running,
+        );
+        assert!(term_msg.contains("dev.Demo") && term_msg.contains("not currently running"));
+        let validation = CoreError::ConfigInvalid {
+            message: String::from("URL must include a scheme (for example https://)"),
+        };
+        assert_eq!(
+            format_sim_error_for_user(&SimErrorContext::OpenUrl, &validation),
+            "URL must include a scheme (for example https://)"
+        );
+        let rt_msg = format_sim_error_for_user(&SimErrorContext::Runtimes, &leaked);
+        assert!(!rt_msg.contains("/mnt/DATA") && rt_msg.contains("runtimes"));
+        let locate_missing = CoreError::ConfigInvalid {
+            message: String::from("Cannot locate xsim executable in component root"),
+        };
+        assert_eq!(
+            format_sim_error_for_user(&SimErrorContext::DeviceAction, &locate_missing),
+            "xsim is not installed yet."
+        );
     }
 
     #[test]
@@ -4248,28 +4686,17 @@ mod tests {
             client.sim_listapps("U1").unwrap()[0].app_type,
             SimAppType::User
         );
-        assert_eq!(
-            client.sim_terminate("U1", "dev.stackflip.Demo").unwrap()["terminated"],
-            true
-        );
-        assert!(
-            client
-                .sim_keychain("U1", SimKeychainAction::Reset, None)
-                .unwrap()["updated"]
-                .as_bool()
-                .unwrap()
-        );
-        assert!(
-            client
-                .sim_keychain(
-                    "U1",
-                    SimKeychainAction::AddRootCert,
-                    Some(Path::new("/tmp/ca.pem"))
-                )
-                .unwrap()["updated"]
-                .as_bool()
-                .unwrap()
-        );
+        client.sim_terminate("U1", "dev.stackflip.Demo").unwrap();
+        client
+            .sim_keychain("U1", SimKeychainAction::Reset, None)
+            .unwrap();
+        client
+            .sim_keychain(
+                "U1",
+                SimKeychainAction::AddRootCert,
+                Some(Path::new("/tmp/ca.pem")),
+            )
+            .unwrap();
         assert_eq!(client.sim_pool_release("L-77").unwrap().lease_id, "L-77");
 
         let recorded = server.join().unwrap();

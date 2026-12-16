@@ -265,6 +265,88 @@ pub fn filter_installed_apps(
     filtered
 }
 
+/// Action required after a `sim.run` `.app` install/launch completes (`0` bools).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppsPostRunAction {
+    /// Target device does not have a Tools drawer open.
+    Noop,
+    /// Target device has Tools → Apps visible and should reload immediately.
+    ReloadNow,
+    /// Target device has Tools open on another tab; cached apps were invalidated.
+    Invalidated,
+}
+
+/// Resolves the effective apps filter, using `explicit` when chosen or [`default_apps_filter`] otherwise.
+#[must_use]
+pub fn effective_apps_filter(
+    explicit: Option<InstalledAppsFilter>,
+    apps: &[SimInstalledApp],
+) -> InstalledAppsFilter {
+    explicit.unwrap_or_else(|| default_apps_filter(apps))
+}
+
+/// Applies the result of `sim.listapps` without clobbering an explicit filter choice in `apps_filter`.
+pub fn apply_apps_load_result(
+    apps_state: &mut DeviceAppsLoadState,
+    apps_filter: &mut Option<InstalledAppsFilter>,
+    result: Result<Vec<SimInstalledApp>, String>,
+) {
+    match result {
+        Ok(apps) => {
+            let _ = apps_filter;
+            *apps_state = DeviceAppsLoadState::Ready(apps);
+        }
+        Err(err) => {
+            *apps_state = DeviceAppsLoadState::Error(err);
+        }
+    }
+}
+
+/// Keeps or invalidates cached Tools → Apps state after `sim.run` succeeds on `target_udid`.
+pub fn handle_apps_state_after_run(
+    device_drawer: Option<&DeviceDrawer>,
+    target_udid: &str,
+    apps_state: &mut DeviceAppsLoadState,
+    apps_load_generation: &mut u64,
+) -> AppsPostRunAction {
+    match device_drawer {
+        Some(DeviceDrawer::Tools {
+            udid,
+            tab: SimToolsTab::Apps,
+        }) if udid == target_udid => AppsPostRunAction::ReloadNow,
+        Some(DeviceDrawer::Tools { udid, .. }) if udid == target_udid => {
+            *apps_load_generation = apps_load_generation.wrapping_add(1);
+            *apps_state = DeviceAppsLoadState::Idle;
+            AppsPostRunAction::Invalidated
+        }
+        _ => AppsPostRunAction::Noop,
+    }
+}
+
+/// Clears device-scoped confirmations and drawers hidden by active filter/search criteria.
+///
+/// Leaves [`PendingSimConfirm::PoolLease`] intact because standby leases live outside the device list.
+/// Returns `true` when an open [`DeviceDrawer`] was dismissed.
+pub(crate) fn reconcile_hidden_interactions(
+    visible_udids: &[&str],
+    pending_confirm: &mut Option<PendingSimConfirm>,
+    device_drawer: &mut Option<DeviceDrawer>,
+) -> bool {
+    if let Some(PendingSimConfirm::Device { udid, .. }) = pending_confirm.as_ref()
+        && !visible_udids.contains(&udid.as_str())
+    {
+        *pending_confirm = None;
+    }
+    let Some(drawer) = device_drawer.as_ref() else {
+        return false;
+    };
+    if visible_udids.contains(&drawer.udid()) {
+        return false;
+    }
+    *device_drawer = None;
+    true
+}
+
 /// Clears `drawer` if the target simulator is missing or no longer eligible for that drawer mode.
 ///
 /// Returns `true` if `drawer` was cleared.
@@ -351,8 +433,8 @@ pub(super) struct ToolsDrawerProps<'a> {
     pub(super) tab: SimToolsTab,
     /// Installed applications fetch state.
     pub(super) apps_state: &'a DeviceAppsLoadState,
-    /// Active installed applications filter (`User` or `All`).
-    pub(super) apps_filter: InstalledAppsFilter,
+    /// Optional user-selected apps filter (`None` uses the automatic default).
+    pub(super) apps_filter: Option<InstalledAppsFilter>,
     /// Live text input for the Open URL tab.
     pub(super) open_url_input: &'a Entity<InputState>,
     /// Monospace font family for bundle identifiers.
@@ -552,18 +634,27 @@ fn render_tools_apps_tab(
                 .child(cupertino_inline_error(err.clone(), err_icon, tokens))
                 .child(div().flex().child(retry_btn))
         }
-        DeviceAppsLoadState::Ready(apps) => div()
-            .flex()
-            .flex_col()
-            .child(render_tools_apps_toolbar(
-                props.udid,
-                apps,
-                props.apps_filter,
-                props.locked,
-                tokens,
-                cx,
-            ))
-            .child(render_tools_apps_list(props, apps, tokens, cx)),
+        DeviceAppsLoadState::Ready(apps) => {
+            let active_filter = effective_apps_filter(props.apps_filter, apps);
+            div()
+                .flex()
+                .flex_col()
+                .child(render_tools_apps_toolbar(
+                    props.udid,
+                    apps,
+                    active_filter,
+                    props.locked,
+                    tokens,
+                    cx,
+                ))
+                .child(render_tools_apps_list(
+                    props,
+                    apps,
+                    active_filter,
+                    tokens,
+                    cx,
+                ))
+        }
     }
 }
 
@@ -592,7 +683,7 @@ fn render_tools_apps_toolbar(
             )
             .when(!locked && !active, |btn| {
                 btn.on_click(cx.listener(move |this, _, _, cx| {
-                    this.sim_ui.apps_filter = filter;
+                    this.sim_ui.apps_filter = Some(filter);
                     cx.notify();
                 }))
             }),
@@ -630,6 +721,7 @@ fn render_tools_apps_toolbar(
 fn render_tools_apps_list(
     props: &ToolsDrawerProps<'_>,
     apps: &[SimInstalledApp],
+    active_filter: InstalledAppsFilter,
     tokens: &CupertinoTokens,
     cx: &mut Context<'_, AppShellWindow>,
 ) -> Div {
@@ -641,7 +733,7 @@ fn render_tools_apps_list(
             .text_color(tokens.label_secondary)
             .child("No applications installed on this simulator.");
     }
-    let filtered = filter_installed_apps(apps, props.apps_filter);
+    let filtered = filter_installed_apps(apps, active_filter);
     if filtered.is_empty() {
         return render_empty_user_apps_notice(props.locked, tokens, cx);
     }
@@ -707,7 +799,7 @@ fn render_empty_user_apps_notice(
             )
             .when(!locked, |btn| {
                 btn.on_click(cx.listener(|this, _, _, cx| {
-                    this.sim_ui.apps_filter = InstalledAppsFilter::All;
+                    this.sim_ui.apps_filter = Some(InstalledAppsFilter::All);
                     cx.notify();
                 }))
             }),
@@ -940,34 +1032,109 @@ mod tests {
     }
 
     #[test]
-    fn constants_labels_and_state_variants_match_expected_values() {
-        assert_eq!(SIM_APPS_DISPLAY_MAX, 50);
-        assert_eq!(SIM_CLONE_NAME_LEN_MAX, 128);
-        assert_eq!(SimToolsTab::Apps.label(), "Apps");
-        assert_eq!(SimToolsTab::OpenUrl.label(), "Open URL");
-        assert_eq!(SimToolsTab::Keychain.label(), "Keychain");
-        assert_eq!(InstalledAppsFilter::User.label(), "User");
-        assert_eq!(InstalledAppsFilter::All.label(), "All");
+    fn apps_filter_and_post_run_transitions_preserve_explicit_filter_and_invalidate() {
+        let user_only = [installed_app(
+            "dev.stackflip.Demo",
+            "Demo",
+            SimAppType::User,
+        )];
+        let mixed = [
+            installed_app("dev.stackflip.Demo", "Demo", SimAppType::User),
+            installed_app("com.apple.Preferences", "Settings", SimAppType::System),
+        ];
 
-        let idle = DeviceAppsLoadState::default();
-        let loading = DeviceAppsLoadState::Loading;
-        let ready =
-            DeviceAppsLoadState::Ready(vec![installed_app("dev.app.One", "One", SimAppType::User)]);
-        let err = DeviceAppsLoadState::Error(String::from("rpc failed"));
-        assert_eq!(idle, DeviceAppsLoadState::Idle);
-        assert_ne!(loading, idle);
-        assert!(matches!(ready, DeviceAppsLoadState::Ready(ref list) if list.len() == 1));
-        assert!(matches!(err, DeviceAppsLoadState::Error(ref msg) if msg == "rpc failed"));
+        let mut explicit_filter: Option<InstalledAppsFilter> = None;
+        let mut apps_state = DeviceAppsLoadState::Loading;
+        apply_apps_load_result(
+            &mut apps_state,
+            &mut explicit_filter,
+            Ok(user_only.to_vec()),
+        );
+        assert_eq!(
+            effective_apps_filter(explicit_filter, &user_only),
+            InstalledAppsFilter::All
+        );
+        assert_eq!(
+            effective_apps_filter(explicit_filter, &mixed),
+            InstalledAppsFilter::User
+        );
 
-        let clone_drawer = DeviceDrawer::Clone {
-            udid: String::from("UDID-1"),
+        explicit_filter = Some(InstalledAppsFilter::All);
+        apply_apps_load_result(&mut apps_state, &mut explicit_filter, Ok(mixed.to_vec()));
+        assert_eq!(explicit_filter, Some(InstalledAppsFilter::All));
+        assert_eq!(
+            effective_apps_filter(explicit_filter, &mixed),
+            InstalledAppsFilter::All
+        );
+
+        let mut app_gen = 7_u64;
+        let open_url_drawer = DeviceDrawer::Tools {
+            udid: String::from("U1"),
+            tab: SimToolsTab::OpenUrl,
         };
-        assert_eq!(clone_drawer.udid(), "UDID-1");
-        let tools_drawer = DeviceDrawer::Tools {
-            udid: String::from("UDID-2"),
-            tab: SimToolsTab::Keychain,
+        assert_eq!(
+            handle_apps_state_after_run(
+                Some(&open_url_drawer),
+                "U1",
+                &mut apps_state,
+                &mut app_gen
+            ),
+            AppsPostRunAction::Invalidated
+        );
+        assert_eq!(apps_state, DeviceAppsLoadState::Idle);
+        assert_eq!(app_gen, 8);
+
+        let apps_drawer = DeviceDrawer::Tools {
+            udid: String::from("U1"),
+            tab: SimToolsTab::Apps,
         };
-        assert_eq!(tools_drawer.udid(), "UDID-2");
+        assert_eq!(
+            handle_apps_state_after_run(Some(&apps_drawer), "U1", &mut apps_state, &mut app_gen),
+            AppsPostRunAction::ReloadNow
+        );
+        assert_eq!(
+            handle_apps_state_after_run(Some(&apps_drawer), "U2", &mut apps_state, &mut app_gen),
+            AppsPostRunAction::Noop
+        );
+    }
+
+    #[test]
+    fn reconcile_hidden_interactions_dismisses_filtered_devices_only() {
+        let mut confirm = Some(PendingSimConfirm::Device {
+            udid: String::from("U1"),
+            action: PendingSimAction::Delete,
+        });
+        let mut drawer = Some(DeviceDrawer::Clone {
+            udid: String::from("U1"),
+        });
+        assert!(!reconcile_hidden_interactions(
+            &["U1", "U2"],
+            &mut confirm,
+            &mut drawer
+        ));
+        assert!(confirm.is_some());
+        assert!(drawer.is_some());
+
+        assert!(reconcile_hidden_interactions(
+            &["U2"],
+            &mut confirm,
+            &mut drawer
+        ));
+        assert!(confirm.is_none());
+        assert!(drawer.is_none());
+
+        let mut lease_confirm = Some(PendingSimConfirm::PoolLease {
+            lease_id: String::from("L-9"),
+        });
+        assert!(!reconcile_hidden_interactions(
+            &[],
+            &mut lease_confirm,
+            &mut drawer
+        ));
+        assert!(matches!(
+            lease_confirm,
+            Some(PendingSimConfirm::PoolLease { ref lease_id }) if lease_id == "L-9"
+        ));
     }
 
     #[test]
