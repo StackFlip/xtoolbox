@@ -11,5 +11,6 @@ pub mod sections_view;
 pub mod setup_modals;
 pub mod setup_view;
 pub mod shell_view;
+pub mod simulators_view;
 
 pub use shell_view::{AppShellWindow, build_window_options, run_app};

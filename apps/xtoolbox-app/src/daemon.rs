@@ -20,6 +20,7 @@ use xtoolbox_core::paths::{
     ENV_XTOOLBOX_STATE_DIR, ToolboxPaths,
 };
 use xtoolbox_core::rpc::{RPC_PROTOCOL_VERSION, RpcRequest, RpcResponse, send_rpc_request};
+use xtoolbox_core::runner::{SimDeviceSummary, parse_simctl_devices_json};
 use xtoolbox_core::xsim::{ContainerEngine, PreparedRuntimeInfo};
 use xtoolbox_core::{CoreError, validate_version_str};
 
@@ -105,6 +106,75 @@ pub struct DaemonShellSnapshot {
     pub apple_artifacts: Vec<AppleArtifactRecord>,
     /// Discovered prepared iOS runtimes under `DATA/runtimes`.
     pub prepared_runtimes: Vec<PreparedRuntimeInfo>,
+}
+
+/// Runtime entry normalized from `sim.runtimes` (`simctl list runtimes --json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimRuntimeSummary {
+    /// Apple CoreSimulator runtime identifier (for example `com.apple.CoreSimulator.SimRuntime.iOS-26-5`).
+    pub identifier: String,
+    /// Human-readable runtime name (for example `iOS 26.5`).
+    pub name: String,
+    /// Dotted runtime version string.
+    pub version: String,
+    /// Optional runtime build string.
+    #[serde(default)]
+    pub build_version: Option<String>,
+    /// Whether `simctl` marks this runtime as available.
+    pub available: bool,
+}
+
+/// Result returned by `sim.create`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimCreatePayload {
+    /// Human-readable simulator name.
+    pub name: String,
+    /// Target `CoreSimulator` device type identifier.
+    pub device_type: String,
+    /// Optional explicit `CoreSimulator` runtime identifier.
+    #[serde(default)]
+    pub runtime: Option<String>,
+    /// Newly created simulator device UDID.
+    pub udid: String,
+}
+
+/// Detached viewer launch confirmation returned by `sim.viewer`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimViewerPayload {
+    /// Target simulator device UDID.
+    pub device: String,
+    /// `true` when the viewer process spawned successfully.
+    pub launched: bool,
+    /// Detached child process identifier.
+    pub pid: u32,
+}
+
+/// Simulator standby pool summary returned by `sim.pool.status`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimPoolStatusPayload {
+    /// Pool identifier, if provided.
+    #[serde(default)]
+    pub pool: Option<String>,
+    /// Available unleased simulator slots.
+    #[serde(default)]
+    pub available: u64,
+    /// Currently leased simulator slots.
+    #[serde(default)]
+    pub leased: u64,
+    /// Raw slot descriptors returned by the backend.
+    #[serde(default)]
+    pub slots: Vec<serde_json::Value>,
+}
+
+/// Aggregated snapshot for the Workspace / Simulators view over `STATE/rpc.sock`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimSnapshotPayload {
+    /// Simulator devices from `sim.devices`.
+    pub devices: Vec<SimDeviceSummary>,
+    /// Available/installed simulator runtimes from `sim.runtimes`.
+    pub runtimes: Vec<SimRuntimeSummary>,
+    /// Standby pool summary (`None` on macOS or when pool status is unavailable).
+    pub pool: Option<SimPoolStatusPayload>,
 }
 
 /// Concise summary parsed from `components.update_check`.
@@ -1296,6 +1366,192 @@ impl DaemonClient {
         Ok(engine)
     }
 
+    /// Lists simulator devices via `sim.devices`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates socket, RPC, or JSON decoding errors.
+    pub fn sim_devices(&self) -> Result<Vec<SimDeviceSummary>, CoreError> {
+        let val = self.call_json("sim.devices", json!({}))?;
+        let raw = serde_json::to_vec(&val).map_err(|err| CoreError::Json {
+            context: "re-encode sim.devices response",
+            message: err.to_string(),
+        })?;
+        parse_simctl_devices_json(&raw)
+    }
+
+    /// Lists simulator runtimes via `sim.runtimes`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates socket or RPC errors.
+    pub fn sim_runtimes(&self) -> Result<Vec<SimRuntimeSummary>, CoreError> {
+        let val = self.call_json("sim.runtimes", json!({}))?;
+        Ok(parse_simctl_runtimes_json(&val))
+    }
+
+    /// Queries simulator standby pool status via `sim.pool.status`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates socket, RPC, or JSON decoding errors.
+    pub fn sim_pool_status(&self) -> Result<SimPoolStatusPayload, CoreError> {
+        self.call_typed("sim.pool.status", json!({}))
+    }
+
+    /// Fetches devices, runtimes, and (on non-macOS hosts) standby pool status over `STATE/rpc.sock`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when `sim.devices` fails or cannot be decoded.
+    pub fn fetch_simulators_snapshot(
+        &self,
+        is_macos: bool,
+    ) -> Result<SimSnapshotPayload, CoreError> {
+        let devices = self.sim_devices()?;
+        let runtimes = self.sim_runtimes().unwrap_or_default();
+        let pool = if is_macos {
+            None
+        } else {
+            self.sim_pool_status().ok()
+        };
+        Ok(SimSnapshotPayload {
+            devices,
+            runtimes,
+            pool,
+        })
+    }
+
+    /// Creates a simulator device via `sim.create`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when any operand is unsafe or the daemon call fails.
+    pub fn sim_create(
+        &self,
+        name: &str,
+        device_type: &str,
+        runtime: Option<&str>,
+    ) -> Result<SimCreatePayload, CoreError> {
+        let clean_name = validate_sim_operand(name, "name")?;
+        let clean_type = validate_sim_operand(device_type, "device_type")?;
+        let mut params = serde_json::Map::new();
+        params.insert(String::from("name"), json!(clean_name));
+        params.insert(String::from("device_type"), json!(clean_type));
+        if let Some(rt) = runtime {
+            let clean_rt = validate_sim_operand(rt, "runtime")?;
+            params.insert(String::from("runtime"), json!(clean_rt));
+        }
+        self.call_typed("sim.create", serde_json::Value::Object(params))
+    }
+
+    /// Boots a simulator device via `sim.boot`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when `device` is invalid or the RPC fails.
+    pub fn sim_boot(&self, device: &str, fresh: bool) -> Result<serde_json::Value, CoreError> {
+        let clean_device = validate_sim_operand(device, "device")?;
+        self.call_json(
+            "sim.boot",
+            json!({ "device": clean_device, "fresh": fresh }),
+        )
+    }
+
+    /// Shuts down a simulator device via `sim.shutdown`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when `device` is invalid or the RPC fails.
+    pub fn sim_shutdown(&self, device: &str) -> Result<serde_json::Value, CoreError> {
+        let clean_device = validate_sim_operand(device, "device")?;
+        self.call_json("sim.shutdown", json!({ "device": clean_device }))
+    }
+
+    /// Places a booted simulator into standby via `sim.standby`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when `device` is invalid or the RPC fails.
+    pub fn sim_standby(&self, device: &str) -> Result<serde_json::Value, CoreError> {
+        let clean_device = validate_sim_operand(device, "device")?;
+        self.call_json("sim.standby", json!({ "device": clean_device }))
+    }
+
+    /// Prewarms a shutdown simulator via `sim.prewarm`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when `device` is invalid or the RPC fails.
+    pub fn sim_prewarm(&self, device: &str) -> Result<serde_json::Value, CoreError> {
+        let clean_device = validate_sim_operand(device, "device")?;
+        self.call_json("sim.prewarm", json!({ "device": clean_device }))
+    }
+
+    /// Erases all content and settings on a simulator via `sim.erase`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when `device` is invalid or the RPC fails.
+    pub fn sim_erase(&self, device: &str) -> Result<serde_json::Value, CoreError> {
+        let clean_device = validate_sim_operand(device, "device")?;
+        self.call_json("sim.erase", json!({ "device": clean_device }))
+    }
+
+    /// Deletes a simulator device via `sim.delete`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when `device` is invalid or the RPC fails.
+    pub fn sim_delete(&self, device: &str) -> Result<serde_json::Value, CoreError> {
+        let clean_device = validate_sim_operand(device, "device")?;
+        self.call_json("sim.delete", json!({ "device": clean_device }))
+    }
+
+    /// Launches the detached simulator viewer for `device` via `sim.viewer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when `device` is invalid or launching fails.
+    pub fn sim_viewer(&self, device: &str) -> Result<SimViewerPayload, CoreError> {
+        let clean_device = validate_sim_operand(device, "device")?;
+        self.call_typed("sim.viewer", json!({ "device": clean_device }))
+    }
+
+    /// Captures a PNG screenshot from `device` into `output_path` via `sim.screenshot`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when `device` or `output_path` is invalid or capture fails.
+    pub fn sim_screenshot(&self, device: &str, output_path: &Path) -> Result<PathBuf, CoreError> {
+        let clean_device = validate_sim_operand(device, "device")?;
+        let raw_path = output_path
+            .to_str()
+            .ok_or_else(|| CoreError::ConfigInvalid {
+                message: String::from("screenshot path must be valid UTF-8"),
+            })?;
+        let clean_path = validate_sim_operand(raw_path, "output_path")?;
+        let _reply = self.call_json(
+            "sim.screenshot",
+            json!({ "device": clean_device, "output_path": clean_path }),
+        )?;
+        Ok(output_path.to_path_buf())
+    }
+
+    /// Opens a URL inside simulator `device` via `sim.openurl`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when `device` or `url` is invalid or the RPC fails.
+    pub fn sim_openurl(&self, device: &str, url: &str) -> Result<serde_json::Value, CoreError> {
+        let clean_device = validate_sim_operand(device, "device")?;
+        let clean_url = validate_sim_url(url)?;
+        self.call_json(
+            "sim.openurl",
+            json!({ "device": clean_device, "url": clean_url }),
+        )
+    }
+
     /// Imports an Apple `.xip` or `.dmg` archive into `DATA/apple` via `apple.import`.
     ///
     /// # Errors
@@ -1480,6 +1736,118 @@ fn summarize_update_check(raw: &serde_json::Value) -> UpdateCheckSummary {
         updatable_components,
         manifest_cached: true,
         message,
+    }
+}
+
+const SIM_OPERAND_BYTES_MAX: usize = 4096;
+
+fn validate_sim_operand<'a>(raw: &'a str, field: &str) -> Result<&'a str, CoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > SIM_OPERAND_BYTES_MAX
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(CoreError::ConfigInvalid {
+            message: format!("invalid simulator {field}"),
+        });
+    }
+    Ok(trimmed)
+}
+
+fn validate_sim_url(raw: &str) -> Result<&str, CoreError> {
+    let trimmed = validate_sim_operand(raw, "url")?;
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err(CoreError::ConfigInvalid {
+            message: String::from("URL must not contain whitespace"),
+        });
+    }
+    let Some((scheme, rest)) = trimmed.split_once(':') else {
+        return Err(CoreError::ConfigInvalid {
+            message: String::from("URL must include a scheme (for example https://)"),
+        });
+    };
+    let valid_scheme = !scheme.is_empty()
+        && scheme
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'));
+    if !valid_scheme || rest.is_empty() {
+        return Err(CoreError::ConfigInvalid {
+            message: String::from("URL has an invalid or empty scheme"),
+        });
+    }
+    Ok(trimmed)
+}
+
+/// Normalizes `simctl list runtimes --json` output returned by `sim.runtimes`.
+#[must_use]
+pub fn parse_simctl_runtimes_json(value: &serde_json::Value) -> Vec<SimRuntimeSummary> {
+    let Some(entries) = value.get("runtimes").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out: Vec<SimRuntimeSummary> = entries.iter().filter_map(parse_runtime_item).collect();
+    out.sort_by(|left, right| {
+        compare_dotted_version(&right.version, &left.version)
+            .then_with(|| left.name.cmp(&right.name))
+            .then_with(|| left.identifier.cmp(&right.identifier))
+    });
+    out
+}
+
+fn parse_runtime_item(item: &serde_json::Value) -> Option<SimRuntimeSummary> {
+    let identifier = item
+        .get("identifier")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let name = item
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| identifier.clone(), str::to_owned);
+    let version = item
+        .get("version")
+        .and_then(serde_json::Value::as_str)
+        .map_or("", str::trim)
+        .to_owned();
+    let build_version = item
+        .get("buildversion")
+        .or_else(|| item.get("build_version"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let available = item
+        .get("isAvailable")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or_else(|| {
+            item.get("availability")
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(|avail| avail == "(available)")
+        });
+    Some(SimRuntimeSummary {
+        identifier,
+        name,
+        version,
+        build_version,
+        available,
+    })
+}
+
+fn compare_dotted_version(left: &str, right: &str) -> std::cmp::Ordering {
+    let parse = |raw: &str| -> Vec<u64> {
+        raw.split('.')
+            .filter_map(|seg| seg.trim().parse::<u64>().ok())
+            .collect()
+    };
+    let lp = parse(left);
+    let rp = parse(right);
+    if !lp.is_empty() && !rp.is_empty() {
+        lp.cmp(&rp).then_with(|| left.cmp(right))
+    } else {
+        left.cmp(right)
     }
 }
 
@@ -1906,5 +2274,54 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert_eq!(args, vec!["apple", "install-sdk"]);
+    }
+
+    #[test]
+    fn parse_simctl_runtimes_json_extracts_and_sorts_runtimes() {
+        let payload = json!({
+            "runtimes": [
+                {
+                    "identifier": "com.apple.CoreSimulator.SimRuntime.iOS-18-4",
+                    "name": "iOS 18.4",
+                    "version": "18.4",
+                    "buildversion": "22E238",
+                    "isAvailable": true
+                },
+                {
+                    "identifier": "   ",
+                    "name": "Ignored"
+                },
+                {
+                    "identifier": "com.apple.CoreSimulator.SimRuntime.iOS-26-5",
+                    "name": "iOS 26.5",
+                    "version": "26.5",
+                    "build_version": "23F77",
+                    "availability": "(unavailable)"
+                }
+            ]
+        });
+        let runtimes = parse_simctl_runtimes_json(&payload);
+        assert_eq!(runtimes.len(), 2);
+        assert_eq!(runtimes[0].version, "26.5");
+        assert!(!runtimes[0].available);
+        assert_eq!(runtimes[0].build_version.as_deref(), Some("23F77"));
+        assert_eq!(runtimes[1].version, "18.4");
+        assert!(runtimes[1].available);
+    }
+
+    #[test]
+    fn sim_client_rejects_unsafe_operands_before_connecting() {
+        let client = DaemonClient::new(PathBuf::from("/nonexistent/rpc.sock"));
+        assert!(client.sim_boot("-booted", false).is_err());
+        assert!(client.sim_boot("   ", false).is_err());
+        assert!(client.sim_create("bad\nname", "dt", None).is_err());
+        assert!(client.sim_create("Phone", "-type", None).is_err());
+        assert!(client.sim_openurl("UDID1", "example.com").is_err());
+        assert!(client.sim_openurl("UDID1", "https://bad url").is_err());
+        assert!(
+            client
+                .sim_screenshot("UDID1", Path::new("-bad.png"))
+                .is_err()
+        );
     }
 }

@@ -82,7 +82,7 @@ impl AppShellWindow {
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
-        let show_resume = matches!(section, NavSection::Simulators | NavSection::UploadSign)
+        let show_resume = section == NavSection::UploadSign
             && should_show_resume_setup_banner(
                 self.daemon_snapshot(),
                 self.setup_ui.banner_dismissed,

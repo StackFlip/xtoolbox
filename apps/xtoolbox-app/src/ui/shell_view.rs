@@ -40,6 +40,7 @@ use crate::ui::cupertino_toast::{
     ttl_for_kind,
 };
 use crate::ui::nav::{NavGroup, NavSection};
+use crate::ui::simulators_view::{SimulatorsLoadState, SimulatorsUiState};
 use xtoolbox_core::manifest::Channel;
 use xtoolbox_core::setup::load_setup_state;
 
@@ -89,6 +90,7 @@ pub struct AppShellWindow {
     pub(super) daemon_connect_generation: u64,
     pub(super) root_mode: RootMode,
     pub(super) setup_ui: SetupUiState,
+    pub(super) sim_ui: SimulatorsUiState,
     pub(super) active_section: NavSection,
     pub(super) checking_updates: bool,
     pub(super) last_update_summary: Option<String>,
@@ -152,6 +154,7 @@ impl AppShellWindow {
             .accent;
         let accent_picker_state =
             cx.new(|cx| ColorPickerState::new(window, cx).default_value(initial_accent));
+        let sim_ui = SimulatorsUiState::new(window, cx);
         let brand_icon = PreloadedBrandIcon::preload(cx);
         let shell = Self {
             launch,
@@ -170,6 +173,7 @@ impl AppShellWindow {
             daemon_connect_generation: 0,
             root_mode,
             setup_ui,
+            sim_ui,
             active_section: NavSection::Components,
             checking_updates: false,
             last_update_summary: None,
@@ -221,6 +225,26 @@ impl AppShellWindow {
             |this, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     this.submit_active_apple_step(window, cx);
+                }
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &self.sim_ui.new_device_name_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_create_simulator(window, cx);
+                }
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &self.sim_ui.open_url_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_open_url(window, cx);
                 }
             },
         )
@@ -374,6 +398,9 @@ impl AppShellWindow {
 
     pub(super) fn select_section(&mut self, section: NavSection, cx: &mut Context<'_, Self>) {
         self.active_section = section;
+        if section == NavSection::Simulators {
+            self.trigger_simulators_refresh(cx);
+        }
         cx.notify();
     }
 
@@ -564,18 +591,32 @@ impl AppShellWindow {
                 })
                 .await;
             drop(this.update(cx, |shell, cx| {
-                if !should_apply_generation(shell.daemon_connect_generation, request_gen) {
-                    return;
-                }
-                let connected = matches!(next_state, DaemonConnectionState::Connected(_));
-                shell.daemon_state = next_state;
-                if connected {
-                    shell.try_reconcile_startup(StartupSyncSignal::SnapshotArrived);
-                }
-                cx.notify();
+                shell.finish_daemon_connect(request_gen, next_state, cx);
             }));
         })
         .detach();
+    }
+
+    fn finish_daemon_connect(
+        &mut self,
+        request_gen: u64,
+        next_state: DaemonConnectionState,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if !should_apply_generation(self.daemon_connect_generation, request_gen) {
+            return;
+        }
+        let connected = matches!(next_state, DaemonConnectionState::Connected(_));
+        self.daemon_state = next_state;
+        if connected {
+            self.try_reconcile_startup(StartupSyncSignal::SnapshotArrived);
+            if self.active_section == NavSection::Simulators
+                || matches!(self.sim_ui.load_state, SimulatorsLoadState::Idle)
+            {
+                self.trigger_simulators_refresh(cx);
+            }
+        }
+        cx.notify();
     }
 
     pub(super) fn trigger_update_check(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
@@ -766,6 +807,7 @@ impl AppShellWindow {
             section,
             self.daemon_snapshot(),
             self.updatable_components.len(),
+            self.sim_ui.devices.len(),
         )
     }
 
@@ -843,6 +885,7 @@ impl AppShellWindow {
     ) -> impl IntoElement {
         let body = match self.active_section {
             NavSection::Components => self.render_components_page(tokens, cx),
+            NavSection::Simulators => self.render_simulators_page(tokens, cx),
             NavSection::AppleStore => self.render_apple_store_page(tokens, cx),
             NavSection::Appearance => self.render_appearance_page(window, tokens, cx),
             NavSection::About => self.render_about_page(window, tokens, cx),
@@ -1028,12 +1071,18 @@ fn compute_section_badge(
     section: NavSection,
     snap: Option<&crate::daemon::DaemonShellSnapshot>,
     updates_available: usize,
+    sim_device_count: usize,
 ) -> Option<String> {
     match section {
         NavSection::Components => (updates_available > 0).then(|| updates_available.to_string()),
-        NavSection::Simulators => snap
-            .filter(|data| !data.prepared_runtimes.is_empty())
-            .map(|data| data.prepared_runtimes.len().to_string()),
+        NavSection::Simulators => {
+            if sim_device_count > 0 {
+                Some(sim_device_count.to_string())
+            } else {
+                snap.filter(|data| !data.prepared_runtimes.is_empty())
+                    .map(|data| data.prepared_runtimes.len().to_string())
+            }
+        }
         NavSection::AppleStore => snap
             .filter(|data| !data.apple_artifacts.is_empty())
             .map(|data| data.apple_artifacts.len().to_string()),
@@ -1064,9 +1113,8 @@ mod tests {
         assert_render::<AppShellWindow>();
     }
 
-    #[test]
-    fn section_badge_hides_zero_and_slot_counts_and_surfaces_updates_only() {
-        let mut snap = DaemonShellSnapshot {
+    fn test_shell_snapshot() -> DaemonShellSnapshot {
+        DaemonShellSnapshot {
             status: DaemonStatusPayload {
                 version: String::from("0.1.0-dev"),
                 channel: String::from("stable"),
@@ -1094,22 +1142,27 @@ mod tests {
             },
             apple_artifacts: vec![],
             prepared_runtimes: vec![],
-        };
+        }
+    }
+
+    #[test]
+    fn section_badge_hides_zero_and_slot_counts_and_surfaces_updates_only() {
+        let mut snap = test_shell_snapshot();
 
         assert_eq!(
-            compute_section_badge(NavSection::Components, Some(&snap), 0),
+            compute_section_badge(NavSection::Components, Some(&snap), 0, 0),
             None
         );
         assert_eq!(
-            compute_section_badge(NavSection::Components, Some(&snap), 2),
+            compute_section_badge(NavSection::Components, Some(&snap), 2, 0),
             Some(String::from("2"))
         );
         assert_eq!(
-            compute_section_badge(NavSection::Simulators, Some(&snap), 0),
+            compute_section_badge(NavSection::Simulators, Some(&snap), 0, 0),
             None
         );
         assert_eq!(
-            compute_section_badge(NavSection::AppleStore, Some(&snap), 0),
+            compute_section_badge(NavSection::AppleStore, Some(&snap), 0, 0),
             None
         );
 
@@ -1130,12 +1183,16 @@ mod tests {
             prefix_dir: PathBuf::from("/tmp/prefix"),
         });
         assert_eq!(
-            compute_section_badge(NavSection::AppleStore, Some(&snap), 0),
+            compute_section_badge(NavSection::AppleStore, Some(&snap), 0, 0),
             Some(String::from("1"))
         );
         assert_eq!(
-            compute_section_badge(NavSection::Simulators, Some(&snap), 0),
+            compute_section_badge(NavSection::Simulators, Some(&snap), 0, 0),
             Some(String::from("1"))
+        );
+        assert_eq!(
+            compute_section_badge(NavSection::Simulators, Some(&snap), 0, 4),
+            Some(String::from("4"))
         );
     }
 
