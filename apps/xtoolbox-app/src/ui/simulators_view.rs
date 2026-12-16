@@ -2832,7 +2832,7 @@ mod tests {
             version: String::from("17.5"),
             build_version: None,
             platform: Some(String::from("iOS")),
-            supported_device_types: vec![String::from(
+            supported_device_types: vec![crate::daemon::SimDeviceTypeInfo::from_identifier(
                 "com.apple.CoreSimulator.SimDeviceType.iPhone-15",
             )],
             available: true,
@@ -2851,7 +2851,7 @@ mod tests {
             version: String::from("18.4"),
             build_version: None,
             platform: Some(String::from("iOS")),
-            supported_device_types: vec![String::from(
+            supported_device_types: vec![crate::daemon::SimDeviceTypeInfo::from_identifier(
                 "com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro",
             )],
             available: true,

@@ -21,7 +21,7 @@ use xtoolbox_core::paths::{
     ENV_XTOOLBOX_STATE_DIR, ToolboxPaths,
 };
 use xtoolbox_core::rpc::{RPC_PROTOCOL_VERSION, RpcRequest, RpcResponse, send_rpc_request};
-use xtoolbox_core::runner::{SimDeviceSummary, parse_simctl_devices_json};
+use xtoolbox_core::runner::{RunOutcome, SimDeviceSummary, parse_simctl_devices_json};
 use xtoolbox_core::xsim::{ContainerEngine, PreparedRuntimeInfo};
 use xtoolbox_core::{CoreError, validate_version_str};
 
@@ -109,10 +109,35 @@ pub struct DaemonShellSnapshot {
     pub prepared_runtimes: Vec<PreparedRuntimeInfo>,
 }
 
+/// Supported `CoreSimulator` device type descriptor parsed from `sim.runtimes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimDeviceTypeInfo {
+    /// Apple `CoreSimulator` device type identifier (for example `com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro`).
+    pub identifier: String,
+    /// Human-readable device model label (for example `iPhone 16 Pro`).
+    pub name: String,
+    /// Optional product family label (`iPhone`, `iPad`, `Apple Watch`, `Apple TV`, `Apple Vision`).
+    #[serde(default)]
+    pub product_family: Option<String>,
+}
+
+impl SimDeviceTypeInfo {
+    /// Builds a [`SimDeviceTypeInfo`] from a `CoreSimulator` device type identifier.
+    #[must_use]
+    pub fn from_identifier(id: &str) -> Self {
+        let clean = id.trim();
+        Self {
+            identifier: clean.to_owned(),
+            name: format_device_type_label(clean),
+            product_family: infer_device_product_family(clean),
+        }
+    }
+}
+
 /// Runtime entry normalized from `sim.runtimes` (`simctl list runtimes --json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SimRuntimeSummary {
-    /// Apple CoreSimulator runtime identifier (for example `com.apple.CoreSimulator.SimRuntime.iOS-26-5`).
+    /// Apple `CoreSimulator` runtime identifier (for example `com.apple.CoreSimulator.SimRuntime.iOS-26-5`).
     pub identifier: String,
     /// Human-readable runtime name (for example `iOS 26.5`).
     pub name: String,
@@ -124,11 +149,102 @@ pub struct SimRuntimeSummary {
     /// Optional platform identifier (for example `iOS`, `tvOS`, `watchOS`, `xrOS`).
     #[serde(default)]
     pub platform: Option<String>,
-    /// Supported `CoreSimulator` device type identifiers advertised by this runtime, if present.
+    /// Supported `CoreSimulator` device type descriptors advertised by this runtime, if present.
     #[serde(default)]
-    pub supported_device_types: Vec<String>,
+    pub supported_device_types: Vec<SimDeviceTypeInfo>,
     /// Whether `simctl` marks this runtime as available.
     pub available: bool,
+}
+
+/// Result returned by `sim.clone`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimClonePayload {
+    /// Source simulator device UDID or name.
+    pub device: String,
+    /// Display name assigned to the cloned simulator device.
+    pub new_name: String,
+    /// Newly created clone simulator UDID, if reported.
+    #[serde(default)]
+    pub udid: Option<String>,
+    /// `true` when cloning succeeded.
+    #[serde(default)]
+    pub cloned: bool,
+}
+
+/// Classification of an installed simulator application (`ApplicationType`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SimAppType {
+    /// User-installed application bundle.
+    User,
+    /// Built-in Apple system application bundle.
+    System,
+    /// Unspecified or unrecognized application type.
+    Unknown,
+}
+
+/// Installed simulator application normalized from `sim.listapps`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimInstalledApp {
+    /// Application `CFBundleIdentifier`.
+    pub bundle_id: String,
+    /// Human-readable application display name (`CFBundleDisplayName` / `CFBundleName`).
+    pub display_name: String,
+    /// Optional bundle version (`CFBundleShortVersionString` / `CFBundleVersion`).
+    #[serde(default)]
+    pub version: Option<String>,
+    /// Whether the application is a user, system, or unknown app.
+    pub app_type: SimAppType,
+}
+
+/// Supported keychain mutations accepted by `sim.keychain`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimKeychainAction {
+    /// Trust a root CA certificate in the simulator keychain (`add-root-cert`).
+    AddRootCert,
+    /// Add a certificate to the simulator keychain (`add-cert`).
+    AddCert,
+    /// Reset the simulator keychain (`reset`).
+    Reset,
+}
+
+impl SimKeychainAction {
+    /// Returns the canonical `simctl keychain` action name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AddRootCert => "add-root-cert",
+            Self::AddCert => "add-cert",
+            Self::Reset => "reset",
+        }
+    }
+}
+
+/// Normalized standby pool slot summary parsed from `sim.pool.status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimPoolSlotSummary {
+    /// Active lease identifier when the slot is leased and valid.
+    #[serde(default)]
+    pub lease_id: Option<String>,
+    /// Simulator device UDID assigned to the slot, if present.
+    #[serde(default)]
+    pub udid: Option<String>,
+    /// Lease owner label, if present.
+    #[serde(default)]
+    pub owner: Option<String>,
+    /// Normalized slot state (`leased`, `ready`, or backend-provided state).
+    pub state: String,
+    /// Optional lease expiration timestamp string.
+    #[serde(default)]
+    pub expires_at: Option<String>,
+}
+
+/// Confirmation payload returned by `sim.pool.release`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimPoolReleasePayload {
+    /// Released lease identifier.
+    pub lease_id: String,
+    /// `true` when the backend confirmed lease release.
+    pub released: bool,
 }
 
 /// Result returned by `sim.create`.
@@ -1719,6 +1835,142 @@ impl DaemonClient {
         )
     }
 
+    /// Installs and launches a `.app` bundle on a simulator via `sim.run`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when `app_path` or `device` is invalid, the RPC fails,
+    /// or `sim.run` reports `ok = false`.
+    pub fn sim_run(
+        &self,
+        app_path: &Path,
+        device: Option<&str>,
+        terminate_existing: bool,
+    ) -> Result<RunOutcome, CoreError> {
+        let clean_app = validate_artifact_path(app_path, &["app"])?;
+        let mut params = serde_json::Map::new();
+        params.insert(String::from("app_path"), json!(clean_app));
+        if let Some(dev) = device {
+            let clean_device = validate_sim_operand(dev, "device")?;
+            params.insert(String::from("device"), json!(clean_device));
+        }
+        if terminate_existing {
+            params.insert(String::from("terminate_existing"), json!(true));
+        }
+        let outcome: RunOutcome = self.call_typed("sim.run", serde_json::Value::Object(params))?;
+        if !outcome.ok {
+            return Err(CoreError::ConfigInvalid {
+                message: String::from("sim.run reported ok=false"),
+            });
+        }
+        Ok(outcome)
+    }
+
+    /// Clones an existing simulator device under `new_name` via `sim.clone`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when `device` or `new_name` is invalid, the RPC fails,
+    /// or the clone payload cannot be decoded.
+    pub fn sim_clone(&self, device: &str, new_name: &str) -> Result<SimClonePayload, CoreError> {
+        let clean_device = validate_sim_operand(device, "device")?;
+        let clean_name = validate_sim_operand(new_name, "new_name")?;
+        let reply = self.call_json(
+            "sim.clone",
+            json!({ "device": clean_device, "new_name": clean_name }),
+        )?;
+        parse_sim_clone_json(&reply, clean_device, clean_name)
+    }
+
+    /// Lists installed applications on simulator `device` via `sim.listapps`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when `device` is invalid, the RPC fails,
+    /// or the installed application list cannot be decoded.
+    pub fn sim_listapps(&self, device: &str) -> Result<Vec<SimInstalledApp>, CoreError> {
+        let clean_device = validate_sim_operand(device, "device")?;
+        let reply = self.call_json("sim.listapps", json!({ "device": clean_device }))?;
+        parse_sim_listapps_json(&reply)
+    }
+
+    /// Terminates a running application inside simulator `device` via `sim.terminate`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when `device` or `bundle_id` is invalid or the RPC fails.
+    pub fn sim_terminate(
+        &self,
+        device: &str,
+        bundle_id: &str,
+    ) -> Result<serde_json::Value, CoreError> {
+        let clean_device = validate_sim_operand(device, "device")?;
+        let clean_bundle_id = validate_sim_bundle_id(bundle_id)?;
+        self.call_json(
+            "sim.terminate",
+            json!({ "device": clean_device, "bundle_id": clean_bundle_id }),
+        )
+    }
+
+    /// Adds a certificate or resets the keychain on simulator `device` via `sim.keychain`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when `device` is invalid, `cert_path` fails action rules
+    /// or certificate validation, or the RPC fails.
+    pub fn sim_keychain(
+        &self,
+        device: &str,
+        action: SimKeychainAction,
+        cert_path: Option<&Path>,
+    ) -> Result<serde_json::Value, CoreError> {
+        let clean_device = validate_sim_operand(device, "device")?;
+        let params = match action {
+            SimKeychainAction::AddRootCert | SimKeychainAction::AddCert => {
+                let Some(path) = cert_path else {
+                    return Err(CoreError::ConfigInvalid {
+                        message: format!(
+                            "certificate path is required for sim.keychain '{}'",
+                            action.as_str()
+                        ),
+                    });
+                };
+                let clean_path = validate_cert_path(path)?;
+                json!({
+                    "device": clean_device,
+                    "action": action.as_str(),
+                    "cert_path": clean_path,
+                })
+            }
+            SimKeychainAction::Reset => {
+                if cert_path.is_some() {
+                    return Err(CoreError::ConfigInvalid {
+                        message: String::from(
+                            "certificate path is not accepted for sim.keychain 'reset'",
+                        ),
+                    });
+                }
+                json!({
+                    "device": clean_device,
+                    "action": action.as_str(),
+                })
+            }
+        };
+        self.call_json("sim.keychain", params)
+    }
+
+    /// Releases an active simulator standby pool lease via `sim.pool.release`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when `lease_id` is invalid, the RPC fails,
+    /// or the backend does not confirm `released = true`.
+    pub fn sim_pool_release(&self, lease_id: &str) -> Result<SimPoolReleasePayload, CoreError> {
+        let clean_lease_id = validate_sim_operand(lease_id, "lease_id")?;
+        let reply = self.call_json("sim.pool.release", json!({ "lease_id": clean_lease_id }))?;
+        parse_sim_pool_release_json(&reply, clean_lease_id)
+    }
+
     /// Imports an Apple `.xip` or `.dmg` archive into `DATA/apple` via `apple.import`.
     ///
     /// # Errors
@@ -2039,6 +2291,61 @@ fn validate_sim_url(raw: &str) -> Result<&str, CoreError> {
     Ok(trimmed)
 }
 
+/// Formats a `CoreSimulator` device type identifier into a human-readable model label.
+#[must_use]
+pub fn format_device_type_label(id: &str) -> String {
+    let trimmed = id.trim();
+    let short = trimmed
+        .strip_prefix("com.apple.CoreSimulator.SimDeviceType.")
+        .unwrap_or(trimmed);
+    let mut out = String::with_capacity(short.len());
+    for (idx, part) in short.split('-').enumerate() {
+        if idx > 0 {
+            if part == "inch" && !out.is_empty() && !out.ends_with(' ') {
+                out.push('-');
+            } else {
+                out.push(' ');
+            }
+        }
+        out.push_str(part);
+    }
+    out
+}
+
+/// Infers the Apple product family (`iPhone`, `iPad`, `Apple Watch`, `Apple TV`, or `Apple Vision`)
+/// from a `CoreSimulator` device type identifier.
+#[must_use]
+pub fn infer_device_product_family(id: &str) -> Option<String> {
+    let trimmed = id.trim();
+    let short = trimmed
+        .strip_prefix("com.apple.CoreSimulator.SimDeviceType.")
+        .unwrap_or(trimmed);
+    let lower = short.to_ascii_lowercase();
+    let family = if lower.starts_with("iphone") {
+        "iPhone"
+    } else if lower.starts_with("ipad") {
+        "iPad"
+    } else if lower.starts_with("apple-watch")
+        || lower.starts_with("apple watch")
+        || lower.starts_with("applewatch")
+    {
+        "Apple Watch"
+    } else if lower.starts_with("apple-tv")
+        || lower.starts_with("apple tv")
+        || lower.starts_with("appletv")
+    {
+        "Apple TV"
+    } else if lower.starts_with("apple-vision")
+        || lower.starts_with("apple vision")
+        || lower.starts_with("applevision")
+    {
+        "Apple Vision"
+    } else {
+        return None;
+    };
+    Some(String::from(family))
+}
+
 /// Returns `true` when `rt` targets iOS (by `platform`, identifier, or name).
 #[must_use]
 pub fn is_ios_runtime(rt: &SimRuntimeSummary) -> bool {
@@ -2057,7 +2364,7 @@ pub fn runtime_supports_device_type(rt: &SimRuntimeSummary, device_type_id: &str
         || rt
             .supported_device_types
             .iter()
-            .any(|id| id == device_type_id)
+            .any(|dt| dt.identifier == device_type_id)
 }
 
 /// Normalizes `simctl list runtimes --json` output returned by `sim.runtimes`.
@@ -2076,6 +2383,37 @@ pub fn parse_simctl_runtimes_json(value: &serde_json::Value) -> Vec<SimRuntimeSu
     out
 }
 
+fn parse_supported_device_types(item: &serde_json::Value) -> Vec<SimDeviceTypeInfo> {
+    let Some(items) = item
+        .get("supportedDeviceTypes")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len());
+    let mut seen = BTreeSet::new();
+    for dt in items {
+        let Some(identifier) = non_empty_str(dt.get("identifier")) else {
+            continue;
+        };
+        if !seen.insert(identifier.to_owned()) {
+            continue;
+        }
+        let name = non_empty_str(dt.get("name"))
+            .map_or_else(|| format_device_type_label(identifier), str::to_owned);
+        let product_family =
+            non_empty_str(dt.get("productFamily").or_else(|| dt.get("product_family")))
+                .map(str::to_owned)
+                .or_else(|| infer_device_product_family(identifier));
+        out.push(SimDeviceTypeInfo {
+            identifier: identifier.to_owned(),
+            name,
+            product_family,
+        });
+    }
+    out
+}
+
 fn parse_runtime_item(item: &serde_json::Value) -> Option<SimRuntimeSummary> {
     let identifier = non_empty_str(item.get("identifier"))?.to_owned();
     let name = non_empty_str(item.get("name")).map_or_else(|| identifier.clone(), str::to_owned);
@@ -2086,15 +2424,7 @@ fn parse_runtime_item(item: &serde_json::Value) -> Option<SimRuntimeSummary> {
     )
     .map(str::to_owned);
     let platform = non_empty_str(item.get("platform")).map(str::to_owned);
-    let supported_device_types = item
-        .get("supportedDeviceTypes")
-        .and_then(serde_json::Value::as_array)
-        .map_or_default(|items| {
-            items
-                .iter()
-                .filter_map(|dt| non_empty_str(dt.get("identifier")).map(str::to_owned))
-                .collect()
-        });
+    let supported_device_types = parse_supported_device_types(item);
     let available = item
         .get("isAvailable")
         .and_then(serde_json::Value::as_bool)
@@ -2111,6 +2441,261 @@ fn parse_runtime_item(item: &serde_json::Value) -> Option<SimRuntimeSummary> {
         platform,
         supported_device_types,
         available,
+    })
+}
+
+/// Decodes a `sim.clone` RPC result into [`SimClonePayload`].
+///
+/// # Errors
+///
+/// Returns [`CoreError::Json`] if the payload is not a JSON object or does not confirm a clone.
+pub fn parse_sim_clone_json(
+    value: &serde_json::Value,
+    fallback_device: &str,
+    fallback_new_name: &str,
+) -> Result<SimClonePayload, CoreError> {
+    let Some(obj) = value.as_object() else {
+        return Err(CoreError::Json {
+            context: "decode sim.clone",
+            message: String::from("sim.clone response must be a JSON object"),
+        });
+    };
+    let udid = non_empty_str(obj.get("udid")).map(str::to_owned);
+    let cloned = match obj.get("cloned") {
+        None | Some(serde_json::Value::Null) => udid.is_some(),
+        Some(flag) => flag.as_bool().ok_or_else(|| CoreError::Json {
+            context: "decode sim.clone",
+            message: String::from("'cloned' must be a boolean"),
+        })?,
+    };
+    if !cloned {
+        return Err(CoreError::Json {
+            context: "decode sim.clone",
+            message: String::from("sim.clone did not report cloned=true or a cloned udid"),
+        });
+    }
+    let device = non_empty_str(obj.get("device"))
+        .unwrap_or(fallback_device)
+        .to_owned();
+    let new_name = non_empty_str(obj.get("new_name"))
+        .unwrap_or(fallback_new_name)
+        .to_owned();
+    Ok(SimClonePayload {
+        device,
+        new_name,
+        udid,
+        cloned,
+    })
+}
+
+/// Decodes a `sim.listapps` RPC result into sorted [`SimInstalledApp`] entries.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Json`] if `value` is malformed or `simctl listapps` returned non-JSON text.
+pub fn parse_sim_listapps_json(
+    value: &serde_json::Value,
+) -> Result<Vec<SimInstalledApp>, CoreError> {
+    let Some(obj) = value.as_object() else {
+        return Err(CoreError::Json {
+            context: "decode sim.listapps",
+            message: String::from("sim.listapps response must be a JSON object"),
+        });
+    };
+    let mut apps = if let Some(apps_val) = obj.get("apps") {
+        match apps_val {
+            serde_json::Value::Object(map) => parse_sim_app_map(map),
+            serde_json::Value::Array(items) => parse_sim_app_array(items),
+            _ => {
+                return Err(CoreError::Json {
+                    context: "decode sim.listapps",
+                    message: String::from("'apps' must be a JSON object or array"),
+                });
+            }
+        }
+    } else if let Some(output_val) = obj.get("output") {
+        let is_empty_output = output_val.is_null()
+            || output_val
+                .as_str()
+                .is_some_and(|text| text.trim().is_empty());
+        if !is_empty_output {
+            return Err(CoreError::Json {
+                context: "decode sim.listapps",
+                message: String::from("simctl listapps returned non-JSON text output"),
+            });
+        }
+        Vec::new()
+    } else {
+        parse_sim_app_map(obj)
+    };
+    apps.sort_by(|left, right| {
+        sim_app_type_rank(left.app_type)
+            .cmp(&sim_app_type_rank(right.app_type))
+            .then_with(|| {
+                left.display_name
+                    .to_ascii_lowercase()
+                    .cmp(&right.display_name.to_ascii_lowercase())
+            })
+            .then_with(|| left.bundle_id.cmp(&right.bundle_id))
+            .then_with(|| left.display_name.cmp(&right.display_name))
+    });
+    Ok(apps)
+}
+
+const fn sim_app_type_rank(app_type: SimAppType) -> u8 {
+    match app_type {
+        SimAppType::User => 0,
+        SimAppType::Unknown => 1,
+        SimAppType::System => 2,
+    }
+}
+
+fn parse_sim_app_map(map: &serde_json::Map<String, serde_json::Value>) -> Vec<SimInstalledApp> {
+    let mut out = Vec::with_capacity(map.len());
+    for (key, entry_val) in map {
+        let Some(app_obj) = entry_val.as_object() else {
+            continue;
+        };
+        if let Some(app) = parse_sim_app_entry(app_obj, Some(key)) {
+            out.push(app);
+        }
+    }
+    out
+}
+
+fn parse_sim_app_array(items: &[serde_json::Value]) -> Vec<SimInstalledApp> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(app_obj) = item.as_object() else {
+            continue;
+        };
+        if let Some(app) = parse_sim_app_entry(app_obj, None) {
+            out.push(app);
+        }
+    }
+    out
+}
+
+fn parse_sim_app_entry(
+    app_obj: &serde_json::Map<String, serde_json::Value>,
+    fallback_bundle_id: Option<&str>,
+) -> Option<SimInstalledApp> {
+    let bundle_id = non_empty_str(
+        app_obj
+            .get("CFBundleIdentifier")
+            .or_else(|| app_obj.get("bundle_id"))
+            .or_else(|| app_obj.get("bundleId")),
+    )
+    .or_else(|| fallback_bundle_id.map(str::trim).filter(|s| !s.is_empty()))?
+    .to_owned();
+    let display_name = non_empty_str(
+        app_obj
+            .get("CFBundleDisplayName")
+            .or_else(|| app_obj.get("CFBundleName"))
+            .or_else(|| app_obj.get("display_name"))
+            .or_else(|| app_obj.get("displayName")),
+    )
+    .unwrap_or(&bundle_id)
+    .to_owned();
+    let version = non_empty_str(
+        app_obj
+            .get("CFBundleShortVersionString")
+            .or_else(|| app_obj.get("CFBundleVersion"))
+            .or_else(|| app_obj.get("version")),
+    )
+    .map(str::to_owned);
+    let app_type = match non_empty_str(
+        app_obj
+            .get("ApplicationType")
+            .or_else(|| app_obj.get("app_type"))
+            .or_else(|| app_obj.get("appType")),
+    ) {
+        Some(raw) if raw.eq_ignore_ascii_case("user") => SimAppType::User,
+        Some(raw) if raw.eq_ignore_ascii_case("system") => SimAppType::System,
+        _ => SimAppType::Unknown,
+    };
+    Some(SimInstalledApp {
+        bundle_id,
+        display_name,
+        version,
+        app_type,
+    })
+}
+
+/// Normalizes raw `sim.pool.status` slot descriptors into [`SimPoolSlotSummary`] entries.
+#[must_use]
+pub fn parse_pool_slots(slots: &[serde_json::Value]) -> Vec<SimPoolSlotSummary> {
+    let mut out = Vec::with_capacity(slots.len());
+    for slot in slots {
+        let Some(obj) = slot.as_object() else {
+            continue;
+        };
+        let lease_id = non_empty_str(obj.get("lease_id").or_else(|| obj.get("leaseId")))
+            .and_then(|raw| validate_sim_operand(raw, "lease_id").ok())
+            .map(str::to_owned);
+        let udid = non_empty_str(
+            obj.get("udid")
+                .or_else(|| obj.get("device"))
+                .or_else(|| obj.get("device_udid")),
+        )
+        .map(str::to_owned);
+        let owner = non_empty_str(obj.get("owner")).map(str::to_owned);
+        let state = non_empty_str(obj.get("state").or_else(|| obj.get("status"))).map_or_else(
+            || {
+                if lease_id.is_some() {
+                    String::from("leased")
+                } else {
+                    String::from("ready")
+                }
+            },
+            str::to_owned,
+        );
+        let expires_at = non_empty_str(obj.get("expires_at").or_else(|| obj.get("expiresAt")))
+            .map(str::to_owned);
+        out.push(SimPoolSlotSummary {
+            lease_id,
+            udid,
+            owner,
+            state,
+            expires_at,
+        });
+    }
+    out
+}
+
+/// Decodes a `sim.pool.release` RPC result into [`SimPoolReleasePayload`].
+///
+/// # Errors
+///
+/// Returns [`CoreError::Json`] if `value` is not an object, does not report `released = true`,
+/// or omits a usable lease identifier.
+pub fn parse_sim_pool_release_json(
+    value: &serde_json::Value,
+    fallback_lease_id: &str,
+) -> Result<SimPoolReleasePayload, CoreError> {
+    let Some(obj) = value.as_object() else {
+        return Err(CoreError::Json {
+            context: "decode sim.pool.release",
+            message: String::from("sim.pool.release response must be a JSON object"),
+        });
+    };
+    if obj.get("released").and_then(serde_json::Value::as_bool) != Some(true) {
+        return Err(CoreError::Json {
+            context: "decode sim.pool.release",
+            message: String::from("sim.pool.release did not report released=true"),
+        });
+    }
+    let lease_id = non_empty_str(obj.get("lease_id").or_else(|| obj.get("leaseId")))
+        .unwrap_or_else(|| fallback_lease_id.trim());
+    if lease_id.is_empty() {
+        return Err(CoreError::Json {
+            context: "decode sim.pool.release",
+            message: String::from("missing 'lease_id' in sim.pool.release response"),
+        });
+    }
+    Ok(SimPoolReleasePayload {
+        lease_id: lease_id.to_owned(),
+        released: true,
     })
 }
 
@@ -2133,6 +2718,20 @@ fn runtime_version_key(raw: &str) -> (u8, std::cmp::Reverse<Vec<u64>>, &str) {
         parts.push(num);
     }
     (0, std::cmp::Reverse(parts), trimmed)
+}
+
+pub(crate) fn validate_sim_bundle_id(raw: &str) -> Result<&str, CoreError> {
+    let trimmed = validate_sim_operand(raw, "bundle_id")?;
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err(CoreError::ConfigInvalid {
+            message: String::from("simulator bundle_id must not contain whitespace"),
+        });
+    }
+    Ok(trimmed)
+}
+
+pub(crate) fn validate_cert_path(path: &Path) -> Result<&str, CoreError> {
+    validate_artifact_path(path, &["cer", "crt", "pem", "der"])
 }
 
 pub(crate) fn validate_safe_absolute_path(path: &Path) -> Result<&str, CoreError> {
@@ -3195,5 +3794,487 @@ mod tests {
                 CoreError::ConfigInvalid { ref message } if message.contains("valid UTF-8")
             ));
         }
+    }
+
+    #[test]
+    fn sim_device_type_info_formats_labels_infers_families_and_deduplicates_runtimes() {
+        let iphone = SimDeviceTypeInfo::from_identifier(
+            "com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro",
+        );
+        assert_eq!(iphone.name, "iPhone 16 Pro");
+        assert_eq!(iphone.product_family.as_deref(), Some("iPhone"));
+
+        let ipad = SimDeviceTypeInfo::from_identifier(
+            "com.apple.CoreSimulator.SimDeviceType.iPad-Air-11-inch-M3",
+        );
+        assert_eq!(ipad.name, "iPad Air 11-inch M3");
+        assert_eq!(ipad.product_family.as_deref(), Some("iPad"));
+        assert_eq!(
+            infer_device_product_family(
+                "com.apple.CoreSimulator.SimDeviceType.Apple-Watch-Series-10-46mm"
+            )
+            .as_deref(),
+            Some("Apple Watch")
+        );
+        assert_eq!(
+            infer_device_product_family(
+                "com.apple.CoreSimulator.SimDeviceType.Apple-TV-4K-3rd-gen"
+            )
+            .as_deref(),
+            Some("Apple TV")
+        );
+        assert_eq!(
+            infer_device_product_family("com.apple.CoreSimulator.SimDeviceType.Apple-Vision-Pro")
+                .as_deref(),
+            Some("Apple Vision")
+        );
+        assert_eq!(infer_device_product_family("custom-sim-device"), None);
+
+        let payload = json!({
+            "runtimes": [{
+                "identifier": "com.apple.CoreSimulator.SimRuntime.iOS-26-5",
+                "name": "iOS 26.5",
+                "version": "26.5",
+                "platform": "iOS",
+                "isAvailable": true,
+                "supportedDeviceTypes": [
+                    { "identifier": "   " },
+                    { "identifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro" },
+                    {
+                        "identifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro",
+                        "name": "Duplicate Ignored",
+                        "productFamily": "Ignored"
+                    },
+                    {
+                        "identifier": "com.apple.CoreSimulator.SimDeviceType.iPad-Air-11-inch-M3",
+                        "name": "iPad Air (11-inch) (M3)",
+                        "product_family": "iPad"
+                    }
+                ]
+            }]
+        });
+        let runtimes = parse_simctl_runtimes_json(&payload);
+        assert_eq!(runtimes.len(), 1);
+        assert_eq!(runtimes[0].supported_device_types.len(), 2);
+        assert_eq!(runtimes[0].supported_device_types[0], iphone);
+        assert_eq!(
+            runtimes[0].supported_device_types[1].name,
+            "iPad Air (11-inch) (M3)"
+        );
+        assert_eq!(
+            runtimes[0].supported_device_types[1]
+                .product_family
+                .as_deref(),
+            Some("iPad")
+        );
+    }
+
+    #[test]
+    fn parse_sim_clone_json_handles_daemon_raw_and_invalid_payloads() {
+        let daemon_ok = parse_sim_clone_json(
+            &json!({
+                "device": "U1",
+                "new_name": "Phone Copy",
+                "udid": "U-CLONE",
+                "cloned": true
+            }),
+            "fallback-dev",
+            "fallback-name",
+        )
+        .unwrap();
+        assert_eq!(daemon_ok.device, "U1");
+        assert_eq!(daemon_ok.new_name, "Phone Copy");
+        assert_eq!(daemon_ok.udid.as_deref(), Some("U-CLONE"));
+        assert!(daemon_ok.cloned);
+
+        let without_udid = parse_sim_clone_json(
+            &json!({ "device": "U1", "new_name": "Phone Copy", "udid": null, "cloned": true }),
+            "fallback-dev",
+            "fallback-name",
+        )
+        .unwrap();
+        assert_eq!(without_udid.udid, None);
+        assert!(without_udid.cloned);
+
+        let raw_simctl =
+            parse_sim_clone_json(&json!({ "udid": "U-RAW" }), "U1", "Phone Copy").unwrap();
+        assert_eq!(raw_simctl.device, "U1");
+        assert_eq!(raw_simctl.new_name, "Phone Copy");
+        assert_eq!(raw_simctl.udid.as_deref(), Some("U-RAW"));
+        assert!(raw_simctl.cloned);
+
+        for bad in [
+            json!(null),
+            json!([]),
+            json!({}),
+            json!({ "udid": "   " }),
+            json!({ "cloned": false }),
+            json!({ "cloned": false, "udid": "U-RAW" }),
+            json!({ "cloned": "yes", "udid": "U-RAW" }),
+        ] {
+            assert!(parse_sim_clone_json(&bad, "U1", "Copy").is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn parse_sim_listapps_json_decodes_all_shapes_and_sorts_deterministically() {
+        let wrapped_map = json!({
+            "device": "U1",
+            "apps": {
+                "com.apple.Safari": {
+                    "ApplicationType": "System",
+                    "CFBundleDisplayName": "Safari",
+                    "CFBundleShortVersionString": "18.0"
+                },
+                "dev.stackflip.beta": {
+                    "ApplicationType": "user",
+                    "CFBundleName": "beta",
+                    "CFBundleVersion": "2"
+                },
+                "dev.stackflip.alpha": {
+                    "CFBundleDisplayName": "Alpha"
+                },
+                "dev.stackflip.AlphaFirst": {
+                    "ApplicationType": "USER",
+                    "CFBundleDisplayName": "alpha"
+                },
+                "non_object": "ignored"
+            }
+        });
+        let apps = parse_sim_listapps_json(&wrapped_map).unwrap();
+        assert_eq!(
+            apps.iter()
+                .map(|a| (a.app_type, a.bundle_id.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (SimAppType::User, "dev.stackflip.AlphaFirst"),
+                (SimAppType::User, "dev.stackflip.beta"),
+                (SimAppType::Unknown, "dev.stackflip.alpha"),
+                (SimAppType::System, "com.apple.Safari"),
+            ]
+        );
+        assert_eq!(apps[1].version.as_deref(), Some("2"));
+        assert_eq!(apps[2].version, None);
+        assert_eq!(apps[3].version.as_deref(), Some("18.0"));
+
+        let array_shape = json!({
+            "apps": [
+                { "bundle_id": "z.sys", "CFBundleName": "Z", "ApplicationType": "system" },
+                { "bundleId": "a.usr", "ApplicationType": "User" },
+                { "CFBundleIdentifier": "m.unk" }
+            ]
+        });
+        let arr_apps = parse_sim_listapps_json(&array_shape).unwrap();
+        assert_eq!(arr_apps.len(), 3);
+        assert_eq!(arr_apps[0].bundle_id, "a.usr");
+        assert_eq!(arr_apps[0].display_name, "a.usr");
+        assert_eq!(arr_apps[1].app_type, SimAppType::Unknown);
+        assert_eq!(arr_apps[2].app_type, SimAppType::System);
+
+        let top_level_map = json!({
+            "device": "U1",
+            "dev.stackflip.App": {
+                "ApplicationType": "User",
+                "CFBundleDisplayName": "StackFlip App"
+            }
+        });
+        let top_apps = parse_sim_listapps_json(&top_level_map).unwrap();
+        assert_eq!(top_apps.len(), 1);
+        assert_eq!(top_apps[0].bundle_id, "dev.stackflip.App");
+    }
+
+    #[test]
+    fn parse_sim_listapps_json_handles_empty_output_and_rejects_raw_text_without_leaking() {
+        assert_eq!(
+            parse_sim_listapps_json(&json!({ "device": "U1", "apps": [] })).unwrap(),
+            Vec::new()
+        );
+        assert_eq!(
+            parse_sim_listapps_json(&json!({ "device": "U1", "apps": {} })).unwrap(),
+            Vec::new()
+        );
+        assert_eq!(
+            parse_sim_listapps_json(&json!({ "device": "U1", "output": "  \n\t " })).unwrap(),
+            Vec::new()
+        );
+
+        let text_err = parse_sim_listapps_json(&json!({
+            "device": "U1",
+            "output": "SECRET_RAW_PLIST_TEXT"
+        }))
+        .unwrap_err();
+        assert!(matches!(
+            text_err,
+            CoreError::Json {
+                context: "decode sim.listapps",
+                ref message
+            } if message == "simctl listapps returned non-JSON text output"
+                && !message.contains("SECRET_RAW_PLIST_TEXT")
+        ));
+
+        for bad in [json!([]), json!("text"), json!({ "apps": "bad" })] {
+            assert!(parse_sim_listapps_json(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn parse_pool_slots_and_release_json_validate_fields_and_fallbacks() {
+        let slots = parse_pool_slots(&[
+            json!({
+                "leaseId": " L-101 ",
+                "device": "U1",
+                "owner": "ci-job",
+                "expiresAt": "2026-12-16T08:00:00Z"
+            }),
+            json!({
+                "lease_id": "--inject",
+                "device_udid": "U2",
+                "status": "ready"
+            }),
+            json!({
+                "udid": "U3"
+            }),
+            json!("non-object"),
+        ]);
+        assert_eq!(slots.len(), 3);
+        assert_eq!(slots[0].lease_id.as_deref(), Some("L-101"));
+        assert_eq!(slots[0].udid.as_deref(), Some("U1"));
+        assert_eq!(slots[0].owner.as_deref(), Some("ci-job"));
+        assert_eq!(slots[0].state, "leased");
+        assert_eq!(slots[0].expires_at.as_deref(), Some("2026-12-16T08:00:00Z"));
+        assert_eq!(slots[1].lease_id, None);
+        assert_eq!(slots[1].udid.as_deref(), Some("U2"));
+        assert_eq!(slots[1].state, "ready");
+        assert_eq!(slots[2].state, "ready");
+
+        let rel_explicit =
+            parse_sim_pool_release_json(&json!({ "lease_id": "L-9", "released": true }), "L-1")
+                .unwrap();
+        assert_eq!(rel_explicit.lease_id, "L-9");
+        assert!(rel_explicit.released);
+
+        let rel_fallback =
+            parse_sim_pool_release_json(&json!({ "released": true }), "L-FALLBACK").unwrap();
+        assert_eq!(rel_fallback.lease_id, "L-FALLBACK");
+
+        for bad in [
+            json!(null),
+            json!({ "lease_id": "L-9", "released": false }),
+            json!({ "lease_id": "L-9" }),
+        ] {
+            assert!(parse_sim_pool_release_json(&bad, "L-1").is_err(), "{bad}");
+        }
+        assert!(parse_sim_pool_release_json(&json!({ "released": true }), "  ").is_err());
+    }
+
+    #[test]
+    fn sim_run_and_terminate_validate_operands_before_connecting() {
+        let client = DaemonClient::new(PathBuf::from("/nonexistent/rpc.sock"));
+        assert!(matches!(
+            client.sim_run(Path::new("/tmp/Sample.ipa"), None, false),
+            Err(CoreError::ConfigInvalid { ref message }) if message.contains("unsupported file type")
+        ));
+        assert!(matches!(
+            client.sim_run(Path::new("Sample.app"), None, false),
+            Err(CoreError::ConfigInvalid { ref message }) if message.contains("invalid artifact path")
+        ));
+        assert!(matches!(
+            client.sim_run(Path::new("/tmp/Sample.app"), Some("-booted"), false),
+            Err(CoreError::ConfigInvalid { ref message }) if message.contains("invalid simulator device")
+        ));
+        assert!(matches!(
+            client.sim_terminate("-U1", "dev.stackflip.App"),
+            Err(CoreError::ConfigInvalid { ref message }) if message.contains("invalid simulator device")
+        ));
+        for bad_bundle in [
+            "",
+            "   ",
+            "-flag",
+            "dev.stackflip App",
+            "dev.stackflip\tApp",
+        ] {
+            assert!(
+                matches!(
+                    client.sim_terminate("U1", bad_bundle),
+                    Err(CoreError::ConfigInvalid { .. })
+                ),
+                "bundle_id {bad_bundle:?} should be rejected"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt as _;
+
+            let non_utf8 = PathBuf::from(OsString::from_vec(vec![
+                b'/', b't', b'm', b'p', b'/', 0xff, b'.', b'a', b'p', b'p',
+            ]));
+            assert!(matches!(
+                client.sim_run(&non_utf8, None, false),
+                Err(CoreError::ConfigInvalid { ref message }) if message.contains("valid UTF-8")
+            ));
+        }
+    }
+
+    #[test]
+    fn sim_keychain_clone_listapps_and_pool_release_validate_operands_before_connecting() {
+        let client = DaemonClient::new(PathBuf::from("/nonexistent/rpc.sock"));
+        assert!(matches!(
+            client.sim_keychain("U1", SimKeychainAction::AddRootCert, None),
+            Err(CoreError::ConfigInvalid { .. })
+        ));
+        assert!(matches!(
+            client.sim_keychain("U1", SimKeychainAction::AddCert, None),
+            Err(CoreError::ConfigInvalid { .. })
+        ));
+        assert!(matches!(
+            client.sim_keychain(
+                "U1",
+                SimKeychainAction::AddRootCert,
+                Some(Path::new("/tmp/key.p8")),
+            ),
+            Err(CoreError::ConfigInvalid { ref message }) if message.contains("unsupported file type")
+        ));
+        assert!(matches!(
+            client.sim_keychain(
+                "U1",
+                SimKeychainAction::Reset,
+                Some(Path::new("/tmp/root.pem")),
+            ),
+            Err(CoreError::ConfigInvalid { .. })
+        ));
+        assert!(matches!(
+            client.sim_keychain("-U1", SimKeychainAction::Reset, None),
+            Err(CoreError::ConfigInvalid { .. })
+        ));
+        for ext in ["cer", "crt", "pem", "der", "PEM"] {
+            assert!(validate_cert_path(Path::new(&format!("/tmp/ca.{ext}"))).is_ok());
+        }
+        assert!(client.sim_clone("-U1", "Copy").is_err());
+        assert!(client.sim_clone("U1", "   ").is_err());
+        assert!(client.sim_listapps("-U1").is_err());
+        assert!(client.sim_pool_release("-L1").is_err());
+        assert!(client.sim_pool_release("  ").is_err());
+
+        #[cfg(unix)]
+        {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt as _;
+
+            let non_utf8 = PathBuf::from(OsString::from_vec(vec![
+                b'/', b't', b'm', b'p', b'/', 0xff, b'.', b'p', b'e', b'm',
+            ]));
+            assert!(matches!(
+                client.sim_keychain("U1", SimKeychainAction::AddCert, Some(&non_utf8)),
+                Err(CoreError::ConfigInvalid { ref message }) if message.contains("valid UTF-8")
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    fn spawn_mock_sim_rpc_server(
+        socket_path: &Path,
+        responses: Vec<serde_json::Value>,
+    ) -> thread::JoinHandle<Vec<(String, serde_json::Value)>> {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::os::unix::net::UnixListener;
+
+        let listener = UnixListener::bind(socket_path).unwrap();
+        thread::spawn(move || {
+            let mut recorded = Vec::with_capacity(responses.len());
+            for result_val in responses {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let req: RpcRequest = serde_json::from_str(&line).unwrap();
+                recorded.push((req.method, req.params));
+                let reply = RpcResponse {
+                    protocol: RPC_PROTOCOL_VERSION,
+                    id: req.id,
+                    ok: true,
+                    result: Some(result_val),
+                    error: None,
+                };
+                let encoded = format!("{}\n", serde_json::to_string(&reply).unwrap());
+                reader.into_inner().write_all(encoded.as_bytes()).unwrap();
+            }
+            recorded
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_client_sim_methods_round_trip_over_unix_socket() {
+        let dir = TempDir::new().unwrap();
+        let sock = dir.path().join("rpc.sock");
+        let run_ok = json!({
+            "ok": true, "dry_run": false, "app_path": "/tmp/Demo.app",
+            "bundle_id": "dev.stackflip.Demo",
+            "device": { "udid": "U1", "name": "iPhone", "state": "Booted", "runtime_id": "iOS-26-5", "available": true },
+            "steps": [], "pid": 4242
+        });
+        let mut run_fail = run_ok.clone();
+        run_fail["ok"] = json!(false);
+        let server = spawn_mock_sim_rpc_server(
+            &sock,
+            vec![
+                run_ok,
+                run_fail,
+                json!({ "udid": "U-CLONE" }),
+                json!({ "device": "U1", "apps": { "dev.stackflip.Demo": { "ApplicationType": "User", "CFBundleDisplayName": "Demo" } } }),
+                json!({ "device": "U1", "bundle_id": "dev.stackflip.Demo", "terminated": true }),
+                json!({ "device": "U1", "action": "reset", "updated": true }),
+                json!({ "device": "U1", "action": "add-root-cert", "updated": true }),
+                json!({ "released": true }),
+            ],
+        );
+
+        let client = DaemonClient::new(sock);
+        let outcome = client
+            .sim_run(Path::new("/tmp/Demo.app"), Some("U1"), true)
+            .unwrap();
+        assert_eq!(outcome.pid, Some(4242));
+        assert!(
+            client
+                .sim_run(Path::new("/tmp/Demo.app"), None, false)
+                .is_err()
+        );
+        assert_eq!(
+            client.sim_clone("U1", "Copy").unwrap().udid.as_deref(),
+            Some("U-CLONE")
+        );
+        assert_eq!(
+            client.sim_listapps("U1").unwrap()[0].app_type,
+            SimAppType::User
+        );
+        assert_eq!(
+            client.sim_terminate("U1", "dev.stackflip.Demo").unwrap()["terminated"],
+            true
+        );
+        assert!(
+            client
+                .sim_keychain("U1", SimKeychainAction::Reset, None)
+                .unwrap()["updated"]
+                .as_bool()
+                .unwrap()
+        );
+        assert!(
+            client
+                .sim_keychain(
+                    "U1",
+                    SimKeychainAction::AddRootCert,
+                    Some(Path::new("/tmp/ca.pem"))
+                )
+                .unwrap()["updated"]
+                .as_bool()
+                .unwrap()
+        );
+        assert_eq!(client.sim_pool_release("L-77").unwrap().lease_id, "L-77");
+
+        let recorded = server.join().unwrap();
+        assert_eq!(recorded[0].0, "sim.run");
+        assert!(recorded[5].1.get("cert_path").is_none());
+        assert_eq!(recorded[6].1["cert_path"], "/tmp/ca.pem");
     }
 }
