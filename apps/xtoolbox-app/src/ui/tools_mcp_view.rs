@@ -1,0 +1,1774 @@
+//! Cupertino **Settings / Tools & MCP** page: stdio MCP client config, loopback
+//! Browser Hub commands, live `schema.list` tool catalog, `.ips` crash log
+//! symbolication (`symbolicate`), live USB/`usbmuxd` + LLDB readiness (`device.usb`),
+//! and live host diagnostics (`doctor`).
+
+use std::path::{Path, PathBuf};
+
+use gpui_kit::{
+    AnyElement, ClipboardItem, Div, FontWeight, Hsla, PathPromptOptions, SharedString, Window, div,
+    prelude::*, px,
+};
+use xtoolbox_core::dev_onboarding::{DeviceWorkflowReport, IpsSymbolicationReport};
+use xtoolbox_core::doctor::{CheckStatus, DoctorCheck, DoctorReport};
+use xtoolbox_core::hub::DEFAULT_HUB_BIND;
+
+use crate::daemon::{
+    DaemonConnectionState, SchemaCommandSummary, ToolsSnapshotPayload, validate_ips_report_path,
+    validate_macho_binary_path,
+};
+use crate::setup_flow::should_show_resume_setup_banner;
+use crate::theme::cupertino::CupertinoTokens;
+use crate::theme::icons::AppIcon;
+use crate::ui::cupertino_controls::{
+    CupertinoButtonLabel, CupertinoButtonSize, CupertinoButtonVariant, command_drawer_well,
+    cupertino_button, cupertino_inline_error, cupertino_pill, cupertino_segment_button,
+    cupertino_segmented_bar, cupertino_settings_group, cupertino_settings_row, metadata_row,
+    mono_code_chip, section_heading,
+};
+use crate::ui::shell_view::{AppShellWindow, should_apply_generation};
+use crate::ui::upload_sign_view::shell_quote_arg;
+
+const MAX_MACH_O_BINARIES: usize = 64;
+const BACKTRACE_PREVIEW_FRAMES_MAX: usize = 40;
+const DIGEST_PREFIX_CHARS: usize = 16;
+
+/// Active background operation owned by the **Tools & MCP** page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolsMcpBusy {
+    Refreshing,
+    Symbolicating,
+}
+
+/// Selected command template mode for `xtoolbox hub`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HubCliMode {
+    #[default]
+    Loopback,
+    TokenAuth,
+}
+
+/// Selected device debugging command template for physical iOS workflows.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeviceCliMode {
+    #[default]
+    LldbShadow,
+    UsbPlan,
+    TailnetPlan,
+}
+
+/// Category filter applied to the expanded `schema.list` MCP tool catalog.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SchemaCategoryFilter {
+    #[default]
+    All,
+    Toolbox,
+    Simulator,
+    Apple,
+    Components,
+    Pool,
+    Onboarding,
+}
+
+impl SchemaCategoryFilter {
+    const ALL_FILTERS: [(Self, &'static str, &'static str); 7] = [
+        (Self::All, "tools-cat-all", "All"),
+        (Self::Toolbox, "tools-cat-toolbox", "Toolbox"),
+        (Self::Simulator, "tools-cat-simulator", "Simulator"),
+        (Self::Apple, "tools-cat-apple", "Apple"),
+        (Self::Components, "tools-cat-components", "Components"),
+        (Self::Pool, "tools-cat-pool", "Pool"),
+        (Self::Onboarding, "tools-cat-onboarding", "Onboarding"),
+    ];
+
+    const fn as_category_key(self) -> Option<&'static str> {
+        match self {
+            Self::All => None,
+            Self::Toolbox => Some("toolbox"),
+            Self::Simulator => Some("simulator"),
+            Self::Apple => Some("apple"),
+            Self::Components => Some("components"),
+            Self::Pool => Some("pool"),
+            Self::Onboarding => Some("onboarding"),
+        }
+    }
+}
+
+/// Expand/collapse state for the MCP tool catalog drawer.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CatalogDisclosure {
+    #[default]
+    Collapsed,
+    Expanded,
+}
+
+/// File picker slot inside the crash report symbolicator card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolsPickerSlot {
+    IpsReport,
+    MachoBinary,
+}
+
+struct ToolsCopySpec {
+    id: &'static str,
+    label: &'static str,
+    toast_title: &'static str,
+    toast_message: &'static str,
+    value: String,
+    disabled: bool,
+}
+
+/// UI state owned by the **Settings / Tools & MCP** page (0 bools).
+#[derive(Debug, Default)]
+pub(crate) struct ToolsMcpUiState {
+    pub(super) busy: Option<ToolsMcpBusy>,
+    pub(super) refresh_generation: u64,
+    pub(super) symbolicate_generation: u64,
+    pub(super) snapshot: Option<ToolsSnapshotPayload>,
+    pub(super) hub_mode: HubCliMode,
+    pub(super) device_cli_mode: DeviceCliMode,
+    pub(super) schema_filter: SchemaCategoryFilter,
+    pub(super) catalog_disclosure: CatalogDisclosure,
+    pub(super) ips_path: Option<PathBuf>,
+    pub(super) binary_paths: Vec<PathBuf>,
+    pub(super) symbolicate_outcome: Option<Result<IpsSymbolicationReport, String>>,
+}
+
+impl ToolsMcpUiState {
+    /// Cancels in-flight tasks and clears live daemon-derived state on reconnect/offline.
+    pub(super) fn invalidate_for_daemon_reconnect(&mut self) {
+        self.refresh_generation = self.refresh_generation.wrapping_add(1);
+        self.symbolicate_generation = self.symbolicate_generation.wrapping_add(1);
+        self.busy = None;
+        self.snapshot = None;
+        self.symbolicate_outcome = None;
+    }
+}
+
+/// Builds file-only native picker options with a concise confirmation button label.
+#[must_use]
+pub(crate) fn path_prompt_options_for_tools_file() -> PathPromptOptions {
+    PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: false,
+        prompt: Some(SharedString::from("Choose")),
+    }
+}
+
+impl AppShellWindow {
+    pub(super) fn trigger_tools_refresh(&mut self, force: bool, cx: &mut Context<'_, Self>) {
+        if !matches!(self.daemon_state, DaemonConnectionState::Connected(_)) {
+            return;
+        }
+        if !force
+            && (self.tools_ui.snapshot.is_some()
+                || self.tools_ui.busy == Some(ToolsMcpBusy::Refreshing))
+        {
+            return;
+        }
+        if self.tools_ui.busy.is_some() {
+            return;
+        }
+        let request_gen = self.tools_ui.refresh_generation.wrapping_add(1);
+        self.tools_ui.refresh_generation = request_gen;
+        self.tools_ui.busy = Some(ToolsMcpBusy::Refreshing);
+        let client = self.daemon_client.clone();
+        cx.spawn(async move |this, cx| {
+            let snapshot = cx
+                .background_executor()
+                .spawn(async move { client.fetch_tools_snapshot() })
+                .await;
+            drop(this.update(cx, |shell, cx| {
+                shell.finish_tools_refresh(request_gen, snapshot, cx);
+            }));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn finish_tools_refresh(
+        &mut self,
+        request_gen: u64,
+        snapshot: ToolsSnapshotPayload,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if !should_apply_generation(self.tools_ui.refresh_generation, request_gen) {
+            return;
+        }
+        self.tools_ui.busy = None;
+        if let DaemonConnectionState::Connected(ref mut shell_snap) = self.daemon_state {
+            if let Ok(doc) = &snapshot.doctor {
+                shell_snap.doctor = doc.clone();
+            }
+            self.tools_ui.snapshot = Some(snapshot);
+        }
+        cx.notify();
+    }
+
+    fn spawn_tools_picker(
+        &mut self,
+        slot: ToolsPickerSlot,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.tools_ui.busy.is_some() {
+            return;
+        }
+        let receiver = cx.prompt_for_paths(path_prompt_options_for_tools_file());
+        cx.spawn_in(window, async move |this, cx| {
+            let result = receiver.await;
+            drop(this.update_in(cx, |shell, window, cx| match result {
+                Ok(Ok(Some(paths))) => {
+                    if let Some(path) = paths.into_iter().next() {
+                        shell.apply_picked_tools_path(slot, &path, window, cx);
+                    }
+                }
+                Ok(Err(err)) => Self::push_status_toast(
+                    window,
+                    cx,
+                    false,
+                    "File Picker",
+                    format!("Could not open file picker: {err}"),
+                ),
+                Ok(Ok(None)) | Err(_) => {}
+            }));
+        })
+        .detach();
+    }
+
+    fn apply_picked_tools_path(
+        &mut self,
+        slot: ToolsPickerSlot,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.tools_ui.busy.is_some() {
+            Self::push_status_toast(
+                window,
+                cx,
+                false,
+                "Operation In Progress",
+                String::from("Finish the current operation before choosing another file."),
+            );
+            return;
+        }
+        match slot {
+            ToolsPickerSlot::IpsReport => {
+                if let Err(err) = validate_ips_report_path(path) {
+                    Self::push_status_toast(window, cx, false, "Crash Report", err.to_string());
+                    return;
+                }
+                self.tools_ui.ips_path = Some(path.to_path_buf());
+                self.invalidate_symbolication_result();
+            }
+            ToolsPickerSlot::MachoBinary => {
+                if let Err(err) = validate_macho_binary_path(path) {
+                    Self::push_status_toast(window, cx, false, "Mach-O Binary", err.to_string());
+                    return;
+                }
+                if self.tools_ui.binary_paths.len() >= MAX_MACH_O_BINARIES {
+                    Self::push_status_toast(
+                        window,
+                        cx,
+                        false,
+                        "Mach-O Binary",
+                        format!("At most {MAX_MACH_O_BINARIES} binaries can be attached."),
+                    );
+                    return;
+                }
+                let candidate = path.to_path_buf();
+                if self.tools_ui.binary_paths.contains(&candidate) {
+                    Self::push_status_toast(
+                        window,
+                        cx,
+                        true,
+                        "Mach-O Binary",
+                        String::from("Binary is already attached."),
+                    );
+                    return;
+                }
+                self.tools_ui.binary_paths.push(candidate);
+                self.invalidate_symbolication_result();
+            }
+        }
+        cx.notify();
+    }
+
+    fn invalidate_symbolication_result(&mut self) {
+        self.tools_ui.symbolicate_outcome = None;
+        self.tools_ui.symbolicate_generation = self.tools_ui.symbolicate_generation.wrapping_add(1);
+    }
+
+    fn trigger_symbolicate(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.tools_ui.busy.is_some() {
+            return;
+        }
+        let Some(report_path) = self.tools_ui.ips_path.clone() else {
+            return;
+        };
+        let binaries = self.tools_ui.binary_paths.clone();
+        let request_gen = self.tools_ui.symbolicate_generation.wrapping_add(1);
+        self.tools_ui.symbolicate_generation = request_gen;
+        self.tools_ui.symbolicate_outcome = None;
+        self.tools_ui.busy = Some(ToolsMcpBusy::Symbolicating);
+        let client = self.daemon_client.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    client
+                        .symbolicate(&report_path, &binaries)
+                        .map_err(|err| err.to_string())
+                })
+                .await;
+            drop(this.update_in(cx, |shell, window, cx| {
+                if !should_apply_generation(shell.tools_ui.symbolicate_generation, request_gen) {
+                    return;
+                }
+                shell.finish_symbolicate(result, window, cx);
+            }));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn finish_symbolicate(
+        &mut self,
+        result: Result<IpsSymbolicationReport, String>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.tools_ui.busy = None;
+        match result {
+            Ok(report) => {
+                let frame_count = report.faulting_thread_frames.len();
+                let frame_word = if frame_count == 1 { "frame" } else { "frames" };
+                let msg = format!(
+                    "Symbolicated {frame_count} {frame_word} for {}.",
+                    report.app_name
+                );
+                self.tools_ui.symbolicate_outcome = Some(Ok(report));
+                Self::push_status_toast(window, cx, true, "Crash Symbolicator", msg);
+            }
+            Err(err) => {
+                self.tools_ui.symbolicate_outcome = Some(Err(err.clone()));
+                Self::push_status_toast(window, cx, false, "Crash Symbolicator", err);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Renders the **Settings / Tools & MCP** page.
+    pub(super) fn render_tools_mcp_page(
+        &self,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let show_resume =
+            should_show_resume_setup_banner(self.daemon_snapshot(), self.setup_ui.banner_dismissed);
+        let page = div().flex().flex_col().gap_5().when(show_resume, |this| {
+            this.child(self.render_resume_setup_banner(tokens, cx))
+        });
+
+        match &self.daemon_state {
+            DaemonConnectionState::Connecting => {
+                page.child(render_tools_service_card(None, tokens, cx))
+            }
+            DaemonConnectionState::Offline(err) => {
+                page.child(render_tools_service_card(Some(err.as_str()), tokens, cx))
+            }
+            DaemonConnectionState::Connected(snap) => page
+                .child(self.render_mcp_and_hub_section(tokens, cx))
+                .child(self.render_symbolicator_section(tokens, cx))
+                .child(self.render_device_lldb_section(tokens, cx))
+                .child(self.render_host_diagnostics_section(&snap.doctor, tokens, cx)),
+        }
+    }
+
+    fn render_mcp_and_hub_section(
+        &self,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let mcp_json = String::from(mcp_client_config_json());
+        let hub_cmd = build_hub_cli_snippet(self.tools_ui.hub_mode);
+        let mut group = cupertino_settings_group(tokens)
+            .child(cupertino_settings_row(
+                "MCP client config",
+                "Paste into Claude, Cursor, or any stdio MCP host",
+                tools_copy_button(
+                    ToolsCopySpec {
+                        id: "tools-copy-mcp-config",
+                        label: "Copy Config",
+                        toast_title: "MCP Config",
+                        toast_message: "Copied stdio MCP configuration JSON to clipboard.",
+                        value: mcp_json.clone(),
+                        disabled: false,
+                    },
+                    tokens,
+                    cx,
+                ),
+                false,
+                tokens,
+            ))
+            .child(render_mcp_config_preview(
+                mcp_json,
+                self.typography.mono_family.clone(),
+                tokens,
+            ))
+            .child(cupertino_settings_row(
+                "Browser Hub & HTTP MCP",
+                "Run a local HTTP server bound to loopback by default",
+                render_hub_mode_bar(self.tools_ui.hub_mode, tokens, cx).into_any_element(),
+                false,
+                tokens,
+            ))
+            .child(self.render_hub_command_well(hub_cmd, tokens, cx))
+            .child(self.render_schema_catalog_row(tokens, cx));
+
+        if self.tools_ui.catalog_disclosure == CatalogDisclosure::Expanded {
+            group = group.child(self.render_schema_catalog_body(tokens, cx));
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(section_heading("AI Agents & Browser Hub", tokens))
+            .child(group)
+    }
+
+    fn render_hub_command_well(
+        &self,
+        hub_cmd: String,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        div()
+            .px_4()
+            .pb(px(12.))
+            .border_b_1()
+            .border_color(tokens.separator)
+            .child(command_drawer_well(
+                hub_cmd.clone(),
+                self.typography.mono_family.clone(),
+                tools_copy_button(
+                    ToolsCopySpec {
+                        id: "tools-copy-hub-cmd",
+                        label: "Copy Command",
+                        toast_title: "Browser Hub",
+                        toast_message: "Copied xtoolbox hub command to clipboard.",
+                        value: hub_cmd,
+                        disabled: false,
+                    },
+                    tokens,
+                    cx,
+                ),
+                tokens,
+            ))
+    }
+
+    fn render_schema_catalog_row(
+        &self,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let refreshing = self.tools_ui.busy == Some(ToolsMcpBusy::Refreshing);
+        let any_busy = self.tools_ui.busy.is_some();
+        let expanded = self.tools_ui.catalog_disclosure == CatalogDisclosure::Expanded;
+        let status_subtitle = match self.tools_ui.snapshot.as_ref().map(|snap| &snap.schema) {
+            None => String::from("Loading unified CLI, RPC, and MCP tool catalog…"),
+            Some(Ok(schema)) => {
+                let word = if schema.count == 1 { "tool" } else { "tools" };
+                format!(
+                    "{} {word} registered · schema v{}",
+                    schema.count, schema.schema_version
+                )
+            }
+            Some(Err(err)) => format!("Could not load schema catalog: {err}"),
+        };
+
+        let controls = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .child(
+                cupertino_button(
+                    "tools-refresh-catalog",
+                    CupertinoButtonLabel::Text(if refreshing {
+                        "Refreshing…"
+                    } else {
+                        "Refresh"
+                    }),
+                    CupertinoButtonVariant::Bordered,
+                    CupertinoButtonSize::Medium,
+                    any_busy,
+                    tokens,
+                )
+                .when(!any_busy, |btn| {
+                    btn.on_click(cx.listener(|this, _, _, cx| {
+                        this.trigger_tools_refresh(true, cx);
+                    }))
+                }),
+            )
+            .child(
+                cupertino_button(
+                    "tools-toggle-catalog",
+                    CupertinoButtonLabel::Text(if expanded { "Hide Tools" } else { "Show Tools" }),
+                    CupertinoButtonVariant::Bordered,
+                    CupertinoButtonSize::Medium,
+                    false,
+                    tokens,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.tools_ui.catalog_disclosure = match this.tools_ui.catalog_disclosure {
+                        CatalogDisclosure::Collapsed => CatalogDisclosure::Expanded,
+                        CatalogDisclosure::Expanded => CatalogDisclosure::Collapsed,
+                    };
+                    cx.notify();
+                })),
+            );
+
+        cupertino_settings_row(
+            "Available MCP Tools",
+            &status_subtitle,
+            controls.into_any_element(),
+            expanded,
+            tokens,
+        )
+    }
+
+    fn render_schema_catalog_body(
+        &self,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let mut container = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .px_4()
+            .py(px(12.))
+            .bg(tokens.inset)
+            .child(render_schema_filter_bar(
+                self.tools_ui.schema_filter,
+                tokens,
+                cx,
+            ));
+
+        match self.tools_ui.snapshot.as_ref().map(|snap| &snap.schema) {
+            None => container.child(metadata_row(
+                "Catalog",
+                "Waiting for schema.list response…",
+                false,
+                tokens,
+            )),
+            Some(Err(err)) => container.child(cupertino_inline_error(
+                err.clone(),
+                self.icons.icon(AppIcon::Error, true),
+                tokens,
+            )),
+            Some(Ok(schema)) => {
+                let matching =
+                    filter_schema_commands(&schema.commands, self.tools_ui.schema_filter);
+                if matching.is_empty() {
+                    container = container.child(metadata_row(
+                        "Matches",
+                        "No tools registered in this category.",
+                        false,
+                        tokens,
+                    ));
+                } else {
+                    let total = matching.len();
+                    for (idx, cmd) in matching.into_iter().enumerate() {
+                        container = container.child(render_schema_command_row(
+                            cmd,
+                            idx + 1 < total,
+                            &self.typography.mono_family,
+                            tokens,
+                        ));
+                    }
+                }
+                container
+            }
+        }
+    }
+
+    fn render_symbolicator_section(
+        &self,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let busy = self.tools_ui.busy.is_some();
+        let running = self.tools_ui.busy == Some(ToolsMcpBusy::Symbolicating);
+        let has_ips = self.tools_ui.ips_path.is_some();
+        let ips_label = self
+            .tools_ui
+            .ips_path
+            .as_deref()
+            .map_or_else(|| String::from("No .ips report selected"), display_filename);
+        let bins_label = format_binaries_summary(&self.tools_ui.binary_paths);
+        let cli_cmd = build_symbolicate_cli_snippet(
+            self.tools_ui.ips_path.as_deref(),
+            &self.tools_ui.binary_paths,
+        );
+
+        let mut card = cupertino_settings_group(tokens)
+            .child(cupertino_settings_row(
+                "Crash report (.ips)",
+                &ips_label,
+                render_ips_picker_controls(has_ips, busy, tokens, cx).into_any_element(),
+                true,
+                tokens,
+            ))
+            .child(cupertino_settings_row(
+                "Mach-O binaries (optional)",
+                &bins_label,
+                render_binary_picker_controls(&self.tools_ui.binary_paths, busy, tokens, cx)
+                    .into_any_element(),
+                true,
+                tokens,
+            ))
+            .child(cupertino_settings_row(
+                "Local symbolication",
+                "Resolves Mach-O LC_SYMTAB symbols locally (.dSYM DWARF source lines are post-v1)",
+                render_symbolicate_cta(running, busy || !has_ips, tokens, cx).into_any_element(),
+                true,
+                tokens,
+            ));
+
+        if let Some(outcome) = self.tools_ui.symbolicate_outcome.as_ref() {
+            card = card.child(self.render_symbolication_outcome(outcome, tokens, cx));
+        }
+
+        card = card.child(div().px_4().py(px(12.)).child(command_drawer_well(
+            cli_cmd.clone(),
+            self.typography.mono_family.clone(),
+            tools_copy_button(
+                ToolsCopySpec {
+                    id: "tools-copy-symbolicate-cmd",
+                    label: "Copy Command",
+                    toast_title: "Crash Symbolicator",
+                    toast_message: "Copied symbolicate CLI command to clipboard.",
+                    value: cli_cmd,
+                    disabled: !has_ips,
+                },
+                tokens,
+                cx,
+            ),
+            tokens,
+        )));
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(section_heading("Crash Log Symbolicator (.ips)", tokens))
+            .child(card)
+    }
+
+    fn render_symbolication_outcome(
+        &self,
+        outcome: &Result<IpsSymbolicationReport, String>,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        match outcome {
+            Err(err) => div()
+                .p_4()
+                .border_b_1()
+                .border_color(tokens.separator)
+                .child(cupertino_inline_error(
+                    err.clone(),
+                    self.icons.icon(AppIcon::Error, true),
+                    tokens,
+                )),
+            Ok(report) => {
+                render_symbolication_report_block(report, &self.typography.mono_family, tokens, cx)
+            }
+        }
+    }
+
+    fn render_device_lldb_section(
+        &self,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let device_cmd = build_device_cli_snippet(self.tools_ui.device_cli_mode);
+        let body = match self.tools_ui.snapshot.as_ref().map(|snap| &snap.usb) {
+            None => div().px_4().child(metadata_row(
+                "USB Status",
+                "Checking local usbmuxd and device readiness…",
+                true,
+                tokens,
+            )),
+            Some(Err(err)) => div()
+                .p_4()
+                .border_b_1()
+                .border_color(tokens.separator)
+                .child(cupertino_inline_error(
+                    err.clone(),
+                    self.icons.icon(AppIcon::Error, true),
+                    tokens,
+                )),
+            Some(Ok(usb)) => {
+                render_usb_readiness_block(usb, self.setup_ui.host_probe.is_macos, tokens)
+            }
+        };
+
+        let group = cupertino_settings_group(tokens)
+            .child(body)
+            .child(cupertino_settings_row(
+                "Device & debugger CLI",
+                "Prepare Linux LLDB shadow tree or inspect plan-only USB/Tailnet deployment steps",
+                render_device_mode_bar(self.tools_ui.device_cli_mode, tokens, cx)
+                    .into_any_element(),
+                false,
+                tokens,
+            ))
+            .child(div().px_4().pb(px(12.)).child(command_drawer_well(
+                device_cmd.clone(),
+                self.typography.mono_family.clone(),
+                tools_copy_button(
+                    ToolsCopySpec {
+                        id: "tools-copy-device-cmd",
+                        label: "Copy Command",
+                        toast_title: "Device CLI",
+                        toast_message: "Copied device workflow command to clipboard.",
+                        value: device_cmd,
+                        disabled: false,
+                    },
+                    tokens,
+                    cx,
+                ),
+                tokens,
+            )));
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(section_heading("Physical Device & LLDB", tokens))
+            .child(group)
+    }
+
+    fn render_host_diagnostics_section(
+        &self,
+        fallback_doctor: &DoctorReport,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let report = self
+            .tools_ui
+            .snapshot
+            .as_ref()
+            .and_then(|snap| snap.doctor.as_ref().ok())
+            .unwrap_or(fallback_doctor);
+        let refreshing = self.tools_ui.busy == Some(ToolsMcpBusy::Refreshing);
+        let any_busy = self.tools_ui.busy.is_some();
+        let header_controls = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .child(tools_copy_button(
+                ToolsCopySpec {
+                    id: "tools-copy-doctor",
+                    label: "Copy Report",
+                    toast_title: "Host Diagnostics",
+                    toast_message: "Copied diagnostic report to clipboard.",
+                    value: format_doctor_report_text(report),
+                    disabled: false,
+                },
+                tokens,
+                cx,
+            ))
+            .child(
+                cupertino_button(
+                    "tools-rerun-doctor",
+                    CupertinoButtonLabel::Text(if refreshing {
+                        "Checking…"
+                    } else {
+                        "Re-run Checks"
+                    }),
+                    CupertinoButtonVariant::Bordered,
+                    CupertinoButtonSize::Medium,
+                    any_busy,
+                    tokens,
+                )
+                .when(!any_busy, |btn| {
+                    btn.on_click(cx.listener(|this, _, _, cx| {
+                        this.trigger_tools_refresh(true, cx);
+                    }))
+                }),
+            );
+
+        let mut group = cupertino_settings_group(tokens)
+            .child(cupertino_settings_row(
+                "Host target",
+                &format!("{} ({})", report.os, report.arch),
+                header_controls.into_any_element(),
+                true,
+                tokens,
+            ))
+            .child(
+                div()
+                    .px_4()
+                    .child(render_doctor_summary_pills(report, tokens)),
+            );
+
+        let total = report.checks.len();
+        for (idx, check) in report.checks.iter().enumerate() {
+            group = group.child(render_doctor_check_row(check, idx + 1 < total, tokens));
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(section_heading("Host Diagnostics", tokens))
+            .child(group)
+    }
+}
+
+fn render_tools_service_card(
+    offline_err: Option<&str>,
+    tokens: &CupertinoTokens,
+    cx: &mut Context<'_, AppShellWindow>,
+) -> Div {
+    let (title, detail) = match offline_err {
+        Some(err) => ("Background Service Unavailable", err.to_owned()),
+        None => (
+            "Connecting to Background Service…",
+            String::from("Waiting for the local service before loading developer tools and MCP."),
+        ),
+    };
+    cupertino_settings_group(tokens).child(
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .px_4()
+            .py(px(14.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(tokens.label)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(tokens.label_secondary)
+                            .child(detail),
+                    ),
+            )
+            .when(offline_err.is_some(), |this| {
+                this.child(
+                    cupertino_button(
+                        "tools-service-retry",
+                        CupertinoButtonLabel::Text("Reconnect"),
+                        CupertinoButtonVariant::Bordered,
+                        CupertinoButtonSize::Medium,
+                        false,
+                        tokens,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.trigger_daemon_connect(true, cx);
+                    })),
+                )
+            }),
+    )
+}
+
+fn render_hub_mode_bar(
+    current: HubCliMode,
+    tokens: &CupertinoTokens,
+    cx: &mut Context<'_, AppShellWindow>,
+) -> Div {
+    let mut bar = cupertino_segmented_bar(tokens);
+    for (id, label, mode) in [
+        ("tools-hub-loopback", "Loopback", HubCliMode::Loopback),
+        ("tools-hub-token", "Token Auth", HubCliMode::TokenAuth),
+    ] {
+        let active = current == mode;
+        bar = bar.child(
+            cupertino_segment_button(id, label, active, tokens).when(!active, |btn| {
+                btn.on_click(cx.listener(move |this, _, _, cx| {
+                    this.tools_ui.hub_mode = mode;
+                    cx.notify();
+                }))
+            }),
+        );
+    }
+    bar
+}
+
+fn render_schema_filter_bar(
+    current: SchemaCategoryFilter,
+    tokens: &CupertinoTokens,
+    cx: &mut Context<'_, AppShellWindow>,
+) -> Div {
+    let mut bar = div().flex().flex_wrap().items_center().gap_1();
+    for (filter, id, label) in SchemaCategoryFilter::ALL_FILTERS {
+        let active = current == filter;
+        bar = bar.child(
+            cupertino_segment_button(id, label, active, tokens).when(!active, |btn| {
+                btn.on_click(cx.listener(move |this, _, _, cx| {
+                    this.tools_ui.schema_filter = filter;
+                    cx.notify();
+                }))
+            }),
+        );
+    }
+    bar
+}
+
+fn render_schema_command_row(
+    cmd: &SchemaCommandSummary,
+    show_divider: bool,
+    mono_family: &str,
+    tokens: &CupertinoTokens,
+) -> Div {
+    let (badge_label, badge_color): (&str, Hsla) = if cmd.destructive {
+        ("Destructive", tokens.err)
+    } else if cmd.read_only {
+        ("Read-only", tokens.ok)
+    } else {
+        ("Action", tokens.label_secondary)
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .py(px(6.))
+        .when(show_divider, |this| {
+            this.border_b_1().border_color(tokens.separator)
+        })
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(mono_code_chip(
+                            cmd.mcp_tool.clone(),
+                            mono_family.to_owned().into(),
+                            tokens,
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(tokens.label_secondary)
+                                .child(cmd.category.clone()),
+                        ),
+                )
+                .child(cupertino_pill(badge_label, badge_color, tokens)),
+        )
+        .child(
+            div()
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .text_color(tokens.label_secondary)
+                .child(cmd.summary.clone()),
+        )
+}
+
+fn render_ips_picker_controls(
+    has_ips: bool,
+    busy: bool,
+    tokens: &CupertinoTokens,
+    cx: &mut Context<'_, AppShellWindow>,
+) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_2()
+        .when(has_ips, |this| {
+            this.child(
+                cupertino_button(
+                    "tools-clear-ips",
+                    CupertinoButtonLabel::Text("Clear"),
+                    CupertinoButtonVariant::Borderless,
+                    CupertinoButtonSize::Medium,
+                    busy,
+                    tokens,
+                )
+                .when(!busy, |btn| {
+                    btn.on_click(cx.listener(|this, _, _, cx| {
+                        this.tools_ui.ips_path = None;
+                        this.invalidate_symbolication_result();
+                        cx.notify();
+                    }))
+                }),
+            )
+        })
+        .child(
+            cupertino_button(
+                "tools-pick-ips",
+                CupertinoButtonLabel::Text("Choose .ips…"),
+                CupertinoButtonVariant::Bordered,
+                CupertinoButtonSize::Medium,
+                busy,
+                tokens,
+            )
+            .when(!busy, |btn| {
+                btn.on_click(cx.listener(|this, _, window, cx| {
+                    this.spawn_tools_picker(ToolsPickerSlot::IpsReport, window, cx);
+                }))
+            }),
+        )
+}
+
+fn render_binary_picker_controls(
+    binaries: &[PathBuf],
+    busy: bool,
+    tokens: &CupertinoTokens,
+    cx: &mut Context<'_, AppShellWindow>,
+) -> Div {
+    let at_limit = binaries.len() >= MAX_MACH_O_BINARIES;
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_2()
+        .when(!binaries.is_empty(), |this| {
+            this.child(
+                cupertino_button(
+                    "tools-clear-binaries",
+                    CupertinoButtonLabel::Text("Clear"),
+                    CupertinoButtonVariant::Borderless,
+                    CupertinoButtonSize::Medium,
+                    busy,
+                    tokens,
+                )
+                .when(!busy, |btn| {
+                    btn.on_click(cx.listener(|this, _, _, cx| {
+                        this.tools_ui.binary_paths.clear();
+                        this.invalidate_symbolication_result();
+                        cx.notify();
+                    }))
+                }),
+            )
+        })
+        .child(
+            cupertino_button(
+                "tools-add-binary",
+                CupertinoButtonLabel::Text("Add Binary…"),
+                CupertinoButtonVariant::Bordered,
+                CupertinoButtonSize::Medium,
+                busy || at_limit,
+                tokens,
+            )
+            .when(!busy && !at_limit, |btn| {
+                btn.on_click(cx.listener(|this, _, window, cx| {
+                    this.spawn_tools_picker(ToolsPickerSlot::MachoBinary, window, cx);
+                }))
+            }),
+        )
+}
+
+fn render_symbolicate_cta(
+    running: bool,
+    disabled: bool,
+    tokens: &CupertinoTokens,
+    cx: &mut Context<'_, AppShellWindow>,
+) -> impl IntoElement {
+    cupertino_button(
+        "tools-run-symbolicate",
+        CupertinoButtonLabel::Text(if running {
+            "Symbolicating…"
+        } else {
+            "Symbolicate"
+        }),
+        CupertinoButtonVariant::Filled,
+        CupertinoButtonSize::Large,
+        disabled,
+        tokens,
+    )
+    .when(!disabled, |btn| {
+        btn.on_click(cx.listener(|this, _, window, cx| {
+            this.trigger_symbolicate(window, cx);
+        }))
+    })
+}
+
+fn render_symbolication_report_block(
+    report: &IpsSymbolicationReport,
+    mono_family: &str,
+    tokens: &CupertinoTokens,
+    cx: &mut Context<'_, AppShellWindow>,
+) -> Div {
+    let mut header_pills = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .child(cupertino_pill(
+            format!("{} {}", report.app_name, report.app_version),
+            tokens.ok,
+            tokens,
+        ))
+        .child(cupertino_pill(
+            report.bundle_id.clone(),
+            tokens.label_secondary,
+            tokens,
+        ));
+    if let Some(exc) = &report.exception {
+        let detail = exc.signal.as_deref().map_or_else(
+            || exc.exception_type.clone(),
+            |sig| format!("{} ({sig})", exc.exception_type),
+        );
+        header_pills = header_pills.child(cupertino_pill(detail, tokens.warn, tokens));
+    }
+
+    let mut block = div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .px_4()
+        .py(px(12.))
+        .bg(tokens.inset)
+        .border_b_1()
+        .border_color(tokens.separator)
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(header_pills)
+                .child(tools_copy_button(
+                    ToolsCopySpec {
+                        id: "tools-copy-backtrace",
+                        label: "Copy Backtrace",
+                        toast_title: "Crash Symbolicator",
+                        toast_message: "Copied symbolicated backtrace to clipboard.",
+                        value: format_symbolication_backtrace_text(report),
+                        disabled: false,
+                    },
+                    tokens,
+                    cx,
+                )),
+        );
+
+    if !report.warnings.is_empty() {
+        block = block.child(
+            div()
+                .text_size(px(11.5))
+                .line_height(px(16.))
+                .text_color(tokens.warn)
+                .child(report.warnings.join(" · ")),
+        );
+    }
+
+    block.child(render_backtrace_frames_well(report, mono_family, tokens))
+}
+
+fn render_backtrace_frames_well(
+    report: &IpsSymbolicationReport,
+    mono_family: &str,
+    tokens: &CupertinoTokens,
+) -> Div {
+    let mut lines: Vec<String> = report
+        .faulting_thread_frames
+        .iter()
+        .take(BACKTRACE_PREVIEW_FRAMES_MAX)
+        .map(|frame| frame.rendered.clone())
+        .collect();
+    if lines.is_empty() {
+        lines.push(String::from(
+            "No faulting thread frames present in crash report.",
+        ));
+    } else if report.faulting_thread_frames.len() > BACKTRACE_PREVIEW_FRAMES_MAX {
+        let hidden = report.faulting_thread_frames.len() - BACKTRACE_PREVIEW_FRAMES_MAX;
+        lines.push(format!(
+            "… +{hidden} more frames (use Copy Backtrace for the full report)"
+        ));
+    }
+    if !report.loaded_binary_uuids.is_empty() {
+        let uuids: Vec<String> = report
+            .loaded_binary_uuids
+            .iter()
+            .take(4)
+            .map(|uuid| short_uuid_prefix(uuid))
+            .collect();
+        lines.push(format!("Loaded LC_UUIDs: {}", uuids.join(", ")));
+    }
+
+    div()
+        .w_full()
+        .rounded(px(8.))
+        .bg(tokens.panel)
+        .border_1()
+        .border_color(tokens.separator)
+        .px_3()
+        .py(px(8.))
+        .font_family(mono_family.to_owned())
+        .text_size(px(11.5))
+        .line_height(px(16.))
+        .text_color(tokens.label)
+        .child(lines.join("\n"))
+}
+
+fn render_usb_readiness_block(
+    usb: &DeviceWorkflowReport,
+    is_macos: bool,
+    tokens: &CupertinoTokens,
+) -> Div {
+    let (pill_label, pill_color) = if is_macos {
+        ("macOS Native Device Support", tokens.ok)
+    } else if usb.ready {
+        ("USB Ready (usbmuxd Active)", tokens.ok)
+    } else if usb.usbmuxd_ready {
+        ("usbmuxd Installed · Socket Inactive", tokens.warn)
+    } else {
+        ("usbmuxd Not Detected", tokens.warn)
+    };
+
+    let mut card = div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .px_4()
+        .py(px(12.))
+        .border_b_1()
+        .border_color(tokens.separator)
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(cupertino_pill(pill_label, pill_color, tokens))
+                .child(cupertino_pill(
+                    format!("Mode: {}", usb.mode),
+                    tokens.label_secondary,
+                    tokens,
+                )),
+        );
+
+    if let Some(sock) = &usb.usbmuxd_socket {
+        card = card.child(metadata_row(
+            "usbmuxd Socket",
+            sock.display().to_string(),
+            true,
+            tokens,
+        ));
+    }
+
+    let subcopy = if is_macos {
+        "macOS ships native CoreDevice/usbmuxd and Xcode LLDB support; Linux hosts can generate an isolated LLDB shadow tree below."
+    } else {
+        usb.ios26_wireless_limitation.as_str()
+    };
+    card = card.child(
+        div()
+            .text_size(px(11.5))
+            .line_height(px(16.))
+            .text_color(tokens.label_secondary)
+            .child(subcopy.to_owned()),
+    );
+
+    if !is_macos && !usb.notes.is_empty() {
+        card = card.child(
+            div()
+                .text_size(px(11.5))
+                .line_height(px(16.))
+                .text_color(tokens.warn)
+                .child(usb.notes.join(" · ")),
+        );
+    }
+    card
+}
+
+fn render_device_mode_bar(
+    current: DeviceCliMode,
+    tokens: &CupertinoTokens,
+    cx: &mut Context<'_, AppShellWindow>,
+) -> Div {
+    let mut bar = cupertino_segmented_bar(tokens);
+    for (id, label, mode) in [
+        ("tools-dev-lldb", "LLDB Shadow", DeviceCliMode::LldbShadow),
+        ("tools-dev-usb", "USB Plan", DeviceCliMode::UsbPlan),
+        (
+            "tools-dev-tailnet",
+            "Tailnet Plan",
+            DeviceCliMode::TailnetPlan,
+        ),
+    ] {
+        let active = current == mode;
+        bar = bar.child(
+            cupertino_segment_button(id, label, active, tokens).when(!active, |btn| {
+                btn.on_click(cx.listener(move |this, _, _, cx| {
+                    this.tools_ui.device_cli_mode = mode;
+                    cx.notify();
+                }))
+            }),
+        );
+    }
+    bar
+}
+
+fn render_doctor_summary_pills(report: &DoctorReport, tokens: &CupertinoTokens) -> Div {
+    let mut ok_count = 0_u64;
+    let mut warn_count = 0_u64;
+    let mut fail_count = 0_u64;
+    for check in &report.checks {
+        match check.status {
+            CheckStatus::Ok => ok_count += 1,
+            CheckStatus::Warn => warn_count += 1,
+            CheckStatus::Fail => fail_count += 1,
+        }
+    }
+
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .py(px(8.))
+        .border_b_1()
+        .border_color(tokens.separator)
+        .child(cupertino_pill(
+            format!("{ok_count} Passed"),
+            tokens.ok,
+            tokens,
+        ))
+        .when(warn_count > 0, |this| {
+            this.child(cupertino_pill(
+                format!("{warn_count} Warnings"),
+                tokens.warn,
+                tokens,
+            ))
+        })
+        .when(fail_count > 0, |this| {
+            this.child(cupertino_pill(
+                format!("{fail_count} Failed"),
+                tokens.err,
+                tokens,
+            ))
+        })
+}
+
+fn render_doctor_check_row(
+    check: &DoctorCheck,
+    show_divider: bool,
+    tokens: &CupertinoTokens,
+) -> Div {
+    let (badge, color) = match check.status {
+        CheckStatus::Ok => ("OK", tokens.ok),
+        CheckStatus::Warn => ("Warn", tokens.warn),
+        CheckStatus::Fail => ("Fail", tokens.err),
+    };
+    div()
+        .flex()
+        .items_start()
+        .justify_between()
+        .gap_3()
+        .px_4()
+        .py(px(10.))
+        .when(show_divider, |this| {
+            this.border_b_1().border_color(tokens.separator)
+        })
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .min_w_0()
+                .flex_1()
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(tokens.label)
+                        .child(check.summary.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .line_height(px(16.))
+                        .text_color(tokens.label_secondary)
+                        .child(check.detail.clone()),
+                ),
+        )
+        .child(cupertino_pill(badge, color, tokens))
+}
+
+fn tools_copy_button(
+    spec: ToolsCopySpec,
+    tokens: &CupertinoTokens,
+    cx: &mut Context<'_, AppShellWindow>,
+) -> AnyElement {
+    let value = spec.value;
+    let toast_title = spec.toast_title;
+    let toast_message = spec.toast_message;
+    cupertino_button(
+        spec.id,
+        CupertinoButtonLabel::Text(spec.label),
+        CupertinoButtonVariant::Bordered,
+        CupertinoButtonSize::Medium,
+        spec.disabled,
+        tokens,
+    )
+    .when(!spec.disabled, |btn| {
+        btn.on_click(cx.listener(move |_this, _, window, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
+            AppShellWindow::push_status_toast(window, cx, true, toast_title, toast_message.into());
+        }))
+    })
+    .into_any_element()
+}
+
+/// Returns the canonical stdio MCP client configuration emitted by `xtoolbox mcp --print-config`.
+#[must_use]
+pub(crate) fn mcp_client_config_json() -> &'static str {
+    concat!(
+        "{\n",
+        "  \"mcpServers\": {\n",
+        "    \"xtoolbox\": {\n",
+        "      \"command\": \"xtoolbox\",\n",
+        "      \"args\": [\n",
+        "        \"mcp\"\n",
+        "      ]\n",
+        "    }\n",
+        "  }\n",
+        "}"
+    )
+}
+
+/// Builds a shell-safe `xtoolbox hub` invocation snippet.
+#[must_use]
+pub(crate) fn build_hub_cli_snippet(mode: HubCliMode) -> String {
+    match mode {
+        HubCliMode::Loopback => format!("xtoolbox hub --bind {DEFAULT_HUB_BIND}"),
+        HubCliMode::TokenAuth => {
+            format!("xtoolbox hub --bind {DEFAULT_HUB_BIND} --token-env XTOOLBOX_HUB_TOKEN")
+        }
+    }
+}
+
+/// Builds a shell-safe `xtoolbox lldb-setup` or `xtoolbox device` command snippet.
+#[must_use]
+pub(crate) fn build_device_cli_snippet(mode: DeviceCliMode) -> String {
+    match mode {
+        DeviceCliMode::LldbShadow => String::from("xtoolbox lldb-setup --json"),
+        DeviceCliMode::UsbPlan => String::from("xtoolbox device usb --json"),
+        DeviceCliMode::TailnetPlan => String::from("xtoolbox device tailnet 100.64.0.2 --json"),
+    }
+}
+
+/// Builds a shell-safe `xtoolbox symbolicate` command snippet without lossy non-UTF-8 display.
+#[must_use]
+pub(crate) fn build_symbolicate_cli_snippet(report: Option<&Path>, binaries: &[PathBuf]) -> String {
+    let report_arg = report
+        .and_then(|path| path.to_str())
+        .map_or_else(|| String::from("./Crash.ips"), shell_quote_arg);
+    let mut parts = vec![String::from("xtoolbox symbolicate"), report_arg];
+    for bin_path in binaries {
+        if let Some(raw) = bin_path.to_str() {
+            parts.push(String::from("--binary"));
+            parts.push(shell_quote_arg(raw));
+        }
+    }
+    parts.push(String::from("--json"));
+    parts.join(" ")
+}
+
+/// Filters `schema.list` entries by [`SchemaCategoryFilter`].
+#[must_use]
+pub(crate) fn filter_schema_commands(
+    commands: &[SchemaCommandSummary],
+    filter: SchemaCategoryFilter,
+) -> Vec<&SchemaCommandSummary> {
+    let Some(category_key) = filter.as_category_key() else {
+        return commands.iter().collect();
+    };
+    commands
+        .iter()
+        .filter(|cmd| cmd.category.eq_ignore_ascii_case(category_key))
+        .collect()
+}
+
+/// Formats a complete copyable plain-text summary of a symbolicated `.ips` crash report.
+#[must_use]
+pub(crate) fn format_symbolication_backtrace_text(report: &IpsSymbolicationReport) -> String {
+    let mut lines = vec![format!(
+        "{} {} ({}) · {}",
+        report.app_name, report.app_version, report.bundle_id, report.os_version
+    )];
+    if let Some(exc) = &report.exception {
+        let mut desc = format!("Exception: {}", exc.exception_type);
+        if let Some(sig) = &exc.signal {
+            desc.push_str(" (");
+            desc.push_str(sig);
+            desc.push(')');
+        }
+        if let Some(sub) = &exc.subtype {
+            desc.push_str(" — ");
+            desc.push_str(sub);
+        }
+        lines.push(desc);
+    }
+    for frame in &report.faulting_thread_frames {
+        lines.push(frame.rendered.clone());
+    }
+    if !report.last_exception_backtrace.is_empty() {
+        lines.push(String::from("Last Exception Backtrace:"));
+        for frame in &report.last_exception_backtrace {
+            lines.push(frame.rendered.clone());
+        }
+    }
+    if !report.warnings.is_empty() {
+        lines.push(format!("Warnings: {}", report.warnings.join("; ")));
+    }
+    lines.join("\n")
+}
+
+/// Formats a complete copyable plain-text host diagnostic report from `doctor`.
+#[must_use]
+pub(crate) fn format_doctor_report_text(report: &DoctorReport) -> String {
+    let mut lines = vec![format!(
+        "xtoolbox host diagnostics ({}/{})",
+        report.os, report.arch
+    )];
+    for check in &report.checks {
+        let tag = match check.status {
+            CheckStatus::Ok => "OK",
+            CheckStatus::Warn => "WARN",
+            CheckStatus::Fail => "FAIL",
+        };
+        lines.push(format!(
+            "[{tag}] {}: {} — {}",
+            check.id, check.summary, check.detail
+        ));
+    }
+    lines.join("\n")
+}
+
+fn format_binaries_summary(binaries: &[PathBuf]) -> String {
+    if binaries.is_empty() {
+        return String::from("None attached (unstripped Mach-O executables optional)");
+    }
+    let names: Vec<String> = binaries
+        .iter()
+        .take(2)
+        .map(|path| display_filename(path))
+        .collect();
+    if binaries.len() == 1 {
+        names.join("")
+    } else if binaries.len() == 2 {
+        names.join(", ")
+    } else {
+        format!("{} files ({}, …)", binaries.len(), names.join(", "))
+    }
+}
+
+fn display_filename(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+fn short_uuid_prefix(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= DIGEST_PREFIX_CHARS {
+        trimmed.to_owned()
+    } else {
+        let prefix: String = trimmed.chars().take(DIGEST_PREFIX_CHARS).collect();
+        format!("{prefix}…")
+    }
+}
+
+fn render_mcp_config_preview(
+    mcp_json: String,
+    mono_family: SharedString,
+    tokens: &CupertinoTokens,
+) -> Div {
+    div()
+        .px_4()
+        .pb(px(12.))
+        .border_b_1()
+        .border_color(tokens.separator)
+        .child(
+            div()
+                .w_full()
+                .rounded(px(8.))
+                .bg(tokens.inset)
+                .border_1()
+                .border_color(tokens.separator)
+                .px_3()
+                .py(px(8.))
+                .font_family(mono_family)
+                .text_size(px(11.5))
+                .line_height(px(16.))
+                .text_color(tokens.label)
+                .child(mcp_json),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use xtoolbox_core::dev_onboarding::{FrameSymbolSource, IpsExceptionInfo, SymbolicatedFrame};
+
+    use super::*;
+
+    #[test]
+    fn tools_cli_snippets_and_mcp_config_are_valid_and_shell_safe() {
+        let parsed: serde_json::Value = serde_json::from_str(mcp_client_config_json()).unwrap();
+        assert_eq!(parsed["mcpServers"]["xtoolbox"]["command"], "xtoolbox");
+        assert_eq!(parsed["mcpServers"]["xtoolbox"]["args"][0], "mcp");
+
+        let snippets = [
+            build_hub_cli_snippet(HubCliMode::Loopback),
+            build_hub_cli_snippet(HubCliMode::TokenAuth),
+            build_device_cli_snippet(DeviceCliMode::LldbShadow),
+            build_device_cli_snippet(DeviceCliMode::UsbPlan),
+            build_device_cli_snippet(DeviceCliMode::TailnetPlan),
+            build_symbolicate_cli_snippet(None, &[]),
+            build_symbolicate_cli_snippet(
+                Some(Path::new("/tmp/My Crash.ips")),
+                &[PathBuf::from("/tmp/App Bin/Runner")],
+            ),
+        ];
+        for snippet in snippets {
+            assert!(!snippet.contains(['<', '>']));
+            assert!(!snippet.contains('\u{FFFD}'));
+        }
+        assert!(build_hub_cli_snippet(HubCliMode::TokenAuth).contains("--token-env"));
+        assert!(build_device_cli_snippet(DeviceCliMode::TailnetPlan).contains("100.64.0.2"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symbolicate_snippet_drops_non_utf8_paths_without_replacement_chars() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let bad_report = PathBuf::from(OsString::from_vec(vec![
+            b'/', b't', b'm', b'p', b'/', 0xff, b'.', b'i', b'p', b's',
+        ]));
+        let bad_bin = PathBuf::from(OsString::from_vec(vec![b'/', b't', b'm', b'p', b'/', 0xfe]));
+        let snippet = build_symbolicate_cli_snippet(Some(&bad_report), &[bad_bin]);
+        assert!(!snippet.contains('\u{FFFD}'));
+        assert!(snippet.contains("./Crash.ips"));
+        assert!(!snippet.contains("--binary"));
+    }
+
+    #[test]
+    fn tools_file_picker_options_are_file_only_with_short_prompt() {
+        let opts = path_prompt_options_for_tools_file();
+        assert!(opts.files);
+        assert!(!opts.directories);
+        assert!(!opts.multiple);
+        assert_eq!(opts.prompt.as_deref(), Some("Choose"));
+    }
+
+    #[test]
+    fn schema_category_filter_matches_expected_entries() {
+        let commands = vec![
+            SchemaCommandSummary {
+                id: String::from("symbolicate"),
+                cli_command: String::from("xtoolbox symbolicate"),
+                rpc_method: String::from("symbolicate"),
+                mcp_tool: String::from("symbolicate"),
+                category: String::from("toolbox"),
+                summary: String::from("Symbolicate crash log"),
+                read_only: true,
+                destructive: false,
+            },
+            SchemaCommandSummary {
+                id: String::from("sim.boot"),
+                cli_command: String::from("xtoolbox simctl boot"),
+                rpc_method: String::from("sim.boot"),
+                mcp_tool: String::from("sim_boot"),
+                category: String::from("simulator"),
+                summary: String::from("Boot simulator"),
+                read_only: false,
+                destructive: false,
+            },
+        ];
+        assert_eq!(
+            filter_schema_commands(&commands, SchemaCategoryFilter::All).len(),
+            2
+        );
+        let sim_only = filter_schema_commands(&commands, SchemaCategoryFilter::Simulator);
+        assert_eq!(sim_only.len(), 1);
+        assert_eq!(sim_only[0].mcp_tool, "sim_boot");
+    }
+
+    #[test]
+    fn diagnostics_and_backtrace_formatters_render_cleanly() {
+        let crash = IpsSymbolicationReport {
+            app_name: String::from("Sample"),
+            app_version: String::from("1.0"),
+            bundle_id: String::from("dev.stackflip.Sample"),
+            os_version: String::from("iOS 26.5"),
+            incident_id: None,
+            exception: Some(IpsExceptionInfo {
+                exception_type: String::from("EXC_BAD_ACCESS"),
+                signal: Some(String::from("SIGSEGV")),
+                subtype: None,
+            }),
+            termination: None,
+            thread_count: 1,
+            thread_scope: String::from("faulting_only"),
+            faulting_thread_index: Some(0),
+            faulting_thread_frames: vec![SymbolicatedFrame {
+                frame_index: 0,
+                image_name: String::from("Sample"),
+                image_uuid: None,
+                image_offset: Some(16),
+                symbol: Some(String::from("main")),
+                symbol_offset: Some(0),
+                source: FrameSymbolSource::ResolvedLocally,
+                rendered: String::from("0   Sample   main + 0"),
+            }],
+            threads: Vec::new(),
+            last_exception_backtrace: Vec::new(),
+            loaded_binary_uuids: Vec::new(),
+            warnings: vec![String::from("No local symbols for UIKitCore")],
+        };
+        let bt = format_symbolication_backtrace_text(&crash);
+        assert!(bt.contains("EXC_BAD_ACCESS (SIGSEGV)"));
+        assert!(bt.contains("0   Sample   main + 0"));
+        assert!(bt.contains("Warnings: No local symbols for UIKitCore"));
+
+        let doc = DoctorReport {
+            ok: false,
+            os: String::from("linux"),
+            arch: String::from("x86_64"),
+            checks: vec![DoctorCheck {
+                id: String::from("fuse"),
+                status: CheckStatus::Warn,
+                summary: String::from("/dev/fuse present"),
+                detail: String::from("ok"),
+            }],
+        };
+        let doc_text = format_doctor_report_text(&doc);
+        assert!(doc_text.contains("[WARN] fuse: /dev/fuse present"));
+    }
+}

@@ -13,6 +13,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use xtoolbox_core::apple_store::AppleArtifactRecord;
+use xtoolbox_core::dev_onboarding::{DeviceWorkflowReport, IpsSymbolicationReport};
 use xtoolbox_core::doctor::DoctorReport;
 use xtoolbox_core::manifest::ComponentId;
 use xtoolbox_core::paths::{
@@ -292,6 +293,49 @@ pub enum SignVerifyPayload {
     AppBundle(AppSignVerifyReport),
     /// Non-cryptographic archive inspection result for an `.ipa` file.
     IpaArchiveInspection(IpaInspectSummary),
+}
+
+/// Unified command/tool entry decoded from `schema.list` (`format = "all"`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct SchemaCommandSummary {
+    /// Canonical dot-delimited command identifier.
+    pub id: String,
+    /// Canonical `xtoolbox` CLI invocation string.
+    pub cli_command: String,
+    /// Line-delimited JSON RPC method name on `STATE/rpc.sock`.
+    pub rpc_method: String,
+    /// Model Context Protocol tool name.
+    pub mcp_tool: String,
+    /// Lowercase functional domain category (`toolbox`, `onboarding`, etc.).
+    pub category: String,
+    /// Concise summary of what the command does.
+    pub summary: String,
+    /// `true` when the command does not mutate local or simulator state.
+    pub read_only: bool,
+    /// `true` when the command terminates processes or alters state destructively.
+    pub destructive: bool,
+}
+
+/// Strict decoded response from `schema.list` (`format = "all"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemaListPayload {
+    /// Unified command schema format version.
+    pub schema_version: u32,
+    /// Expected number of command entries.
+    pub count: u64,
+    /// Decoded command/tool catalog entries.
+    pub commands: Vec<SchemaCommandSummary>,
+}
+
+/// Live refresh payload for the **Settings / Tools & MCP** page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolsSnapshotPayload {
+    /// Refreshed host diagnostic checks (`doctor`).
+    pub doctor: Result<DoctorReport, String>,
+    /// Live USB `usbmuxd` and planned workflow report (`device.usb`).
+    pub usb: Result<DeviceWorkflowReport, String>,
+    /// Live unified command & MCP tool catalog (`schema.list`).
+    pub schema: Result<SchemaListPayload, String>,
 }
 
 /// Concise summary parsed from `components.update_check`.
@@ -1733,6 +1777,67 @@ impl DaemonClient {
         parse_sign_verify_json(&reply)
     }
 
+    /// Evaluates USB `usbmuxd` readiness and workflow plan via `device.usb`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the daemon call fails or returns unexpected JSON.
+    pub fn device_usb(&self) -> Result<DeviceWorkflowReport, CoreError> {
+        self.call_typed("device.usb", json!({}))
+    }
+
+    /// Fetches the unified CLI/RPC/MCP command catalog via `schema.list`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when the daemon call fails or returns malformed schema JSON.
+    pub fn schema_list(&self) -> Result<SchemaListPayload, CoreError> {
+        let reply = self.call_json("schema.list", json!({ "format": "all" }))?;
+        parse_schema_list_json(&reply)
+    }
+
+    /// Symbolicates a modern JSON `.ips` crash report against local Mach-O executables via `symbolicate`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] if any path is invalid, `.dSYM` is passed, > 64 binaries are supplied, or the RPC fails.
+    pub fn symbolicate(
+        &self,
+        report_path: &Path,
+        binaries: &[PathBuf],
+    ) -> Result<IpsSymbolicationReport, CoreError> {
+        const SYMBOLICATE_BINARIES_MAX: usize = 64;
+        let clean_report = validate_ips_report_path(report_path)?;
+        if binaries.len() > SYMBOLICATE_BINARIES_MAX {
+            return Err(CoreError::ConfigInvalid {
+                message: format!(
+                    "too many binaries supplied ({} > max {SYMBOLICATE_BINARIES_MAX})",
+                    binaries.len()
+                ),
+            });
+        }
+        let mut clean_bins = Vec::with_capacity(binaries.len());
+        for bin_path in binaries {
+            clean_bins.push(validate_macho_binary_path(bin_path)?);
+        }
+        let params = if clean_bins.is_empty() {
+            json!({ "report_path": clean_report })
+        } else {
+            json!({ "report_path": clean_report, "binaries": clean_bins })
+        };
+        self.call_typed("symbolicate", params)
+    }
+
+    /// Fetches `doctor`, `device.usb`, and `schema.list` independently for Tools & MCP.
+    #[must_use]
+    pub fn fetch_tools_snapshot(&self) -> ToolsSnapshotPayload {
+        ToolsSnapshotPayload {
+            doctor: self.doctor().map_err(|err| err.to_string()),
+            usb: self.device_usb().map_err(|err| err.to_string()),
+            schema: self.schema_list().map_err(|err| err.to_string()),
+        }
+    }
+
     /// Fetches the combined Milestone 1 shell snapshot (`status`, `components.list`,
     /// `doctor`, `apple.list`, `runtimes.list`).
     ///
@@ -2202,6 +2307,60 @@ pub fn parse_sign_verify_json(value: &serde_json::Value) -> Result<SignVerifyPay
             message: String::from("unsupported or missing verification mode"),
         }),
     }
+}
+
+pub(crate) fn validate_ips_report_path(path: &Path) -> Result<&str, CoreError> {
+    validate_safe_absolute_path(path)
+}
+
+pub(crate) fn validate_macho_binary_path(path: &Path) -> Result<&str, CoreError> {
+    let clean = validate_safe_absolute_path(path)?;
+    if path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("dsym"))
+    {
+        return Err(CoreError::ConfigInvalid {
+            message: String::from(
+                ".dSYM bundles are post-v1; choose the Mach-O executable file inside the bundle",
+            ),
+        });
+    }
+    Ok(clean)
+}
+
+/// Decodes a `schema.list` (`format = "all"`) RPC result into [`SchemaListPayload`].
+///
+/// # Errors
+///
+/// Returns [`CoreError::Json`] if expected fields are missing, malformed, or `count` disagrees with `commands.len()`.
+pub fn parse_schema_list_json(value: &serde_json::Value) -> Result<SchemaListPayload, CoreError> {
+    #[derive(Deserialize)]
+    struct RawSchemaList {
+        schema_version: u32,
+        count: u64,
+        commands: Vec<SchemaCommandSummary>,
+    }
+    let raw: RawSchemaList =
+        serde_json::from_value(value.clone()).map_err(|err| CoreError::Json {
+            context: "decode schema.list",
+            message: err.to_string(),
+        })?;
+    if u64::try_from(raw.commands.len()) != Ok(raw.count) {
+        return Err(CoreError::Json {
+            context: "decode schema.list",
+            message: format!(
+                "schema.list count {} does not match commands length {}",
+                raw.count,
+                raw.commands.len()
+            ),
+        });
+    }
+    Ok(SchemaListPayload {
+        schema_version: raw.schema_version,
+        count: raw.count,
+        commands: raw.commands,
+    })
 }
 
 #[cfg(test)]
@@ -2912,5 +3071,89 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn parse_schema_list_json_decodes_valid_and_rejects_malformed_payloads() {
+        let valid = json!({
+            "schema_version": 1,
+            "format": "all",
+            "count": 1,
+            "commands": [{
+                "id": "symbolicate",
+                "cli_command": "xtoolbox symbolicate <report.ips>",
+                "rpc_method": "symbolicate",
+                "mcp_tool": "symbolicate",
+                "category": "toolbox",
+                "summary": "Symbolicate crash log",
+                "read_only": true,
+                "destructive": false
+            }]
+        });
+        let decoded = parse_schema_list_json(&valid).unwrap();
+        assert_eq!(decoded.schema_version, 1);
+        assert_eq!(decoded.count, 1);
+        assert_eq!(decoded.commands.len(), 1);
+        assert!(decoded.commands[0].read_only);
+
+        assert!(
+            parse_schema_list_json(
+                &json!({ "schema_version": 1, "count": 2, "commands": valid["commands"] })
+            )
+            .is_err()
+        );
+        assert!(
+            parse_schema_list_json(&json!({ "count": 1, "commands": valid["commands"] })).is_err()
+        );
+        assert!(parse_schema_list_json(&json!({ "schema_version": 1, "count": 0 })).is_err());
+    }
+
+    #[test]
+    fn symbolicate_client_rejects_dsym_unsafe_paths_and_excess_binaries() {
+        let client = DaemonClient::new(PathBuf::from("/nonexistent/rpc.sock"));
+        let report_err = client
+            .symbolicate(Path::new("relative.ips"), &[])
+            .unwrap_err();
+        assert!(matches!(
+            report_err,
+            CoreError::ConfigInvalid { ref message } if message.contains("invalid artifact path")
+        ));
+
+        let dsym_err = client
+            .symbolicate(
+                Path::new("/tmp/Crash.ips"),
+                &[PathBuf::from("/tmp/App.app.dSYM")],
+            )
+            .unwrap_err();
+        assert!(matches!(
+            dsym_err,
+            CoreError::ConfigInvalid { ref message } if message.contains(".dSYM")
+        ));
+
+        let too_many: Vec<PathBuf> = (0..65)
+            .map(|idx| PathBuf::from(format!("/tmp/bin_{idx}")))
+            .collect();
+        let cap_err = client
+            .symbolicate(Path::new("/tmp/Crash.ips"), &too_many)
+            .unwrap_err();
+        assert!(matches!(
+            cap_err,
+            CoreError::ConfigInvalid { ref message } if message.contains("too many binaries")
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt as _;
+
+            let non_utf8 = PathBuf::from(OsString::from_vec(vec![
+                b'/', b't', b'm', b'p', b'/', 0xff, b'.', b'i', b'p', b's',
+            ]));
+            let utf8_err = client.symbolicate(&non_utf8, &[]).unwrap_err();
+            assert!(matches!(
+                utf8_err,
+                CoreError::ConfigInvalid { ref message } if message.contains("valid UTF-8")
+            ));
+        }
     }
 }

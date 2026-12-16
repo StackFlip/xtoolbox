@@ -1,16 +1,14 @@
-//! Read-only workspace overview pages backed by live `xtoolbox serve` RPC
-//! snapshots when connected, plus the dismissible `Resume Setup` banner.
+//! Dismissible `Resume Setup` banner shown on workspace and tool pages
+//! while core toolchains (`xtool` / Swift) remain unconfigured.
 
 use gpui_kit::{Div, FontWeight, div, prelude::*, px};
 
-use crate::daemon::DaemonConnectionState;
 use crate::theme::cupertino::CupertinoTokens;
 use crate::theme::icons::AppIcon;
 use crate::ui::cupertino_controls::{
     CupertinoButtonLabel, CupertinoButtonSize, CupertinoButtonVariant, cupertino_button,
-    cupertino_card, cupertino_pill, cupertino_tinted_button, metadata_row,
+    cupertino_tinted_button,
 };
-use crate::ui::nav::NavSection;
 use crate::ui::shell_view::AppShellWindow;
 
 impl AppShellWindow {
@@ -72,143 +70,6 @@ impl AppShellWindow {
                     .child(text_col),
             )
             .child(render_resume_banner_actions(tokens, cx))
-    }
-
-    /// Renders Milestone 1 live summary cards for upcoming workspace sections.
-    pub(super) fn render_workspace_overview_page(
-        &self,
-        section: NavSection,
-        tokens: &CupertinoTokens,
-        cx: &mut Context<'_, Self>,
-    ) -> Div {
-        let (milestone, summary) = section_milestone_summary(section);
-        let live_card = match &self.daemon_state {
-            DaemonConnectionState::Connected(snap) => {
-                Self::render_connected_section_card(section, snap, tokens)
-            }
-            DaemonConnectionState::Connecting => cupertino_card("Service Status", tokens).child(
-                metadata_row("Status", "Connecting to background service…", false, tokens),
-            ),
-            DaemonConnectionState::Offline(err) => cupertino_card(
-                "Background Service Unavailable",
-                tokens,
-            )
-            .child(metadata_row("Status", err.clone(), false, tokens)),
-        };
-
-        div()
-            .flex()
-            .flex_col()
-            .gap_5()
-            .child(
-                cupertino_card(section.label(), tokens)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .text_size(px(13.))
-                                    .text_color(tokens.label_secondary)
-                                    .child(summary),
-                            )
-                            .child(cupertino_pill(milestone, tokens.accent, tokens)),
-                    )
-                    .child(
-                        // Row wrapper keeps the button at its natural width.
-                        div().flex().child(
-                            cupertino_button(
-                                "overview-refresh",
-                                CupertinoButtonLabel::Text("Refresh Status"),
-                                CupertinoButtonVariant::Bordered,
-                                CupertinoButtonSize::Medium,
-                                false,
-                                tokens,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.trigger_daemon_connect(true, cx);
-                            })),
-                        ),
-                    ),
-            )
-            .child(live_card)
-    }
-
-    fn render_connected_section_card(
-        section: NavSection,
-        snap: &crate::daemon::DaemonShellSnapshot,
-        tokens: &CupertinoTokens,
-    ) -> Div {
-        let mut card = cupertino_card("Summary", tokens);
-        match section {
-            NavSection::Components => {
-                let total = snap.components.components.len();
-                for (idx, item) in snap.components.components.iter().enumerate() {
-                    let val = item.active.as_deref().unwrap_or("Not installed");
-                    card = card.child(metadata_row(
-                        &item.component,
-                        val.to_owned(),
-                        idx + 1 < total,
-                        tokens,
-                    ));
-                }
-            }
-            NavSection::AppleStore => {
-                card = card.child(metadata_row(
-                    "Saved Apple Downloads",
-                    snap.apple_artifacts.len().to_string(),
-                    false,
-                    tokens,
-                ));
-            }
-            NavSection::Simulators
-            | NavSection::UploadSign
-            | NavSection::ToolsMcp
-            | NavSection::Appearance
-            | NavSection::About => {
-                card = card
-                    .child(metadata_row(
-                        "CLI Version",
-                        snap.status.version.clone(),
-                        true,
-                        tokens,
-                    ))
-                    .child(metadata_row(
-                        "Host Checks",
-                        snap.doctor.checks.len().to_string(),
-                        false,
-                        tokens,
-                    ));
-            }
-        }
-        card
-    }
-}
-
-const fn section_milestone_summary(section: NavSection) -> (&'static str, &'static str) {
-    match section {
-        NavSection::Components => (
-            "Overview",
-            "Environment readiness, core build tools, and updates.",
-        ),
-        NavSection::Simulators => ("Active", "iOS Simulator devices and runtimes."),
-        NavSection::AppleStore => (
-            "Xcode & Runtimes",
-            "Apple Account downloads, local Xcode import, and iOS runtime archives.",
-        ),
-        NavSection::UploadSign => (
-            "Active",
-            "App Store Connect uploads and local distribution signing.",
-        ),
-        NavSection::ToolsMcp => (
-            "Coming Soon",
-            "AI client configuration, browser dashboard, and crash log symbolication.",
-        ),
-        NavSection::Appearance | NavSection::About => ("Active", "Settings section."),
     }
 }
 
