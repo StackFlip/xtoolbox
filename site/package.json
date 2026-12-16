@@ -1,0 +1,16 @@
+{
+  "name": "xtoolbox-docs",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vitepress dev",
+    "build": "vitepress build",
+    "preview": "vitepress preview",
+    "sync:schema": "node scripts/sync-command-schema.mjs",
+    "check:schema": "node scripts/sync-command-schema.mjs --check"
+  },
+  "devDependencies": {
+    "vitepress": "^1.6.3"
+  }
+}
