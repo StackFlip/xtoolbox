@@ -67,7 +67,7 @@ jobs:
 
       - name: Build VitePress production bundle
         env:
-          VITE_POSTHOG_KEY: ${{ vars.VITE_POSTHOG_KEY }}
+          VITE_POSTHOG_KEY: ${{ vars.VITE_POSTHOG_KEY || secrets.VITE_POSTHOG_KEY }}
         run: pnpm --dir site run build
 
       - name: Upload static Pages bundle
