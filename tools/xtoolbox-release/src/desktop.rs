@@ -378,7 +378,7 @@ fn write_desktop_bundle(
     refuse_symlink_if_present(&sig_path, DESKTOP_SUMS_SIG_FILENAME)?;
 
     for (filename, (_target, src_path)) in discovered {
-        copy_artifact_if_needed(src_path, &out_dir.join(filename))?;
+        copy_artifact_if_needed(src_path, &out_dir.join(filename), DESKTOP_TARBALL_BYTES_MAX)?;
     }
     write_atomic(&sums_path, sums_bytes)?;
     write_atomic(&sig_path, signature_text.as_bytes())?;

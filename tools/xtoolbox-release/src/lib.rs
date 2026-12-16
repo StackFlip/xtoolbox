@@ -2267,9 +2267,17 @@ fn stage_discovered_tarballs(
 ) -> Result<String, ReleaseError> {
     let mut sums_text = String::new();
     for item in discovered {
-        copy_artifact_if_needed(&item.source_path, &out_dir.join(&item.filename))?;
+        copy_artifact_if_needed(
+            &item.source_path,
+            &out_dir.join(&item.filename),
+            RELEASE_TARBALL_BYTES_MAX,
+        )?;
         if let Some(zsync_src) = &item.zsync_source_path {
-            copy_artifact_if_needed(zsync_src, &out_dir.join(format!("{}.zsync", item.filename)))?;
+            copy_artifact_if_needed(
+                zsync_src,
+                &out_dir.join(format!("{}.zsync", item.filename)),
+                ZSYNC_CONTROL_BYTES_MAX,
+            )?;
         }
         if collect_sums {
             sums_text.push_str(&item.sha256);
@@ -2381,8 +2389,46 @@ fn write_signed_sha256sums(
     Ok((sums_path, sig_path))
 }
 
-fn copy_artifact_if_needed(source: &Path, dest: &Path) -> Result<(), ReleaseError> {
-    refuse_symlink_if_present(dest, "destination tarball")?;
+fn copy_reader_bounded(
+    reader: &mut impl Read,
+    writer: &mut File,
+    source: &Path,
+    temp_path: &Path,
+    max_bytes: u64,
+) -> Result<u64, ReleaseError> {
+    let mut buffer = vec![0u8; IO_BUFFER_BYTES];
+    let mut total_bytes: u64 = 0;
+    loop {
+        let count = reader
+            .read(&mut buffer)
+            .map_err(|err| ReleaseError::io("read artifact", source, &err))?;
+        if count == 0 {
+            return Ok(total_bytes);
+        }
+        let chunk_len = u64::try_from(count).unwrap_or(u64::MAX);
+        total_bytes =
+            total_bytes
+                .checked_add(chunk_len)
+                .ok_or_else(|| ReleaseError::ArchiveInvalid {
+                    path: source.to_path_buf(),
+                    message: String::from("file byte count overflow"),
+                })?;
+        if total_bytes > max_bytes {
+            return Err(ReleaseError::ArchiveInvalid {
+                path: source.to_path_buf(),
+                message: format!("file exceeds maximum allowed size of {max_bytes} bytes"),
+            });
+        }
+        let slice = buffer.get(..count).unwrap_or(&[]);
+        writer
+            .write_all(slice)
+            .map_err(|err| ReleaseError::io("write artifact copy", temp_path, &err))?;
+    }
+}
+
+fn copy_artifact_if_needed(source: &Path, dest: &Path, max_bytes: u64) -> Result<(), ReleaseError> {
+    refuse_symlink_if_present(source, "source artifact")?;
+    refuse_symlink_if_present(dest, "destination artifact")?;
     let src_canon =
         fs::canonicalize(source).map_err(|err| ReleaseError::io("canonicalize", source, &err))?;
     if dest.exists() {
@@ -2392,24 +2438,33 @@ fn copy_artifact_if_needed(source: &Path, dest: &Path) -> Result<(), ReleaseErro
             return Ok(());
         }
     }
-    let parent = parent_dir(dest)?;
-    let mut temp_guard = TempFileGuard::new(sibling_temp_path(parent, dest, "copy.tmp"));
     let mut reader =
         File::open(source).map_err(|err| ReleaseError::io("open artifact", source, &err))?;
-    let mut writer = open_new_temp_file(temp_guard.path(), false)?;
-    let mut buffer = vec![0u8; IO_BUFFER_BYTES];
-    loop {
-        let count = reader
-            .read(&mut buffer)
-            .map_err(|err| ReleaseError::io("read artifact", source, &err))?;
-        if count == 0 {
-            break;
-        }
-        let slice = buffer.get(..count).unwrap_or(&[]);
-        writer
-            .write_all(slice)
-            .map_err(|err| ReleaseError::io("write artifact copy", temp_guard.path(), &err))?;
+    let meta = reader
+        .metadata()
+        .map_err(|err| ReleaseError::io("stat artifact", source, &err))?;
+    if !meta.is_file() {
+        return Err(ReleaseError::PathUnsafe {
+            path: source.to_path_buf(),
+            reason: String::from("source artifact must be a regular file"),
+        });
     }
+    if meta.len() > max_bytes {
+        return Err(ReleaseError::ArchiveInvalid {
+            path: source.to_path_buf(),
+            message: format!("file exceeds maximum allowed size of {max_bytes} bytes"),
+        });
+    }
+    let parent = parent_dir(dest)?;
+    let mut temp_guard = TempFileGuard::new(sibling_temp_path(parent, dest, "copy.tmp"));
+    let mut writer = open_new_temp_file(temp_guard.path(), false)?;
+    copy_reader_bounded(
+        &mut reader,
+        &mut writer,
+        source,
+        temp_guard.path(),
+        max_bytes,
+    )?;
     writer
         .sync_all()
         .map_err(|err| ReleaseError::io("sync artifact copy", temp_guard.path(), &err))?;
@@ -4713,6 +4768,16 @@ cmp "$8" "$RELEASE_DIR/SHA256SUMS.minisig"
         }
     }
 
+    fn corrupt_source_metadata(dir: &Path) {
+        fs::write(dir.join("manifest.json"), b"{\"version\":\"9.9.9\"}").unwrap();
+        fs::write(
+            dir.join("SHA256SUMS"),
+            format!("{}  x.tar.gz\n", "f".repeat(64)),
+        )
+        .unwrap();
+        fs::write(dir.join("SHA256SUMS.minisig"), b"tampered").unwrap();
+    }
+
     #[test]
     fn promote_uses_authenticated_snapshot_and_rejects_concurrent_source_tampering() {
         let dir = TempDir::new().unwrap();
@@ -4729,49 +4794,129 @@ cmp "$8" "$RELEASE_DIR/SHA256SUMS.minisig"
         let nightly_dir = dir.path().join("nightly");
         build_four_target_nightly_fixture(dir.path(), &keys_1, &nightly_dir);
         let orig_sums = fs::read(nightly_dir.join("SHA256SUMS")).unwrap();
+        let orig_sig = fs::read(nightly_dir.join("SHA256SUMS.minisig")).unwrap();
 
-        let verified_1 = test_verify_nightly(&nightly_dir, &keys_1.public_key_base64);
-        fs::write(
-            nightly_dir.join("manifest.json"),
-            b"{\"version\":\"9.9.9\"}",
-        )
-        .unwrap();
-        fs::write(
-            nightly_dir.join("SHA256SUMS"),
-            format!("{}  x.tar.gz\n", "f".repeat(64)),
-        )
-        .unwrap();
-        fs::write(nightly_dir.join("SHA256SUMS.minisig"), b"tampered").unwrap();
+        let verified_same = test_verify_nightly(&nightly_dir, &keys_1.public_key_base64);
+        let verified_rotated = test_verify_nightly(&nightly_dir, &keys_1.public_key_base64);
+        corrupt_source_metadata(&nightly_dir);
 
-        let stable_out = dir.path().join("stable-isolated");
-        let rep = promote_from_verified_bundle(
+        let stable_same = dir.path().join("stable-same-isolated");
+        let rep_same = promote_from_verified_bundle(
             &rotated_promote_opts(
                 &nightly_dir,
-                &stable_out,
+                &stable_same,
+                &keys_1.public_key_base64,
+                &keys_1.secret_key_path,
+            ),
+            verified_same,
+        )
+        .unwrap();
+        assert_eq!(rep_same.version, "1.2.3");
+        assert_eq!(fs::read(stable_same.join("SHA256SUMS")).unwrap(), orig_sums);
+        assert_eq!(
+            fs::read(stable_same.join("SHA256SUMS.minisig")).unwrap(),
+            orig_sig
+        );
+
+        let stable_rot = dir.path().join("stable-rotated-isolated");
+        let rep_rot = promote_from_verified_bundle(
+            &rotated_promote_opts(
+                &nightly_dir,
+                &stable_rot,
                 &keys_1.public_key_base64,
                 &keys_2.secret_key_path,
             ),
-            verified_1,
+            verified_rotated,
         )
         .unwrap();
-        assert_eq!(rep.version, "1.2.3");
-        assert_eq!(fs::read(stable_out.join("SHA256SUMS")).unwrap(), orig_sums);
+        assert_eq!(rep_rot.version, "1.2.3");
+        assert_eq!(fs::read(stable_rot.join("SHA256SUMS")).unwrap(), orig_sums);
 
         let nightly_2 = dir.path().join("nightly-2");
         build_four_target_nightly_fixture(dir.path(), &keys_1, &nightly_2);
         let verified_2 = test_verify_nightly(&nightly_2, &keys_1.public_key_base64);
         fs::write(nightly_2.join("xtoolbox-linux-x86_64.tar.gz"), b"swapped").unwrap();
+        let swap_res = promote_from_verified_bundle(
+            &rotated_promote_opts(
+                &nightly_2,
+                &dir.path().join("stable-bad-tarball"),
+                &keys_1.public_key_base64,
+                &keys_2.secret_key_path,
+            ),
+            verified_2,
+        );
+        assert!(matches!(
+            swap_res,
+            Err(ReleaseError::VerificationFailed(ref msg)) if msg.contains("byte-size mismatch") || msg.contains("SHA256SUMS mismatch")
+        ));
+    }
+
+    #[test]
+    fn copy_artifact_if_needed_enforces_byte_limit_and_cleans_up_temp_file() {
+        let dir = TempDir::new().unwrap();
+        let src_ok = dir.path().join("ok.bin");
+        let src_over = dir.path().join("over.bin");
+        let dest = dir.path().join("dest.bin");
+        let out_temp = dir.path().join("stream.tmp");
+        fs::write(&src_ok, b"0123456789abcdef").unwrap();
+        fs::write(&src_over, b"0123456789abcdefX").unwrap();
+
+        copy_artifact_if_needed(&src_ok, &dest, 16).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"0123456789abcdef");
+
+        let err = copy_artifact_if_needed(&src_over, &dest, 16).unwrap_err();
         assert!(
-            promote_from_verified_bundle(
-                &rotated_promote_opts(
-                    &nightly_2,
-                    &dir.path().join("stable-bad-tarball"),
-                    &keys_1.public_key_base64,
-                    &keys_2.secret_key_path,
-                ),
-                verified_2,
-            )
-            .is_err()
+            matches!(err, ReleaseError::ArchiveInvalid { ref message, .. } if message.contains("exceeds maximum allowed size of 16"))
+        );
+        assert_eq!(fs::read(&dest).unwrap(), b"0123456789abcdef");
+
+        let mut writer = open_new_temp_file(&out_temp, false).unwrap();
+        let stream_err = copy_reader_bounded(
+            &mut Cursor::new(b"0123456789abcdefX"),
+            &mut writer,
+            &src_over,
+            &out_temp,
+            16,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(stream_err, ReleaseError::ArchiveInvalid { ref message, .. } if message.contains("exceeds maximum allowed size of 16"))
+        );
+
+        let keys = run_keygen(&KeygenOptions {
+            out_dir: dir.path().join("keys"),
+            force: false,
+        })
+        .unwrap();
+        let nightly = dir.path().join("nightly-sparse");
+        build_four_target_nightly_fixture(dir.path(), &keys, &nightly);
+        let verified = test_verify_nightly(&nightly, &keys.public_key_base64);
+        File::options()
+            .write(true)
+            .open(nightly.join("xtoolbox-linux-x86_64.tar.gz"))
+            .unwrap()
+            .set_len(RELEASE_TARBALL_BYTES_MAX + 1)
+            .unwrap();
+        let stable_out = dir.path().join("stable-oversize");
+        let promo_err = promote_from_verified_bundle(
+            &rotated_promote_opts(
+                &nightly,
+                &stable_out,
+                &keys.public_key_base64,
+                &keys.secret_key_path,
+            ),
+            verified,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(promo_err, ReleaseError::ArchiveInvalid { ref message, .. } if message.contains("exceeds maximum allowed size"))
+        );
+        assert!(!stable_out.join("xtoolbox-linux-x86_64.tar.gz").exists());
+        assert!(
+            !fs::read_dir(&stable_out)
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|e| e.file_name().to_string_lossy().contains("copy.tmp"))
         );
     }
 
