@@ -2554,6 +2554,7 @@ fn is_safe_client_validation_message(message: &str) -> bool {
             | "certificate path is required for sim.keychain 'add-cert'"
             | "certificate path is not accepted for sim.keychain 'reset'"
             | "artifact path must be valid UTF-8"
+            | "screenshot path must be valid UTF-8"
             | "invalid artifact path"
             | "simulator bundle_id must not contain whitespace"
             | "URL must not contain whitespace"
@@ -2564,10 +2565,11 @@ fn is_safe_client_validation_message(message: &str) -> bool {
 
 fn is_missing_xsim_error(lower: &str) -> bool {
     lower.starts_with("xsim is not installed")
-        || lower.contains("cannot locate xsim")
-        || lower.contains("noactiveversion")
-        || lower.contains("no active 'xsim'")
-        || lower.contains("missing component 'xsim'")
+        || lower.starts_with("cannot locate xsim")
+        || lower.starts_with("no active 'xsim'")
+        || lower.starts_with("no active version for component 'xsim'")
+        || lower.starts_with("missing component 'xsim'")
+        || lower == "noactiveversion"
 }
 
 fn is_unsupported_pool_error(lower: &str) -> bool {
@@ -4548,6 +4550,19 @@ mod tests {
             format_sim_error_for_user(&SimErrorContext::Devices, &runtime_missing),
             "Could not load simulator devices."
         );
+
+        for embedded_sentinel in [
+            "xsim simctl list exited with 1: NoActiveVersion for runtime iOS 17.5",
+            "xsim simctl list exited with 1: cannot locate xsim helper",
+        ] {
+            let embedded = CoreError::ConfigInvalid {
+                message: String::from(embedded_sentinel),
+            };
+            assert_eq!(
+                format_sim_error_for_user(&SimErrorContext::Devices, &embedded),
+                "Could not load simulator devices."
+            );
+        }
 
         let engine_missing = CoreError::ConfigInvalid {
             message: String::from("xsim is not installed. Run 'xtoolbox install xsim'."),
