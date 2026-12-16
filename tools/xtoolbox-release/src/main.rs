@@ -13,9 +13,10 @@ use xtoolbox_core::manifest::{Channel, PRODUCTION_MINISIGN_PUBKEY};
 use xtoolbox_release::{
     BuildManifestOptions, BuildZsyncOptions, CompatCheckOptions, CompatVerifyIndexOptions,
     CompatVerifyIndexReport, KeygenOptions, PackageTarballOptions, PromoteReleaseOptions,
-    PromoteVerifyOptions, ReleaseError, SecretKeySource, VerifyReleaseOptions, run_build_manifest,
-    run_build_zsync, run_compat_check, run_compat_verify_index, run_keygen, run_package_tarball,
-    run_promote_release, run_verify_release,
+    PromoteVerifyOptions, ReleaseError, SecretKeySource, SignDesktopOptions, VerifyDesktopOptions,
+    VerifyReleaseOptions, run_build_manifest, run_build_zsync, run_compat_check,
+    run_compat_verify_index, run_keygen, run_package_tarball, run_promote_release,
+    run_sign_desktop, run_verify_desktop, run_verify_release,
 };
 
 const USAGE: &str = "\
@@ -33,6 +34,12 @@ Usage:
   xtoolbox-release verify-release --dir <release-dir> --channel <stable|nightly>
       (--pubkey <base64> | --use-production-pubkey)
       [--verify-binary-format] [--require-static-linux] [--allow-loopback-http] [--json]
+  xtoolbox-release sign-desktop --artifacts-dir <dir> --out-dir <dir>
+      (--secret-key <path> | --secret-key-env <VAR>)
+      [--require-production-pubkey] [--require-all-targets] [--json]
+  xtoolbox-release verify-desktop --dir <desktop-dir>
+      (--pubkey <base64> | --use-production-pubkey)
+      [--require-all-targets] [--json]
   xtoolbox-release promote --from-dir <nightly-dir> --out-dir <stable-dir>
       (--pubkey <base64> | --use-production-pubkey)
       (--secret-key <path> | --secret-key-env <VAR>)
@@ -64,6 +71,14 @@ enum ParsedCommand {
     },
     VerifyRelease {
         options: VerifyReleaseOptions,
+        json: bool,
+    },
+    SignDesktop {
+        options: SignDesktopOptions,
+        json: bool,
+    },
+    VerifyDesktop {
+        options: VerifyDesktopOptions,
         json: bool,
     },
     Promote {
@@ -167,6 +182,12 @@ fn execute_command(cmd: ParsedCommand, stdout: &mut impl Write) -> Result<(), Re
         ParsedCommand::VerifyRelease { options, json } => {
             execute_verify_release(&options, json, stdout)
         }
+        ParsedCommand::SignDesktop { options, json } => {
+            execute_sign_desktop(&options, json, stdout)
+        }
+        ParsedCommand::VerifyDesktop { options, json } => {
+            execute_verify_desktop(&options, json, stdout)
+        }
         ParsedCommand::Promote { options, json } => execute_promote(&options, json, stdout),
         ParsedCommand::CompatVerifyIndex { options, json } => {
             execute_compat_verify_index(&options, json, stdout)
@@ -207,6 +228,34 @@ fn execute_verify_release(
         "verified {} release {} ({} tarballs, signed SHA256SUMS) in {}",
         report.channel.as_str(),
         report.version,
+        report.verified_targets.len(),
+        report.dir.display()
+    );
+    emit_output(stdout, json, &report, &text)
+}
+
+fn execute_sign_desktop(
+    options: &SignDesktopOptions,
+    json: bool,
+    stdout: &mut impl Write,
+) -> Result<(), ReleaseError> {
+    let report = run_sign_desktop(options)?;
+    let text = format!(
+        "signed desktop bundle ({} targets) -> {}",
+        report.targets.len(),
+        report.sha256sums_signature_path.display()
+    );
+    emit_output(stdout, json, &report, &text)
+}
+
+fn execute_verify_desktop(
+    options: &VerifyDesktopOptions,
+    json: bool,
+    stdout: &mut impl Write,
+) -> Result<(), ReleaseError> {
+    let report = run_verify_desktop(options)?;
+    let text = format!(
+        "verified desktop bundle ({} archives, signed xtoolbox-app-SHA256SUMS) in {}",
         report.verified_targets.len(),
         report.dir.display()
     );
@@ -347,6 +396,8 @@ fn parse_command(args: &[String]) -> Result<ParsedCommand, ReleaseError> {
         "build-zsync" => parse_build_zsync(rest),
         "build-manifest" | "prepare-release" => parse_build_manifest(subcommand, rest),
         "verify-release" => parse_verify_release(rest),
+        "sign-desktop" => parse_sign_desktop(rest),
+        "verify-desktop" => parse_verify_desktop(rest),
         "promote" => parse_promote(rest),
         "compat-check" => parse_compat_check(rest),
         "compat-verify-index" => parse_compat_verify_index(rest),
@@ -550,20 +601,7 @@ fn finish_build_manifest(
             "prepare-release requires --artifacts-dir <dir>",
         )));
     }
-    let secret_key = match (b.secret_key_file, b.secret_key_env) {
-        (Some(path), None) => SecretKeySource::File(path),
-        (None, Some(var)) => SecretKeySource::EnvVar(var),
-        (Some(_), Some(_)) => {
-            return Err(ReleaseError::InvalidArgument(String::from(
-                "pass either --secret-key or --secret-key-env, not both",
-            )));
-        }
-        (None, None) => {
-            return Err(ReleaseError::InvalidArgument(format!(
-                "{command} requires --secret-key <path> or --secret-key-env <VAR>"
-            )));
-        }
-    };
+    let secret_key = resolve_secret_key(command, b.secret_key_file, b.secret_key_env)?;
     Ok(ParsedCommand::BuildManifest {
         options: BuildManifestOptions {
             spec_path,
@@ -621,6 +659,129 @@ fn parse_verify_release(args: &[String]) -> Result<ParsedCommand, ReleaseError> 
         &flags,
         json,
     )
+}
+
+#[derive(Default)]
+struct SignDesktopFlags {
+    artifacts_dir: Option<PathBuf>,
+    out_dir: Option<PathBuf>,
+    secret_key_file: Option<PathBuf>,
+    secret_key_env: Option<String>,
+    require_production_pubkey: bool,
+    require_all_targets: bool,
+    json: bool,
+}
+
+fn parse_sign_desktop(args: &[String]) -> Result<ParsedCommand, ReleaseError> {
+    let mut b = SignDesktopFlags::default();
+    let mut idx = 0;
+    while let Some(arg) = args.get(idx).map(String::as_str) {
+        match arg {
+            "-h" | "--help" => return Ok(ParsedCommand::Help),
+            "--require-production-pubkey" => b.require_production_pubkey = true,
+            "--require-all-targets" => b.require_all_targets = true,
+            "--json" => b.json = true,
+            "--artifacts-dir" => {
+                b.artifacts_dir = Some(PathBuf::from(next_flag_value(args, &mut idx, arg)?));
+            }
+            "--out-dir" => b.out_dir = Some(PathBuf::from(next_flag_value(args, &mut idx, arg)?)),
+            "--secret-key" => {
+                b.secret_key_file = Some(PathBuf::from(next_flag_value(args, &mut idx, arg)?));
+            }
+            "--secret-key-env" => {
+                b.secret_key_env = Some(next_flag_value(args, &mut idx, arg)?.to_owned());
+            }
+            other => {
+                return Err(ReleaseError::InvalidArgument(format!(
+                    "unknown sign-desktop flag '{other}'"
+                )));
+            }
+        }
+        idx += 1;
+    }
+    finish_sign_desktop(b)
+}
+
+fn finish_sign_desktop(b: SignDesktopFlags) -> Result<ParsedCommand, ReleaseError> {
+    let Some(artifacts_dir) = b.artifacts_dir else {
+        return Err(ReleaseError::InvalidArgument(String::from(
+            "sign-desktop requires --artifacts-dir <dir>",
+        )));
+    };
+    let Some(out_dir) = b.out_dir else {
+        return Err(ReleaseError::InvalidArgument(String::from(
+            "sign-desktop requires --out-dir <dir>",
+        )));
+    };
+    let secret_key = resolve_secret_key("sign-desktop", b.secret_key_file, b.secret_key_env)?;
+    Ok(ParsedCommand::SignDesktop {
+        options: SignDesktopOptions {
+            artifacts_dir,
+            out_dir,
+            secret_key,
+            require_production_pubkey: b.require_production_pubkey,
+            require_all_targets: b.require_all_targets,
+        },
+        json: b.json,
+    })
+}
+
+fn parse_verify_desktop(args: &[String]) -> Result<ParsedCommand, ReleaseError> {
+    let mut dir: Option<PathBuf> = None;
+    let mut pubkey: Option<String> = None;
+    let mut use_production_pubkey = false;
+    let mut require_all_targets = false;
+    let mut json = false;
+    let mut idx = 0;
+
+    while let Some(arg) = args.get(idx).map(String::as_str) {
+        match arg {
+            "-h" | "--help" => return Ok(ParsedCommand::Help),
+            "--use-production-pubkey" => use_production_pubkey = true,
+            "--require-all-targets" => require_all_targets = true,
+            "--json" => json = true,
+            "--dir" => dir = Some(PathBuf::from(next_flag_value(args, &mut idx, arg)?)),
+            "--pubkey" => pubkey = Some(next_flag_value(args, &mut idx, arg)?.to_owned()),
+            other => {
+                return Err(ReleaseError::InvalidArgument(format!(
+                    "unknown verify-desktop flag '{other}'"
+                )));
+            }
+        }
+        idx += 1;
+    }
+
+    let Some(dir) = dir else {
+        return Err(ReleaseError::InvalidArgument(String::from(
+            "verify-desktop requires --dir <desktop-dir>",
+        )));
+    };
+    let resolved_pubkey = resolve_verify_pubkey(pubkey, use_production_pubkey)?;
+    Ok(ParsedCommand::VerifyDesktop {
+        options: VerifyDesktopOptions {
+            dir,
+            pubkey: resolved_pubkey,
+            require_all_targets,
+        },
+        json,
+    })
+}
+
+fn resolve_secret_key(
+    command: &str,
+    file: Option<PathBuf>,
+    env_var: Option<String>,
+) -> Result<SecretKeySource, ReleaseError> {
+    match (file, env_var) {
+        (Some(path), None) => Ok(SecretKeySource::File(path)),
+        (None, Some(var)) => Ok(SecretKeySource::EnvVar(var)),
+        (Some(_), Some(_)) => Err(ReleaseError::InvalidArgument(String::from(
+            "pass either --secret-key or --secret-key-env, not both",
+        ))),
+        (None, None) => Err(ReleaseError::InvalidArgument(format!(
+            "{command} requires --secret-key <path> or --secret-key-env <VAR>"
+        ))),
+    }
 }
 
 fn resolve_verify_pubkey(
@@ -801,20 +962,7 @@ fn finish_promote(b: PromoteFlags) -> Result<ParsedCommand, ReleaseError> {
         )));
     };
     let verify_pubkey = resolve_verify_pubkey(b.pubkey, b.use_production_pubkey)?;
-    let secret_key = match (b.secret_key_file, b.secret_key_env) {
-        (Some(path), None) => SecretKeySource::File(path),
-        (None, Some(var)) => SecretKeySource::EnvVar(var),
-        (Some(_), Some(_)) => {
-            return Err(ReleaseError::InvalidArgument(String::from(
-                "pass either --secret-key or --secret-key-env, not both",
-            )));
-        }
-        (None, None) => {
-            return Err(ReleaseError::InvalidArgument(String::from(
-                "promote requires --secret-key <path> or --secret-key-env <VAR>",
-            )));
-        }
-    };
+    let secret_key = resolve_secret_key("promote", b.secret_key_file, b.secret_key_env)?;
     Ok(ParsedCommand::Promote {
         options: PromoteReleaseOptions {
             from_dir,
@@ -1313,5 +1461,50 @@ mod tests {
             );
             assert_eq!(out, [] as [u8; 0]);
         }
+    }
+
+    #[test]
+    fn cli_sign_and_verify_desktop_json_roundtrip() {
+        let dir = TempDir::new().unwrap();
+        let kg = run_json_ok(&[
+            "keygen",
+            "--out-dir",
+            dir.path().join("keys").to_str().unwrap(),
+            "--json",
+        ]);
+        let staged = dir.path().join("staged");
+        fs::create_dir_all(&staged).unwrap();
+        for target in [
+            "linux-x86_64",
+            "linux-aarch64",
+            "macos-x86_64",
+            "macos-aarch64",
+        ] {
+            fs::write(staged.join(format!("xtoolbox-app-{target}.tar.gz")), b"arc").unwrap();
+        }
+        let out_dir = dir.path().join("out");
+        let signed = run_json_ok(&[
+            "sign-desktop",
+            "--artifacts-dir",
+            staged.to_str().unwrap(),
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--secret-key",
+            kg["secret_key_path"].as_str().unwrap(),
+            "--require-all-targets",
+            "--json",
+        ]);
+        assert_eq!(signed["ok"], true);
+        let verified = run_json_ok(&[
+            "verify-desktop",
+            "--dir",
+            out_dir.to_str().unwrap(),
+            "--pubkey",
+            kg["public_key_base64"].as_str().unwrap(),
+            "--require-all-targets",
+            "--json",
+        ]);
+        assert_eq!(verified["ok"], true);
+        assert_eq!(verified["sha256sums_entries"], 4);
     }
 }

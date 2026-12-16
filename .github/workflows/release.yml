@@ -71,7 +71,7 @@ jobs:
               spec_path = os.environ.get("INPUT_SPEC_PATH", "")
               raw_version = os.environ.get("INPUT_VERSION", "")
               version = raw_version if raw_version else f"0.1.0-nightly.{run_number}"
-              enforce_version = "false"
+              enforce_version = "true" if (raw_version and "-" not in version) else "false"
           else:
               if not github_ref.startswith("refs/tags/v"):
                   sys.exit(f"unexpected ref for release workflow: {github_ref!r}")
@@ -111,15 +111,23 @@ jobs:
           if not resolved_spec.is_file():
               sys.exit(f"spec_path does not exist: {spec_path!r}")
 
-          if github_ref.startswith("refs/tags/v"):
-              with open(repo_root / "Cargo.toml", "rb") as fh:
-                  cargo_toml = tomllib.load(fh)
-              workspace_version = cargo_toml["workspace"]["package"]["version"]
-              if workspace_version != version:
-                  sys.exit(
-                      f"tag version '{version}' does not match Cargo.toml "
-                      f"[workspace.package].version '{workspace_version}'"
-                  )
+          if enforce_version == "true":
+              manifest_checks = [
+                  ("Cargo.toml", ("workspace", "package", "version")),
+                  ("apps/xtoolbox-app/Cargo.toml", ("package", "version")),
+                  ("apps/xtoolbox-apple-auth/Cargo.toml", ("package", "version")),
+              ]
+              for rel_path, key_path in manifest_checks:
+                  with open(repo_root / rel_path, "rb") as fh:
+                      parsed_toml = tomllib.load(fh)
+                  actual = parsed_toml
+                  for key in key_path:
+                      actual = actual[key]
+                  if actual != version:
+                      sys.exit(
+                          f"release version '{version}' does not match {rel_path} "
+                          f"[{'.'.join(key_path[:-1])}].{key_path[-1]} '{actual}'"
+                      )
 
           out_path = os.environ["GITHUB_OUTPUT"]
           with open(out_path, "a", encoding="utf-8") as fh:
@@ -275,7 +283,7 @@ jobs:
 
   sign-and-verify:
     name: Sign Manifest & Verify Release
-    needs: [prepare, build]
+    needs: [prepare, build, build-desktop]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -296,6 +304,32 @@ jobs:
           pattern: tarball-*
           path: artifacts
           merge-multiple: true
+
+      - name: Download built desktop tarballs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-tarball-*
+          path: desktop-artifacts
+          merge-multiple: false
+
+      - name: Verify per-target desktop checksums and stage archives
+        run: |
+          set -eu
+          mkdir -p desktop-staged
+          count=0
+          for d in desktop-artifacts/desktop-tarball-*; do
+            [ -d "$d" ] || continue
+            (cd "$d" && sha256sum -c SHA256SUMS)
+            for f in "$d"/xtoolbox-app-*.tar.gz; do
+              [ -f "$f" ] || continue
+              cp "$f" desktop-staged/
+              count=$((count + 1))
+            done
+          done
+          if [ "${count}" -ne 4 ]; then
+            echo "Expected 4 desktop archives, found ${count}" >&2
+            exit 1
+          fi
 
       - name: Build xtoolbox-release signer without signing secret
         run: |
@@ -321,7 +355,7 @@ jobs:
               fh.write("\n")
           PY
 
-      - name: Build, sign, and verify release manifest against compiled-in production pubkey
+      - name: Build, sign, and verify CLI and desktop release bundles against compiled-in production pubkey
         env:
           XTOOLBOX_MINISIGN_SECRET_KEY: ${{ secrets.XTOOLBOX_MINISIGN_SECRET_KEY }}
           CHANNEL: ${{ needs.prepare.outputs.channel }}
@@ -349,8 +383,22 @@ jobs:
             --require-static-linux \
             --json
 
+          ./tools/xtoolbox-release/target/release/xtoolbox-release sign-desktop \
+            --artifacts-dir desktop-staged \
+            --out-dir desktop-out \
+            --secret-key-env XTOOLBOX_MINISIGN_SECRET_KEY \
+            --require-production-pubkey \
+            --require-all-targets \
+            --json
+
+          ./tools/xtoolbox-release/target/release/xtoolbox-release verify-desktop \
+            --dir desktop-out \
+            --use-production-pubkey \
+            --require-all-targets \
+            --json
+
           # ADR-002 guardrail: never bundle Apple .xip or .dmg artifacts in release assets.
-          if find release-out -type f \( -iname '*.xip' -o -iname '*.dmg' \) | grep -q .; then
+          if find release-out desktop-out -type f \( -iname '*.xip' -o -iname '*.dmg' \) | grep -q .; then
             echo "Refusing release bundle containing Apple artifacts (.xip/.dmg)" >&2
             exit 1
           fi
@@ -360,6 +408,13 @@ jobs:
         with:
           name: release-bundle-${{ needs.prepare.outputs.channel }}-${{ needs.prepare.outputs.version }}
           path: release-out/
+          if-no-files-found: error
+
+      - name: Upload verified desktop bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-bundle-${{ needs.prepare.outputs.channel }}-${{ needs.prepare.outputs.version }}
+          path: desktop-out/
           if-no-files-found: error
 
   publish:
@@ -375,6 +430,12 @@ jobs:
         with:
           name: release-bundle-${{ needs.prepare.outputs.channel }}-${{ needs.prepare.outputs.version }}
           path: release-out
+
+      - name: Download verified desktop bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: desktop-bundle-${{ needs.prepare.outputs.channel }}-${{ needs.prepare.outputs.version }}
+          path: desktop-out
 
       - name: Publish GitHub Release on tag push
         env:
@@ -401,6 +462,12 @@ jobs:
             release-out/SHA256SUMS.minisig \
             release-out/manifest.json \
             release-out/manifest.json.minisig \
+            desktop-out/xtoolbox-app-linux-x86_64.tar.gz \
+            desktop-out/xtoolbox-app-linux-aarch64.tar.gz \
+            desktop-out/xtoolbox-app-macos-x86_64.tar.gz \
+            desktop-out/xtoolbox-app-macos-aarch64.tar.gz \
+            desktop-out/xtoolbox-app-SHA256SUMS \
+            desktop-out/xtoolbox-app-SHA256SUMS.minisig \
             "release-out/${CHANNEL}/latest" \
             --title "xtoolbox ${VERSION}" \
             --generate-notes \
@@ -413,6 +480,7 @@ jobs:
     uses: ./.github/workflows/publish-cdn.yml
     with:
       artifact_name: release-bundle-${{ needs.prepare.outputs.channel }}-${{ needs.prepare.outputs.version }}
+      desktop_artifact_name: desktop-bundle-${{ needs.prepare.outputs.channel }}-${{ needs.prepare.outputs.version }}
       channel: ${{ needs.prepare.outputs.channel }}
       publish_install_sh: true
     secrets:

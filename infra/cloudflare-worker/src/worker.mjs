@@ -464,11 +464,42 @@ async function readBoundedBody(request, maxBytes) {
       return { tooLarge: true };
     }
   }
-  const buffer = await request.arrayBuffer();
-  if (buffer.byteLength > maxBytes) {
-    return { tooLarge: true };
+  if (!request.body) {
+    return { tooLarge: false, buffer: new ArrayBuffer(0) };
   }
-  return { tooLarge: false, buffer };
+  const reader = request.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (!value) {
+        continue;
+      }
+      const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
+      if (bytes.byteLength === 0) {
+        continue;
+      }
+      total += bytes.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel("payload too large").catch(() => {});
+        return { tooLarge: true };
+      }
+      chunks.push(bytes);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { tooLarge: false, buffer: out.buffer };
 }
 
 async function handlePosthogProxy(request, env, route, url, fetchImpl) {

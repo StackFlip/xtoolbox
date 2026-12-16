@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { handleRequest, parseSingleByteRange } from "../src/worker.mjs";
+import { handleRequest, MAX_PROXY_BODY_BYTES, parseSingleByteRange } from "../src/worker.mjs";
 
 function createMockR2Bucket(entries) {
   const store = new Map();
@@ -358,6 +359,7 @@ test("serves all four build-desktop-release matrix archives and checksums as imm
 
   const entries = {
     "releases/0.1.0/xtoolbox-app-SHA256SUMS": { body: "0".repeat(64) + "\n" },
+    "releases/0.1.0/xtoolbox-app-SHA256SUMS.minisig": { body: "untrusted comment: sig\n" },
   };
   for (const artifact of artifacts) {
     entries[`releases/0.1.0/${artifact}`] = { body: "desktop-tarball" };
@@ -379,4 +381,89 @@ test("serves all four build-desktop-release matrix archives and checksums as imm
   );
   assert.equal(sumsRes.status, 200);
   assert.equal(sumsRes.headers.get("content-type"), "text/plain; charset=utf-8");
+
+  const sigRes = await handleRequest(
+    new Request("https://xtoolbox.dev/releases/0.1.0/xtoolbox-app-SHA256SUMS.minisig"),
+    env,
+  );
+  assert.equal(sigRes.status, 200);
+  assert.equal(sigRes.headers.get("content-type"), "text/plain; charset=utf-8");
+  assert.match(sigRes.headers.get("cache-control") ?? "", /immutable/);
+});
+
+test("enforces 2 MiB PostHog proxy limit while streaming without Content-Length", async () => {
+  const env = makeEnv(createMockR2Bucket({}));
+  let upstreamCalled = false;
+  let pulledChunks = 0;
+  const chunk = new Uint8Array(512 * 1024);
+  const stream = new ReadableStream({
+    pull(controller) {
+      pulledChunks += 1;
+      if (pulledChunks <= 8) {
+        controller.enqueue(chunk);
+      } else {
+        controller.close();
+      }
+    },
+  });
+  const req = new Request("https://xtoolbox.dev/e/batch/", {
+    method: "POST",
+    body: stream,
+    duplex: "half",
+  });
+  assert.equal(req.headers.get("content-length"), null);
+
+  const res = await handleRequest(req, env, {
+    fetchImpl: async () => {
+      upstreamCalled = true;
+      return new Response("ok");
+    },
+  });
+  assert.equal(res.status, 413);
+  assert.equal(upstreamCalled, false);
+  // 4 * 512 KiB == MAX_PROXY_BODY_BYTES; 5th chunk triggers early cancel before buffering 4 MiB.
+  assert.equal(MAX_PROXY_BODY_BYTES, 2 * 1024 * 1024);
+  assert.ok(pulledChunks <= 6, `expected early stream abort, pulled ${pulledChunks} chunks`);
+});
+
+test("wrangler.toml keeps scoped routes at top level rather than inside [[r2_buckets]]", () => {
+  const wranglerPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../wrangler.toml");
+  const text = fs.readFileSync(wranglerPath, "utf8");
+  const lines = text.split(/\r?\n/);
+
+  let currentSection = "";
+  const topLevelLines = [];
+  const sectionLines = [];
+  for (const raw of lines) {
+    const line = raw.replace(/#.*$/, "").trim();
+    if (!line) continue;
+    const sectionMatch = line.match(/^\[+([^\]]+)\]+$/);
+    if (sectionMatch) {
+      currentSection = sectionMatch[1].trim();
+      continue;
+    }
+    if (currentSection === "") {
+      topLevelLines.push(line);
+    } else {
+      sectionLines.push({ section: currentSection, line });
+    }
+  }
+
+  const topText = topLevelLines.join("\n");
+  assert.match(topText, /workers_dev\s*=\s*false/);
+  assert.match(topText, /routes\s*=\s*\[/);
+  for (const pattern of [
+    "xtoolbox.dev/install.sh",
+    "xtoolbox.dev/releases/*",
+    "xtoolbox.dev/manifests/*",
+    "xtoolbox.dev/e/*",
+  ]) {
+    assert.ok(topText.includes(`"${pattern}"`), `missing top-level route ${pattern}`);
+  }
+  for (const entry of sectionLines) {
+    assert.ok(
+      !/^routes\s*=/.test(entry.line),
+      `routes must not be nested inside [${entry.section}]`,
+    );
+  }
 });

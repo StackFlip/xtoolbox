@@ -7,6 +7,11 @@ on:
         description: "Verified workflow artifact containing release-out/ or stable-out/"
         required: true
         type: string
+      desktop_artifact_name:
+        description: "Optional verified desktop workflow artifact containing desktop-out/"
+        required: false
+        default: ""
+        type: string
       channel:
         description: "Target release channel (stable or nightly)"
         required: true
@@ -75,42 +80,87 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Validate CDN publish inputs
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          ARTIFACT_NAME: ${{ inputs.artifact_name }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -eu
+          case "${CHANNEL}" in
+            stable|nightly) ;;
+            *)
+              echo "Invalid CDN publish channel: '${CHANNEL}'" >&2
+              exit 1
+              ;;
+          esac
+          if [ -n "${ARTIFACT_NAME}" ] && [ -n "${RELEASE_TAG}" ]; then
+            echo "Pass either artifact_name or release_tag, not both" >&2
+            exit 1
+          fi
+          if [ -z "${ARTIFACT_NAME}" ] && [ -z "${RELEASE_TAG}" ]; then
+            echo "Either artifact_name (workflow_call) or release_tag (workflow_dispatch) is required" >&2
+            exit 1
+          fi
+
       - name: Download verified workflow artifact (workflow_call)
-        if: github.event_name == 'workflow_call'
+        if: inputs.artifact_name != ''
         uses: actions/download-artifact@v4
         with:
           name: ${{ inputs.artifact_name }}
           path: bundle-in
 
+      - name: Download verified desktop workflow artifact (workflow_call)
+        if: inputs.artifact_name != '' && inputs.desktop_artifact_name != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.desktop_artifact_name }}
+          path: desktop-in
+
       - name: Download GitHub Release bundle (workflow_dispatch)
-        if: github.event_name == 'workflow_dispatch'
+        if: inputs.artifact_name == '' && inputs.release_tag != ''
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release_tag }}
           CHANNEL: ${{ inputs.channel }}
         run: |
           set -eu
-          mkdir -p "bundle-in/${CHANNEL}"
-          gh release download "${RELEASE_TAG}" --dir bundle-in
-          if [ -f bundle-in/latest ]; then
-            mv bundle-in/latest "bundle-in/${CHANNEL}/latest"
-          elif [ ! -f "bundle-in/${CHANNEL}/latest" ]; then
+          mkdir -p "gh-release-raw" "bundle-in/${CHANNEL}" "desktop-in"
+          gh release download "${RELEASE_TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --dir gh-release-raw
+          for f in \
+            gh-release-raw/xtoolbox-app-*.tar.gz \
+            gh-release-raw/xtoolbox-app-SHA256SUMS \
+            gh-release-raw/xtoolbox-app-SHA256SUMS.minisig; do
+            [ -e "$f" ] || continue
+            mv "$f" desktop-in/
+          done
+          if [ -f gh-release-raw/latest ]; then
+            mv gh-release-raw/latest "bundle-in/${CHANNEL}/latest"
+          fi
+          for f in gh-release-raw/*; do
+            [ -e "$f" ] || continue
+            mv "$f" bundle-in/
+          done
+          if [ ! -f "bundle-in/${CHANNEL}/latest" ]; then
             printf '%s\n' "${RELEASE_TAG#v}" > "bundle-in/${CHANNEL}/latest"
           fi
 
       - name: Install Rust toolchain (for standalone tag verification)
-        if: github.event_name == 'workflow_dispatch'
+        if: inputs.artifact_name == '' && inputs.release_tag != ''
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.1"
 
       - name: Verify downloaded GitHub Release against compiled-in production pubkey
-        if: github.event_name == 'workflow_dispatch'
+        if: inputs.artifact_name == '' && inputs.release_tag != ''
         env:
           CHANNEL: ${{ inputs.channel }}
         run: |
           set -eu
-          cargo run --manifest-path tools/xtoolbox-release/Cargo.toml --release --locked -- \
+          cargo build --manifest-path tools/xtoolbox-release/Cargo.toml --release --locked
+          ./tools/xtoolbox-release/target/release/xtoolbox-release \
             verify-release \
               --dir bundle-in \
               --channel "${CHANNEL}" \
@@ -118,6 +168,14 @@ jobs:
               --verify-binary-format \
               --require-static-linux \
               --json
+          if [ -d desktop-in ] && [ -n "$(ls -A desktop-in)" ]; then
+            ./tools/xtoolbox-release/target/release/xtoolbox-release \
+              verify-desktop \
+                --dir desktop-in \
+                --use-production-pubkey \
+                --require-all-targets \
+                --json
+          fi
 
       - name: Publish ordered release assets to R2 and purge mutable cache URLs
         env:
@@ -125,6 +183,7 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_ZONE_ID: ${{ secrets.CLOUDFLARE_ZONE_ID }}
           CHANNEL: ${{ inputs.channel }}
+          DESKTOP_ARTIFACT_NAME: ${{ inputs.desktop_artifact_name }}
           PUBLISH_INSTALL_SH: ${{ inputs.publish_install_sh }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
@@ -136,6 +195,15 @@ jobs:
             --bucket xtoolbox-releases \
             --site-url https://xtoolbox.dev \
             --json
+          if [ -n "${DESKTOP_ARTIFACT_NAME}" ]; then
+            if [ ! -d desktop-in ] || [ -z "$(ls -A desktop-in)" ]; then
+              echo "Requested desktop artifact '${DESKTOP_ARTIFACT_NAME}' is empty or missing" >&2
+              exit 1
+            fi
+            set -- "$@" --desktop-dir desktop-in
+          elif [ -d desktop-in ] && [ -n "$(ls -A desktop-in)" ]; then
+            set -- "$@" --desktop-dir desktop-in
+          fi
           if [ "${PUBLISH_INSTALL_SH}" = "true" ]; then
             set -- "$@" --install-sh install.sh
           fi

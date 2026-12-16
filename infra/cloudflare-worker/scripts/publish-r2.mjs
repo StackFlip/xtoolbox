@@ -272,6 +272,8 @@ export function buildPublishPlan({
     const desktopEntries = fs
       .readdirSync(resolvedDesktopDir, { withFileTypes: true })
       .sort((a, b) => a.name.localeCompare(b.name));
+    let desktopTarballCount = 0;
+    const seenDesktopKeys = new Set();
     for (const entry of desktopEntries) {
       if (!entry.isFile()) {
         throw new Error(`Unexpected non-file '${entry.name}' in desktop dir`);
@@ -279,6 +281,15 @@ export function buildPublishPlan({
       const matched = matchDesktopFile(entry.name);
       if (!matched) {
         throw new Error(`Disallowed file '${entry.name}' in desktop dir '${resolvedDesktopDir}'`);
+      }
+      if (seenDesktopKeys.has(matched.remoteName)) {
+        throw new Error(
+          `Duplicate desktop remote target '${matched.remoteName}' in '${resolvedDesktopDir}'`,
+        );
+      }
+      seenDesktopKeys.add(matched.remoteName);
+      if (/\.tar\.gz$/.test(entry.name)) {
+        desktopTarballCount += 1;
       }
       const localPath = path.join(resolvedDesktopDir, entry.name);
       const stat = assertRegularFile(localPath, entry.name);
@@ -290,6 +301,9 @@ export function buildPublishPlan({
         cacheControl: IMMUTABLE_CC,
         bytes: stat.size,
       });
+    }
+    if (desktopTarballCount === 0) {
+      throw new Error(`No desktop tarballs found in '${resolvedDesktopDir}'`);
     }
   }
 

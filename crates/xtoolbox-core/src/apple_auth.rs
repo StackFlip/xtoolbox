@@ -2359,4 +2359,99 @@ esac"#,
         assert!(!mac_dir.path().join("item2").exists());
         assert!(!mac_backend.clear_all_sessions().unwrap());
     }
+
+    #[derive(Debug)]
+    struct ProbeCancelKeyring {
+        cancel: std::sync::Arc<AtomicBool>,
+        cancel_on_probe: bool,
+        availability_calls: std::sync::atomic::AtomicUsize,
+        store_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl KeyringBackend for ProbeCancelKeyring {
+        fn availability(&self) -> KeyringAvailability {
+            self.availability_calls.fetch_add(1, Ordering::SeqCst);
+            if self.cancel_on_probe {
+                self.cancel.store(true, Ordering::Release);
+            }
+            KeyringAvailability {
+                available: true,
+                backend: "mock",
+                reason: String::from("mock keyring available"),
+            }
+        }
+
+        fn store_session(
+            &self,
+            _account: &str,
+            _cookies: &AppleSessionCookies,
+        ) -> Result<(), CoreError> {
+            self.store_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn store_session_cancellable(
+            &self,
+            _account: &str,
+            _cookies: &AppleSessionCookies,
+            _cancel: Option<&AtomicBool>,
+        ) -> Result<bool, CoreError> {
+            self.store_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(true)
+        }
+
+        fn load_session(&self, _account: &str) -> Result<Option<AppleSessionCookies>, CoreError> {
+            Ok(None)
+        }
+
+        fn clear_session(&self, _account: &str) -> Result<(), CoreError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn persist_session_cancellable_stops_before_and_after_availability_probe() {
+        use std::sync::{Arc, atomic::AtomicUsize};
+
+        let mut cookies = AppleSessionCookies::default();
+        cookies.merge_from_set_cookie_headers(["myacinfo=tok"]);
+
+        let pre_cancel = Arc::new(AtomicBool::new(true));
+        let pre_backend = ProbeCancelKeyring {
+            cancel: Arc::clone(&pre_cancel),
+            cancel_on_probe: false,
+            availability_calls: AtomicUsize::new(0),
+            store_calls: AtomicUsize::new(0),
+        };
+        assert!(
+            !persist_session_if_supported_cancellable(
+                &pre_backend,
+                "dev@example.test",
+                &cookies,
+                Some(&pre_cancel)
+            )
+            .unwrap()
+        );
+        assert_eq!(pre_backend.availability_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(pre_backend.store_calls.load(Ordering::SeqCst), 0);
+
+        let probe_cancel = Arc::new(AtomicBool::new(false));
+        let probe_backend = ProbeCancelKeyring {
+            cancel: Arc::clone(&probe_cancel),
+            cancel_on_probe: true,
+            availability_calls: AtomicUsize::new(0),
+            store_calls: AtomicUsize::new(0),
+        };
+        assert!(
+            !persist_session_if_supported_cancellable(
+                &probe_backend,
+                "dev@example.test",
+                &cookies,
+                Some(&probe_cancel)
+            )
+            .unwrap()
+        );
+        assert_eq!(probe_backend.availability_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(probe_backend.store_calls.load(Ordering::SeqCst), 0);
+    }
 }

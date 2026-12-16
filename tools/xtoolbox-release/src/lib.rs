@@ -7,6 +7,13 @@
 //! zero-Apple-hosting invariant (ADR-002): release specs/manifests reject `.xip` or
 //! `.dmg` URLs and enforce verified digests on all managed components.
 
+mod desktop;
+
+pub use desktop::{
+    DESKTOP_TARBALL_BYTES_MAX, SignDesktopOptions, SignDesktopReport, VerifyDesktopOptions,
+    VerifyDesktopReport, run_sign_desktop, run_verify_desktop,
+};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};

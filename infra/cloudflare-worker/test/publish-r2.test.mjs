@@ -171,19 +171,92 @@ test("plans all four build-desktop-release matrix archives and SHA256SUMS", () =
 
   const dir = makeTempReleaseDir({ channel: "stable", version: "0.1.0" });
   const desktopDir = fs.mkdtempSync(path.join(os.tmpdir(), "xtoolbox-desktop-matrix-"));
+  const emptyDesktopDir = fs.mkdtempSync(path.join(os.tmpdir(), "xtoolbox-desktop-empty-"));
+  const dupDesktopDir = fs.mkdtempSync(path.join(os.tmpdir(), "xtoolbox-desktop-dup-"));
   try {
     for (const artifact of artifacts) {
       fs.writeFileSync(path.join(desktopDir, artifact), "desktop-tarball");
     }
-    fs.writeFileSync(path.join(desktopDir, "SHA256SUMS"), "0".repeat(64) + `  ${artifacts[0]}\n`);
+    fs.writeFileSync(
+      path.join(desktopDir, "xtoolbox-app-SHA256SUMS"),
+      "0".repeat(64) + `  ${artifacts[0]}\n`,
+    );
+    fs.writeFileSync(
+      path.join(desktopDir, "xtoolbox-app-SHA256SUMS.minisig"),
+      "untrusted comment: sig\n",
+    );
     const plan = buildPublishPlan({ dir, desktopDir, channel: "stable" });
     const keys = plan.uploads.map((u) => u.key);
     for (const artifact of artifacts) {
       assert.ok(keys.includes(`releases/0.1.0/${artifact}`), `missing upload key for ${artifact}`);
     }
     assert.ok(keys.includes("releases/0.1.0/xtoolbox-app-SHA256SUMS"));
+    assert.ok(keys.includes("releases/0.1.0/xtoolbox-app-SHA256SUMS.minisig"));
+
+    assert.throws(
+      () => buildPublishPlan({ dir, desktopDir: emptyDesktopDir, channel: "stable" }),
+      /No desktop tarballs found/,
+    );
+    fs.writeFileSync(path.join(dupDesktopDir, artifacts[0]), "desktop-tarball");
+    fs.writeFileSync(path.join(dupDesktopDir, "SHA256SUMS"), "0".repeat(64) + `  ${artifacts[0]}\n`);
+    fs.writeFileSync(
+      path.join(dupDesktopDir, "xtoolbox-app-SHA256SUMS"),
+      "0".repeat(64) + `  ${artifacts[0]}\n`,
+    );
+    assert.throws(
+      () => buildPublishPlan({ dir, desktopDir: dupDesktopDir, channel: "stable" }),
+      /Duplicate desktop remote target/,
+    );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
     fs.rmSync(desktopDir, { recursive: true, force: true });
+    fs.rmSync(emptyDesktopDir, { recursive: true, force: true });
+    fs.rmSync(dupDesktopDir, { recursive: true, force: true });
+  }
+});
+
+test("GitHub release, promote, and CDN workflows enforce input switches, desktop delivery, and stable policy", () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
+  const publishCdn = fs.readFileSync(path.join(repoRoot, ".github/workflows/publish-cdn.yml"), "utf8");
+  const releaseYml = fs.readFileSync(path.join(repoRoot, ".github/workflows/release.yml"), "utf8");
+  const promoteYml = fs.readFileSync(path.join(repoRoot, ".github/workflows/promote.yml"), "utf8");
+
+  assert.equal(publishCdn.includes("github.event_name"), false);
+  assert.match(publishCdn, /inputs\.artifact_name != ''/);
+  assert.match(publishCdn, /inputs\.desktop_artifact_name != ''/);
+  assert.match(publishCdn, /inputs\.artifact_name == '' && inputs\.release_tag != ''/);
+  assert.match(publishCdn, /--desktop-dir desktop-in/);
+
+  assert.match(releaseYml, /needs:\s*\[prepare,\s*build,\s*build-desktop\]/);
+  assert.match(releaseYml, /xtoolbox-release sign-desktop/);
+  assert.match(releaseYml, /xtoolbox-release verify-desktop/);
+  assert.match(releaseYml, /desktop-out\/xtoolbox-app-SHA256SUMS\.minisig/);
+  assert.match(releaseYml, /desktop_artifact_name:\s*desktop-bundle-/);
+
+  assert.match(promoteYml, /release_run_id:/);
+  assert.equal(promoteYml.includes("nightly_tag"), false);
+  assert.match(promoteYml, /cannot be promoted to the 'stable' channel/);
+  assert.match(promoteYml, /xtoolbox-release verify-desktop/);
+  assert.match(promoteYml, /desktop_artifact_name:\s*promoted-desktop-/);
+});
+
+test("remaps desktop SHA256SUMS and SHA256SUMS.minisig to xtoolbox-app-SHA256SUMS*", () => {
+  const dir = makeTempReleaseDir({ channel: "stable", version: "0.1.0" });
+  const remapDesktopDir = fs.mkdtempSync(path.join(os.tmpdir(), "xtoolbox-desktop-remap-"));
+  try {
+    fs.writeFileSync(path.join(remapDesktopDir, "xtoolbox-app-linux-x86_64.tar.gz"), "desktop-tarball");
+    fs.writeFileSync(
+      path.join(remapDesktopDir, "SHA256SUMS"),
+      "0".repeat(64) + "  xtoolbox-app-linux-x86_64.tar.gz\n",
+    );
+    fs.writeFileSync(path.join(remapDesktopDir, "SHA256SUMS.minisig"), "untrusted comment: sig\n");
+    const plan = buildPublishPlan({ dir, desktopDir: remapDesktopDir, channel: "stable" });
+    const keys = plan.uploads.map((u) => u.key);
+    assert.ok(keys.includes("releases/0.1.0/xtoolbox-app-linux-x86_64.tar.gz"));
+    assert.ok(keys.includes("releases/0.1.0/xtoolbox-app-SHA256SUMS"));
+    assert.ok(keys.includes("releases/0.1.0/xtoolbox-app-SHA256SUMS.minisig"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(remapDesktopDir, { recursive: true, force: true });
   }
 });

@@ -256,41 +256,70 @@ XTOOLBOX_SKIP_SETUP=1 \
 
 1. Trigger **Actions -> Release -> Run workflow** (`workflow_dispatch`) with
    `channel: nightly`, or push a prerelease tag such as `v0.1.0-nightly.1`.
-2. `.github/workflows/release.yml` runs four scoped jobs:
+2. `.github/workflows/release.yml` runs six jobs:
    - `prepare` (`contents: read`): resolves and validates single-line SemVer
-     `version`, `channel`, and `spec_path` (and on `v*` tags asserts
-     `[workspace.package].version` in `Cargo.toml` matches the tag).
-   - `build` (`contents: read`): builds all four targets
+     `version`, `channel`, and `spec_path` (rejecting prerelease versions on
+     `stable`; on `v*` tags and non-prerelease `workflow_dispatch` runs,
+     asserts `[workspace.package].version` in `Cargo.toml`,
+     `apps/xtoolbox-app/Cargo.toml`, and `apps/xtoolbox-apple-auth/Cargo.toml`
+     all match `version`).
+   - `build` (`contents: read`): builds all four static/Darwin CLI targets
      (`x86_64-unknown-linux-musl` on `ubuntu-latest`, native
      `aarch64-unknown-linux-musl` on `ubuntu-24.04-arm`, and
      `x86_64-apple-darwin` / `aarch64-apple-darwin` on `macos-latest`), passing
-     `--expected-version` on tag builds.
+     `--expected-version` on tag/enforced builds.
+   - `build-desktop` (`contents: read`): builds all four `xtoolbox-app` +
+     `xtoolbox-apple-auth` desktop archives (`linux-x86_64` on `ubuntu-22.04`,
+     `linux-aarch64` on `ubuntu-22.04-arm`, `macos-x86_64` on `macos-15-intel`,
+     `macos-aarch64` on `macos-latest`) via `scripts/build-desktop-release.sh`
+     and uploads each per-target archive + `SHA256SUMS`.
    - `sign-and-verify` (`contents: read`): pre-builds `tools/xtoolbox-release`
-     without the signing secret, then invokes the built binary with
-     `XTOOLBOX_MINISIGN_SECRET_KEY`, `--require-production-pubkey`, and
-     `verify-release --use-production-pubkey --verify-binary-format --require-static-linux`
-     against compiled-in `PRODUCTION_MINISIGN_PUBKEY`, and uploads the verified
-     `release-bundle` artifact.
-   - `publish` (`contents: write`, `refs/tags/v*` only): downloads the verified
-     bundle and creates the GitHub Release (marked `--prerelease` for `nightly`).
+     without the signing secret, verifies per-target desktop checksums and
+     stages all four desktop tarballs, then invokes the built binary with
+     `XTOOLBOX_MINISIGN_SECRET_KEY`, `--require-production-pubkey`,
+     `verify-release --use-production-pubkey --verify-binary-format --require-static-linux`,
+     `sign-desktop --require-production-pubkey --require-all-targets`, and
+     `verify-desktop --use-production-pubkey --require-all-targets` against
+     compiled-in `PRODUCTION_MINISIGN_PUBKEY`, and uploads both verified
+     `release-bundle` and `desktop-bundle` artifacts.
+   - `publish` (`contents: write`, `refs/tags/v*` only): downloads both
+     verified bundles and creates the GitHub Release (attaching CLI tarballs,
+     `.zsync` sidecars, `SHA256SUMS{.minisig}`, `manifest.json{.minisig}`,
+     all four desktop `xtoolbox-app-<os>-<arch>.tar.gz` archives,
+     `xtoolbox-app-SHA256SUMS{.minisig}`, and `<channel>/latest`, marked
+     `--prerelease` for `nightly`).
+   - `publish-cdn` (`refs/tags/v*` only): invokes `.github/workflows/publish-cdn.yml`
+     with both `artifact_name` and `desktop_artifact_name`.
 3. Publish `manifest.json` and `manifest.json.minisig` to
    `https://xtoolbox.dev/manifests/nightly/`. Under `https://xtoolbox.dev/releases/`,
-   publish `SHA256SUMS`, `SHA256SUMS.minisig`, the tarballs and their `.zsync`
-   sidecars in `<version>/` before updating `nightly/latest`.
+   publish `SHA256SUMS`, `SHA256SUMS.minisig`, CLI tarballs, `.zsync` sidecars,
+   desktop `xtoolbox-app-*.tar.gz` archives, and `xtoolbox-app-SHA256SUMS{.minisig}`
+   in `<version>/` before updating `nightly/latest`.
 4. Smoke-test on clean Linux (`x86_64` and `aarch64`) and macOS machines with
    `XTOOLBOX_CHANNEL=nightly sh install.sh` and `xtoolbox doctor --json`.
 
 ### Promoting to `stable`
 
-Promote only commits and component pins that have soaked on `nightly`.
+Promote only non-prerelease release-candidate builds (`X.Y.Z`, never
+`X.Y.Z-...` prereleases) that have soaked on `nightly`.
 
 ### Automated Promotion (`xtoolbox-release promote` & `.github/workflows/promote.yml`)
 
-1. Trigger `.github/workflows/promote.yml` via `workflow_dispatch` with the
-   `nightly_tag` to promote. The workflow downloads the tagged GitHub Release
-   with `gh release download "${NIGHTLY_TAG}" --dir nightly-in`. It moves
-   `latest` to `nightly/latest` or creates that pointer from the tag if absent.
-2. To run the same promotion locally, stage `manifest.json`,
+1. Run `.github/workflows/release.yml` via `workflow_dispatch` with
+   `channel: nightly` and a non-prerelease `version` (e.g. `0.1.0`, matching
+   `Cargo.toml`, `apps/xtoolbox-app/Cargo.toml`, and
+   `apps/xtoolbox-apple-auth/Cargo.toml`) so the resulting verified
+   `release-bundle-nightly-<version>` and `desktop-bundle-nightly-<version>`
+   artifacts can soak before promotion.
+2. Trigger `.github/workflows/promote.yml` via `workflow_dispatch` with
+   `release_run_id` (the verified `release.yml` run ID) and the same
+   non-prerelease `version` (`X.Y.Z`). The workflow rejects prerelease versions,
+   downloads both artifacts with `gh run download`, promotes `nightly-in` to
+   `stable-out`, runs `verify-desktop --use-production-pubkey --require-all-targets`
+   on `desktop-in`, enforces the ADR-002 zero-`.xip`/`.dmg` check, and (when
+   `publish_to_cdn` is enabled) invokes `.github/workflows/publish-cdn.yml` with
+   both `artifact_name` and `desktop_artifact_name`.
+3. To run the CLI promotion step locally, stage `manifest.json`,
    `manifest.json.minisig`, `SHA256SUMS`, `SHA256SUMS.minisig`, the tarballs,
    their `.zsync` sidecars and `nightly/latest` in `nightly-in/`. With the
    signing secret available in the environment, run
@@ -308,11 +337,11 @@ Promote only commits and component pins that have soaked on `nightly`.
 
 `xtoolbox-release promote` verifies both nightly signatures, tarball digests
 and `.zsync` sidecars. The flags above also check ELF and Mach-O formats.
-Promotion copies the verified tarballs and sidecars unchanged and preserves
-`xtoolbox`, `components` (including `xsim.oci`) and `compat`. It sets the Channel
-to `stable`, refreshes `published_at` and writes `stable/latest`. It re-signs
-`manifest.json` and `SHA256SUMS`, writing new `manifest.json.minisig` and
-`SHA256SUMS.minisig` files, then verifies the complete `stable-out/` directory.
+Promotion rejects any prerelease `xtoolbox.version`, copies verified tarballs
+and sidecars unchanged, preserves `xtoolbox`, `components` (including `xsim.oci`)
+and `compat`, sets `channel` to `stable`, refreshes `published_at`, writes
+`stable/latest`, re-signs `manifest.json` and `SHA256SUMS`, and self-verifies
+`stable-out/`.
 
 ### Direct Stable Tagging (`release.yml`)
 
@@ -324,18 +353,19 @@ Alternatively, to cut a `stable` release directly from a git tag:
    `build-manifest` rejects).
 2. Confirm CI (`.github/workflows/ci.yml`) is green on `main`, including the
    `musl-static` job.
-3. Bump `[workspace.package].version` in `Cargo.toml` to match the tag version
-   and verify `PRODUCTION_MINISIGN_PUBKEY` matches `XTOOLBOX_MINISIGN_SECRET_KEY`.
+3. Bump `[workspace.package].version` in `Cargo.toml` plus `[package].version`
+   in `apps/xtoolbox-app/Cargo.toml` and `apps/xtoolbox-apple-auth/Cargo.toml`
+   to match the tag version and verify `PRODUCTION_MINISIGN_PUBKEY` matches
+   `XTOOLBOX_MINISIGN_SECRET_KEY`.
 4. Tag the release commit `vX.Y.Z` (annotated tag) and push only when ready to
    publish:
    ```sh
    git tag -a v0.1.0 -m "Release xtoolbox 0.1.0"
    ```
-5. After `.github/workflows/release.yml` finishes, verify the published release
-   directory locally using
+5. After `.github/workflows/release.yml` finishes, verify the published CLI and
+   desktop release directories locally using
    `xtoolbox-release verify-release --dir <dir> --channel stable --use-production-pubkey --verify-binary-format --require-static-linux`
-   before updating `https://xtoolbox.dev/manifests/stable/` and
-   `https://xtoolbox.dev/releases/stable/latest`.
+   and `xtoolbox-release verify-desktop --dir <desktop-dir> --use-production-pubkey --require-all-targets`.
 
 ---
 
@@ -359,9 +389,9 @@ and the cookieless EU PostHog reverse proxy (`/e/*`).
    ```
 3. Attach the custom domain `xtoolbox.dev` to the `xtoolbox-dev` Pages project
    in the Cloudflare dashboard (**Workers & Pages -> xtoolbox-dev -> Custom
-   domains**). Because `wrangler.toml` scopes Worker routes strictly to
-   `/install.sh`, `/releases/*`, `/manifests/*`, and `/e/*`, all other paths go
-   directly to Cloudflare Pages.
+   domains**). Because `wrangler.toml` scopes top-level Worker `routes` strictly
+   to `/install.sh`, `/releases/*`, `/manifests/*`, and `/e/*`, all other paths
+   go directly to Cloudflare Pages.
 4. Create a scoped Cloudflare API token with permissions:
    - **Account -> Workers R2 Storage: Edit**
    - **Account -> Workers Scripts: Edit**
@@ -383,11 +413,15 @@ and the cookieless EU PostHog reverse proxy (`/e/*`).
   `install.sh` update.
 - **Release & Promotion CDN Publish (`.github/workflows/publish-cdn.yml` &
   `infra/cloudflare-worker/scripts/publish-r2.mjs`):** Called automatically by
-  `.github/workflows/promote.yml` (when `publish_to_cdn` is enabled) and
-  invocable standalone via `workflow_dispatch` for any verified GitHub Release
-  tag. Uploads strictly in order (`releases/<version>/*` -> `install.sh` ->
-  `manifests/<channel>/manifest.json{.minisig}` -> `releases/<channel>/latest`)
-  and purges only the mutable URLs from Cloudflare edge cache.
+  `.github/workflows/release.yml` on `v*` tag pushes (both CLI `artifact_name`
+  and desktop `desktop_artifact_name`) and by `.github/workflows/promote.yml`
+  (when `publish_to_cdn` is enabled), and invocable standalone via
+  `workflow_dispatch` (`release_tag`) for any verified GitHub Release tag
+  (automatically partitioning CLI assets and desktop archives/`xtoolbox-app-SHA256SUMS{.minisig}`
+  and passing `--desktop-dir` whenever present). Uploads strictly in order
+  (`releases/<version>/*` -> `install.sh` -> `manifests/<channel>/manifest.json{.minisig}`
+  -> `releases/<channel>/latest`) and purges only the mutable URLs from
+  Cloudflare edge cache.
 
 ### Live Verification After First Publish
 

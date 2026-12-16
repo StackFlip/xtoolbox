@@ -3,8 +3,12 @@ name: Promote Nightly to Stable
 on:
   workflow_dispatch:
     inputs:
-      nightly_tag:
-        description: "Verified nightly tag to promote (e.g. v0.1.0-nightly.42)"
+      release_run_id:
+        description: "Verified release.yml workflow run ID built on channel: nightly with a non-prerelease version"
+        required: true
+        type: string
+      version:
+        description: "Non-prerelease SemVer version to promote to stable (e.g. 0.1.0; prereleases are rejected on stable)"
         required: true
         type: string
       verify_binary_format:
@@ -28,18 +32,22 @@ jobs:
   promote:
     name: Promote Nightly Release to Stable
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     outputs:
-      nightly_tag: ${{ steps.meta.outputs.nightly_tag }}
+      version: ${{ steps.meta.outputs.version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           persist-credentials: false
 
-      - name: Validate nightly tag input
+      - name: Validate promotion inputs
         id: meta
         env:
-          INPUT_TAG: ${{ inputs.nightly_tag }}
+          INPUT_RUN_ID: ${{ inputs.release_run_id }}
+          INPUT_VERSION: ${{ inputs.version }}
           VERIFY_FORMAT: ${{ inputs.verify_binary_format }}
         run: |
           set -eu
@@ -48,12 +56,25 @@ jobs:
           import re
           import sys
 
-          tag = os.environ["INPUT_TAG"].strip()
-          if not re.match(r"\Av[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z.-]+\Z", tag):
-              sys.exit(f"nightly_tag must be a pre-release SemVer tag (vX.Y.Z-...): {tag!r}")
+          run_id = os.environ["INPUT_RUN_ID"].strip()
+          if not re.match(r"\A[1-9][0-9]*\Z", run_id):
+              sys.exit(f"release_run_id must be a positive numeric GitHub Actions run ID: {run_id!r}")
+
+          raw_version = os.environ["INPUT_VERSION"].strip()
+          version = raw_version[1:] if raw_version.startswith("v") else raw_version
+          if "-" in version:
+              sys.exit(
+                  f"prerelease version '{version}' cannot be promoted to the 'stable' channel"
+              )
+          if not re.match(r"\A[0-9]+\.[0-9]+\.[0-9]+(\+[0-9A-Za-z.-]+)?\Z", version):
+              sys.exit(
+                  f"version must be a non-prerelease SemVer string (X.Y.Z): {raw_version!r}"
+              )
+
           out_path = os.environ["GITHUB_OUTPUT"]
           with open(out_path, "a", encoding="utf-8") as fh:
-              fh.write(f"nightly_tag={tag}\n")
+              fh.write(f"release_run_id={run_id}\n")
+              fh.write(f"version={version}\n")
               fh.write(f"verify_binary_format={os.environ['VERIFY_FORMAT']}\n")
           PY
 
@@ -62,19 +83,22 @@ jobs:
         with:
           toolchain: "1.100.1"
 
-      - name: Download nightly release bundle
+      - name: Download verified nightly workflow artifacts
         env:
           GH_TOKEN: ${{ github.token }}
-          NIGHTLY_TAG: ${{ steps.meta.outputs.nightly_tag }}
+          RELEASE_RUN_ID: ${{ steps.meta.outputs.release_run_id }}
+          VERSION: ${{ steps.meta.outputs.version }}
         run: |
           set -eu
-          mkdir -p nightly-in/nightly
-          gh release download "${NIGHTLY_TAG}" --dir nightly-in
-          if [ -f nightly-in/latest ]; then
-            mv nightly-in/latest nightly-in/nightly/latest
-          else
-            printf '%s\n' "${NIGHTLY_TAG#v}" > nightly-in/nightly/latest
-          fi
+          mkdir -p nightly-in desktop-in
+          gh run download "${RELEASE_RUN_ID}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --name "release-bundle-nightly-${VERSION}" \
+            --dir nightly-in
+          gh run download "${RELEASE_RUN_ID}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --name "desktop-bundle-nightly-${VERSION}" \
+            --dir desktop-in
 
       - name: Build xtoolbox-release signer without signing secret
         run: |
@@ -102,12 +126,29 @@ jobs:
             --require-production-pubkey \
             ${extra_flags} \
             --json
+          ./tools/xtoolbox-release/target/release/xtoolbox-release verify-desktop \
+            --dir desktop-in \
+            --use-production-pubkey \
+            --require-all-targets \
+            --json
+          # ADR-002 guardrail: never promote Apple .xip or .dmg artifacts.
+          if find stable-out desktop-in -type f \( -iname '*.xip' -o -iname '*.dmg' \) | grep -q .; then
+            echo "Refusing promoted bundle containing Apple artifacts (.xip/.dmg)" >&2
+            exit 1
+          fi
 
       - name: Upload promoted stable release bundle
         uses: actions/upload-artifact@v4
         with:
-          name: promoted-stable-${{ steps.meta.outputs.nightly_tag }}
-          path: stable-out
+          name: promoted-stable-${{ steps.meta.outputs.version }}
+          path: stable-out/
+          if-no-files-found: error
+
+      - name: Upload verified desktop release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: promoted-desktop-${{ steps.meta.outputs.version }}
+          path: desktop-in/
           if-no-files-found: error
 
   publish-cdn:
@@ -116,7 +157,8 @@ jobs:
     if: inputs.publish_to_cdn
     uses: ./.github/workflows/publish-cdn.yml
     with:
-      artifact_name: promoted-stable-${{ needs.promote.outputs.nightly_tag }}
+      artifact_name: promoted-stable-${{ needs.promote.outputs.version }}
+      desktop_artifact_name: promoted-desktop-${{ needs.promote.outputs.version }}
       channel: stable
       publish_install_sh: true
     secrets:

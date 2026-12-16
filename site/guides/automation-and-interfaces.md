@@ -110,17 +110,16 @@ export HUB_TOKEN="replace-with-strong-random-token"
 xtoolbox hub --bind 127.0.0.1:7878 --token-env HUB_TOKEN
 ```
 
-## GPUI Desktop Client (`xtoolbox-desktop`)
+## GPUI Desktop Client (`xtoolbox-app`)
 
-`xtoolbox-desktop` is a standalone GPUI 0.2.2 desktop application that talks to `xtoolbox serve` over `0600 STATE/rpc.sock` (packaged separately via `scripts/build-desktop-release.sh` so GUI dependencies stay completely out of the static CLI binary).
+`xtoolbox-app` (`apps/xtoolbox-app`) is a standalone GPUI application paired with `apps/xtoolbox-apple-auth` (WebKitGTK on Linux, Safari `WKWebView` on macOS) that talks to `xtoolbox serve` over `0600 STATE/rpc.sock` (packaged separately via `scripts/build-desktop-release.sh` so GUI dependencies stay completely out of the static CLI binary).
 
-- Interactive launch can start `xtoolbox serve` automatically.
-- Four scrollable tabs cover **Tools**, **Onboarding**, **Apple Artifact Store**, and **Simulators**, with inline confirmation for destructive actions.
+- Interactive launch can start `xtoolbox serve` automatically and guides setup across **Overview**, **Simulators**, **Xcode & Runtimes**, **Upload & Sign**, **Tools & MCP**, **Appearance**, and **About**, with inline confirmation for destructive actions.
 - Headless probing without opening a window:
 
 ```sh
-xtoolbox-desktop --dry-run --json
-xtoolbox-desktop --socket /path/to/rpc.sock --dry-run --json
+xtoolbox-app --dry-run --json
+xtoolbox-app --socket /path/to/rpc.sock --dry-run --json
 ```
 
 *(Headless unit, CLI, and socket RPC tests pass on Linux; interactive GPUI window verification and native macOS / Linux ARM64 desktop builds remain tracked under [Release Gates](/reference/security-and-updates#release-gates-verification-transparency).)*
