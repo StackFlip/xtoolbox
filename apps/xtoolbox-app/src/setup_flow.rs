@@ -369,6 +369,16 @@ pub struct DownloadProgress {
     pub label: String,
 }
 
+/// Non-secret capability scope of a saved OS keyring Apple Account session.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum AppleKeyringScope {
+    /// Session has download authentication only (missing `myacinfo` for `iris` uploads).
+    #[default]
+    DownloadOnly,
+    /// Session carries `myacinfo`, enabling App Store Connect `iris` uploads.
+    DownloadAndIris,
+}
+
 /// Active GUI Apple Account sign-in state (cookies remain strictly in OS keyring).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub enum AppleSignInStatus {
@@ -379,6 +389,8 @@ pub enum AppleSignInStatus {
     SignedIn {
         /// Non-secret Apple Account identifier (email).
         account: String,
+        /// Whether the saved keyring session includes `myacinfo` for `iris` uploads.
+        scope: AppleKeyringScope,
     },
 }
 
@@ -388,7 +400,7 @@ impl AppleSignInStatus {
     pub fn account(&self) -> Option<&str> {
         match self {
             Self::SignedOut => None,
-            Self::SignedIn { account } => Some(account.as_str()),
+            Self::SignedIn { account, .. } => Some(account.as_str()),
         }
     }
 
@@ -396,6 +408,18 @@ impl AppleSignInStatus {
     #[must_use]
     pub const fn is_signed_in(&self) -> bool {
         matches!(self, Self::SignedIn { .. })
+    }
+
+    /// Returns `true` when the saved keyring session includes `myacinfo` for `iris` uploads.
+    #[must_use]
+    pub const fn has_iris_upload_auth(&self) -> bool {
+        matches!(
+            self,
+            Self::SignedIn {
+                scope: AppleKeyringScope::DownloadAndIris,
+                ..
+            }
+        )
     }
 }
 
@@ -882,8 +906,15 @@ fn check_apple_sign_in_status(paths: &ToolboxPaths) -> AppleSignInStatus {
         return AppleSignInStatus::SignedOut;
     };
     let keyring = OsKeyring::from_process();
-    if keyring.availability().available && keyring.load_session(&account).ok().flatten().is_some() {
-        return AppleSignInStatus::SignedIn { account };
+    if keyring.availability().available
+        && let Ok(Some(session)) = keyring.load_session(&account)
+    {
+        let scope = if session.has_iris_auth() {
+            AppleKeyringScope::DownloadAndIris
+        } else {
+            AppleKeyringScope::DownloadOnly
+        };
+        return AppleSignInStatus::SignedIn { account, scope };
     }
     AppleSignInStatus::SignedOut
 }

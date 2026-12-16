@@ -6,8 +6,8 @@ use gpui_kit::{AnyElement, Div, FontWeight, Stateful, Window, div, prelude::*, p
 
 use crate::daemon::{AppleWebViewAuthOutcome, run_apple_webview_sign_in};
 use crate::setup_flow::{
-    APPLE_DOWNLOADS_URL, AppleSignInStatus, SetupOverlay, execute_apple_sign_out,
-    persist_webview_apple_account, resolve_apple_account_label,
+    APPLE_DOWNLOADS_URL, AppleKeyringScope, AppleSignInStatus, SetupOverlay,
+    execute_apple_sign_out, persist_webview_apple_account, resolve_apple_account_label,
 };
 use crate::theme::cupertino::CupertinoTokens;
 use crate::theme::icons::AppIcon;
@@ -120,7 +120,10 @@ impl AppShellWindow {
                     "Apple Account",
                     format!("Signed in as {account}. Starting Xcode download…"),
                 );
-                self.setup_ui.host_probe.apple_status = AppleSignInStatus::SignedIn { account };
+                self.setup_ui.host_probe.apple_status = AppleSignInStatus::SignedIn {
+                    account,
+                    scope: AppleKeyringScope::DownloadOnly,
+                };
                 self.trigger_host_probe(cx);
                 self.trigger_xcode_download(window, cx);
             }

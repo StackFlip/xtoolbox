@@ -3691,6 +3691,7 @@ mod tests {
         );
         let signed_in = xcode_cli_commands(&AppleSignInStatus::SignedIn {
             account: String::from("dev@example.com"),
+            scope: crate::setup_flow::AppleKeyringScope::DownloadOnly,
         });
         assert_eq!(
             signed_in.first().map(String::as_str),

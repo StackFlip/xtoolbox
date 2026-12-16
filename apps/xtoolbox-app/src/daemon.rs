@@ -186,7 +186,7 @@ pub struct SimSnapshotPayload {
 }
 
 /// Streaming MD5/SHA-256 digests decoded from `upload.preflight` / `sign.verify`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct IpaChecksumsSummary {
     /// Lowercase hex MD5 digest (32 chars).
     pub md5_hex: String,
@@ -197,7 +197,7 @@ pub struct IpaChecksumsSummary {
 }
 
 /// Non-secret `.ipa` metadata decoded from `upload.preflight` and `.ipa` `sign.verify`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct IpaInspectSummary {
     /// Archive base filename.
     pub file_name: String,
@@ -255,7 +255,7 @@ pub struct UploadPreflightPayload {
 }
 
 /// Cryptographic `.app` signature verification report decoded from `sign.verify`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct AppSignVerifyReport {
     /// Report schema version.
     pub schema_version: u32,
@@ -274,9 +274,9 @@ pub struct AppSignVerifyReport {
     /// Lowercase hex SHA-256 of `_CodeSignature/CodeResources`.
     pub code_resources_sha256: String,
     /// Number of sealed resource files in `CodeResources` `files2`.
-    pub sealed_resource_count: usize,
+    pub sealed_resource_count: u64,
     /// Byte length of the Mach-O `LC_CODE_SIGNATURE` `SuperBlob`.
-    pub superblob_bytes: usize,
+    pub superblob_bytes: u64,
     /// Output `.ipa` path if reported.
     #[serde(default)]
     pub output_ipa: Option<String>,
@@ -2030,11 +2030,22 @@ fn runtime_version_key(raw: &str) -> (u8, std::cmp::Reverse<Vec<u64>>, &str) {
 }
 
 fn validate_artifact_path<'a>(path: &'a Path, allowed_exts: &[&str]) -> Result<&'a str, CoreError> {
+    const ARTIFACT_PATH_BYTES_MAX: usize = 4096;
     let raw = path.to_str().ok_or_else(|| CoreError::ConfigInvalid {
         message: String::from("artifact path must be valid UTF-8"),
     })?;
-    let clean = validate_sim_operand(raw, "artifact path")?;
-    let ext = Path::new(clean)
+    if raw.is_empty()
+        || raw.len() > ARTIFACT_PATH_BYTES_MAX
+        || raw.trim() != raw
+        || raw.starts_with('-')
+        || raw.chars().any(char::is_control)
+        || !Path::new(raw).is_absolute()
+    {
+        return Err(CoreError::ConfigInvalid {
+            message: String::from("invalid artifact path"),
+        });
+    }
+    let ext = Path::new(raw)
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or_default();
@@ -2053,7 +2064,7 @@ fn validate_artifact_path<'a>(path: &'a Path, allowed_exts: &[&str]) -> Result<&
             ),
         });
     }
-    Ok(clean)
+    Ok(raw)
 }
 
 /// Decodes a `upload.preflight` RPC result into [`UploadPreflightPayload`].
@@ -2083,21 +2094,39 @@ pub fn parse_upload_preflight_json(
     };
     Ok(UploadPreflightPayload {
         ipa,
-        auth: parse_upload_auth_readiness(auth_val),
+        auth: parse_upload_auth_readiness(auth_val)?,
     })
 }
 
-fn parse_upload_auth_readiness(auth_val: &serde_json::Value) -> UploadAuthReadiness {
+fn require_json_bool(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<bool, CoreError> {
+    obj.get(key)
+        .and_then(serde_json::Value::as_bool)
+        .ok_or_else(|| CoreError::Json {
+            context: "decode upload.preflight auth",
+            message: format!("missing or non-boolean '{key}'"),
+        })
+}
+
+fn parse_upload_auth_readiness(
+    auth_val: &serde_json::Value,
+) -> Result<UploadAuthReadiness, CoreError> {
+    let Some(obj) = auth_val.as_object() else {
+        return Err(CoreError::Json {
+            context: "decode upload.preflight auth",
+            message: String::from("'auth' must be a JSON object"),
+        });
+    };
     let readiness = |key| {
-        if auth_val
-            .get(key)
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false)
-        {
-            CredentialReadiness::Ready
-        } else {
-            CredentialReadiness::NotConfigured
-        }
+        require_json_bool(obj, key).map(|ready| {
+            if ready {
+                CredentialReadiness::Ready
+            } else {
+                CredentialReadiness::NotConfigured
+            }
+        })
     };
     let mut present_env_vars = Vec::new();
     for (json_key, env_name) in [
@@ -2107,20 +2136,16 @@ fn parse_upload_auth_readiness(auth_val: &serde_json::Value) -> UploadAuthReadin
         ("myacinfo_present", "ASC_MYACINFO"),
         ("itctx_present", "ASC_ITCTX"),
     ] {
-        if auth_val
-            .get(json_key)
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false)
-        {
+        if require_json_bool(obj, json_key)? {
             present_env_vars.push(env_name);
         }
     }
-    UploadAuthReadiness {
-        team_api_key: readiness("v1_team_ready"),
-        individual_api_key: readiness("v1_individual_ready"),
-        iris_session: readiness("iris_ready"),
+    Ok(UploadAuthReadiness {
+        team_api_key: readiness("v1_team_ready")?,
+        individual_api_key: readiness("v1_individual_ready")?,
+        iris_session: readiness("iris_ready")?,
         present_env_vars,
-    }
+    })
 }
 
 /// Decodes a `sign.verify` RPC result into [`SignVerifyPayload`].
@@ -2129,26 +2154,46 @@ fn parse_upload_auth_readiness(auth_val: &serde_json::Value) -> UploadAuthReadin
 ///
 /// Returns [`CoreError::Json`] if expected fields are absent or malformed.
 pub fn parse_sign_verify_json(value: &serde_json::Value) -> Result<SignVerifyPayload, CoreError> {
-    if value.get("mode").and_then(serde_json::Value::as_str) == Some("archive_inspection") {
-        let Some(ipa_val) = value.get("ipa") else {
-            return Err(CoreError::Json {
-                context: "decode sign.verify ipa",
-                message: String::from("missing 'ipa' summary"),
-            });
-        };
-        let ipa: IpaInspectSummary =
-            serde_json::from_value(ipa_val.clone()).map_err(|err| CoreError::Json {
-                context: "decode sign.verify ipa",
-                message: err.to_string(),
-            })?;
-        return Ok(SignVerifyPayload::IpaArchiveInspection(ipa));
+    match value.get("mode").and_then(serde_json::Value::as_str) {
+        Some("archive_inspection") => {
+            if value.get("verified").and_then(serde_json::Value::as_bool) != Some(false) {
+                return Err(CoreError::Json {
+                    context: "decode sign.verify ipa",
+                    message: String::from("archive_inspection requires verified=false"),
+                });
+            }
+            let Some(ipa_val) = value.get("ipa") else {
+                return Err(CoreError::Json {
+                    context: "decode sign.verify ipa",
+                    message: String::from("missing 'ipa' summary"),
+                });
+            };
+            let ipa: IpaInspectSummary =
+                serde_json::from_value(ipa_val.clone()).map_err(|err| CoreError::Json {
+                    context: "decode sign.verify ipa",
+                    message: err.to_string(),
+                })?;
+            Ok(SignVerifyPayload::IpaArchiveInspection(ipa))
+        }
+        Some("verified") => {
+            let report: AppSignVerifyReport =
+                serde_json::from_value(value.clone()).map_err(|err| CoreError::Json {
+                    context: "decode sign.verify report",
+                    message: err.to_string(),
+                })?;
+            if !report.verified {
+                return Err(CoreError::Json {
+                    context: "decode sign.verify report",
+                    message: String::from("verified mode reported verified=false"),
+                });
+            }
+            Ok(SignVerifyPayload::AppBundle(report))
+        }
+        _ => Err(CoreError::Json {
+            context: "decode sign.verify",
+            message: String::from("unsupported or missing verification mode"),
+        }),
     }
-    let report: AppSignVerifyReport =
-        serde_json::from_value(value.clone()).map_err(|err| CoreError::Json {
-            context: "decode sign.verify report",
-            message: err.to_string(),
-        })?;
-    Ok(SignVerifyPayload::AppBundle(report))
 }
 
 #[cfg(test)]
@@ -2756,15 +2801,31 @@ mod tests {
                 client
                     .upload_preflight(Path::new("-flag.ipa"), false)
                     .unwrap_err(),
-                "invalid simulator artifact path",
+                "invalid artifact path",
+            ),
+            (
+                client
+                    .upload_preflight(Path::new("relative.ipa"), false)
+                    .unwrap_err(),
+                "invalid artifact path",
+            ),
+            (
+                client
+                    .upload_preflight(Path::new("/tmp/App.ipa "), false)
+                    .unwrap_err(),
+                "invalid artifact path",
             ),
             (
                 client.sign_verify(Path::new("/tmp/notes.txt")).unwrap_err(),
                 "unsupported file type",
             ),
             (
+                client.sign_verify(Path::new("/tmp/App\n.app")).unwrap_err(),
+                "invalid artifact path",
+            ),
+            (
                 client.sign_verify(Path::new("")).unwrap_err(),
-                "invalid simulator artifact path",
+                "invalid artifact path",
             ),
         ];
         for (err, expected) in cases {
@@ -2773,5 +2834,51 @@ mod tests {
                 "unexpected error {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn parse_upload_preflight_and_sign_verify_reject_malformed_payloads() {
+        let valid_ipa = json!({
+            "file_name": "Sample.ipa", "file_size": 2048, "app_bundle_dir": "Payload/Sample.app",
+            "bundle_id": "dev.stackflip.Sample", "short_version": "1.2.0", "bundle_version": "42",
+            "platform": "IOS", "has_code_signature": true, "has_mobileprovision": true,
+            "entry_count": 12,
+            "checksums": { "md5_hex": "0".repeat(32), "sha256_hex": "a".repeat(64), "file_size": 2048 }
+        });
+        assert!(parse_upload_preflight_json(&json!({ "ipa": valid_ipa, "auth": null })).is_err());
+        assert!(
+            parse_upload_preflight_json(
+                &json!({ "ipa": valid_ipa, "auth": { "v1_team_ready": true } })
+            )
+            .is_err()
+        );
+        assert!(
+            parse_upload_preflight_json(&json!({
+                "ipa": valid_ipa,
+                "auth": {
+                    "v1_team_ready": "yes", "v1_individual_ready": false, "iris_ready": false,
+                    "key_id_present": false, "issuer_id_present": false,
+                    "private_key_path_present": false, "myacinfo_present": false, "itctx_present": false
+                }
+            }))
+            .is_err()
+        );
+        assert!(parse_sign_verify_json(&json!({ "mode": "dry-run", "verified": true })).is_err());
+        assert!(
+            parse_sign_verify_json(&json!({
+                "mode": "archive_inspection", "verified": true, "ipa": valid_ipa
+            }))
+            .is_err()
+        );
+        assert!(
+            parse_sign_verify_json(&json!({
+                "schema_version": 1, "mode": "verified", "app_dir": "/tmp/Sample.app",
+                "bundle_identifier": "dev.stackflip.Sample", "executable_name": "Sample",
+                "team_identifier": "TEAM123456", "code_directory_sha256": "b".repeat(64),
+                "code_resources_sha256": "c".repeat(64), "sealed_resource_count": 4,
+                "superblob_bytes": 1024, "output_ipa": null, "verified": false
+            }))
+            .is_err()
+        );
     }
 }
