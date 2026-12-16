@@ -275,6 +275,7 @@ test("rejects traversal, unknown channels, unknown filenames, and write HTTP met
     "/releases/beta/latest",
     "/releases/0.1..0/SHA256SUMS",
     "/releases/0.1.0/arbitrary.bin",
+    "/releases/0.1.0/xtoolbox-desktop-linux-x86_64.tar.gz",
     "/releases/stable/SHA256SUMS",
   ]) {
     const res = await handleRequest(new Request(`https://xtoolbox.dev${missingPath}`), env);

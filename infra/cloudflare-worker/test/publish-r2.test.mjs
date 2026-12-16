@@ -233,6 +233,24 @@ test("plans all four build-desktop-release matrix archives and SHA256SUMS", () =
       () => buildPublishPlan({ dir, desktopDir, channel: "stable" }),
       /invalid minisign signature body/,
     );
+    const validSigLine = makeTestMinisig("xtoolbox-app:0.1.0").split("\n")[1];
+    fs.writeFileSync(
+      path.join(desktopDir, "xtoolbox-app-SHA256SUMS.minisig"),
+      `untrusted comment: desktop\n${validSigLine}\ntrusted comment: xtoolbox-app:0.1.0\nbad!\n`,
+    );
+    assert.throws(
+      () => buildPublishPlan({ dir, desktopDir, channel: "stable" }),
+      /malformed global signature record/,
+    );
+    const shortGlobalSig = Buffer.alloc(32, 0x22).toString("base64");
+    fs.writeFileSync(
+      path.join(desktopDir, "xtoolbox-app-SHA256SUMS.minisig"),
+      `untrusted comment: desktop\n${validSigLine}\ntrusted comment: xtoolbox-app:0.1.0\n${shortGlobalSig}\n`,
+    );
+    assert.throws(
+      () => buildPublishPlan({ dir, desktopDir, channel: "stable" }),
+      /invalid minisign global signature/,
+    );
     fs.writeFileSync(
       path.join(desktopDir, "xtoolbox-app-SHA256SUMS.minisig"),
       "untrusted comment: sig\n",
@@ -274,13 +292,22 @@ test("GitHub release, promote, and CDN workflows enforce input switches, desktop
   const publishCdn = fs.readFileSync(path.join(repoRoot, ".github/workflows/publish-cdn.yml"), "utf8");
   const releaseYml = fs.readFileSync(path.join(repoRoot, ".github/workflows/release.yml"), "utf8");
   const promoteYml = fs.readFileSync(path.join(repoRoot, ".github/workflows/promote.yml"), "utf8");
+  const deploySite = fs.readFileSync(path.join(repoRoot, ".github/workflows/deploy-site.yml"), "utf8");
 
   assert.equal(publishCdn.includes("github.event_name"), false);
   assert.match(publishCdn, /inputs\.artifact_name != ''/);
   assert.match(publishCdn, /inputs\.desktop_artifact_name != ''/);
   assert.match(publishCdn, /inputs\.artifact_name == '' && inputs\.release_tag != ''/);
-  assert.match(publishCdn, /--expected-version "\$\{CLI_VERSION\}"/);
+  assert.match(publishCdn, /exact '-dev' release tag/);
+  assert.match(publishCdn, /prerelease tag '.*' cannot be published on the 'stable' channel/);
+  assert.match(publishCdn, /EXPECTED_VERSION="\$\{RELEASE_TAG#v\}"/);
+  assert.match(publishCdn, /if \[ "\$\{CLI_VERSION\}" != "\$\{EXPECTED_VERSION\}" \]/);
+  assert.match(publishCdn, /--expected-version "\$\{EXPECTED_VERSION\}"/);
   assert.match(publishCdn, /--desktop-dir desktop-in/);
+
+  assert.match(deploySite, /sync-installer:[\s\S]*needs:\s*\[verify,\s*deploy-worker\]/);
+  assert.match(deploySite, /needs\.verify\.result == 'success'/);
+  assert.match(deploySite, /needs\.deploy-worker\.result == 'skipped'/);
 
   assert.match(releaseYml, /needs:\s*\[prepare,\s*build,\s*build-desktop\]/);
   assert.equal(releaseYml.includes("0.1.0-nightly."), false);
@@ -306,14 +333,15 @@ test("GitHub release, promote, and CDN workflows enforce input switches, desktop
   assert.match(promoteYml, /--expected-version "\$\{EXPECTED_VERSION\}"/);
   assert.match(promoteYml, /desktop_artifact_name:\s*promoted-desktop-/);
 
-  // Exercise the exact strict SemVer 2.0.0 regex embedded in both workflows via Python.
+  // Exercise the exact strict SemVer 2.0.0 regex across all 3 release workflows and
+  // verify release.yml metadata gating (-dev tag refusal vs workflow_dispatch dry-run).
   const pyOut = execFileSync(
     "python3",
     [
       "-c",
       [
-        "import re, pathlib",
-        "for wf in ('.github/workflows/release.yml', '.github/workflows/promote.yml'):",
+        "import os, pathlib, re, subprocess, sys, tempfile, textwrap, tomllib",
+        "for wf in ('.github/workflows/release.yml', '.github/workflows/promote.yml', '.github/workflows/publish-cdn.yml'):",
         "  text = pathlib.Path(wf).read_text()",
         "  m = re.search(r'semver_re = re\\.compile\\((.*?)\\n\\s*\\)', text, re.S)",
         "  assert m, f'missing semver_re in {wf}'",
@@ -325,6 +353,19 @@ test("GitHub release, promote, and CDN workflows enforce input switches, desktop
         "  assert (g := rx.match('1.2.3+ci-linux')) and g.group('pre') is None",
         "  assert rx.match('01.2.3') is None",
         "  assert rx.match('1.2.3+abc..foo') is None",
+        "rel_text = pathlib.Path('.github/workflows/release.yml').read_text()",
+        "script_m = re.search(r\"python3 - <<'PY'\\n(.*?)\\n\\s*PY\", rel_text, re.S)",
+        "assert script_m, 'missing prepare python script in release.yml'",
+        "prepare_py = textwrap.dedent(script_m.group(1))",
+        "ws_ver = tomllib.loads(pathlib.Path('Cargo.toml').read_text())['workspace']['package']['version']",
+        "with tempfile.NamedTemporaryFile('w+', encoding='utf-8') as out_f:",
+        "  bad_env = {**os.environ, 'GITHUB_EVENT_NAME': 'push', 'GITHUB_REF': 'refs/tags/v0.1.0-dev', 'GITHUB_REF_NAME': 'v0.1.0-dev', 'GITHUB_OUTPUT': out_f.name}",
+        "  bad_res = subprocess.run([sys.executable, '-c', prepare_py], env=bad_env, capture_output=True, text=True)",
+        "  assert bad_res.returncode != 0 and \"exact '-dev' version\" in bad_res.stderr, bad_res.stderr",
+        "  ok_env = {**os.environ, 'GITHUB_EVENT_NAME': 'workflow_dispatch', 'INPUT_CHANNEL': 'nightly', 'INPUT_VERSION': '', 'INPUT_SPEC_PATH': 'release/components.template.json', 'GITHUB_OUTPUT': out_f.name}",
+        "  subprocess.run([sys.executable, '-c', prepare_py], env=ok_env, check=True, capture_output=True, text=True)",
+        "  written = pathlib.Path(out_f.name).read_text()",
+        "  assert 'channel=nightly' in written and f'version={ws_ver}' in written, written",
         "print('semver_ok')",
       ].join("\n"),
     ],

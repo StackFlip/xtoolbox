@@ -87,21 +87,42 @@ jobs:
           RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           set -eu
-          case "${CHANNEL}" in
-            stable|nightly) ;;
-            *)
-              echo "Invalid CDN publish channel: '${CHANNEL}'" >&2
-              exit 1
-              ;;
-          esac
-          if [ -n "${ARTIFACT_NAME}" ] && [ -n "${RELEASE_TAG}" ]; then
-            echo "Pass either artifact_name or release_tag, not both" >&2
-            exit 1
-          fi
-          if [ -z "${ARTIFACT_NAME}" ] && [ -z "${RELEASE_TAG}" ]; then
-            echo "Either artifact_name (workflow_call) or release_tag (workflow_dispatch) is required" >&2
-            exit 1
-          fi
+          python3 - <<'PY'
+          import os
+          import re
+          import sys
+
+          channel = os.environ.get("CHANNEL", "")
+          artifact_name = os.environ.get("ARTIFACT_NAME", "").strip()
+          release_tag = os.environ.get("RELEASE_TAG", "").strip()
+
+          if channel not in ("stable", "nightly"):
+              sys.exit(f"Invalid CDN publish channel: {channel!r}")
+          if artifact_name and release_tag:
+              sys.exit("Pass either artifact_name or release_tag, not both")
+          if not artifact_name and not release_tag:
+              sys.exit("Either artifact_name (workflow_call) or release_tag (workflow_dispatch) is required")
+
+          if release_tag:
+              if any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in release_tag):
+                  sys.exit(f"Invalid release_tag (expected single-line vX.Y.Z tag): {release_tag!r}")
+              if not release_tag.startswith("v"):
+                  sys.exit(f"release_tag must start with 'v': {release_tag!r}")
+              version = release_tag[1:]
+              semver_re = re.compile(
+                  r"\A(?P<major>0|[1-9][0-9]*)\.(?P<minor>0|[1-9][0-9]*)\.(?P<patch>0|[1-9][0-9]*)"
+                  r"(?:-(?P<pre>(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?"
+                  r"(?:\+(?P<build>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?\Z"
+              )
+              match = semver_re.match(version)
+              if not match:
+                  sys.exit(f"release_tag must be a valid v-prefixed SemVer 2.0.0 tag: {release_tag!r}")
+              pre = match.group("pre")
+              if pre == "dev":
+                  sys.exit(f"exact '-dev' release tag '{release_tag}' cannot be published to CDN")
+              if channel == "stable" and pre is not None:
+                  sys.exit(f"prerelease tag '{release_tag}' cannot be published on the 'stable' channel")
+          PY
 
       - name: Download verified workflow artifact (workflow_call)
         if: inputs.artifact_name != ''
@@ -157,6 +178,7 @@ jobs:
         if: inputs.artifact_name == '' && inputs.release_tag != ''
         env:
           CHANNEL: ${{ inputs.channel }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           set -eu
           cargo build --manifest-path tools/xtoolbox-release/Cargo.toml --release --locked
@@ -168,12 +190,17 @@ jobs:
               --verify-binary-format \
               --require-static-linux \
               --json
+          EXPECTED_VERSION="${RELEASE_TAG#v}"
+          CLI_VERSION="$(tr -d '\r\n' < "bundle-in/${CHANNEL}/latest")"
+          if [ "${CLI_VERSION}" != "${EXPECTED_VERSION}" ]; then
+            echo "Authenticated CLI version '${CLI_VERSION}' does not match requested release_tag '${RELEASE_TAG}'" >&2
+            exit 1
+          fi
           if [ -d desktop-in ] && [ -n "$(ls -A desktop-in)" ]; then
-            CLI_VERSION="$(tr -d '\r\n' < "bundle-in/${CHANNEL}/latest")"
             ./tools/xtoolbox-release/target/release/xtoolbox-release \
               verify-desktop \
                 --dir desktop-in \
-                --expected-version "${CLI_VERSION}" \
+                --expected-version "${EXPECTED_VERSION}" \
                 --use-production-pubkey \
                 --require-all-targets \
                 --json

@@ -90,8 +90,14 @@ jobs:
           if not match:
               sys.exit(f"invalid release version (expected strict SemVer 2.0.0): {version!r}")
 
-          has_prerelease = match.group("pre") is not None
+          pre = match.group("pre")
+          has_prerelease = pre is not None
           if event_name != "workflow_dispatch":
+              if pre == "dev":
+                  sys.exit(
+                      f"exact '-dev' version '{version}' is reserved for local builds "
+                      "(which default to the 'stable' channel) and cannot be published from a tag"
+                  )
               channel = "nightly" if has_prerelease else "stable"
 
           if channel not in ("stable", "nightly"):

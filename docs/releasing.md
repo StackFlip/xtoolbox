@@ -156,8 +156,8 @@ CC_x86_64_unknown_linux_musl=musl-gcc \
   `SOURCE_DATE_EPOCH=0`.
 - Verifies static linkage on `*-unknown-linux-musl` targets via `file` and
   `ldd`, failing hard if dynamic libraries or an ELF interpreter appear.
-- When `--expected-version <ver>` is passed (automatic on `v*` tag builds in
-  CI), executes the built binary with `--version` and asserts it prints
+- When `--expected-version <ver>` is passed (always passed by CI release
+  builds), executes the built binary with `--version` and asserts it prints
   `xtoolbox <ver>`.
 - Packages a deterministic `dist/xtoolbox-linux-x86_64.tar.gz` containing only
   `bin/xtoolbox` (mode `0755`, mtime `0`, uid `0`, gid `0`) via
@@ -254,13 +254,21 @@ XTOOLBOX_SKIP_SETUP=1 \
 
 ### `nightly` Channel
 
-1. Trigger **Actions -> Release -> Run workflow** (`workflow_dispatch`) with
-   `channel: nightly` (leaving `version` empty runs an unpublished dry-run
-   artifact at the current `Cargo.toml` version), or bump
-   `[workspace.package].version` in `Cargo.toml` plus `[package].version` in
-   `apps/xtoolbox-app/Cargo.toml` and `apps/xtoolbox-apple-auth/Cargo.toml` to a
-   prerelease version such as `0.1.0-nightly.1` before pushing `v0.1.0-nightly.1`
-   or passing an explicit `version` to `workflow_dispatch`.
+1. Note that `workflow_dispatch` runs build and verify unpublished CI artifacts
+   only (leaving `version` empty builds the current `Cargo.toml` version as a
+   dry-run, while passing an explicit non-prerelease `version` creates verified
+   artifacts usable as `release_run_id` for `.github/workflows/promote.yml`).
+   Only `push` events on `v*` tags publish GitHub Releases and CDN updates;
+   exact `vX.Y.Z-dev` tags are rejected because exact `-dev` builds default to
+   the `stable` channel. Before pushing a tagged nightly (such as
+   `v0.1.0-nightly.1`) or passing an explicit `version` to
+   `workflow_dispatch`, bump `[workspace.package].version` in `Cargo.toml` plus
+   `[package].version` in `apps/xtoolbox-app/Cargo.toml` and
+   `apps/xtoolbox-apple-auth/Cargo.toml`, refresh all four affected Cargo
+   lockfiles (`Cargo.lock`, `apps/xtoolbox-app/Cargo.lock`,
+   `apps/xtoolbox-apple-auth/Cargo.lock`, and `tools/xtoolbox-release/Cargo.lock`
+   which locks the `xtoolbox-core` path dependency), and verify cleanly with
+   `just check` and `--locked`.
 2. `.github/workflows/release.yml` runs six jobs:
    - `prepare` (`contents: read`): resolves and validates strict SemVer 2.0.0
      `version` (defaulting an empty `workflow_dispatch` version to
@@ -327,8 +335,10 @@ always rejected on `stable`.
    2.0.0 and rejects prerelease versions, downloads both artifacts with
    `gh run download`, promotes `nightly-in` to `stable-out`, runs
    `verify-desktop --expected-version <ver> --use-production-pubkey --require-all-targets`
-   on `desktop-in` (and `publish-r2.mjs` independently asserts the desktop
-   `.minisig` trusted comment matches `xtoolbox-app:<version>`), enforces the
+   on `desktop-in` (where `verify-desktop --use-production-pubkey` performs the
+   cryptographic Ed25519 signature check against the compiled-in production
+   key, and `publish-r2.mjs` performs an independent structural and
+   `xtoolbox-app:<version>` trusted-comment check before uploading), enforces the
    ADR-002 zero-`.xip`/`.dmg` check, and (when `publish_to_cdn` is enabled) invokes
    `.github/workflows/publish-cdn.yml` with both `artifact_name` and
    `desktop_artifact_name`.
@@ -368,7 +378,10 @@ Alternatively, to cut a `stable` release directly from a git tag:
    `musl-static` job.
 3. Bump `[workspace.package].version` in `Cargo.toml` plus `[package].version`
    in `apps/xtoolbox-app/Cargo.toml` and `apps/xtoolbox-apple-auth/Cargo.toml`
-   to match the tag version and verify `PRODUCTION_MINISIGN_PUBKEY` matches
+   to match the tag version, refresh all four affected lockfiles (`Cargo.lock`,
+   `apps/xtoolbox-app/Cargo.lock`, `apps/xtoolbox-apple-auth/Cargo.lock`, and
+   `tools/xtoolbox-release/Cargo.lock`), verify cleanly with `just check` and
+   `--locked`, and confirm `PRODUCTION_MINISIGN_PUBKEY` matches
    `XTOOLBOX_MINISIGN_SECRET_KEY`.
 4. Tag the release commit `vX.Y.Z` (annotated tag) and push only when ready to
    publish:
@@ -431,7 +444,10 @@ and the cookieless EU PostHog reverse proxy (`/e/*`).
   (when `publish_to_cdn` is enabled), and invocable standalone via
   `workflow_dispatch` (`release_tag`) for any verified GitHub Release tag
   (automatically partitioning CLI assets and desktop archives/`xtoolbox-app-SHA256SUMS{.minisig}`
-  and passing `--desktop-dir` whenever present). Uploads strictly in order
+  and passing `--desktop-dir` whenever present; standalone `release_tag` runs
+  validate strict SemVer, reject exact `-dev` and prereleases on `stable`, and
+  verify exact equality between `${RELEASE_TAG#v}`, the authenticated CLI
+  version, and the desktop bundle version before any R2 upload). Uploads strictly in order
   (`releases/<version>/*` -> `install.sh` -> `manifests/<channel>/manifest.json{.minisig}`
   -> `releases/<channel>/latest`) and purges only the mutable URLs from
   Cloudflare edge cache.

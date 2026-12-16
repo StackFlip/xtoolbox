@@ -152,8 +152,13 @@ jobs:
 
   sync-installer:
     name: Publish install.sh to R2
-    needs: deploy-worker
-    if: github.event_name == 'workflow_dispatch' && inputs.sync_install_sh
+    needs: [verify, deploy-worker]
+    if: >-
+      always() &&
+      needs.verify.result == 'success' &&
+      (needs.deploy-worker.result == 'success' || needs.deploy-worker.result == 'skipped') &&
+      github.event_name == 'workflow_dispatch' &&
+      inputs.sync_install_sh
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
