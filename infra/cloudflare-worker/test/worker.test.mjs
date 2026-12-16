@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { handleRequest, parseSingleByteRange } from "../src/worker.mjs";
 
 function createMockR2Bucket(entries) {
@@ -341,4 +344,39 @@ test("parseSingleByteRange handles suffix, open, clamping, multi-range, and empt
   assert.deepEqual(parseSingleByteRange("bytes=0-1, 2-3", 20), { kind: "ignore" });
   assert.deepEqual(parseSingleByteRange("bytes=0-0", 0), { kind: "unsatisfiable" });
   assert.deepEqual(parseSingleByteRange("bytes=-0", 20), { kind: "unsatisfiable" });
+});
+
+test("serves all four build-desktop-release matrix archives and checksums as immutable", async () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
+  const matrixOut = execFileSync(
+    "sh",
+    [path.join(repoRoot, "scripts/build-desktop-release.sh"), "--dry-run-matrix"],
+    { cwd: repoRoot, encoding: "utf8" },
+  );
+  const artifacts = [...matrixOut.matchAll(/artifact=(\S+)/g)].map((m) => m[1]);
+  assert.equal(artifacts.length, 4);
+
+  const entries = {
+    "releases/0.1.0/xtoolbox-app-SHA256SUMS": { body: "0".repeat(64) + "\n" },
+  };
+  for (const artifact of artifacts) {
+    entries[`releases/0.1.0/${artifact}`] = { body: "desktop-tarball" };
+  }
+  const env = makeEnv(createMockR2Bucket(entries));
+
+  for (const artifact of artifacts) {
+    const res = await handleRequest(
+      new Request(`https://xtoolbox.dev/releases/0.1.0/${artifact}`),
+      env,
+    );
+    assert.equal(res.status, 200, `expected 200 for ${artifact}`);
+    assert.equal(res.headers.get("content-type"), "application/gzip");
+    assert.match(res.headers.get("cache-control") ?? "", /immutable/);
+  }
+  const sumsRes = await handleRequest(
+    new Request("https://xtoolbox.dev/releases/0.1.0/xtoolbox-app-SHA256SUMS"),
+    env,
+  );
+  assert.equal(sumsRes.status, 200);
+  assert.equal(sumsRes.headers.get("content-type"), "text/plain; charset=utf-8");
 });

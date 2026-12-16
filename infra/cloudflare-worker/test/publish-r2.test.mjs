@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { buildPublishPlan, executePublishPlan } from "../scripts/publish-r2.mjs";
 
 function makeTempReleaseDir({
@@ -154,5 +156,34 @@ test("supports install-sh-only mode and dry-run without Cloudflare credentials",
     ]);
   } finally {
     fs.rmSync(installSh, { force: true });
+  }
+});
+
+test("plans all four build-desktop-release matrix archives and SHA256SUMS", () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
+  const matrixOut = execFileSync(
+    "sh",
+    [path.join(repoRoot, "scripts/build-desktop-release.sh"), "--dry-run-matrix"],
+    { cwd: repoRoot, encoding: "utf8" },
+  );
+  const artifacts = [...matrixOut.matchAll(/artifact=(\S+)/g)].map((m) => m[1]);
+  assert.equal(artifacts.length, 4);
+
+  const dir = makeTempReleaseDir({ channel: "stable", version: "0.1.0" });
+  const desktopDir = fs.mkdtempSync(path.join(os.tmpdir(), "xtoolbox-desktop-matrix-"));
+  try {
+    for (const artifact of artifacts) {
+      fs.writeFileSync(path.join(desktopDir, artifact), "desktop-tarball");
+    }
+    fs.writeFileSync(path.join(desktopDir, "SHA256SUMS"), "0".repeat(64) + `  ${artifacts[0]}\n`);
+    const plan = buildPublishPlan({ dir, desktopDir, channel: "stable" });
+    const keys = plan.uploads.map((u) => u.key);
+    for (const artifact of artifacts) {
+      assert.ok(keys.includes(`releases/0.1.0/${artifact}`), `missing upload key for ${artifact}`);
+    }
+    assert.ok(keys.includes("releases/0.1.0/xtoolbox-app-SHA256SUMS"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(desktopDir, { recursive: true, force: true });
   }
 });

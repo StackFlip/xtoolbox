@@ -28,6 +28,7 @@ use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 #[cfg(unix)]
 use std::{
@@ -919,6 +920,27 @@ pub trait KeyringBackend: fmt::Debug {
     /// Returns [`CoreError::KeyringUnavailable`] if unavailable or storage fails.
     fn store_session(&self, account: &str, cookies: &AppleSessionCookies) -> Result<(), CoreError>;
 
+    /// Persists `cookies` for `account` only if `cancel` stays unset right up to
+    /// initiating storage (including after any availability probe).
+    ///
+    /// Returns `Ok(true)` when stored, or `Ok(false)` when aborted by `cancel`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::KeyringUnavailable`] if unavailable or storage fails.
+    fn store_session_cancellable(
+        &self,
+        account: &str,
+        cookies: &AppleSessionCookies,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<bool, CoreError> {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Ok(false);
+        }
+        self.store_session(account, cookies)?;
+        Ok(true)
+    }
+
     /// Loads previously persisted cookies for `account`.
     ///
     /// # Errors
@@ -957,13 +979,43 @@ pub fn persist_session_if_supported(
     account: &str,
     cookies: &AppleSessionCookies,
 ) -> Result<(), CoreError> {
+    if !persist_session_if_supported_cancellable(backend, account, cookies, None)? {
+        return Err(CoreError::KeyringUnavailable {
+            reason: String::from("keyring persistence cancelled"),
+        });
+    }
+    Ok(())
+}
+
+/// Persists session cookies only when [`KeyringBackend::availability`] reports
+/// `available` and `cancel` remains unset before, immediately after probing
+/// availability, and right before initiating storage.
+///
+/// Returns `Ok(true)` when stored, or `Ok(false)` when cancelled.
+///
+/// # Errors
+///
+/// Enforces the strict headless no-persistence contract by returning
+/// [`CoreError::KeyringUnavailable`] whenever no Secret Service / Keychain is active.
+pub fn persist_session_if_supported_cancellable(
+    backend: &dyn KeyringBackend,
+    account: &str,
+    cookies: &AppleSessionCookies,
+    cancel: Option<&AtomicBool>,
+) -> Result<bool, CoreError> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Ok(false);
+    }
     let availability = backend.availability();
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Ok(false);
+    }
     if !availability.available {
         return Err(CoreError::KeyringUnavailable {
             reason: availability.reason,
         });
     }
-    backend.store_session(account, cookies)
+    backend.store_session_cancellable(account, cookies, cancel)
 }
 
 /// OS keyring service reserved for Toolbox Apple Account sessions.
@@ -1213,14 +1265,32 @@ impl KeyringBackend for OsKeyring {
     }
 
     fn store_session(&self, account: &str, cookies: &AppleSessionCookies) -> Result<(), CoreError> {
+        if !self.store_session_cancellable(account, cookies, None)? {
+            return Err(keyring_error("Apple Account session storage cancelled"));
+        }
+        Ok(())
+    }
+
+    fn store_session_cancellable(
+        &self,
+        account: &str,
+        cookies: &AppleSessionCookies,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<bool, CoreError> {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Ok(false);
+        }
         let mut command = self.command(account, "store")?;
         let mut input = encode_keyring_session(cookies)?;
         if self.env.os == "macos" {
             input = keychain_store_input(account, &input)?;
         }
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Ok(false);
+        }
         let output = run_command_with_stdin_bounded(&mut command, input)?;
         if output.status.success() {
-            return Ok(());
+            return Ok(true);
         }
         Err(keyring_error("could not store Apple Account session"))
     }

@@ -24,8 +24,8 @@ const RELEASE_FILE_CONTENT_TYPES = [
   [/^SHA256SUMS\.minisig$/, "text/plain; charset=utf-8"],
   [/^xtoolbox-(linux|macos)-(x86_64|aarch64)\.tar\.gz$/, "application/gzip"],
   [/^xtoolbox-(linux|macos)-(x86_64|aarch64)\.tar\.gz\.zsync$/, "application/octet-stream"],
-  [/^xtoolbox-desktop-(linux|macos)-(x86_64|aarch64)\.tar\.gz$/, "application/gzip"],
-  [/^xtoolbox-desktop-SHA256SUMS(\.minisig)?$/, "text/plain; charset=utf-8"],
+  [/^xtoolbox-(app|desktop)-(linux|macos)-(x86_64|aarch64)\.tar\.gz$/, "application/gzip"],
+  [/^xtoolbox-(app|desktop)-SHA256SUMS(\.minisig)?$/, "text/plain; charset=utf-8"],
   [/^xtool-[A-Za-z0-9._-]+\.AppImage\.zsync$/, "application/octet-stream"],
 ];
 

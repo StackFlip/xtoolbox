@@ -1370,11 +1370,12 @@ pub fn core_setup_needs_privileged_packages(
 }
 
 /// Returns `true` when an iOS Simulator runtime matching `runtime_version` (e.g. `"26.5"` or `"27.0"`)
-/// is prepared or stored in `DATA/apple`.
+/// is ready on this host (prepared runtime everywhere; saved `.dmg` counts on Linux only).
 #[must_use]
 pub fn is_simulator_runtime_ready(
     snapshot: Option<&DaemonShellSnapshot>,
     runtime_version: &str,
+    is_macos: bool,
 ) -> bool {
     let Some(snap) = snapshot else {
         return false;
@@ -1390,8 +1391,8 @@ pub fn is_simulator_runtime_ready(
         rt.version == runtime_version
             || (!major_prefix.is_empty() && rt.version.starts_with(major_prefix))
     });
-    if prepared {
-        return true;
+    if prepared || is_macos {
+        return prepared;
     }
     snap.apple_artifacts.iter().any(|artifact| {
         artifact.kind == AppleArtifactKind::SimulatorRuntimeDmg
@@ -2798,5 +2799,36 @@ mod tests {
             format_signed_in_label("dev@example.com"),
             "Signed in as dev@example.com"
         );
+    }
+
+    #[test]
+    fn is_simulator_runtime_ready_requires_prepared_runtime_on_macos() {
+        use std::path::PathBuf;
+        use xtoolbox_core::apple_store::AppleArtifactRecord;
+        use xtoolbox_core::xsim::PreparedRuntimeInfo;
+
+        let mut snap = snapshot_with(vec![], vec![]);
+        snap.apple_artifacts = vec![AppleArtifactRecord {
+            sha256: "b".repeat(64),
+            kind: AppleArtifactKind::SimulatorRuntimeDmg,
+            original_filename: String::from("iOS_26.5_Simulator_Runtime.dmg"),
+            version: Some(String::from("26.5")),
+            bytes: 1024,
+            imported_at_unix: 0,
+            references: vec![],
+        }];
+        snap.prepared_runtimes_error = Some(String::from("runtimes.list failed"));
+
+        assert!(!is_simulator_runtime_ready(Some(&snap), "26.5", true));
+        assert!(is_simulator_runtime_ready(Some(&snap), "26.5", false));
+
+        snap.prepared_runtimes.push(PreparedRuntimeInfo {
+            id: String::from("ios-26.5"),
+            version: String::from("26.5"),
+            build_version: String::from("23A1"),
+            path: PathBuf::new(),
+            prefix_dir: PathBuf::new(),
+        });
+        assert!(is_simulator_runtime_ready(Some(&snap), "26.5", true));
     }
 }

@@ -1242,22 +1242,26 @@ type CapturedCommandOutput = (Vec<u8>, Vec<u8>, Option<i32>);
 
 const AUTH_OUTPUT_BYTES_MAX: u64 = 64 * 1024;
 
+const READER_FINISH_TIMEOUT: Duration = Duration::from_millis(500);
+
 fn spawn_bounded_byte_reader<R: std::io::Read + Send + 'static>(
     stream: Option<R>,
-) -> Option<std::thread::JoinHandle<Vec<u8>>> {
+) -> Option<std::sync::mpsc::Receiver<Vec<u8>>> {
     let reader = stream?;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
     std::thread::Builder::new()
         .spawn(move || {
             let mut buf = Vec::new();
             let mut limited = reader.take(AUTH_OUTPUT_BYTES_MAX);
             drop(limited.read_to_end(&mut buf));
+            drop(tx.send(buf));
             drop(std::io::copy(
                 &mut limited.into_inner(),
                 &mut std::io::sink(),
             ));
-            buf
         })
         .ok()
+        .map(|_| rx)
 }
 
 const GRACEFUL_CANCEL_MAX_POLLS: usize = 24;
@@ -1291,13 +1295,13 @@ pub(crate) fn run_cancellable_output(
         .spawn()
         .map_err(|err| CoreError::io(context, binary, &err))?;
     let mut stdin_guard = child.stdin.take();
-    let out_handle = spawn_bounded_byte_reader(child.stdout.take());
-    let err_handle = spawn_bounded_byte_reader(child.stderr.take());
+    let out_rx = spawn_bounded_byte_reader(child.stdout.take());
+    let err_rx = spawn_bounded_byte_reader(child.stderr.take());
     let mut status = None;
     for _ in 0..CANCELLABLE_OUTPUT_MAX_POLLS {
         if cancel.load(Ordering::Acquire) {
             cancel_child_gracefully(&mut child, stdin_guard.take());
-            drop((out_handle, err_handle));
+            drop((out_rx, err_rx));
             return Ok(None);
         }
         if let Some(done) = child
@@ -1311,7 +1315,7 @@ pub(crate) fn run_cancellable_output(
     }
     let Some(exit_status) = status else {
         cancel_child_gracefully(&mut child, stdin_guard.take());
-        drop((out_handle, err_handle));
+        drop((out_rx, err_rx));
         let err = std::io::Error::new(
             std::io::ErrorKind::TimedOut,
             "operation timed out before completing",
@@ -1319,11 +1323,11 @@ pub(crate) fn run_cancellable_output(
         return Err(CoreError::io(context, binary, &err));
     };
     drop(stdin_guard);
-    let stdout = out_handle
-        .and_then(|handle| handle.join().ok())
+    let stdout = out_rx
+        .and_then(|rx| rx.recv_timeout(READER_FINISH_TIMEOUT).ok())
         .unwrap_or_default();
-    let stderr = err_handle
-        .and_then(|handle| handle.join().ok())
+    let stderr = err_rx
+        .and_then(|rx| rx.recv_timeout(READER_FINISH_TIMEOUT).ok())
         .unwrap_or_default();
     Ok(Some((stdout, stderr, exit_status.code())))
 }

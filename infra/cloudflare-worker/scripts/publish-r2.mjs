@@ -35,10 +35,10 @@ const ALLOWED_VERSION_FILES = [
 ];
 
 const ALLOWED_DESKTOP_FILES = [
-  [/^xtoolbox-desktop-(linux|macos)-(x86_64|aarch64)\.tar\.gz$/, "application/gzip"],
-  [/^SHA256SUMS$/, "text/plain; charset=utf-8", "xtoolbox-desktop-SHA256SUMS"],
-  [/^SHA256SUMS\.minisig$/, "text/plain; charset=utf-8", "xtoolbox-desktop-SHA256SUMS.minisig"],
-  [/^xtoolbox-desktop-SHA256SUMS(\.minisig)?$/, "text/plain; charset=utf-8"],
+  [/^xtoolbox-(app|desktop)-(linux|macos)-(x86_64|aarch64)\.tar\.gz$/, "application/gzip"],
+  [/^SHA256SUMS$/, "text/plain; charset=utf-8", "xtoolbox-app-SHA256SUMS"],
+  [/^SHA256SUMS\.minisig$/, "text/plain; charset=utf-8", "xtoolbox-app-SHA256SUMS.minisig"],
+  [/^xtoolbox-(app|desktop)-SHA256SUMS(\.minisig)?$/, "text/plain; charset=utf-8"],
 ];
 
 function assertRegularFile(filePath, label) {

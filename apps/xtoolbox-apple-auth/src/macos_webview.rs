@@ -4,6 +4,7 @@ use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::time::Duration;
 
 use crate::{
@@ -17,6 +18,7 @@ const APPLE_AUTH_SWIFT_SOURCE: &str = include_str!("../macos/AppleAuthWebView.sw
 const WKWEBVIEW_OUTPUT_BYTES_MAX: u64 = 64 * 1024;
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(80);
 const WKWEBVIEW_MAX_WAIT_POLLS: usize = 45_000;
+const READER_FINISH_TIMEOUT: Duration = Duration::from_millis(500);
 
 type CapturedWebViewBytes = (Vec<u8>, Vec<u8>);
 
@@ -29,34 +31,36 @@ fn resolve_wkwebview_helper_binary() -> Option<PathBuf> {
 
 fn spawn_bounded_reader<R: std::io::Read + Send + 'static>(
     stream: Option<R>,
-) -> Option<std::thread::JoinHandle<Vec<u8>>> {
+) -> Option<mpsc::Receiver<Vec<u8>>> {
     let reader = stream?;
+    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(1);
     std::thread::Builder::new()
         .spawn(move || {
             let mut buf = Vec::new();
             let mut limited = reader.take(WKWEBVIEW_OUTPUT_BYTES_MAX);
             drop(limited.read_to_end(&mut buf));
+            drop(tx.send(buf));
             drop(std::io::copy(
                 &mut limited.into_inner(),
                 &mut std::io::sink(),
             ));
-            buf
         })
         .ok()
+        .map(|_| rx)
 }
 
 fn wait_wkwebview_child(
     mut child: Child,
     cancel: Option<&AtomicBool>,
 ) -> Result<Option<CapturedWebViewBytes>, String> {
-    let out_handle = spawn_bounded_reader(child.stdout.take());
-    let err_handle = spawn_bounded_reader(child.stderr.take());
+    let out_rx = spawn_bounded_reader(child.stdout.take());
+    let err_rx = spawn_bounded_reader(child.stderr.take());
     let mut exited = false;
     for _ in 0..WKWEBVIEW_MAX_WAIT_POLLS {
         if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
             drop(child.kill());
             drop(child.wait());
-            drop((out_handle, err_handle));
+            drop((out_rx, err_rx));
             return Ok(None);
         }
         match child
@@ -73,14 +77,14 @@ fn wait_wkwebview_child(
     if !exited {
         drop(child.kill());
         drop(child.wait());
-        drop((out_handle, err_handle));
+        drop((out_rx, err_rx));
         return Err(String::from("Apple sign-in timed out before completing."));
     }
-    let stdout = out_handle
-        .and_then(|handle| handle.join().ok())
+    let stdout = out_rx
+        .and_then(|rx| rx.recv_timeout(READER_FINISH_TIMEOUT).ok())
         .unwrap_or_default();
-    let stderr = err_handle
-        .and_then(|handle| handle.join().ok())
+    let stderr = err_rx
+        .and_then(|rx| rx.recv_timeout(READER_FINISH_TIMEOUT).ok())
         .unwrap_or_default();
     Ok(Some((stdout, stderr)))
 }

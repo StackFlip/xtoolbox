@@ -2352,6 +2352,14 @@ mod tests {
         assert!(!ready);
 
         rt_err_snap.apple_artifacts_error = Some(String::from("apple.list failed"));
+        assert_eq!(
+            AppShellWindow::xcode_env_row_status(Some(&rt_err_snap), false, false, &tokens).0,
+            "Unavailable"
+        );
+        assert_eq!(
+            AppShellWindow::xcode_env_row_status(Some(&rt_err_snap), false, true, &tokens).0,
+            "Configuring…"
+        );
         let hero = resolve_overview_hero_state(
             &DaemonConnectionState::Connected(Box::new(rt_err_snap)),
             &probe,

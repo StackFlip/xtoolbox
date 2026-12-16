@@ -20,7 +20,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use xtoolbox_core::apple_auth::{
     AppleSessionCookies, CookiePresence, KeyringBackend, OsKeyring, SecretString,
-    persist_session_if_supported,
+    persist_session_if_supported_cancellable,
 };
 use xtoolbox_core::apple_catalog::{DEFAULT_APPLE_DOWNLOADS_URL, fetch_xcode_catalog_with_session};
 
@@ -501,8 +501,46 @@ where
     if is_cancelled(cancel) {
         return Ok(None);
     }
-    persist_session_if_supported(keyring, account, cookies).map_err(|err| err.to_string())?;
+    if !persist_session_if_supported_cancellable(keyring, account, cookies, cancel)
+        .map_err(|err| err.to_string())?
+    {
+        return Ok(None);
+    }
     Ok(Some(cookies.presence()))
+}
+
+/// Runs `capture` with an active temporary profile, unconditionally deletes
+/// the profile BEFORE network validation or keyring storage begins, and
+/// persists captured cookies only while `cancel` stays unset.
+#[must_use]
+pub fn run_profiled_auth_session<C, K, F>(
+    profile: TempWebKitProfile,
+    account: &str,
+    cancel: Option<&AtomicBool>,
+    keyring: &K,
+    capture: C,
+    exchange_adc: F,
+) -> WebViewAuthResult
+where
+    C: FnOnce(&TempWebKitProfile) -> Result<Option<AppleSessionCookies>, String>,
+    K: KeyringBackend,
+    F: FnOnce(&mut AppleSessionCookies) + Send + 'static,
+{
+    let captured = capture(&profile);
+    drop(profile);
+    let mut cookies = match captured {
+        Ok(Some(cookies)) => cookies,
+        Ok(None) => return WebViewAuthResult::cancelled(),
+        Err(error) => return WebViewAuthResult::failure(error),
+    };
+    let outcome =
+        persist_captured_cookies_with(keyring, account, &mut cookies, cancel, exchange_adc);
+    drop(cookies);
+    match outcome {
+        Ok(Some(presence)) => WebViewAuthResult::success(account.to_owned(), presence),
+        Ok(None) => WebViewAuthResult::cancelled(),
+        Err(error) => WebViewAuthResult::failure(error),
+    }
 }
 
 /// Cancellable entrypoint exchanging/validates `myacinfo` for `ADCDownloadAuth`
@@ -793,10 +831,14 @@ mod tests {
     #[derive(Debug, Default)]
     struct MockKeyring {
         stores: std::sync::atomic::AtomicUsize,
+        cancel_on_probe: Option<Arc<AtomicBool>>,
     }
 
     impl KeyringBackend for MockKeyring {
         fn availability(&self) -> xtoolbox_core::apple_auth::KeyringAvailability {
+            if let Some(flag) = &self.cancel_on_probe {
+                flag.store(true, Ordering::Release);
+            }
             xtoolbox_core::apple_auth::KeyringAvailability {
                 available: true,
                 backend: "mock",
@@ -826,20 +868,7 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "unit test creates isolated temp directory for TempWebKitProfile cleanup"
-    )]
-    fn persist_captured_cookies_aborts_before_keyring_and_after_profile_wipe_when_cancelled() {
-        let base =
-            std::env::temp_dir().join(format!("xtoolbox-auth-cancel-test-{}", std::process::id()));
-        std::fs::create_dir_all(&base).unwrap();
-        let profile = TempWebKitProfile::create_in(&base).unwrap();
-        let root = profile.root().to_path_buf();
-        std::fs::write(profile.cookies_file(), b"sqlite-cookies").unwrap();
-        drop(profile);
-        assert!(!root.exists());
-
+    fn persist_captured_cookies_aborts_during_delayed_validation_when_cancelled() {
         let keyring = MockKeyring::default();
         let mut cookies = extract_apple_cookies([("myacinfo", "secret-myac")]);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -863,6 +892,43 @@ mod tests {
         });
         assert!(matches!(ok, Ok(Some(_))));
         assert_eq!(keyring.stores.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unit test creates isolated temp directory for TempWebKitProfile cleanup"
+    )]
+    fn run_profiled_auth_session_wipes_profile_before_exchange_and_aborts_on_probe_cancel() {
+        let base =
+            std::env::temp_dir().join(format!("xtoolbox-auth-profile-test-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let profile = TempWebKitProfile::create_in(&base).unwrap();
+        let profile_root = profile.root().to_path_buf();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let keyring = MockKeyring {
+            cancel_on_probe: Some(Arc::clone(&cancel)),
+            ..MockKeyring::default()
+        };
+        let profile_deleted_during_exchange = Arc::new(AtomicBool::new(false));
+        let deleted_flag = Arc::clone(&profile_deleted_during_exchange);
+        let outcome = run_profiled_auth_session(
+            profile,
+            "dev",
+            Some(&cancel),
+            &keyring,
+            |active| {
+                std::fs::write(active.cookies_file(), b"sqlite-cookies").unwrap();
+                Ok(Some(extract_apple_cookies([("myacinfo", "secret-myac")])))
+            },
+            move |session| {
+                deleted_flag.store(!profile_root.exists(), Ordering::Release);
+                session.adc_download_auth = Some(SecretString::new("secret-adc"));
+            },
+        );
+        assert!(profile_deleted_during_exchange.load(Ordering::Acquire));
+        assert!(outcome.cancelled && !outcome.ok);
+        assert_eq!(keyring.stores.load(Ordering::Relaxed), 0);
         drop(std::fs::remove_dir_all(&base));
     }
 }

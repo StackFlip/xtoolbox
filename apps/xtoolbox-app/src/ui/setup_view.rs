@@ -31,7 +31,7 @@ use crate::daemon::{
     format_service_error_for_user, run_component_install_streaming,
     run_ios_runtime_download_cancellable, run_validated_pkexec_argv,
     run_validated_pkexec_argv_streaming, run_xcode_download_cancellable,
-    run_xcode_sdk_install_streaming,
+    run_xcode_sdk_install_streaming, sanitize_service_error_for_user,
 };
 use crate::prefs::{
     generate_shell_snippets, set_preferred_container_engine, set_preferred_ios_runtime,
@@ -709,7 +709,7 @@ impl AppShellWindow {
                             current_exe.as_deref(),
                         )
                     {
-                        return Err(err);
+                        return Err(sanitize_service_error_for_user(&err));
                     }
                     client
                         .apple_import(&chosen, Some("xcode_xip"))
@@ -2873,7 +2873,7 @@ impl AppShellWindow {
         );
         let view = IosRuntimeRowView {
             short_label: display_ios_runtime_short(selected),
-            ready: is_simulator_runtime_ready(self.daemon_snapshot(), selected),
+            ready: is_simulator_runtime_ready(self.daemon_snapshot(), selected, is_macos),
             has_space: self
                 .setup_ui
                 .download_has_space(ActiveAppleDownloadKind::IosRuntime),
@@ -2921,10 +2921,12 @@ impl AppShellWindow {
         snap: Option<&DaemonShellSnapshot>,
         tokens: &CupertinoTokens,
     ) -> (AppIcon, Hsla, bool, String) {
-        let inventory_failed = !view.ready
-            && snap.is_some_and(|data| {
-                data.prepared_runtimes_error.is_some() || data.apple_artifacts_error.is_some()
-            });
+        let inventory_failed = (probe.is_macos
+            && snap.is_some_and(|data| data.prepared_runtimes_error.is_some()))
+            || (!view.ready
+                && snap.is_some_and(|data| {
+                    data.prepared_runtimes_error.is_some() || data.apple_artifacts_error.is_some()
+                }));
         if inventory_failed {
             return (
                 AppIcon::Warning,
@@ -3203,7 +3205,8 @@ impl AppShellWindow {
             probe.snippets_present && (probe.is_macos || probe.configured_engine.is_some());
         let xcode_state = xcode_readiness_state(snap, probe.is_macos);
         let xcode_ok = xcode_state == XcodeReadiness::Configured;
-        let sim_ok = is_simulator_runtime_ready(snap, &self.setup_ui.selected_ios_runtime);
+        let sim_ok =
+            is_simulator_runtime_ready(snap, &self.setup_ui.selected_ios_runtime, probe.is_macos);
 
         let core_detail = ready_core_detail(
             core_ok,

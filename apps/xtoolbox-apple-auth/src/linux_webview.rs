@@ -18,11 +18,12 @@ use webkit2gtk::{
     WebsiteDataManager,
 };
 use xtoolbox_core::apple_auth::{AppleSessionCookies, KeyringBackend as _, OsKeyring};
+use xtoolbox_core::apple_catalog::{DEFAULT_APPLE_DOWNLOADS_URL, fetch_xcode_catalog_with_session};
 
 use crate::{
     APPLE_SIGN_IN_URL, COOKIE_PROBE_URLS, TempWebKitProfile, WebViewAuthResult,
     extract_apple_cookies, is_allowed_apple_webview_url, is_post_login_download_url,
-    merge_apple_cookies, persist_captured_cookies_cancellable, spawn_stdin_eof_watcher,
+    merge_apple_cookies, run_profiled_auth_session, spawn_stdin_eof_watcher,
 };
 
 const AUTH_WINDOW_WIDTH: i32 = 520;
@@ -30,15 +31,10 @@ const AUTH_WINDOW_HEIGHT: i32 = 680;
 const COOKIE_POLL_INTERVAL: Duration = Duration::from_millis(750);
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-enum CapturedLinuxAuth {
-    Captured(AppleSessionCookies),
-    Cancelled,
-}
-
 struct ProbeState {
     in_flight: bool,
     finished: bool,
-    outcome: Option<CapturedLinuxAuth>,
+    outcome: Option<AppleSessionCookies>,
 }
 
 impl ProbeState {
@@ -80,23 +76,21 @@ pub fn run_apple_webview_sign_in(account: &str, cancel_on_stdin_eof: bool) -> We
         Ok(profile) => profile,
         Err(err) => return WebViewAuthResult::failure(err),
     };
-    let session_outcome = run_gtk_session(&profile, cancel.as_ref());
-    // Wipe the transient 0700 profile before any blocking network validation or keyring writes.
-    drop(profile);
-
-    let mut cookies = match session_outcome {
-        Ok(CapturedLinuxAuth::Captured(cookies)) => cookies,
-        Ok(CapturedLinuxAuth::Cancelled) => return WebViewAuthResult::cancelled(),
-        Err(err) => return WebViewAuthResult::failure(err),
-    };
-    let persist_res =
-        persist_captured_cookies_cancellable(account, &mut cookies, cancel.as_deref());
-    drop(cookies);
-    match persist_res {
-        Ok(Some(presence)) => WebViewAuthResult::success(account.to_owned(), presence),
-        Ok(None) => WebViewAuthResult::cancelled(),
-        Err(error) => WebViewAuthResult::failure(error),
-    }
+    let keyring = OsKeyring::from_process();
+    run_profiled_auth_session(
+        profile,
+        account,
+        cancel.as_deref(),
+        &keyring,
+        |active_profile| run_gtk_session(active_profile, cancel.as_ref()),
+        |session| {
+            drop(fetch_xcode_catalog_with_session(
+                DEFAULT_APPLE_DOWNLOADS_URL,
+                session,
+                false,
+            ));
+        },
+    )
 }
 
 fn create_web_context(profile: &TempWebKitProfile) -> Result<WebContext, String> {
@@ -129,7 +123,7 @@ fn create_web_context(profile: &TempWebKitProfile) -> Result<WebContext, String>
 fn run_gtk_session(
     profile: &TempWebKitProfile,
     cancel: Option<&Arc<AtomicBool>>,
-) -> Result<CapturedLinuxAuth, String> {
+) -> Result<Option<AppleSessionCookies>, String> {
     let context = create_web_context(profile)?;
     let window = build_auth_window();
     let web_view = WebView::with_context(&context);
@@ -148,11 +142,7 @@ fn run_gtk_session(
     window.show_all();
     gtk::main();
 
-    Ok(state
-        .borrow_mut()
-        .outcome
-        .take()
-        .unwrap_or(CapturedLinuxAuth::Cancelled))
+    Ok(state.borrow_mut().outcome.take())
 }
 
 fn build_auth_window() -> gtk::Window {
@@ -221,7 +211,7 @@ fn attach_close_handler(window: &gtk::Window, state: &Rc<RefCell<ProbeState>>) {
         let mut guard = state_ref.borrow_mut();
         if !guard.finished {
             guard.finished = true;
-            guard.outcome = Some(CapturedLinuxAuth::Cancelled);
+            guard.outcome = None;
         }
         drop(guard);
         gtk::main_quit();
@@ -243,7 +233,7 @@ fn attach_cancel_watcher(
         }
         if cancel.load(Ordering::Acquire) {
             guard.finished = true;
-            guard.outcome = Some(CapturedLinuxAuth::Cancelled);
+            guard.outcome = None;
             drop(guard);
             win_ref.close();
             gtk::main_quit();
@@ -363,7 +353,7 @@ fn finish_probe_collection(
         return;
     }
     guard.finished = true;
-    guard.outcome = Some(CapturedLinuxAuth::Captured(cookies));
+    guard.outcome = Some(cookies);
     drop(guard);
     window.close();
     gtk::main_quit();
