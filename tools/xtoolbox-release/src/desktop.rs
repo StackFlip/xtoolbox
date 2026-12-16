@@ -21,7 +21,8 @@ use xtoolbox_core::manifest::{
 use crate::{
     RELEASE_TARGETS, RedactedSecretKey, ReleaseError, SHA256SUMS_BYTES_MAX, SecretKeySource,
     TempDirGuard, copy_artifact_if_needed, hash_file_streaming, load_unencrypted_secret_key,
-    parent_dir, refuse_symlink_if_present, sync_dir, validate_version_str,
+    parent_dir, refuse_symlink_if_present, strip_trailing_dot_and_slashes, sync_dir,
+    validate_version_str,
 };
 
 /// Maximum compressed `.tar.gz` desktop release archive size accepted (512 MiB).
@@ -124,6 +125,49 @@ fn validate_desktop_version(version: &str) -> Result<(), ReleaseError> {
     Ok(())
 }
 
+struct SignedDesktopBundle<'a> {
+    discovered: &'a BTreeMap<String, (&'static str, PathBuf)>,
+    sums_bytes: &'a [u8],
+    signature_text: &'a str,
+    public_key_base64: &'a str,
+    verify_key: &'a str,
+    version: &'a str,
+    require_all_targets: bool,
+}
+
+fn stage_verify_and_commit_desktop(
+    out_dir: &Path,
+    bundle: &SignedDesktopBundle<'_>,
+) -> Result<SignDesktopReport, ReleaseError> {
+    let out_dir = strip_trailing_dot_and_slashes(out_dir);
+    let mut stage_guard = TempDirGuard::create_in(parent_dir(&out_dir)?, "desktop-sign.tmp")?;
+    write_desktop_bundle(
+        stage_guard.path(),
+        bundle.discovered,
+        bundle.sums_bytes,
+        bundle.signature_text,
+    )?;
+
+    let verified = run_verify_desktop(&VerifyDesktopOptions {
+        dir: stage_guard.path().to_path_buf(),
+        expected_version: bundle.version.to_owned(),
+        pubkey: bundle.verify_key.to_owned(),
+        require_all_targets: bundle.require_all_targets,
+    })?;
+    let filenames = desktop_bundle_filenames(bundle.discovered);
+    commit_desktop_stage_dir(&mut stage_guard, &out_dir, &filenames)?;
+
+    Ok(SignDesktopReport {
+        out_dir: out_dir.clone(),
+        version: verified.version,
+        targets: verified.verified_targets,
+        sha256sums_path: out_dir.join(DESKTOP_SUMS_FILENAME),
+        sha256sums_signature_path: out_dir.join(DESKTOP_SUMS_SIG_FILENAME),
+        public_key_base64: bundle.public_key_base64.to_owned(),
+        ok: verified.ok,
+    })
+}
+
 /// Aggregates `xtoolbox-app-<os>-<arch>.tar.gz` archives from `options.artifacts_dir`,
 /// writes `xtoolbox-app-SHA256SUMS` + version-bound `xtoolbox-app-SHA256SUMS.minisig` in
 /// a sibling staging directory, self-verifies the staged bundle, and commits it into an
@@ -138,7 +182,8 @@ fn validate_desktop_version(version: &str) -> Result<(), ReleaseError> {
 pub fn run_sign_desktop(options: &SignDesktopOptions) -> Result<SignDesktopReport, ReleaseError> {
     validate_desktop_version(&options.version)?;
     refuse_symlink_if_present(&options.artifacts_dir, "desktop artifacts directory")?;
-    let _out_exists = validate_desktop_out_dir(&options.out_dir)?;
+    let out_dir = strip_trailing_dot_and_slashes(&options.out_dir);
+    validate_desktop_out_dir(&out_dir)?;
 
     let discovered =
         discover_desktop_archives(&options.artifacts_dir, options.require_all_targets)?;
@@ -152,33 +197,18 @@ pub fn run_sign_desktop(options: &SignDesktopOptions) -> Result<SignDesktopRepor
         options.require_production_pubkey,
     )?;
 
-    let mut stage_guard =
-        TempDirGuard::create_in(parent_dir(&options.out_dir)?, "desktop-sign.tmp")?;
-    write_desktop_bundle(
-        stage_guard.path(),
-        &discovered,
-        sums_text.as_bytes(),
-        &signature_text,
-    )?;
-
-    let verified = run_verify_desktop(&VerifyDesktopOptions {
-        dir: stage_guard.path().to_path_buf(),
-        expected_version: options.version.clone(),
-        pubkey: verify_key,
-        require_all_targets: options.require_all_targets,
-    })?;
-    let filenames = desktop_bundle_filenames(&discovered);
-    commit_desktop_stage_dir(&mut stage_guard, &options.out_dir, &filenames)?;
-
-    Ok(SignDesktopReport {
-        out_dir: options.out_dir.clone(),
-        version: verified.version,
-        targets: verified.verified_targets,
-        sha256sums_path: options.out_dir.join(DESKTOP_SUMS_FILENAME),
-        sha256sums_signature_path: options.out_dir.join(DESKTOP_SUMS_SIG_FILENAME),
-        public_key_base64,
-        ok: verified.ok,
-    })
+    stage_verify_and_commit_desktop(
+        &out_dir,
+        &SignedDesktopBundle {
+            discovered: &discovered,
+            sums_bytes: sums_text.as_bytes(),
+            signature_text: &signature_text,
+            public_key_base64: &public_key_base64,
+            verify_key: &verify_key,
+            version: &options.version,
+            require_all_targets: options.require_all_targets,
+        },
+    )
 }
 
 /// Verifies a desktop release directory containing `xtoolbox-app-<os>-<arch>.tar.gz`
@@ -372,7 +402,8 @@ fn verify_desktop_sums_signature(
 }
 
 fn validate_desktop_out_dir(out_dir: &Path) -> Result<bool, ReleaseError> {
-    match fs::symlink_metadata(out_dir) {
+    let normalized = strip_trailing_dot_and_slashes(out_dir);
+    match fs::symlink_metadata(&normalized) {
         Ok(meta) if meta.file_type().is_symlink() => Err(ReleaseError::PathUnsafe {
             path: out_dir.to_path_buf(),
             reason: String::from("refusing symlink at desktop output directory"),
@@ -382,7 +413,7 @@ fn validate_desktop_out_dir(out_dir: &Path) -> Result<bool, ReleaseError> {
             reason: String::from("desktop output path must be a directory"),
         }),
         Ok(_) => {
-            let mut entries = fs::read_dir(out_dir)
+            let mut entries = fs::read_dir(&normalized)
                 .map_err(|err| ReleaseError::io("list desktop output directory", out_dir, &err))?;
             match entries.next() {
                 Some(Ok(_)) => Err(ReleaseError::PathUnsafe {
@@ -1004,6 +1035,121 @@ mod tests {
                 ..
             }
         ));
+        assert!(fs::read_dir(&empty_out).unwrap().next().is_none());
+        let stray_tmp = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains("desktop-sign.tmp")
+            });
+        assert!(!stray_tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sign_desktop_rejects_symlink_output_with_trailing_slash_or_dot() {
+        let dir = TempDir::new().unwrap();
+        let keys = run_keygen(&KeygenOptions {
+            out_dir: dir.path().join("keys"),
+            force: false,
+        })
+        .unwrap();
+        let staged = dir.path().join("staged");
+        write_dummy_desktop_archives(&staged, &RELEASE_TARGETS);
+
+        let real_empty = dir.path().join("real-empty");
+        fs::create_dir_all(&real_empty).unwrap();
+        let out_link = dir.path().join("out-link");
+        std::os::unix::fs::symlink(&real_empty, &out_link).unwrap();
+
+        let real_nonempty = dir.path().join("real-nonempty");
+        fs::create_dir_all(&real_nonempty).unwrap();
+        fs::write(real_nonempty.join("keep.txt"), b"keep").unwrap();
+        let nonempty_link = dir.path().join("nonempty-link");
+        std::os::unix::fs::symlink(&real_nonempty, &nonempty_link).unwrap();
+
+        let link_variants = [
+            out_link.clone(),
+            PathBuf::from(format!("{}/", out_link.display())),
+            PathBuf::from(format!("{}/.", out_link.display())),
+            PathBuf::from(format!("{}/./.", out_link.display())),
+            PathBuf::from(format!("{}/", nonempty_link.display())),
+            PathBuf::from(format!("{}/.", nonempty_link.display())),
+        ];
+        for candidate in link_variants {
+            let err = run_sign_desktop(&SignDesktopOptions {
+                artifacts_dir: staged.clone(),
+                out_dir: candidate,
+                version: String::from("0.1.0"),
+                secret_key: SecretKeySource::File(keys.secret_key_path.clone()),
+                require_production_pubkey: false,
+                require_all_targets: true,
+            })
+            .unwrap_err();
+            assert!(matches!(
+                err,
+                ReleaseError::PathUnsafe { ref reason, .. } if reason.contains("refusing symlink")
+            ));
+        }
+        assert!(fs::read_dir(&real_empty).unwrap().next().is_none());
+        assert_eq!(fs::read(real_nonempty.join("keep.txt")).unwrap(), b"keep");
+        let stray_tmp = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains("desktop-sign.tmp")
+            });
+        assert!(!stray_tmp);
+    }
+
+    #[test]
+    fn sign_desktop_staged_verification_failure_leaves_output_untouched() {
+        let dir = TempDir::new().unwrap();
+        let keys = run_keygen(&KeygenOptions {
+            out_dir: dir.path().join("keys"),
+            force: false,
+        })
+        .unwrap();
+        let wrong_keys = run_keygen(&KeygenOptions {
+            out_dir: dir.path().join("wrong-keys"),
+            force: false,
+        })
+        .unwrap();
+        let staged = dir.path().join("staged");
+        write_dummy_desktop_archives(&staged, &RELEASE_TARGETS);
+        let discovered = discover_desktop_archives(&staged, true).unwrap();
+        let sums_text = build_desktop_sums(&discovered).unwrap();
+        let secret_key =
+            load_unencrypted_secret_key(&SecretKeySource::File(keys.secret_key_path)).unwrap();
+        let (signature_text, public_key_base64, _) =
+            sign_desktop_sums(&secret_key, sums_text.as_bytes(), "0.1.0", false).unwrap();
+
+        let absent_out = dir.path().join("absent-out");
+        let empty_out = dir.path().join("empty-out");
+        fs::create_dir_all(&empty_out).unwrap();
+        for target_out in [&absent_out, &empty_out] {
+            let err = stage_verify_and_commit_desktop(
+                target_out,
+                &SignedDesktopBundle {
+                    discovered: &discovered,
+                    sums_bytes: sums_text.as_bytes(),
+                    signature_text: &signature_text,
+                    public_key_base64: &public_key_base64,
+                    verify_key: &wrong_keys.public_key_base64,
+                    version: "0.1.0",
+                    require_all_targets: true,
+                },
+            )
+            .unwrap_err();
+            assert!(matches!(err, ReleaseError::VerificationFailed(_)));
+        }
+        assert!(!absent_out.exists());
         assert!(fs::read_dir(&empty_out).unwrap().next().is_none());
         let stray_tmp = fs::read_dir(dir.path())
             .unwrap()

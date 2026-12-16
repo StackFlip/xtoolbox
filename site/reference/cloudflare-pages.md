@@ -74,7 +74,7 @@ Release and promotion jobs publish through `infra/cloudflare-worker/scripts/publ
 
 1. Immutable `releases/<version>/*` (`SHA256SUMS*`, tarballs, `.zsync` sidecars) and `manifests/<channel>/generations/<sha256>/manifest.json{.minisig}`
 2. Optional `install.sh`
-3. Atomic `manifests/<channel>/current.json` generation switch
+3. Atomic `manifests/<channel>/current.json` generation switch (Worker serves `X-Manifest-Generation` and immutable `?generation=<sha256>` pinned pairs so clients never verify mixed generations)
 4. Mutable `releases/<channel>/latest` (last)
 5. Cloudflare zone cache purge for all updated mutable URLs
 

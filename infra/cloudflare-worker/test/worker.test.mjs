@@ -536,6 +536,7 @@ test("serves manifests through atomic current.json generation pointer and fails 
   assert.equal(manifestRes.status, 200);
   assert.equal(manifestRes.headers.get("cache-control"), "public, max-age=60, must-revalidate, no-transform");
   assert.equal(manifestRes.headers.get("etag"), '"gen-a-manifest"');
+  assert.equal(manifestRes.headers.get("x-manifest-generation"), genA);
   assert.equal(await manifestRes.text(), '{"version":"0.2.0"}');
 
   const sigHead = await handleRequest(
@@ -544,6 +545,7 @@ test("serves manifests through atomic current.json generation pointer and fails 
   );
   assert.equal(sigHead.status, 200);
   assert.equal(sigHead.headers.get("etag"), '"gen-a-sig"');
+  assert.equal(sigHead.headers.get("x-manifest-generation"), genA);
 
   const notModified = await handleRequest(
     new Request("https://xtoolbox.dev/manifests/stable/manifest.json", {
@@ -552,6 +554,7 @@ test("serves manifests through atomic current.json generation pointer and fails 
     env,
   );
   assert.equal(notModified.status, 304);
+  assert.equal(notModified.headers.get("x-manifest-generation"), genA);
 
   // Internal pointer and generation keys are never exposed directly as public HTTP routes.
   const callsBeforeInternal = bucket.calls;
@@ -564,17 +567,62 @@ test("serves manifests through atomic current.json generation pointer and fails 
   }
   assert.deepEqual(bucket.calls, callsBeforeInternal);
 
-  // Corrupt/mismatched/oversized current.json must fail closed (500) rather than serving stale legacy files.
+  // Corrupt/mismatched/incomplete/oversized current.json must fail closed (500) rather than serving stale legacy files.
   for (const badPointer of [
     "{not-json",
-    JSON.stringify({ schema: 2, channel: "stable", generation: genA }),
-    JSON.stringify({ schema: 1, channel: "nightly", generation: genA }),
-    JSON.stringify({ schema: 1, channel: "stable", generation: "../evil" }),
+    JSON.stringify({
+      schema: 2,
+      channel: "stable",
+      version: "0.2.0",
+      generation: genA,
+      manifest_key: manifestGenKey,
+      signature_key: sigGenKey,
+    }),
+    JSON.stringify({
+      schema: 1,
+      channel: "nightly",
+      version: "0.2.0",
+      generation: genA,
+      manifest_key: manifestGenKey,
+      signature_key: sigGenKey,
+    }),
     JSON.stringify({
       schema: 1,
       channel: "stable",
+      version: "0.2.0",
+      generation: genA,
+    }),
+    JSON.stringify({
+      schema: 1,
+      channel: "stable",
+      version: "",
+      generation: genA,
+      manifest_key: manifestGenKey,
+      signature_key: sigGenKey,
+    }),
+    JSON.stringify({
+      schema: 1,
+      channel: "stable",
+      version: "../1.0",
+      generation: genA,
+      manifest_key: manifestGenKey,
+      signature_key: sigGenKey,
+    }),
+    JSON.stringify({
+      schema: 1,
+      channel: "stable",
+      version: "0.2.0",
+      generation: "../evil",
+      manifest_key: manifestGenKey,
+      signature_key: sigGenKey,
+    }),
+    JSON.stringify({
+      schema: 1,
+      channel: "stable",
+      version: "0.2.0",
       generation: genA,
       manifest_key: "manifests/nightly/generations/" + genA + "/manifest.json",
+      signature_key: sigGenKey,
     }),
     "x".repeat(5_000),
   ]) {
@@ -586,6 +634,104 @@ test("serves manifests through atomic current.json generation pointer and fails 
       new Request("https://xtoolbox.dev/manifests/stable/manifest.json"),
       makeEnv(badBucket),
     );
-    assert.equal(badRes.status, 500, `expected 500 for pointer ${badPointer.slice(0, 48)}`);
+    assert.equal(badRes.status, 500, `expected 500 for pointer ${badPointer.slice(0, 64)}`);
   }
+});
+
+test("serves generation-pinned manifest and signature across concurrent generation switch", async () => {
+  const genA = "a".repeat(64);
+  const genB = "b".repeat(64);
+  const pointerBody = (gen, version) =>
+    JSON.stringify({
+      schema: 1,
+      channel: "stable",
+      version,
+      generation: gen,
+      manifest_key: `manifests/stable/generations/${gen}/manifest.json`,
+      signature_key: `manifests/stable/generations/${gen}/manifest.json.minisig`,
+    });
+
+  const store = new Map([
+    ["manifests/stable/current.json", Buffer.from(pointerBody(genA, "0.1.0"))],
+    [`manifests/stable/generations/${genA}/manifest.json`, Buffer.from("manifest-a")],
+    [`manifests/stable/generations/${genA}/manifest.json.minisig`, Buffer.from("sig-a")],
+    [`manifests/stable/generations/${genB}/manifest.json`, Buffer.from("manifest-b")],
+    [`manifests/stable/generations/${genB}/manifest.json.minisig`, Buffer.from("sig-b")],
+  ]);
+  const bucket = {
+    async head(key) {
+      const bytes = store.get(key);
+      if (!bytes) return null;
+      return { key, size: bytes.byteLength, etag: key, httpEtag: `"${key}"` };
+    },
+    async get(key) {
+      const bytes = store.get(key);
+      if (!bytes) return null;
+      return {
+        key,
+        size: bytes.byteLength,
+        etag: key,
+        httpEtag: `"${key}"`,
+        body: new ReadableStream({
+          start(controller) {
+            controller.enqueue(bytes);
+            controller.close();
+          },
+        }),
+      };
+    },
+  };
+  const env = makeEnv(bucket);
+
+  const firstManifest = await handleRequest(
+    new Request("https://xtoolbox.dev/manifests/stable/manifest.json"),
+    env,
+  );
+  assert.equal(firstManifest.status, 200);
+  const resolvedGen = firstManifest.headers.get("x-manifest-generation");
+  assert.equal(resolvedGen, genA);
+  assert.equal(
+    firstManifest.headers.get("cache-control"),
+    "public, max-age=60, must-revalidate, no-transform",
+  );
+  assert.equal(await firstManifest.text(), "manifest-a");
+
+  // Simulate atomic flip to generation B between client's manifest GET and signature GET.
+  store.set("manifests/stable/current.json", Buffer.from(pointerBody(genB, "0.2.0")));
+
+  const pinnedSig = await handleRequest(
+    new Request(
+      `https://xtoolbox.dev/manifests/stable/manifest.json.minisig?generation=${resolvedGen}`,
+    ),
+    env,
+  );
+  assert.equal(pinnedSig.status, 200);
+  assert.equal(pinnedSig.headers.get("x-manifest-generation"), genA);
+  assert.equal(
+    pinnedSig.headers.get("cache-control"),
+    "public, max-age=31536000, immutable, no-transform",
+  );
+  assert.equal(await pinnedSig.text(), "sig-a");
+
+  const nextManifest = await handleRequest(
+    new Request("https://xtoolbox.dev/manifests/stable/manifest.json"),
+    env,
+  );
+  assert.equal(nextManifest.status, 200);
+  assert.equal(nextManifest.headers.get("x-manifest-generation"), genB);
+  assert.equal(await nextManifest.text(), "manifest-b");
+
+  const badGenRes = await handleRequest(
+    new Request("https://xtoolbox.dev/manifests/stable/manifest.json.minisig?generation=not-hex"),
+    env,
+  );
+  assert.equal(badGenRes.status, 400);
+
+  const missingGenRes = await handleRequest(
+    new Request(
+      `https://xtoolbox.dev/manifests/stable/manifest.json.minisig?generation=${"0".repeat(64)}`,
+    ),
+    env,
+  );
+  assert.equal(missingGenRes.status, 404);
 });

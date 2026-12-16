@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use crate::atomic::{ensure_dir, remove_file_best_effort, write_atomic};
 use crate::manifest::{
     AssetSpec, Channel, ComponentId, MANIFEST_BYTES_MAX, MINISIG_BYTES_MAX, SignedManifest,
-    is_allowed_download_url, verify_and_parse_manifest,
+    is_allowed_download_url, is_valid_sha256_hex, verify_and_parse_manifest,
 };
 use crate::paths::ToolboxPaths;
 use crate::{CoreError, PRODUCT_NAME, TOOLBOX_VERSION, validate_version_str};
@@ -37,6 +37,9 @@ pub const DOWNLOAD_BUFFER_BYTES: usize = 65_536;
 
 /// Tolerate bursts of signals while bounding retries without I/O progress.
 pub(crate) const EINTR_RETRIES_MAX: usize = 64;
+
+const MANIFEST_GENERATION_HEADER: &str = "x-manifest-generation";
+const MANIFEST_GENERATION_RETRIES_MAX: u32 = 2;
 
 /// Retry a single I/O operation. A successful short transfer resets the budget.
 pub(crate) fn retry_interrupted<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
@@ -204,6 +207,15 @@ impl DownloadClient {
     ///
     /// Returns [`CoreError::DownloadFailed`] on disallowed URLs, HTTP errors, or oversized payloads.
     pub fn fetch_bytes_bounded(&self, url: &str, max_bytes: u64) -> Result<Vec<u8>, CoreError> {
+        self.fetch_bytes_with_generation(url, max_bytes)
+            .map(|(bytes, _generation_id)| bytes)
+    }
+
+    fn fetch_bytes_with_generation(
+        &self,
+        url: &str,
+        max_bytes: u64,
+    ) -> Result<(Vec<u8>, Option<String>), CoreError> {
         ensure_allowed_url(url, self.config.allow_loopback_http)?;
 
         let mut last_error = String::from("no attempts executed");
@@ -212,11 +224,10 @@ impl DownloadClient {
                 Ok(response) => {
                     let status = response.status().as_u16();
                     if status == 200 {
-                        return read_body_bounded(
-                            url,
-                            response.into_body().into_reader(),
-                            max_bytes,
-                        );
+                        let generation_id = extract_manifest_generation(response.headers());
+                        let bytes =
+                            read_body_bounded(url, response.into_body().into_reader(), max_bytes)?;
+                        return Ok((bytes, generation_id));
                     }
                     if is_fatal_client_status(status) {
                         return Err(CoreError::DownloadFailed {
@@ -246,7 +257,8 @@ impl DownloadClient {
         })
     }
 
-    /// Fetches `manifest_url` and `<manifest_url>.minisig`, verifies the Ed25519
+    /// Fetches `manifest_url` and `<manifest_url>.minisig`, pinning `.minisig` to the
+    /// server's `X-Manifest-Generation` header when present, verifies the Ed25519
     /// signature and schema v1, and atomically updates `CACHE/manifest.json*`.
     ///
     /// # Errors
@@ -259,24 +271,51 @@ impl DownloadClient {
         manifest_url: &str,
         public_key: &str,
     ) -> Result<SignedManifest, CoreError> {
-        let sig_url = format!("{manifest_url}.minisig");
-        let manifest_bytes = self.fetch_bytes_bounded(manifest_url, MANIFEST_BYTES_MAX)?;
-        let sig_bytes = self.fetch_bytes_bounded(&sig_url, MINISIG_BYTES_MAX)?;
-        let sig_text =
-            String::from_utf8(sig_bytes).map_err(|err| CoreError::ManifestSignatureInvalid {
-                message: format!("downloaded signature is not UTF-8: {err}"),
+        let mut last_sig_err: Option<CoreError> = None;
+        for attempt in 1..=MANIFEST_GENERATION_RETRIES_MAX {
+            let (manifest_bytes, manifest_gen) =
+                self.fetch_bytes_with_generation(manifest_url, MANIFEST_BYTES_MAX)?;
+            let sig_url = manifest_signature_url(manifest_url, manifest_gen.as_deref());
+            let (sig_bytes, sig_gen) =
+                self.fetch_bytes_with_generation(&sig_url, MINISIG_BYTES_MAX)?;
+            if let (Some(m_gen), Some(s_gen)) = (manifest_gen.as_deref(), sig_gen.as_deref())
+                && m_gen != s_gen
+                && attempt < MANIFEST_GENERATION_RETRIES_MAX
+            {
+                last_sig_err = Some(CoreError::ManifestSignatureInvalid {
+                    message: String::from("manifest generation changed while fetching signature"),
+                });
+                continue;
+            }
+            let sig_text = String::from_utf8(sig_bytes).map_err(|err| {
+                CoreError::ManifestSignatureInvalid {
+                    message: format!("downloaded signature is not UTF-8: {err}"),
+                }
             })?;
-
-        let verified = verify_and_parse_manifest(
-            &manifest_bytes,
-            &sig_text,
-            public_key,
-            self.config.allow_loopback_http,
-        )?;
-
-        self.check_manifest_channel(&verified)?;
-        cache_manifest_pair(paths, &manifest_bytes, sig_text.as_bytes())?;
-        Ok(verified)
+            match verify_and_parse_manifest(
+                &manifest_bytes,
+                &sig_text,
+                public_key,
+                self.config.allow_loopback_http,
+            ) {
+                Ok(verified) => {
+                    self.check_manifest_channel(&verified)?;
+                    cache_manifest_pair(paths, &manifest_bytes, sig_text.as_bytes())?;
+                    return Ok(verified);
+                }
+                Err(err @ CoreError::ManifestSignatureInvalid { .. })
+                    if manifest_gen.is_some() && attempt < MANIFEST_GENERATION_RETRIES_MAX =>
+                {
+                    last_sig_err = Some(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(
+            last_sig_err.unwrap_or_else(|| CoreError::ManifestSignatureInvalid {
+                message: String::from("manifest signature verification failed across retries"),
+            }),
+        )
     }
 
     /// Downloads `asset` into `CACHE/downloads/<component>-<version>.part` with
@@ -642,6 +681,24 @@ fn ensure_allowed_url(url: &str, allow_loopback_http: bool) -> Result<(), CoreEr
         });
     }
     Ok(())
+}
+
+fn extract_manifest_generation(headers: &ureq::http::HeaderMap) -> Option<String> {
+    let raw = headers
+        .get(MANIFEST_GENERATION_HEADER)?
+        .to_str()
+        .ok()?
+        .trim();
+    is_valid_sha256_hex(raw).then(|| raw.to_owned())
+}
+
+fn manifest_signature_url(manifest_url: &str, generation: Option<&str>) -> String {
+    match generation {
+        Some(generation_id) if !manifest_url.contains('?') && !manifest_url.contains('#') => {
+            format!("{manifest_url}.minisig?generation={generation_id}")
+        }
+        _ => format!("{manifest_url}.minisig"),
+    }
 }
 
 const fn is_fatal_client_status(status: u16) -> bool {
@@ -1025,16 +1082,17 @@ mod tests {
         assert!(matches!(err2, CoreError::ByteCountMismatch { .. }));
     }
 
-    fn serve_manifest(
+    fn build_signed_manifest_pair(
         kp: &minisign::KeyPair,
         channel: Channel,
-    ) -> (String, thread::JoinHandle<()>) {
+        version: &str,
+    ) -> (Vec<u8>, Vec<u8>) {
         let manifest_bytes = serde_json::to_vec(&serde_json::json!({
             "schema": 1,
             "channel": channel,
             "published_at": "2026-12-03T00:00:00Z",
             "xtoolbox": {
-                "version": "1.0.0",
+                "version": version,
                 "min_version_to_apply": "0.1.0-dev",
                 "assets": {}
             },
@@ -1050,34 +1108,107 @@ mod tests {
             None,
         )
         .unwrap()
-        .to_string();
+        .to_string()
+        .into_bytes();
+        (manifest_bytes, sig)
+    }
 
-        let m_body = manifest_bytes;
-        let s_body = sig.into_bytes();
+    fn http_ok_with_generation(body: &[u8], generation_id: Option<&str>) -> Vec<u8> {
+        let gen_line =
+            generation_id.map_or_default(|id| format!("X-Manifest-Generation: {id}\r\n"));
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{gen_line}Connection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(body);
+        response
+    }
+
+    fn serve_manifest(
+        kp: &minisign::KeyPair,
+        channel: Channel,
+    ) -> (String, thread::JoinHandle<()>) {
+        let (m_body, s_body) = build_signed_manifest_pair(kp, channel, "1.0.0");
         let (base_url, _hits, handle) = spawn_scripted_http(vec![
             Box::new(move |path, _| {
                 assert_eq!(path, "/manifest.json");
-                let mut r = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    m_body.len()
-                )
-                .into_bytes();
-                r.extend_from_slice(&m_body);
-                r
+                http_ok_with_generation(&m_body, None)
             }),
             Box::new(move |path, _| {
                 assert_eq!(path, "/manifest.json.minisig");
-                let mut r = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    s_body.len()
-                )
-                .into_bytes();
-                r.extend_from_slice(&s_body);
-                r
+                http_ok_with_generation(&s_body, None)
             }),
         ]);
 
         (format!("{base_url}/manifest.json"), handle)
+    }
+
+    #[test]
+    fn manifest_fetch_pins_signature_to_generation_and_recovers_on_mismatch() {
+        let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let pubkey = kp.pk.to_base64();
+        let gen_a = "a".repeat(64);
+        let gen_b = "b".repeat(64);
+        let (m1, s1) = build_signed_manifest_pair(&kp, Channel::Stable, "1.0.0");
+        let (m2, s2) = build_signed_manifest_pair(&kp, Channel::Stable, "2.0.0");
+
+        let dir = TempDir::new().unwrap();
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(dir.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        let client = test_client().with_manifest_channel(Channel::Stable);
+
+        let (first_manifest, first_sig) = (m1.clone(), s1);
+        let (pin_manifest_gen, pin_sig_gen) = (gen_a.clone(), gen_a.clone());
+        let expected_pinned = format!("/manifest.json.minisig?generation={gen_a}");
+        let (base_ok, _hits_ok, h_ok) = spawn_scripted_http(vec![
+            Box::new(move |path, _| {
+                assert_eq!(path, "/manifest.json");
+                http_ok_with_generation(&first_manifest, Some(&pin_manifest_gen))
+            }),
+            Box::new(move |path, _| {
+                assert_eq!(path, expected_pinned);
+                http_ok_with_generation(&first_sig, Some(&pin_sig_gen))
+            }),
+        ]);
+        let pinned = client
+            .fetch_and_verify_manifest(&paths, &format!("{base_ok}/manifest.json"), &pubkey)
+            .unwrap();
+        h_ok.join().unwrap();
+        assert_eq!(pinned.xtoolbox.version, "1.0.0");
+
+        let (stale_manifest_gen, next_sig_stale, retry_manifest_gen, retry_sig_gen) =
+            (gen_a, gen_b.clone(), gen_b.clone(), gen_b);
+        let (retry_manifest_body, stale_flip_sig, final_flip_sig) = (m2, s2.clone(), s2);
+        let (base_flip, hits_flip, h_flip) = spawn_scripted_http(vec![
+            Box::new(move |path, _| {
+                assert_eq!(path, "/manifest.json");
+                http_ok_with_generation(&m1, Some(&stale_manifest_gen))
+            }),
+            Box::new(move |_path, _| {
+                http_ok_with_generation(&stale_flip_sig, Some(&next_sig_stale))
+            }),
+            Box::new(move |path, _| {
+                assert_eq!(path, "/manifest.json");
+                http_ok_with_generation(&retry_manifest_body, Some(&retry_manifest_gen))
+            }),
+            Box::new(move |path, _| {
+                assert_eq!(
+                    path,
+                    format!("/manifest.json.minisig?generation={retry_sig_gen}")
+                );
+                http_ok_with_generation(&final_flip_sig, Some(&retry_sig_gen))
+            }),
+        ]);
+        let recovered = client
+            .fetch_and_verify_manifest(&paths, &format!("{base_flip}/manifest.json"), &pubkey)
+            .unwrap();
+        h_flip.join().unwrap();
+        assert_eq!(hits_flip.load(Ordering::SeqCst), 4);
+        assert_eq!(recovered.xtoolbox.version, "2.0.0");
     }
 
     #[test]

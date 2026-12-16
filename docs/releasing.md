@@ -292,7 +292,9 @@ XTOOLBOX_SKIP_SETUP=1 \
      stages all four desktop tarballs, then invokes the built binary with
      `XTOOLBOX_MINISIGN_SECRET_KEY`, `--require-production-pubkey`,
      `verify-release --use-production-pubkey --verify-binary-format --require-static-linux`,
-     `sign-desktop --version <ver> --require-production-pubkey --require-all-targets`,
+     `sign-desktop --version <ver> --require-production-pubkey --require-all-targets`
+     (which requires an absent or empty `--out-dir` and stages/self-verifies
+     before committing),
      and `verify-desktop --expected-version <ver> --use-production-pubkey --require-all-targets`
      against compiled-in `PRODUCTION_MINISIGN_PUBKEY`, and uploads both verified
      `release-bundle` and `desktop-bundle` artifacts. `release/components.template.json`
@@ -463,7 +465,9 @@ and the cookieless EU PostHog reverse proxy (`/e/*`).
   (`releases/<version>/*` + `manifests/<channel>/generations/<sha256>/manifest.json{.minisig}`
   -> `install.sh` -> atomic `manifests/<channel>/current.json` generation pointer
   -> `releases/<channel>/latest`) and purges only the mutable URLs from
-  Cloudflare edge cache.
+  Cloudflare edge cache; the Worker serves `X-Manifest-Generation` and supports
+  immutable `?generation=<sha256>` retrieval so clients pin `manifest.json.minisig`
+  to the exact fetched manifest generation.
 
 ### Live Verification After First Publish
 

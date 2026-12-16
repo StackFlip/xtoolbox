@@ -358,10 +358,10 @@ function buildObjectHeaders(route, size, strongEtag, extra = {}) {
   return headers;
 }
 
-function evaluateConditionals(request, strongEtag, cacheControl) {
+function evaluateConditionals(request, strongEtag, cacheControl, extraHeaders = {}) {
   const ifMatch = request.headers.get("if-match");
   if (ifMatch !== null && !matchesIfMatch(ifMatch, strongEtag)) {
-    const extra = strongEtag ? { etag: strongEtag } : {};
+    const extra = strongEtag ? { etag: strongEtag, ...extraHeaders } : extraHeaders;
     return errorResponse(412, "precondition failed", extra);
   }
   const ifNoneMatch = request.headers.get("if-none-match");
@@ -369,6 +369,7 @@ function evaluateConditionals(request, strongEtag, cacheControl) {
     const headers = new Headers({
       "cache-control": cacheControl,
       "x-content-type-options": "nosniff",
+      ...extraHeaders,
     });
     if (strongEtag) {
       headers.set("etag", strongEtag);
@@ -378,14 +379,27 @@ function evaluateConditionals(request, strongEtag, cacheControl) {
   return null;
 }
 
-async function resolveActiveManifestKey(bucket, route) {
+async function resolveActiveManifestKey(bucket, route, url) {
   if (!route.manifestChannel) {
-    return { key: route.key };
+    return { key: route.key, cacheControl: route.cacheControl, generation: null };
+  }
+  const requestedGen = url.searchParams.get("generation");
+  if (requestedGen !== null) {
+    if (!GENERATION_HEX_RE.test(requestedGen)) {
+      return { error: errorResponse(400, "invalid manifest generation") };
+    }
+    const filename =
+      route.manifestRole === "manifest" ? "manifest.json" : "manifest.json.minisig";
+    return {
+      key: `manifests/${route.manifestChannel}/generations/${requestedGen}/${filename}`,
+      cacheControl: IMMUTABLE_CACHE_CONTROL,
+      generation: requestedGen,
+    };
   }
   const pointerKey = `manifests/${route.manifestChannel}/current.json`;
   const pointerObj = await bucket.get(pointerKey);
   if (!pointerObj) {
-    return { key: route.key };
+    return { key: route.key, cacheControl: route.cacheControl, generation: null };
   }
   if (
     (typeof pointerObj.size === "number" && pointerObj.size > MAX_MANIFEST_POINTER_BYTES) ||
@@ -411,6 +425,9 @@ async function resolveActiveManifestKey(bucket, route) {
     Array.isArray(parsed) ||
     parsed.schema !== 1 ||
     parsed.channel !== route.manifestChannel ||
+    typeof parsed.version !== "string" ||
+    !VERSION_RE.test(parsed.version) ||
+    parsed.version.includes("..") ||
     typeof parsed.generation !== "string" ||
     !GENERATION_HEX_RE.test(parsed.generation)
   ) {
@@ -418,16 +435,17 @@ async function resolveActiveManifestKey(bucket, route) {
   }
   const expectedManifestKey = `manifests/${route.manifestChannel}/generations/${parsed.generation}/manifest.json`;
   const expectedSigKey = `manifests/${route.manifestChannel}/generations/${parsed.generation}/manifest.json.minisig`;
-  if (
-    (parsed.manifest_key !== undefined && parsed.manifest_key !== expectedManifestKey) ||
-    (parsed.signature_key !== undefined && parsed.signature_key !== expectedSigKey)
-  ) {
+  if (parsed.manifest_key !== expectedManifestKey || parsed.signature_key !== expectedSigKey) {
     return { error: errorResponse(500, "invalid manifest generation pointer") };
   }
-  return { key: route.manifestRole === "manifest" ? expectedManifestKey : expectedSigKey };
+  return {
+    key: route.manifestRole === "manifest" ? expectedManifestKey : expectedSigKey,
+    cacheControl: route.cacheControl,
+    generation: parsed.generation,
+  };
 }
 
-async function handleR2Request(request, env, route) {
+async function handleR2Request(request, env, route, url) {
   if (request.method !== "GET" && request.method !== "HEAD") {
     return errorResponse(405, "method not allowed", { allow: "GET, HEAD" });
   }
@@ -435,11 +453,15 @@ async function handleR2Request(request, env, route) {
   if (!bucket) {
     return errorResponse(500, "R2 bucket binding RELEASES_BUCKET is missing");
   }
-  const resolvedKey = await resolveActiveManifestKey(bucket, route);
+  const resolvedKey = await resolveActiveManifestKey(bucket, route, url);
   if (resolvedKey.error) {
     return resolvedKey.error;
   }
   const objectKey = resolvedKey.key;
+  const effectiveRoute = { ...route, cacheControl: resolvedKey.cacheControl };
+  const genExtra = resolvedKey.generation
+    ? { "x-manifest-generation": resolvedKey.generation }
+    : {};
 
   const rangeHeader = request.headers.get("range");
   const ifMatchHeader = request.headers.get("if-match");
@@ -456,14 +478,19 @@ async function handleR2Request(request, env, route) {
       expectedHeadEtag = head.etag;
     }
     const strongEtag = formatStrongEtag(head);
-    const conditionalResponse = evaluateConditionals(request, strongEtag, route.cacheControl);
+    const conditionalResponse = evaluateConditionals(
+      request,
+      strongEtag,
+      effectiveRoute.cacheControl,
+      genExtra,
+    );
     if (conditionalResponse) {
       return conditionalResponse;
     }
     if (request.method === "HEAD") {
       return new Response(null, {
         status: 200,
-        headers: buildObjectHeaders(route, head.size, strongEtag),
+        headers: buildObjectHeaders(effectiveRoute, head.size, strongEtag, genExtra),
       });
     }
 
@@ -501,8 +528,9 @@ async function handleR2Request(request, env, route) {
           const objEtag = formatStrongEtag(obj) ?? strongEtag;
           return new Response(obj.body, {
             status: 206,
-            headers: buildObjectHeaders(route, length, objEtag, {
+            headers: buildObjectHeaders(effectiveRoute, length, objEtag, {
               "content-range": `bytes ${parsed.start}-${parsed.end}/${head.size}`,
+              ...genExtra,
             }),
           });
         }
@@ -523,7 +551,12 @@ async function handleR2Request(request, env, route) {
   }
   const strongEtag = formatStrongEtag(obj);
   if (hasConditionals) {
-    const conditionalResponse = evaluateConditionals(request, strongEtag, route.cacheControl);
+    const conditionalResponse = evaluateConditionals(
+      request,
+      strongEtag,
+      effectiveRoute.cacheControl,
+      genExtra,
+    );
     if (conditionalResponse) {
       await obj.body.cancel();
       return conditionalResponse;
@@ -531,7 +564,7 @@ async function handleR2Request(request, env, route) {
   }
   return new Response(obj.body, {
     status: 200,
-    headers: buildObjectHeaders(route, obj.size, strongEtag),
+    headers: buildObjectHeaders(effectiveRoute, obj.size, strongEtag, genExtra),
   });
 }
 
@@ -658,7 +691,7 @@ export async function handleRequest(request, env, { fetchImpl = fetch } = {}) {
   if (route.kind === "posthog") {
     return handlePosthogProxy(request, env, route, url, fetchImpl);
   }
-  return handleR2Request(request, env, route);
+  return handleR2Request(request, env, route, url);
 }
 
 export default {

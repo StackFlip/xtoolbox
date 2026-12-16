@@ -1438,8 +1438,18 @@ fn build_promoted_rel_files(tarballs: &[DiscoveredTarball]) -> Vec<PathBuf> {
     rel_files
 }
 
+pub(crate) fn strip_trailing_dot_and_slashes(path: &Path) -> PathBuf {
+    let normalized: PathBuf = path.components().collect();
+    if normalized.as_os_str().is_empty() {
+        path.to_path_buf()
+    } else {
+        normalized
+    }
+}
+
 fn path_exists_strict(path: &Path) -> Result<bool, ReleaseError> {
-    match fs::symlink_metadata(path) {
+    let normalized = strip_trailing_dot_and_slashes(path);
+    match fs::symlink_metadata(&normalized) {
         Ok(_) => Ok(true),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err(ReleaseError::io("stat promoted path", path, &err)),
@@ -1447,7 +1457,8 @@ fn path_exists_strict(path: &Path) -> Result<bool, ReleaseError> {
 }
 
 fn stat_existing_dest(dest: &Path) -> Result<bool, ReleaseError> {
-    match fs::symlink_metadata(dest) {
+    let normalized = strip_trailing_dot_and_slashes(dest);
+    match fs::symlink_metadata(&normalized) {
         Ok(meta) if meta.file_type().is_symlink() => Err(ReleaseError::PathUnsafe {
             path: dest.to_path_buf(),
             reason: String::from("refusing symlink at promoted destination file"),
@@ -1471,7 +1482,8 @@ fn preflight_existing_dir_commit(
     out_channel_dir: &Path,
     rel_files: &[PathBuf],
 ) -> Result<(), ReleaseError> {
-    let out_meta = fs::symlink_metadata(out_dir)
+    let normalized_out = strip_trailing_dot_and_slashes(out_dir);
+    let out_meta = fs::symlink_metadata(&normalized_out)
         .map_err(|err| ReleaseError::io("stat promoted output directory", out_dir, &err))?;
     if out_meta.file_type().is_symlink() || !out_meta.is_dir() {
         return Err(ReleaseError::PathUnsafe {
@@ -1479,7 +1491,8 @@ fn preflight_existing_dir_commit(
             reason: String::from("promoted output path must be a directory"),
         });
     }
-    match fs::symlink_metadata(out_channel_dir) {
+    let normalized_channel = strip_trailing_dot_and_slashes(out_channel_dir);
+    match fs::symlink_metadata(&normalized_channel) {
         Ok(meta) if meta.file_type().is_symlink() => {
             return Err(ReleaseError::PathUnsafe {
                 path: out_channel_dir.to_path_buf(),
@@ -1503,7 +1516,7 @@ fn preflight_existing_dir_commit(
         }
     }
     for rel in rel_files {
-        let _exists = stat_existing_dest(&out_dir.join(rel))?;
+        let _exists = stat_existing_dest(&normalized_out.join(rel))?;
     }
     Ok(())
 }
@@ -1921,7 +1934,8 @@ fn check_writable_target(path: &Path, force: bool) -> Result<(), ReleaseError> {
 }
 
 fn refuse_symlink_if_present(path: &Path, label: &str) -> Result<(), ReleaseError> {
-    match fs::symlink_metadata(path) {
+    let normalized = strip_trailing_dot_and_slashes(path);
+    match fs::symlink_metadata(&normalized) {
         Ok(meta) if meta.file_type().is_symlink() => Err(ReleaseError::PathUnsafe {
             path: path.to_path_buf(),
             reason: format!("refusing symlink at {label}"),
