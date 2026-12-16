@@ -399,7 +399,7 @@ impl AppShellWindow {
     pub(super) fn select_section(&mut self, section: NavSection, cx: &mut Context<'_, Self>) {
         self.active_section = section;
         if section == NavSection::Simulators {
-            self.trigger_simulators_refresh(cx);
+            self.trigger_simulators_refresh(false, cx);
         }
         cx.notify();
     }
@@ -567,6 +567,7 @@ impl AppShellWindow {
         cx: &mut Context<'_, Self>,
     ) {
         self.daemon_state = DaemonConnectionState::Connecting;
+        self.sim_ui.invalidate_for_daemon_reconnect();
         let request_gen = self.daemon_connect_generation.wrapping_add(1);
         self.daemon_connect_generation = request_gen;
         let client = self.daemon_client.clone();
@@ -610,11 +611,9 @@ impl AppShellWindow {
         self.daemon_state = next_state;
         if connected {
             self.try_reconcile_startup(StartupSyncSignal::SnapshotArrived);
-            if self.active_section == NavSection::Simulators
-                || matches!(self.sim_ui.load_state, SimulatorsLoadState::Idle)
-            {
-                self.trigger_simulators_refresh(cx);
-            }
+            self.trigger_simulators_refresh(true, cx);
+        } else {
+            self.sim_ui.invalidate_for_daemon_reconnect();
         }
         cx.notify();
     }
@@ -803,11 +802,13 @@ impl AppShellWindow {
     }
 
     fn section_badge(&self, section: NavSection) -> Option<String> {
+        let live_sim_devices = matches!(self.sim_ui.load_state, SimulatorsLoadState::Ready)
+            .then_some(self.sim_ui.devices.len());
         compute_section_badge(
             section,
             self.daemon_snapshot(),
             self.updatable_components.len(),
-            self.sim_ui.devices.len(),
+            live_sim_devices,
         )
     }
 
@@ -1071,18 +1072,14 @@ fn compute_section_badge(
     section: NavSection,
     snap: Option<&crate::daemon::DaemonShellSnapshot>,
     updates_available: usize,
-    sim_device_count: usize,
+    live_sim_devices: Option<usize>,
 ) -> Option<String> {
     match section {
         NavSection::Components => (updates_available > 0).then(|| updates_available.to_string()),
-        NavSection::Simulators => {
-            if sim_device_count > 0 {
-                Some(sim_device_count.to_string())
-            } else {
-                snap.filter(|data| !data.prepared_runtimes.is_empty())
-                    .map(|data| data.prepared_runtimes.len().to_string())
-            }
-        }
+        NavSection::Simulators => snap
+            .and(live_sim_devices)
+            .filter(|count| *count > 0)
+            .map(|count| count.to_string()),
         NavSection::AppleStore => snap
             .filter(|data| !data.apple_artifacts.is_empty())
             .map(|data| data.apple_artifacts.len().to_string()),
@@ -1150,19 +1147,27 @@ mod tests {
         let mut snap = test_shell_snapshot();
 
         assert_eq!(
-            compute_section_badge(NavSection::Components, Some(&snap), 0, 0),
+            compute_section_badge(NavSection::Components, Some(&snap), 0, Some(0)),
             None
         );
         assert_eq!(
-            compute_section_badge(NavSection::Components, Some(&snap), 2, 0),
+            compute_section_badge(NavSection::Components, Some(&snap), 2, Some(0)),
             Some(String::from("2"))
         );
         assert_eq!(
-            compute_section_badge(NavSection::Simulators, Some(&snap), 0, 0),
+            compute_section_badge(NavSection::Simulators, Some(&snap), 0, Some(0)),
             None
         );
         assert_eq!(
-            compute_section_badge(NavSection::AppleStore, Some(&snap), 0, 0),
+            compute_section_badge(NavSection::Simulators, Some(&snap), 0, None),
+            None
+        );
+        assert_eq!(
+            compute_section_badge(NavSection::Simulators, None, 0, Some(4)),
+            None
+        );
+        assert_eq!(
+            compute_section_badge(NavSection::AppleStore, Some(&snap), 0, Some(0)),
             None
         );
 
@@ -1183,15 +1188,15 @@ mod tests {
             prefix_dir: PathBuf::from("/tmp/prefix"),
         });
         assert_eq!(
-            compute_section_badge(NavSection::AppleStore, Some(&snap), 0, 0),
+            compute_section_badge(NavSection::AppleStore, Some(&snap), 0, Some(0)),
             Some(String::from("1"))
         );
         assert_eq!(
-            compute_section_badge(NavSection::Simulators, Some(&snap), 0, 0),
-            Some(String::from("1"))
+            compute_section_badge(NavSection::Simulators, Some(&snap), 0, Some(0)),
+            None
         );
         assert_eq!(
-            compute_section_badge(NavSection::Simulators, Some(&snap), 0, 4),
+            compute_section_badge(NavSection::Simulators, Some(&snap), 0, Some(4)),
             Some(String::from("4"))
         );
     }

@@ -5,8 +5,10 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use gpui_kit::component::Icon;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::{
     AnyElement, ClipboardItem, Div, Entity, FontWeight, Hsla, SharedString, Window, div,
@@ -18,28 +20,29 @@ use xtoolbox_core::xsim::ContainerEngine;
 
 use crate::daemon::{
     DaemonClient, DaemonConnectionState, DaemonShellSnapshot, SimPoolStatusPayload,
-    SimRuntimeSummary,
+    SimRuntimeSummary, is_ios_runtime, runtime_supports_device_type,
 };
 use crate::setup_flow::should_show_resume_setup_banner;
 use crate::theme::cupertino::CupertinoTokens;
 use crate::theme::icons::AppIcon;
 use crate::ui::cupertino_controls::{
-    CupertinoButtonLabel, CupertinoButtonSize, CupertinoButtonVariant, cupertino_button,
-    cupertino_inline_error, cupertino_pill, cupertino_segment_button, cupertino_segmented_bar,
-    cupertino_settings_group, cupertino_settings_row, cupertino_tinted_button, metadata_row,
-    mono_code_chip, section_heading,
+    CupertinoButtonLabel, CupertinoButtonSize, CupertinoButtonVariant, command_drawer_well,
+    cupertino_button, cupertino_inline_error, cupertino_pill, cupertino_segment_button,
+    cupertino_segmented_bar, cupertino_settings_group, cupertino_settings_row,
+    cupertino_tinted_button, metadata_row, mono_code_chip, section_heading,
 };
 use crate::ui::nav::NavSection;
 use crate::ui::shell_view::{AppShellWindow, should_apply_generation};
 
 const SIM_NAME_LEN_MAX: usize = 128;
 
-/// Built-in simulator device presets shown in the New Simulator creator.
+const DEFAULT_SIM_DEVICE_PRESET: (&str, &str) = (
+    "iPhone 17e",
+    "com.apple.CoreSimulator.SimDeviceType.iPhone-17e",
+);
+
 const SIM_DEVICE_PRESETS: [(&str, &str); 3] = [
-    (
-        "iPhone 17e",
-        "com.apple.CoreSimulator.SimDeviceType.iPhone-17e",
-    ),
+    DEFAULT_SIM_DEVICE_PRESET,
     (
         "iPhone 16 Pro",
         "com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro",
@@ -49,6 +52,8 @@ const SIM_DEVICE_PRESETS: [(&str, &str); 3] = [
         "com.apple.CoreSimulator.SimDeviceType.iPad-Air-11-inch-M3",
     ),
 ];
+
+static SCREENSHOT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Current async fetch state for `sim.devices` and `sim.runtimes`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -90,11 +95,10 @@ impl PendingSimAction {
     }
 }
 
-/// Pending confirmation banner payload for Erase / Delete.
+/// Pending confirmation payload for inline Erase / Delete approval.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PendingSimConfirm {
     pub(crate) udid: String,
-    pub(crate) name: String,
     pub(crate) action: PendingSimAction,
 }
 
@@ -116,6 +120,16 @@ pub(super) enum SimDeviceOp {
     Viewer,
 }
 
+/// Normalized lifecycle phase governing row actions and confirmation eligibility.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SimDevicePhase {
+    Unavailable,
+    Booted,
+    Standby,
+    Shutdown,
+    Transitional,
+}
+
 /// Classification for simulator backend unavailability messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SimUnavailableKind {
@@ -123,13 +137,15 @@ pub(crate) enum SimUnavailableKind {
     BackendError,
 }
 
-/// UI state owned by the **Workspace / Simulators** view.
+/// UI state owned by the **Workspace / Simulators** view (`<= 2` bools).
 #[derive(Debug)]
 pub(crate) struct SimulatorsUiState {
     pub(super) load_state: SimulatorsLoadState,
     pub(super) load_generation: u64,
+    pub(super) refreshing: bool,
     pub(super) devices: Vec<SimDeviceSummary>,
     pub(super) runtimes: Vec<SimRuntimeSummary>,
+    pub(super) runtimes_error: Option<String>,
     pub(super) pool: Option<SimPoolStatusPayload>,
     pub(super) busy_action: Option<ActiveSimAction>,
     pub(super) pending_confirm: Option<PendingSimConfirm>,
@@ -153,8 +169,10 @@ impl SimulatorsUiState {
         Self {
             load_state: SimulatorsLoadState::Idle,
             load_generation: 0,
+            refreshing: false,
             devices: Vec::new(),
             runtimes: Vec::new(),
+            runtimes_error: None,
             pool: None,
             busy_action: None,
             pending_confirm: None,
@@ -166,6 +184,26 @@ impl SimulatorsUiState {
             new_device_name_input,
             open_url_input,
         }
+    }
+
+    /// Bumps generation and resets inventory when the daemon reconnects or goes offline.
+    pub(super) fn invalidate_for_daemon_reconnect(&mut self) {
+        self.load_generation = self.load_generation.wrapping_add(1);
+        self.refreshing = false;
+        self.load_state = SimulatorsLoadState::Idle;
+        self.devices.clear();
+        self.runtimes.clear();
+        self.runtimes_error = None;
+        self.pool = None;
+        self.pending_confirm = None;
+        self.open_url_udid = None;
+        self.create_open = false;
+        self.selected_runtime_id = None;
+    }
+
+    /// Returns `true` while any simulator mutation or inventory refresh is in flight.
+    pub(super) const fn is_locked(&self) -> bool {
+        self.busy_action.is_some() || self.refreshing
     }
 }
 
@@ -181,6 +219,7 @@ struct DeviceRowView<'a> {
     platform: SimHostPlatform,
     actions_locked: bool,
     url_editor_open: bool,
+    confirm_action: Option<PendingSimAction>,
     show_divider: bool,
 }
 
@@ -201,13 +240,17 @@ struct SimHeaderSummary {
 
 impl AppShellWindow {
     /// Refreshes simulator devices, runtimes, and Linux pool status over `STATE/rpc.sock`.
-    pub(super) fn trigger_simulators_refresh(&mut self, cx: &mut Context<'_, Self>) {
-        let request_gen = self.sim_ui.load_generation.wrapping_add(1);
-        self.sim_ui.load_generation = request_gen;
+    pub(super) fn trigger_simulators_refresh(&mut self, force: bool, cx: &mut Context<'_, Self>) {
+        if !force && self.sim_ui.is_locked() {
+            return;
+        }
         let Some(snap) = self.daemon_snapshot() else {
             return;
         };
         let is_macos = snap.doctor.os == "macos";
+        let request_gen = self.sim_ui.load_generation.wrapping_add(1);
+        self.sim_ui.load_generation = request_gen;
+        self.sim_ui.refreshing = true;
         if !matches!(self.sim_ui.load_state, SimulatorsLoadState::Ready) {
             self.sim_ui.load_state = SimulatorsLoadState::Loading;
         }
@@ -237,10 +280,12 @@ impl AppShellWindow {
         &mut self,
         result: Result<crate::daemon::SimSnapshotPayload, String>,
     ) {
+        self.sim_ui.refreshing = false;
         match result {
             Ok(snapshot) => {
                 self.sim_ui.devices = snapshot.devices;
                 self.sim_ui.runtimes = snapshot.runtimes;
+                self.sim_ui.runtimes_error = snapshot.runtimes_error;
                 self.sim_ui.pool = snapshot.pool;
                 self.sim_ui.load_state = SimulatorsLoadState::Ready;
                 reconcile_sim_targets_after_refresh(
@@ -248,12 +293,9 @@ impl AppShellWindow {
                     &mut self.sim_ui.pending_confirm,
                     &mut self.sim_ui.open_url_udid,
                 );
+                let available_ios = creator_ios_runtimes(&self.sim_ui.runtimes);
                 if let Some(selected_rt) = self.sim_ui.selected_runtime_id.as_deref()
-                    && !self
-                        .sim_ui
-                        .runtimes
-                        .iter()
-                        .any(|rt| rt.available && rt.identifier == selected_rt)
+                    && !available_ios.iter().any(|rt| rt.identifier == selected_rt)
                 {
                     self.sim_ui.selected_runtime_id = None;
                 }
@@ -261,10 +303,12 @@ impl AppShellWindow {
             Err(err) => {
                 self.sim_ui.devices.clear();
                 self.sim_ui.runtimes.clear();
+                self.sim_ui.runtimes_error = None;
                 self.sim_ui.pool = None;
                 self.sim_ui.pending_confirm = None;
                 self.sim_ui.open_url_udid = None;
                 self.sim_ui.create_open = false;
+                self.sim_ui.selected_runtime_id = None;
                 self.sim_ui.load_state = SimulatorsLoadState::Unavailable(err);
             }
         }
@@ -278,12 +322,10 @@ impl AppShellWindow {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if self.sim_ui.busy_action.is_some() {
+        if self.sim_ui.is_locked() {
             return;
         }
-        if matches!(op, SimDeviceOp::Erase | SimDeviceOp::Delete) {
-            self.sim_ui.pending_confirm = None;
-        }
+        self.sim_ui.pending_confirm = None;
         self.sim_ui.busy_action = Some(ActiveSimAction { label });
         let client = self.daemon_client.clone();
         cx.spawn_in(window, async move |this, cx| {
@@ -311,13 +353,41 @@ impl AppShellWindow {
             Ok(msg) => {
                 Self::push_status_toast(window, cx, true, "Simulator", msg);
                 if !matches!(op, SimDeviceOp::Viewer) {
-                    self.trigger_simulators_refresh(cx);
-                    self.trigger_daemon_connect(false, cx);
+                    self.trigger_simulators_refresh(true, cx);
                 }
             }
             Err(err) => Self::push_status_toast(window, cx, false, "Simulator", err),
         }
         cx.notify();
+    }
+
+    fn confirm_pending_sim_action(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Some(confirm) = self.sim_ui.pending_confirm.clone() else {
+            return;
+        };
+        let eligible = self
+            .sim_ui
+            .devices
+            .iter()
+            .find(|dev| dev.udid == confirm.udid)
+            .is_some_and(|dev| is_device_eligible_for_confirm(dev, confirm.action));
+        if !eligible {
+            self.sim_ui.pending_confirm = None;
+            Self::push_status_toast(
+                window,
+                cx,
+                false,
+                "Simulator",
+                String::from("Simulator state changed; action cancelled."),
+            );
+            cx.notify();
+            return;
+        }
+        let op = match confirm.action {
+            PendingSimAction::Erase => SimDeviceOp::Erase,
+            PendingSimAction::Delete => SimDeviceOp::Delete,
+        };
+        self.trigger_sim_device_action(confirm.udid, confirm.action.busy_label(), op, window, cx);
     }
 
     /// Submits the inline Create Simulator form via `sim.create`.
@@ -326,7 +396,7 @@ impl AppShellWindow {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if !self.sim_ui.create_open || self.sim_ui.busy_action.is_some() {
+        if !self.sim_ui.create_open || self.sim_ui.is_locked() {
             return;
         }
         let raw_name = self
@@ -346,7 +416,7 @@ impl AppShellWindow {
         let (_, device_type) = SIM_DEVICE_PRESETS
             .get(self.sim_ui.selected_device_type_idx)
             .copied()
-            .unwrap_or(SIM_DEVICE_PRESETS[0]);
+            .unwrap_or(DEFAULT_SIM_DEVICE_PRESET);
         let runtime = self.sim_ui.selected_runtime_id.clone();
         self.sim_ui.busy_action = Some(ActiveSimAction {
             label: "Creating simulator…",
@@ -384,8 +454,7 @@ impl AppShellWindow {
                     .new_device_name_input
                     .update(cx, |input, cx| input.set_value("", window, cx));
                 Self::push_status_toast(window, cx, true, "Simulator", msg);
-                self.trigger_simulators_refresh(cx);
-                self.trigger_daemon_connect(false, cx);
+                self.trigger_simulators_refresh(true, cx);
             }
             Err(err) => Self::push_status_toast(window, cx, false, "New Simulator", err),
         }
@@ -398,11 +467,16 @@ impl AppShellWindow {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if self.sim_ui.busy_action.is_some() {
+        if self.sim_ui.is_locked() {
             return;
         }
-        let output_path =
-            build_screenshot_output_path(self.launch.paths.cache_dir(), &udid, unix_now_secs());
+        let seq = SCREENSHOT_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+        let output_path = build_screenshot_output_path(
+            self.launch.paths.cache_dir(),
+            &udid,
+            unix_now_secs(),
+            seq,
+        );
         self.sim_ui.busy_action = Some(ActiveSimAction {
             label: "Capturing screenshot…",
         });
@@ -440,7 +514,7 @@ impl AppShellWindow {
 
     /// Submits the inline Open URL input for the selected booted simulator.
     pub(super) fn submit_open_url(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        if self.sim_ui.busy_action.is_some() {
+        if self.sim_ui.is_locked() {
             return;
         }
         let Some(udid) = self.sim_ui.open_url_udid.clone() else {
@@ -462,22 +536,27 @@ impl AppShellWindow {
                 })
                 .await;
             drop(this.update_in(cx, |shell, window, cx| {
-                shell.sim_ui.busy_action = None;
-                match res {
-                    Ok(msg) => {
-                        shell.sim_ui.open_url_udid = None;
-                        shell
-                            .sim_ui
-                            .open_url_input
-                            .update(cx, |input, cx| input.set_value("", window, cx));
-                        Self::push_status_toast(window, cx, true, "Simulator", msg);
-                    }
-                    Err(err) => Self::push_status_toast(window, cx, false, "Open URL", err),
-                }
-                cx.notify();
+                shell.finish_open_url(res, window, cx);
             }));
         })
         .detach();
+        cx.notify();
+    }
+
+    fn finish_open_url(
+        &mut self,
+        res: Result<String, String>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.sim_ui.busy_action = None;
+        match res {
+            Ok(msg) => {
+                self.close_sim_url_editor(window, cx);
+                Self::push_status_toast(window, cx, true, "Simulator", msg);
+            }
+            Err(err) => Self::push_status_toast(window, cx, false, "Open URL", err),
+        }
         cx.notify();
     }
 
@@ -487,7 +566,7 @@ impl AppShellWindow {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if self.sim_ui.busy_action.is_some() {
+        if self.sim_ui.is_locked() {
             return;
         }
         self.sim_ui.busy_action = Some(ActiveSimAction {
@@ -500,27 +579,120 @@ impl AppShellWindow {
                 .spawn(async move { client.engine_set(engine).map_err(|err| err.to_string()) })
                 .await;
             drop(this.update_in(cx, |shell, window, cx| {
-                shell.sim_ui.busy_action = None;
-                match res {
-                    Ok(saved) => {
-                        Self::push_status_toast(
-                            window,
-                            cx,
-                            true,
-                            "Container Engine",
-                            format!("Selected {} for Linux simulator runs.", engine_label(saved)),
-                        );
-                        shell.trigger_daemon_connect(false, cx);
-                    }
-                    Err(err) => {
-                        Self::push_status_toast(window, cx, false, "Container Engine", err);
-                    }
-                }
-                cx.notify();
+                shell.finish_container_engine_update(res, window, cx);
             }));
         })
         .detach();
         cx.notify();
+    }
+
+    fn finish_container_engine_update(
+        &mut self,
+        res: Result<ContainerEngine, String>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.sim_ui.busy_action = None;
+        match res {
+            Ok(saved) => {
+                if let DaemonConnectionState::Connected(ref mut snap) = self.daemon_state {
+                    snap.status.container_engine = Some(saved.as_str().to_owned());
+                }
+                self.setup_ui.selected_engine = saved;
+                Self::push_status_toast(
+                    window,
+                    cx,
+                    true,
+                    "Container Engine",
+                    format!("Selected {} for Linux simulator runs.", engine_label(saved)),
+                );
+            }
+            Err(err) => {
+                Self::push_status_toast(window, cx, false, "Container Engine", err);
+            }
+        }
+        cx.notify();
+    }
+
+    fn open_sim_creator(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.sim_ui.create_open = true;
+        self.sim_ui.pending_confirm = None;
+        self.close_sim_url_editor(window, cx);
+        self.sim_ui
+            .new_device_name_input
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    fn close_sim_url_editor(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.sim_ui.open_url_udid = None;
+        self.sim_ui
+            .open_url_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+    }
+
+    fn open_sim_url_editor(
+        &mut self,
+        udid: String,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let same = self.sim_ui.open_url_udid.as_deref() == Some(udid.as_str());
+        self.close_sim_url_editor(window, cx);
+        self.sim_ui.create_open = false;
+        self.sim_ui.pending_confirm = None;
+        if !same {
+            self.sim_ui.open_url_udid = Some(udid);
+            self.sim_ui
+                .open_url_input
+                .update(cx, |input, cx| input.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    fn arm_sim_confirm(
+        &mut self,
+        confirm: PendingSimConfirm,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.sim_ui.create_open = false;
+        self.close_sim_url_editor(window, cx);
+        self.sim_ui.pending_confirm = Some(confirm);
+        cx.notify();
+    }
+
+    /// Handles `Escape` inside the Simulators workspace tab.
+    pub(super) fn dismiss_simulators_interaction(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        if self.sim_ui.pending_confirm.is_some() {
+            self.sim_ui.pending_confirm = None;
+            cx.notify();
+            return true;
+        }
+        if self.sim_ui.open_url_udid.is_some() {
+            self.close_sim_url_editor(window, cx);
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+            return true;
+        }
+        if self.sim_ui.create_open {
+            self.sim_ui.create_open = false;
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    fn selected_creator_runtime(&self) -> Option<&SimRuntimeSummary> {
+        let selected = self.sim_ui.selected_runtime_id.as_deref()?;
+        creator_ios_runtimes(&self.sim_ui.runtimes)
+            .into_iter()
+            .find(|rt| rt.identifier == selected)
     }
 
     /// Renders the **Workspace / Simulators** page.
@@ -544,9 +716,6 @@ impl AppShellWindow {
             }
             DaemonConnectionState::Connected(snap) => {
                 page = page.child(self.render_simulators_header_card(snap, tokens, cx));
-                if let Some(confirm) = self.sim_ui.pending_confirm.as_ref() {
-                    page = page.child(self.render_pending_confirm_banner(confirm, tokens, cx));
-                }
                 if self.sim_ui.create_open
                     && matches!(self.sim_ui.load_state, SimulatorsLoadState::Ready)
                 {
@@ -577,7 +746,7 @@ impl AppShellWindow {
             is_macos,
             tokens,
         );
-        let actions = self.render_simulators_header_actions(is_macos, tokens, cx);
+        let actions = self.render_simulators_header_actions(tokens, cx);
         let text_col = div()
             .flex()
             .flex_col()
@@ -638,15 +807,15 @@ impl AppShellWindow {
 
     fn render_simulators_header_actions(
         &self,
-        is_macos: bool,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
         let ready = matches!(self.sim_ui.load_state, SimulatorsLoadState::Ready);
-        let loading = matches!(self.sim_ui.load_state, SimulatorsLoadState::Loading);
-        let is_unavailable = matches!(self.sim_ui.load_state, SimulatorsLoadState::Unavailable(_));
-        let busy = self.sim_ui.busy_action.is_some();
-        let new_variant = if ready && !self.sim_ui.create_open && !self.sim_ui.devices.is_empty() {
+        let locked = self.sim_ui.is_locked();
+        let has_secondary_cta = self.sim_ui.create_open
+            || self.sim_ui.open_url_udid.is_some()
+            || self.sim_ui.pending_confirm.is_some();
+        let new_variant = if ready && !has_secondary_cta && !self.sim_ui.devices.is_empty() {
             CupertinoButtonVariant::Filled
         } else {
             CupertinoButtonVariant::Bordered
@@ -661,89 +830,30 @@ impl AppShellWindow {
                 this.child(render_new_sim_toggle_btn(
                     self.sim_ui.create_open,
                     new_variant,
-                    busy || loading,
+                    locked,
                     tokens,
                     cx,
                 ))
             })
-            .when(is_unavailable && !is_macos, |this| {
-                this.child(
-                    cupertino_button(
-                        "sim-header-runtimes",
-                        CupertinoButtonLabel::Text("Xcode & Runtimes…"),
-                        CupertinoButtonVariant::Bordered,
-                        CupertinoButtonSize::Medium,
-                        false,
-                        tokens,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.select_section(NavSection::AppleStore, cx);
-                    })),
-                )
-            })
             .child(
                 cupertino_button(
                     "sim-header-refresh",
-                    CupertinoButtonLabel::Text(if loading { "Refreshing…" } else { "Refresh" }),
+                    CupertinoButtonLabel::Text(if self.sim_ui.refreshing {
+                        "Refreshing…"
+                    } else {
+                        "Refresh"
+                    }),
                     CupertinoButtonVariant::Bordered,
                     CupertinoButtonSize::Medium,
-                    loading || busy,
+                    locked,
                     tokens,
                 )
-                .when(!loading && !busy, |btn| {
+                .when(!locked, |btn| {
                     btn.on_click(cx.listener(|this, _, _, cx| {
-                        this.trigger_simulators_refresh(cx);
+                        this.trigger_simulators_refresh(false, cx);
                     }))
                 }),
             )
-    }
-
-    fn render_pending_confirm_banner(
-        &self,
-        confirm: &PendingSimConfirm,
-        tokens: &CupertinoTokens,
-        cx: &mut Context<'_, Self>,
-    ) -> Div {
-        let mut bg = tokens.err;
-        bg.a = 0.09;
-        let mut border = tokens.err;
-        border.a = 0.30;
-        let locked = self.sim_ui.busy_action.is_some();
-        let left = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .min_w_0()
-            .flex_1()
-            .child(
-                self.icons
-                    .icon(AppIcon::Warning, true)
-                    .size(px(15.))
-                    .text_color(tokens.err),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(tokens.label)
-                    .child(confirm_prompt_text(confirm)),
-            );
-
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .px_4()
-            .py(px(10.))
-            .rounded(px(10.))
-            .bg(bg)
-            .border_1()
-            .border_color(border)
-            .child(left)
-            .child(render_confirm_banner_buttons(confirm, locked, tokens, cx))
     }
 
     fn render_create_simulator_card(
@@ -751,16 +861,22 @@ impl AppShellWindow {
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
-        let busy = self.sim_ui.busy_action.is_some();
-        let device_bar =
-            render_device_preset_bar(self.sim_ui.selected_device_type_idx, busy, tokens, cx);
+        let locked = self.sim_ui.is_locked();
+        let selected_rt = self.selected_creator_runtime();
+        let device_bar = render_device_preset_bar(
+            self.sim_ui.selected_device_type_idx,
+            selected_rt,
+            locked,
+            tokens,
+            cx,
+        );
         let mut card = cupertino_settings_group(tokens)
             .child(cupertino_settings_row(
                 "Name",
                 "Leave blank to use the selected device model",
                 div()
                     .w(px(240.))
-                    .child(Input::new(&self.sim_ui.new_device_name_input).disabled(busy))
+                    .child(Input::new(&self.sim_ui.new_device_name_input).disabled(locked))
                     .into_any_element(),
                 true,
                 tokens,
@@ -773,11 +889,24 @@ impl AppShellWindow {
                 tokens,
             ));
 
-        if let Some(runtime_row) = self.render_create_runtime_row(busy, tokens, cx) {
+        if let Some(runtime_row) = self.render_create_runtime_row(locked, tokens, cx) {
             card = card.child(runtime_row);
+        } else if self.sim_ui.runtimes_error.is_some() {
+            card = card.child(
+                div()
+                    .px_4()
+                    .py(px(8.))
+                    .border_b_1()
+                    .border_color(tokens.separator)
+                    .text_size(px(11.5))
+                    .text_color(tokens.warn)
+                    .child(
+                        "Could not load installed iOS runtimes — creation will use the backend default runtime.",
+                    ),
+            );
         }
 
-        card = card.child(render_create_footer(busy, tokens, cx));
+        card = card.child(render_create_footer(locked, tokens, cx));
         div()
             .flex()
             .flex_col()
@@ -788,37 +917,34 @@ impl AppShellWindow {
 
     fn render_create_runtime_row(
         &self,
-        busy: bool,
+        locked: bool,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Option<Div> {
-        let available: Vec<&SimRuntimeSummary> = self
-            .sim_ui
-            .runtimes
-            .iter()
-            .filter(|rt| rt.available)
-            .take(3)
-            .collect();
+        let available = creator_ios_runtimes(&self.sim_ui.runtimes);
         if available.is_empty() {
             return None;
         }
-        let mut bar = cupertino_segmented_bar(tokens).child(
-            cupertino_segment_button(
-                "sim-create-rt-auto",
-                "Default",
-                self.sim_ui.selected_runtime_id.is_none(),
-                tokens,
-            )
-            .when(!busy, |btn| {
-                btn.on_click(cx.listener(|this, _, _, cx| {
-                    this.sim_ui.selected_runtime_id = None;
-                    cx.notify();
-                }))
-            }),
-        );
+        let mut bar = cupertino_segmented_bar(tokens)
+            .flex_wrap()
+            .max_w(px(340.))
+            .child(
+                cupertino_segment_button(
+                    "sim-create-rt-auto",
+                    "Default",
+                    self.sim_ui.selected_runtime_id.is_none(),
+                    tokens,
+                )
+                .when(!locked, |btn| {
+                    btn.on_click(cx.listener(|this, _, _, cx| {
+                        this.sim_ui.selected_runtime_id = None;
+                        cx.notify();
+                    }))
+                }),
+            );
         for (idx, rt) in available.into_iter().enumerate() {
             let active = self.sim_ui.selected_runtime_id.as_deref() == Some(rt.identifier.as_str());
-            let rt_id = rt.identifier.clone();
+            let rt_clone = (*rt).clone();
             bar = bar.child(
                 cupertino_segment_button(
                     SharedString::from(format!("sim-create-rt-{idx}")),
@@ -826,10 +952,9 @@ impl AppShellWindow {
                     active,
                     tokens,
                 )
-                .when(!busy, |btn| {
+                .when(!locked, |btn| {
                     btn.on_click(cx.listener(move |this, _, _, cx| {
-                        this.sim_ui.selected_runtime_id = Some(rt_id.clone());
-                        cx.notify();
+                        this.select_creator_runtime(&rt_clone, cx);
                     }))
                 }),
             );
@@ -841,6 +966,22 @@ impl AppShellWindow {
             true,
             tokens,
         ))
+    }
+
+    fn select_creator_runtime(&mut self, rt: &SimRuntimeSummary, cx: &mut Context<'_, Self>) {
+        self.sim_ui.selected_runtime_id = Some(rt.identifier.clone());
+        let (_, current_dt) = SIM_DEVICE_PRESETS
+            .get(self.sim_ui.selected_device_type_idx)
+            .copied()
+            .unwrap_or(DEFAULT_SIM_DEVICE_PRESET);
+        if !runtime_supports_device_type(rt, current_dt)
+            && let Some(first_supported) = SIM_DEVICE_PRESETS
+                .iter()
+                .position(|(_, dt)| runtime_supports_device_type(rt, dt))
+        {
+            self.sim_ui.selected_device_type_idx = first_supported;
+        }
+        cx.notify();
     }
 
     fn render_last_screenshot_callout(
@@ -914,7 +1055,11 @@ impl AppShellWindow {
                 self.render_simulators_unavailable_card(is_macos, err, tokens, cx)
             }
             SimulatorsLoadState::Ready if self.sim_ui.devices.is_empty() => {
-                self.render_simulators_empty_card(tokens, cx)
+                if self.sim_ui.create_open {
+                    div()
+                } else {
+                    self.render_simulators_empty_card(tokens, cx)
+                }
             }
             SimulatorsLoadState::Ready => self.render_grouped_device_lists(is_macos, tokens, cx),
         }
@@ -927,33 +1072,11 @@ impl AppShellWindow {
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
+        let locked = self.sim_ui.is_locked();
         match classify_sim_unavailable(is_macos, raw_error) {
-            SimUnavailableKind::LinuxEngineMissing => cupertino_settings_group(tokens).child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .px_4()
-                    .py(px(14.))
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(tokens.label)
-                            .child("Simulator engine not installed yet"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .line_height(px(17.))
-                            .text_color(tokens.label_secondary)
-                            .child(
-                                "Simulator devices appear here once the Linux simulator engine \
-                                 and a runtime image are prepared. You can choose your container \
-                                 engine below or fetch an iOS runtime in Xcode & Runtimes.",
-                            ),
-                    ),
-            ),
+            SimUnavailableKind::LinuxEngineMissing => {
+                self.render_linux_engine_missing_card(tokens, cx)
+            }
             SimUnavailableKind::BackendError => div()
                 .flex()
                 .flex_col()
@@ -970,15 +1093,78 @@ impl AppShellWindow {
                             CupertinoButtonLabel::Text("Try Again"),
                             CupertinoButtonVariant::Bordered,
                             CupertinoButtonSize::Medium,
-                            false,
+                            locked,
                             tokens,
                         )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.trigger_simulators_refresh(cx);
-                        })),
+                        .when(!locked, |btn| {
+                            btn.on_click(cx.listener(|this, _, _, cx| {
+                                this.trigger_simulators_refresh(false, cx);
+                            }))
+                        }),
                     ),
                 ),
         }
+    }
+
+    fn render_linux_engine_missing_card(
+        &self,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let copy_btn = cupertino_button(
+            "sim-install-cmd-copy",
+            CupertinoButtonLabel::Text("Copy"),
+            CupertinoButtonVariant::Bordered,
+            CupertinoButtonSize::Medium,
+            false,
+            tokens,
+        )
+        .on_click(cx.listener(|_this, _, window, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(String::from(
+                "xtoolbox install xsim",
+            )));
+            Self::push_status_toast(
+                window,
+                cx,
+                true,
+                "Simulator",
+                String::from("Copied install command to clipboard."),
+            );
+        }))
+        .into_any_element();
+
+        cupertino_settings_group(tokens).child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .px_4()
+                .py(px(14.))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(tokens.label)
+                        .child("xsim is not installed yet"),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .line_height(px(17.))
+                        .text_color(tokens.label_secondary)
+                        .child(
+                            "Simulator devices appear here once xsim and an iOS simulator \
+                             runtime are installed. Choose your container engine below, \
+                             fetch a runtime in Xcode & Runtimes, or run:",
+                        ),
+                )
+                .child(command_drawer_well(
+                    "xtoolbox install xsim",
+                    self.typography.mono_family.clone(),
+                    copy_btn,
+                    tokens,
+                )),
+        )
     }
 
     fn render_simulators_empty_card(
@@ -986,7 +1172,7 @@ impl AppShellWindow {
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
-        let busy = self.sim_ui.busy_action.is_some();
+        let locked = self.sim_ui.is_locked();
         cupertino_settings_group(tokens).child(
             div()
                 .flex()
@@ -1022,16 +1208,12 @@ impl AppShellWindow {
                         CupertinoButtonLabel::Text("New Simulator"),
                         CupertinoButtonVariant::Filled,
                         CupertinoButtonSize::Medium,
-                        busy,
+                        locked,
                         tokens,
                     )
-                    .when(!busy, |btn| {
+                    .when(!locked, |btn| {
                         btn.on_click(cx.listener(|this, _, window, cx| {
-                            this.sim_ui.create_open = true;
-                            this.sim_ui
-                                .new_device_name_input
-                                .update(cx, |input, cx| input.focus(window, cx));
-                            cx.notify();
+                            this.open_sim_creator(window, cx);
                         }))
                     }),
                 ),
@@ -1045,7 +1227,7 @@ impl AppShellWindow {
         cx: &mut Context<'_, Self>,
     ) -> Div {
         let groups = group_devices_by_runtime(&self.sim_ui.devices);
-        let actions_locked = self.sim_ui.busy_action.is_some();
+        let actions_locked = self.sim_ui.is_locked();
         let platform = if is_macos {
             SimHostPlatform::MacOs
         } else {
@@ -1059,12 +1241,19 @@ impl AppShellWindow {
             let mut card = cupertino_settings_group(tokens);
             for (idx, device) in list.into_iter().enumerate() {
                 let url_open = self.sim_ui.open_url_udid.as_deref() == Some(device.udid.as_str());
+                let confirm_action = self
+                    .sim_ui
+                    .pending_confirm
+                    .as_ref()
+                    .filter(|confirm| confirm.udid == device.udid)
+                    .map(|confirm| confirm.action);
                 card = card.child(self.render_device_row(
                     &DeviceRowView {
                         device,
                         platform,
                         actions_locked,
                         url_editor_open: url_open,
+                        confirm_action,
                         show_divider: idx + 1 < total,
                     },
                     tokens,
@@ -1090,7 +1279,49 @@ impl AppShellWindow {
         cx: &mut Context<'_, Self>,
     ) -> Div {
         let device = row.device;
-        let state_color = device_state_color(device, tokens);
+        let phase = classify_device_phase(device, row.platform == SimHostPlatform::MacOs);
+        let leading = self.render_device_leading(device, phase, tokens);
+
+        div()
+            .flex()
+            .flex_col()
+            .when(row.show_divider, |this| {
+                this.border_b_1().border_color(tokens.separator)
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .px_4()
+                    .py(px(10.))
+                    .child(leading)
+                    .child(render_device_actions(row, phase, tokens, cx)),
+            )
+            .when_some(row.confirm_action, |this, action| {
+                this.child(render_inline_confirm_bar(
+                    device,
+                    action,
+                    row.actions_locked,
+                    self.icons.icon(AppIcon::Warning, true),
+                    tokens,
+                    cx,
+                ))
+            })
+            .when(row.url_editor_open, |this| {
+                this.child(self.render_open_url_bar(row.actions_locked, tokens, cx))
+            })
+    }
+
+    fn render_device_leading(
+        &self,
+        device: &SimDeviceSummary,
+        phase: SimDevicePhase,
+        tokens: &CupertinoTokens,
+    ) -> Div {
+        let state_color = device_state_color(phase, tokens);
         let state_label = if device.available {
             device.state.as_str()
         } else {
@@ -1121,40 +1352,19 @@ impl AppShellWindow {
                 self.typography.mono_family.clone(),
                 tokens,
             )));
-        let leading = div()
+        div()
             .flex()
             .items_center()
             .gap_3()
-            .min_w_0()
+            .min_w(px(180.))
             .flex_1()
             .child(
                 self.icons
-                    .icon(AppIcon::Simulators, device.state == "Booted")
+                    .icon(AppIcon::Simulators, phase == SimDevicePhase::Booted)
                     .size(px(16.))
                     .text_color(state_color),
             )
-            .child(label_col);
-
-        div()
-            .flex()
-            .flex_col()
-            .when(row.show_divider, |this| {
-                this.border_b_1().border_color(tokens.separator)
-            })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .px_4()
-                    .py(px(10.))
-                    .child(leading)
-                    .child(render_device_actions(row, tokens, cx)),
-            )
-            .when(row.url_editor_open, |this| {
-                this.child(self.render_open_url_bar(row.actions_locked, tokens, cx))
-            })
+            .child(label_col)
     }
 
     fn render_open_url_bar(
@@ -1203,8 +1413,9 @@ impl AppShellWindow {
                     tokens,
                 )
                 .when(!locked, |btn| {
-                    btn.on_click(cx.listener(|this, _, _, cx| {
-                        this.sim_ui.open_url_udid = None;
+                    btn.on_click(cx.listener(|this, _, window, cx| {
+                        this.close_sim_url_editor(window, cx);
+                        this.focus_handle.focus(window, cx);
                         cx.notify();
                     }))
                 }),
@@ -1218,12 +1429,16 @@ impl AppShellWindow {
         cx: &mut Context<'_, Self>,
     ) -> Option<Div> {
         if snap.doctor.os == "macos" {
-            return render_macos_runtimes_section(&self.sim_ui.runtimes, tokens);
+            return render_macos_runtimes_section(
+                &self.sim_ui.runtimes,
+                self.sim_ui.runtimes_error.as_deref(),
+                tokens,
+            );
         }
         let has_pool = self.sim_ui.pool.is_some();
-        let busy = self.sim_ui.busy_action.is_some();
+        let locked = self.sim_ui.is_locked();
         let mut group = cupertino_settings_group(tokens)
-            .child(render_linux_engine_row(snap, busy, tokens, cx))
+            .child(render_linux_engine_row(snap, locked, tokens, cx))
             .child(render_prepared_runtimes_row(snap, has_pool, tokens, cx));
         if let Some(pool) = self.sim_ui.pool.as_ref() {
             group = group.child(render_pool_row(pool, tokens));
@@ -1237,6 +1452,97 @@ impl AppShellWindow {
                 .child(group),
         )
     }
+}
+
+fn render_inline_confirm_bar(
+    device: &SimDeviceSummary,
+    action: PendingSimAction,
+    locked: bool,
+    warn_icon: Icon,
+    tokens: &CupertinoTokens,
+    cx: &mut Context<'_, AppShellWindow>,
+) -> Div {
+    let mut bg = tokens.err;
+    bg.a = 0.08;
+    let prompt = match action {
+        PendingSimAction::Erase => {
+            format!("Erase all apps and settings on {}?", device.name)
+        }
+        PendingSimAction::Delete => format!("Permanently delete simulator {}?", device.name),
+    };
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .px_4()
+        .py(px(9.))
+        .bg(bg)
+        .border_t_1()
+        .border_color(tokens.separator)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .min_w_0()
+                .flex_1()
+                .child(warn_icon.size(px(14.)).text_color(tokens.err))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(tokens.label)
+                        .child(prompt),
+                ),
+        )
+        .child(render_inline_confirm_buttons(action, locked, tokens, cx))
+}
+
+fn render_inline_confirm_buttons(
+    action: PendingSimAction,
+    locked: bool,
+    tokens: &CupertinoTokens,
+    cx: &mut Context<'_, AppShellWindow>,
+) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_2()
+        .child(
+            cupertino_button(
+                "sim-confirm-cancel",
+                CupertinoButtonLabel::Text("Cancel"),
+                CupertinoButtonVariant::Bordered,
+                CupertinoButtonSize::Medium,
+                locked,
+                tokens,
+            )
+            .when(!locked, |btn| {
+                btn.on_click(cx.listener(|this, _, window, cx| {
+                    this.sim_ui.pending_confirm = None;
+                    this.focus_handle.focus(window, cx);
+                    cx.notify();
+                }))
+            }),
+        )
+        .child(
+            cupertino_tinted_button(
+                "sim-confirm-proceed",
+                action.confirm_label(),
+                tokens.err,
+                locked,
+                tokens,
+            )
+            .when(!locked, |btn| {
+                btn.on_click(cx.listener(|this, _, window, cx| {
+                    this.confirm_pending_sim_action(window, cx);
+                }))
+            }),
+        )
 }
 
 fn render_sim_service_card(
@@ -1319,100 +1625,46 @@ fn render_new_sim_toggle_btn(
     )
     .when(!disabled, |btn| {
         btn.on_click(cx.listener(|this, _, window, cx| {
-            this.sim_ui.create_open = !this.sim_ui.create_open;
             if this.sim_ui.create_open {
-                this.sim_ui
-                    .new_device_name_input
-                    .update(cx, |input, cx| input.focus(window, cx));
+                this.sim_ui.create_open = false;
+                cx.notify();
+            } else {
+                this.open_sim_creator(window, cx);
             }
-            cx.notify();
         }))
     })
 }
 
-fn render_confirm_banner_buttons(
-    confirm: &PendingSimConfirm,
+fn render_device_preset_bar(
+    selected_idx: usize,
+    selected_rt: Option<&SimRuntimeSummary>,
     locked: bool,
     tokens: &CupertinoTokens,
     cx: &mut Context<'_, AppShellWindow>,
 ) -> Div {
-    let target_udid = confirm.udid.clone();
-    let target_action = confirm.action;
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap_2()
-        .child(
-            cupertino_button(
-                "sim-confirm-cancel",
-                CupertinoButtonLabel::Text("Cancel"),
-                CupertinoButtonVariant::Bordered,
-                CupertinoButtonSize::Medium,
-                locked,
-                tokens,
-            )
-            .when(!locked, |btn| {
-                btn.on_click(cx.listener(|this, _, _, cx| {
-                    this.sim_ui.pending_confirm = None;
-                    cx.notify();
-                }))
-            }),
-        )
-        .child(
-            cupertino_tinted_button(
-                "sim-confirm-proceed",
-                target_action.confirm_label(),
-                tokens.err,
-                locked,
-                tokens,
-            )
-            .when(!locked, |btn| {
-                btn.on_click(cx.listener(move |this, _, window, cx| {
-                    let op = match target_action {
-                        PendingSimAction::Erase => SimDeviceOp::Erase,
-                        PendingSimAction::Delete => SimDeviceOp::Delete,
-                    };
-                    this.trigger_sim_device_action(
-                        target_udid.clone(),
-                        target_action.busy_label(),
-                        op,
-                        window,
-                        cx,
-                    );
-                }))
-            }),
-        )
-}
-
-fn render_device_preset_bar(
-    selected_idx: usize,
-    busy: bool,
-    tokens: &CupertinoTokens,
-    cx: &mut Context<'_, AppShellWindow>,
-) -> Div {
     let mut bar = cupertino_segmented_bar(tokens);
-    for (idx, (label, _)) in SIM_DEVICE_PRESETS.iter().enumerate() {
-        bar = bar.child(
-            cupertino_segment_button(
-                SharedString::from(format!("sim-preset-{idx}")),
-                label,
-                selected_idx == idx,
-                tokens,
-            )
-            .when(!busy, |btn| {
-                btn.on_click(cx.listener(move |this, _, _, cx| {
-                    this.sim_ui.selected_device_type_idx = idx;
-                    cx.notify();
-                }))
-            }),
+    for (idx, (label, dt_id)) in SIM_DEVICE_PRESETS.iter().enumerate() {
+        let supported = selected_rt.is_none_or(|rt| runtime_supports_device_type(rt, dt_id));
+        let btn = cupertino_segment_button(
+            SharedString::from(format!("sim-preset-{idx}")),
+            label,
+            selected_idx == idx,
+            tokens,
         );
+        bar = bar.child(if supported && !locked {
+            btn.on_click(cx.listener(move |this, _, _, cx| {
+                this.sim_ui.selected_device_type_idx = idx;
+                cx.notify();
+            }))
+        } else {
+            btn.opacity(0.45)
+        });
     }
     bar
 }
 
 fn render_create_footer(
-    busy: bool,
+    locked: bool,
     tokens: &CupertinoTokens,
     cx: &mut Context<'_, AppShellWindow>,
 ) -> Div {
@@ -1429,12 +1681,13 @@ fn render_create_footer(
                 CupertinoButtonLabel::Text("Cancel"),
                 CupertinoButtonVariant::Bordered,
                 CupertinoButtonSize::Large,
-                busy,
+                locked,
                 tokens,
             )
-            .when(!busy, |btn| {
-                btn.on_click(cx.listener(|this, _, _, cx| {
+            .when(!locked, |btn| {
+                btn.on_click(cx.listener(|this, _, window, cx| {
                     this.sim_ui.create_open = false;
+                    this.focus_handle.focus(window, cx);
                     cx.notify();
                 }))
             }),
@@ -1442,13 +1695,13 @@ fn render_create_footer(
         .child(
             cupertino_button(
                 "sim-create-submit",
-                CupertinoButtonLabel::Text(if busy { "Creating…" } else { "Create" }),
+                CupertinoButtonLabel::Text(if locked { "Working…" } else { "Create" }),
                 CupertinoButtonVariant::Filled,
                 CupertinoButtonSize::Large,
-                busy,
+                locked,
                 tokens,
             )
-            .when(!busy, |btn| {
+            .when(!locked, |btn| {
                 btn.on_click(cx.listener(|this, _, window, cx| {
                     this.submit_create_simulator(window, cx);
                 }))
@@ -1504,20 +1757,35 @@ fn render_screenshot_callout_actions(
 
 fn render_device_actions(
     row: &DeviceRowView<'_>,
+    phase: SimDevicePhase,
     tokens: &CupertinoTokens,
     cx: &mut Context<'_, AppShellWindow>,
 ) -> Div {
     let device = row.device;
     let locked = row.actions_locked;
-    if !device.available {
-        return div().flex().flex_none().items_center().gap_2().child(
-            render_confirm_device_button(device, PendingSimAction::Delete, locked, tokens, cx),
-        );
-    }
-    match device.state.as_str() {
-        "Booted" => render_booted_device_actions(row, tokens, cx),
-        "Standby" => render_standby_device_actions(device, locked, tokens, cx),
-        _ => render_shutdown_device_actions(row, tokens, cx),
+    match phase {
+        SimDevicePhase::Unavailable => {
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_2()
+                .child(render_confirm_device_button(
+                    device,
+                    PendingSimAction::Delete,
+                    locked,
+                    tokens,
+                    cx,
+                ))
+        }
+        SimDevicePhase::Booted => render_booted_device_actions(row, tokens, cx),
+        SimDevicePhase::Standby => render_standby_device_actions(device, locked, tokens, cx),
+        SimDevicePhase::Shutdown => render_shutdown_device_actions(row, tokens, cx),
+        SimDevicePhase::Transitional => div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .child(cupertino_pill("Updating…", tokens.label_secondary, tokens)),
     }
 }
 
@@ -1532,7 +1800,8 @@ fn render_booted_device_actions(
 
     div()
         .flex()
-        .flex_none()
+        .flex_wrap()
+        .justify_end()
         .items_center()
         .gap_2()
         .when(row.platform == SimHostPlatform::Linux, |this| {
@@ -1627,14 +1896,7 @@ fn render_open_url_toggle_button(
     )
     .when(!locked, |btn| {
         btn.on_click(cx.listener(move |this, _, window, cx| {
-            let same = this.sim_ui.open_url_udid.as_deref() == Some(u_url.as_str());
-            this.sim_ui.open_url_udid = (!same).then(|| u_url.clone());
-            if !same {
-                this.sim_ui
-                    .open_url_input
-                    .update(cx, |input, cx| input.focus(window, cx));
-            }
-            cx.notify();
+            this.open_sim_url_editor(u_url.clone(), window, cx);
         }))
     })
 }
@@ -1648,7 +1910,8 @@ fn render_standby_device_actions(
     let u_resume = device.udid.clone();
     div()
         .flex()
-        .flex_none()
+        .flex_wrap()
+        .justify_end()
         .items_center()
         .gap_2()
         .child(
@@ -1695,7 +1958,8 @@ fn render_shutdown_device_actions(
     let u_boot = device.udid.clone();
     div()
         .flex()
-        .flex_none()
+        .flex_wrap()
+        .justify_end()
         .items_center()
         .gap_2()
         .child(
@@ -1781,7 +2045,6 @@ fn render_confirm_device_button(
     cx: &mut Context<'_, AppShellWindow>,
 ) -> AnyElement {
     let udid = device.udid.clone();
-    let name = device.name.clone();
     let variant = match action {
         PendingSimAction::Erase => CupertinoButtonVariant::Bordered,
         PendingSimAction::Delete => CupertinoButtonVariant::Borderless,
@@ -1799,13 +2062,15 @@ fn render_confirm_device_button(
         |btn| btn.text_color(tokens.err),
     )
     .when(!locked, |btn| {
-        btn.on_click(cx.listener(move |this, _, _, cx| {
-            this.sim_ui.pending_confirm = Some(PendingSimConfirm {
-                udid: udid.clone(),
-                name: name.clone(),
-                action,
-            });
-            cx.notify();
+        btn.on_click(cx.listener(move |this, _, window, cx| {
+            this.arm_sim_confirm(
+                PendingSimConfirm {
+                    udid: udid.clone(),
+                    action,
+                },
+                window,
+                cx,
+            );
         }))
     });
     el.into_any_element()
@@ -1813,7 +2078,7 @@ fn render_confirm_device_button(
 
 fn render_linux_engine_row(
     snap: &DaemonShellSnapshot,
-    busy: bool,
+    locked: bool,
     tokens: &CupertinoTokens,
     cx: &mut Context<'_, AppShellWindow>,
 ) -> Div {
@@ -1832,7 +2097,7 @@ fn render_linux_engine_row(
                 active,
                 tokens,
             )
-            .when(!busy, |btn| {
+            .when(!locked && !active, |btn| {
                 btn.on_click(cx.listener(move |this, _, window, cx| {
                     this.set_container_engine_from_simulators(engine, window, cx);
                 }))
@@ -1889,7 +2154,7 @@ fn render_prepared_runtimes_row(
     cupertino_settings_row("iOS runtimes", &desc, action, show_divider, tokens)
 }
 
-fn engine_label(engine: ContainerEngine) -> &'static str {
+const fn engine_label(engine: ContainerEngine) -> &'static str {
     match engine {
         ContainerEngine::Podman => "Podman",
         ContainerEngine::Docker => "Docker",
@@ -1923,10 +2188,23 @@ fn render_pool_row(pool: &SimPoolStatusPayload, tokens: &CupertinoTokens) -> Div
 
 fn render_macos_runtimes_section(
     runtimes: &[SimRuntimeSummary],
+    runtimes_error: Option<&str>,
     tokens: &CupertinoTokens,
 ) -> Option<Div> {
     if runtimes.is_empty() {
-        return None;
+        let err = runtimes_error?;
+        return Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(section_heading("Installed Runtimes", tokens))
+                .child(
+                    cupertino_settings_group(tokens).child(div().px_4().py_1().child(
+                        metadata_row("Status", format!("Unavailable ({err})"), false, tokens),
+                    )),
+                ),
+        );
     }
     let total = runtimes.len();
     let mut group = cupertino_settings_group(tokens);
@@ -1937,7 +2215,12 @@ fn render_macos_runtimes_section(
             (None, true) => String::from("Available"),
             (None, false) => String::from("Unavailable"),
         };
-        group = group.child(metadata_row(&rt.name, value, idx + 1 < total, tokens));
+        group = group.child(div().px_4().py(px(2.)).child(metadata_row(
+            &rt.name,
+            value,
+            idx + 1 < total,
+            tokens,
+        )));
     }
     Some(
         div()
@@ -2006,44 +2289,98 @@ fn header_summary_copy(
             );
             SimHeaderSummary {
                 pill_label: String::from(if missing_engine {
-                    "Setup Needed"
+                    "Not Installed"
                 } else {
                     "Unavailable"
                 }),
                 pill_color: tokens.warn,
                 title: "iOS Simulators",
-                subtitle: String::from(if is_macos {
+                subtitle: String::from(if missing_engine {
+                    "Install xsim to create and boot iOS simulators on Linux."
+                } else if is_macos {
                     "Unable to query Xcode Simulator devices."
                 } else {
-                    "Linux simulator devices become available once the simulator engine is installed."
+                    "Unable to query Linux simulator devices."
                 }),
             }
         }
-        SimulatorsLoadState::Ready => {
-            let total = devices.len();
-            let booted = devices.iter().filter(|d| d.state == "Booted").count();
-            let standby = devices.iter().filter(|d| d.state == "Standby").count();
-            SimHeaderSummary {
-                pill_label: format!("{total} device{}", if total == 1 { "" } else { "s" }),
-                pill_color: if booted > 0 {
-                    tokens.ok
-                } else {
-                    tokens.label_secondary
-                },
-                title: "iOS Simulators",
-                subtitle: if total == 0 {
-                    String::from("No simulator devices yet — create one to get started.")
-                } else if standby > 0 {
-                    format!("{booted} booted · {standby} standby")
-                } else {
-                    format!("{booted} booted")
-                },
-            }
+        SimulatorsLoadState::Ready => ready_header_summary(devices, is_macos, tokens),
+    }
+}
+
+fn ready_header_summary(
+    devices: &[SimDeviceSummary],
+    is_macos: bool,
+    tokens: &CupertinoTokens,
+) -> SimHeaderSummary {
+    let total = devices.len();
+    let booted = devices.iter().filter(|d| d.state == "Booted").count();
+    let standby = if is_macos {
+        0
+    } else {
+        devices.iter().filter(|d| d.state == "Standby").count()
+    };
+    SimHeaderSummary {
+        pill_label: format!("{total} device{}", if total == 1 { "" } else { "s" }),
+        pill_color: if booted > 0 {
+            tokens.ok
+        } else {
+            tokens.label_secondary
+        },
+        title: "iOS Simulators",
+        subtitle: if total == 0 {
+            String::from("No simulator devices yet — create one to get started.")
+        } else if standby > 0 {
+            format!("{booted} booted · {standby} standby")
+        } else {
+            format!("{booted} booted")
+        },
+    }
+}
+
+/// Returns available iOS runtimes suitable for creating iPhone / iPad simulators.
+#[must_use]
+pub(crate) fn creator_ios_runtimes(runtimes: &[SimRuntimeSummary]) -> Vec<&SimRuntimeSummary> {
+    runtimes
+        .iter()
+        .filter(|rt| rt.available && is_ios_runtime(rt))
+        .collect()
+}
+
+/// Maps `device` onto the UI lifecycle phase used for action gating and confirmations.
+#[must_use]
+pub(crate) fn classify_device_phase(device: &SimDeviceSummary, is_macos: bool) -> SimDevicePhase {
+    if !device.available {
+        return SimDevicePhase::Unavailable;
+    }
+    if device.state.eq_ignore_ascii_case("Booted") {
+        SimDevicePhase::Booted
+    } else if !is_macos && device.state.eq_ignore_ascii_case("Standby") {
+        SimDevicePhase::Standby
+    } else if device.state.eq_ignore_ascii_case("Shutdown") {
+        SimDevicePhase::Shutdown
+    } else {
+        SimDevicePhase::Transitional
+    }
+}
+
+/// Returns `true` when `device` may legally receive the confirmed `action`.
+#[must_use]
+pub(crate) fn is_device_eligible_for_confirm(
+    device: &SimDeviceSummary,
+    action: PendingSimAction,
+) -> bool {
+    match action {
+        PendingSimAction::Erase => {
+            device.available && device.state.eq_ignore_ascii_case("Shutdown")
+        }
+        PendingSimAction::Delete => {
+            !device.available || device.state.eq_ignore_ascii_case("Shutdown")
         }
     }
 }
 
-/// Classifies whether an unavailable simulator response on Linux is just an uninstalled engine.
+/// Classifies whether an unavailable simulator response on Linux is an uninstalled engine.
 #[must_use]
 pub(crate) fn classify_sim_unavailable(is_macos: bool, raw_error: &str) -> SimUnavailableKind {
     if is_macos {
@@ -2146,14 +2483,16 @@ pub(crate) fn reconcile_sim_targets_after_refresh(
     open_url_udid: &mut Option<String>,
 ) {
     if let Some(confirm) = pending_confirm.as_ref()
-        && !devices.iter().any(|device| device.udid == confirm.udid)
+        && !devices.iter().any(|dev| {
+            dev.udid == confirm.udid && is_device_eligible_for_confirm(dev, confirm.action)
+        })
     {
         *pending_confirm = None;
     }
     if let Some(udid) = open_url_udid.as_deref()
-        && !devices
-            .iter()
-            .any(|device| device.udid == udid && device.available && device.state == "Booted")
+        && !devices.iter().any(|dev| {
+            dev.udid == udid && dev.available && dev.state.eq_ignore_ascii_case("Booted")
+        })
     {
         *open_url_udid = None;
     }
@@ -2173,7 +2512,7 @@ pub(crate) fn resolve_new_simulator_name(
     if trimmed.is_empty() {
         let default_name = SIM_DEVICE_PRESETS
             .get(preset_idx)
-            .map_or("iPhone 17e", |item| item.0);
+            .map_or(DEFAULT_SIM_DEVICE_PRESET.0, |item| item.0);
         return Ok(default_name.to_owned());
     }
     if trimmed.starts_with('-') {
@@ -2192,12 +2531,13 @@ pub(crate) fn resolve_new_simulator_name(
     Ok(trimmed.to_owned())
 }
 
-/// Builds a sanitized screenshot destination path under `<cache_dir>/screenshots`.
+/// Builds a collision-resistant screenshot destination path under `<cache_dir>/screenshots`.
 #[must_use]
 pub(crate) fn build_screenshot_output_path(
     cache_dir: &Path,
     udid: &str,
     unix_secs: u64,
+    seq: u64,
 ) -> PathBuf {
     let short: String = udid
         .chars()
@@ -2211,7 +2551,7 @@ pub(crate) fn build_screenshot_output_path(
     };
     cache_dir
         .join("screenshots")
-        .join(format!("sim-{tag}-{unix_secs}.png"))
+        .join(format!("sim-{tag}-{unix_secs}-{seq}.png"))
 }
 
 /// Returns up to 8 UTF-8 characters of `udid` followed by an ellipsis when truncated.
@@ -2226,29 +2566,12 @@ pub(crate) fn short_udid_prefix(udid: &str) -> String {
     }
 }
 
-fn device_state_color(device: &SimDeviceSummary, tokens: &CupertinoTokens) -> Hsla {
-    if !device.available {
-        return tokens.warn;
-    }
-    match device.state.as_str() {
-        "Booted" => tokens.ok,
-        "Standby" => tokens.accent,
-        _ => tokens.label_secondary,
-    }
-}
-
-fn confirm_prompt_text(confirm: &PendingSimConfirm) -> String {
-    match confirm.action {
-        PendingSimAction::Erase => format!(
-            "Erase all apps and settings on {} ({})?",
-            confirm.name,
-            short_udid_prefix(&confirm.udid)
-        ),
-        PendingSimAction::Delete => format!(
-            "Permanently delete simulator {} ({})?",
-            confirm.name,
-            short_udid_prefix(&confirm.udid)
-        ),
+const fn device_state_color(phase: SimDevicePhase, tokens: &CupertinoTokens) -> Hsla {
+    match phase {
+        SimDevicePhase::Booted => tokens.ok,
+        SimDevicePhase::Standby => tokens.accent,
+        SimDevicePhase::Unavailable => tokens.warn,
+        SimDevicePhase::Shutdown | SimDevicePhase::Transitional => tokens.label_secondary,
     }
 }
 
@@ -2322,6 +2645,32 @@ mod tests {
     }
 
     #[test]
+    fn classify_device_phase_gates_standby_to_linux_and_keeps_transitional_readonly() {
+        let standby = sim_dev("U1", "Phone", "Standby", "iOS-26-5", true);
+        assert_eq!(
+            classify_device_phase(&standby, false),
+            SimDevicePhase::Standby
+        );
+        assert_eq!(
+            classify_device_phase(&standby, true),
+            SimDevicePhase::Transitional
+        );
+
+        for raw in ["Booting", "Shutting Down", "Creating"] {
+            let trans = sim_dev("U2", "Phone", raw, "iOS-26-5", true);
+            assert_eq!(
+                classify_device_phase(&trans, false),
+                SimDevicePhase::Transitional
+            );
+        }
+        let unavail = sim_dev("U3", "Phone", "Shutdown", "iOS-26-5", false);
+        assert_eq!(
+            classify_device_phase(&unavail, true),
+            SimDevicePhase::Unavailable
+        );
+    }
+
+    #[test]
     fn classify_sim_unavailable_distinguishes_linux_missing_engine_from_macos() {
         assert_eq!(
             classify_sim_unavailable(false, "xsim is not installed. Run 'xtoolbox install xsim'."),
@@ -2338,28 +2687,69 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_sim_targets_clears_stale_confirm_and_non_booted_url_editor() {
-        let devices = vec![sim_dev("U1", "Phone", "Shutdown", "iOS-26-5", true)];
-        let mut confirm = Some(PendingSimConfirm {
-            udid: String::from("MISSING"),
-            name: String::from("Old"),
-            action: PendingSimAction::Delete,
-        });
-        let mut open_url = Some(String::from("U1"));
-        reconcile_sim_targets_after_refresh(&devices, &mut confirm, &mut open_url);
-        assert!(confirm.is_none());
-        assert!(open_url.is_none());
-
+    fn reconcile_sim_targets_clears_incompatible_confirm_and_non_booted_url_editor() {
         let booted = vec![sim_dev("U1", "Phone", "Booted", "iOS-26-5", true)];
-        let mut confirm_kept = Some(PendingSimConfirm {
+        let mut erase_on_booted = Some(PendingSimConfirm {
             udid: String::from("U1"),
-            name: String::from("Phone"),
             action: PendingSimAction::Erase,
         });
-        let mut url_kept = Some(String::from("U1"));
-        reconcile_sim_targets_after_refresh(&booted, &mut confirm_kept, &mut url_kept);
-        assert!(confirm_kept.is_some());
-        assert_eq!(url_kept.as_deref(), Some("U1"));
+        let mut open_url = Some(String::from("U1"));
+        reconcile_sim_targets_after_refresh(&booted, &mut erase_on_booted, &mut open_url);
+        assert!(erase_on_booted.is_none());
+        assert_eq!(open_url.as_deref(), Some("U1"));
+
+        let shutdown = vec![sim_dev("U1", "Phone", "Shutdown", "iOS-26-5", true)];
+        let mut erase_on_shutdown = Some(PendingSimConfirm {
+            udid: String::from("U1"),
+            action: PendingSimAction::Erase,
+        });
+        reconcile_sim_targets_after_refresh(&shutdown, &mut erase_on_shutdown, &mut open_url);
+        assert!(erase_on_shutdown.is_some());
+        assert!(open_url.is_none());
+
+        let unavail = vec![sim_dev("U1", "Phone", "Shutdown", "iOS-26-5", false)];
+        let mut delete_on_unavail = Some(PendingSimConfirm {
+            udid: String::from("U1"),
+            action: PendingSimAction::Delete,
+        });
+        reconcile_sim_targets_after_refresh(&unavail, &mut delete_on_unavail, &mut open_url);
+        assert!(delete_on_unavail.is_some());
+    }
+
+    #[test]
+    fn creator_ios_runtimes_excludes_non_ios_and_unavailable_entries() {
+        let list = vec![
+            SimRuntimeSummary {
+                identifier: String::from("com.apple.CoreSimulator.SimRuntime.tvOS-26-0"),
+                name: String::from("tvOS 26.0"),
+                version: String::from("26.0"),
+                build_version: None,
+                platform: Some(String::from("tvOS")),
+                supported_device_types: vec![],
+                available: true,
+            },
+            SimRuntimeSummary {
+                identifier: String::from("com.apple.CoreSimulator.SimRuntime.iOS-26-5"),
+                name: String::from("iOS 26.5"),
+                version: String::from("26.5"),
+                build_version: None,
+                platform: Some(String::from("iOS")),
+                supported_device_types: vec![],
+                available: true,
+            },
+            SimRuntimeSummary {
+                identifier: String::from("com.apple.CoreSimulator.SimRuntime.iOS-18-4"),
+                name: String::from("iOS 18.4"),
+                version: String::from("18.4"),
+                build_version: None,
+                platform: Some(String::from("iOS")),
+                supported_device_types: vec![],
+                available: false,
+            },
+        ];
+        let filtered = creator_ios_runtimes(&list);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].version, "26.5");
     }
 
     #[test]
@@ -2370,10 +2760,13 @@ mod tests {
         );
         assert!(resolve_new_simulator_name("-flag", 0).is_err());
         assert!(resolve_new_simulator_name("bad\nname", 0).is_err());
+        let p1 = build_screenshot_output_path(Path::new("/tmp/cache"), "12AB-34CD-EF", 42, 1);
+        let p2 = build_screenshot_output_path(Path::new("/tmp/cache"), "12AB-34CD-EF", 42, 2);
         assert_eq!(
-            build_screenshot_output_path(Path::new("/tmp/cache"), "12AB-34CD-EF", 42),
-            PathBuf::from("/tmp/cache/screenshots/sim-12AB34CD-42.png")
+            p1,
+            PathBuf::from("/tmp/cache/screenshots/sim-12AB34CD-42-1.png")
         );
+        assert_ne!(p1, p2);
         assert_eq!(short_udid_prefix("ééééééééextra"), "éééééééé…");
     }
 }

@@ -166,24 +166,6 @@ impl AppShellWindow {
                     ));
                 }
             }
-            NavSection::Simulators => {
-                card = card
-                    .child(metadata_row(
-                        "Prepared iOS Runtimes",
-                        snap.prepared_runtimes.len().to_string(),
-                        true,
-                        tokens,
-                    ))
-                    .child(metadata_row(
-                        "Container Engine",
-                        snap.status
-                            .container_engine
-                            .as_deref()
-                            .unwrap_or("Unconfigured"),
-                        false,
-                        tokens,
-                    ));
-            }
             NavSection::AppleStore => {
                 card = card.child(metadata_row(
                     "Saved Apple Downloads",
@@ -192,7 +174,8 @@ impl AppShellWindow {
                     tokens,
                 ));
             }
-            NavSection::UploadSign
+            NavSection::Simulators
+            | NavSection::UploadSign
             | NavSection::ToolsMcp
             | NavSection::Appearance
             | NavSection::About => {
@@ -221,10 +204,7 @@ const fn section_milestone_summary(section: NavSection) -> (&'static str, &'stat
             "Overview",
             "Environment readiness, core build tools, and updates.",
         ),
-        NavSection::Simulators => (
-            "Coming Soon",
-            "Create, boot, inspect, and manage iOS Simulator devices from here.",
-        ),
+        NavSection::Simulators => ("Active", "iOS Simulator devices and runtimes."),
         NavSection::AppleStore => (
             "Xcode & Runtimes",
             "Apple Account downloads, local Xcode import, and iOS runtime archives.",

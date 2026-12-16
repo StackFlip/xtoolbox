@@ -120,6 +120,12 @@ pub struct SimRuntimeSummary {
     /// Optional runtime build string.
     #[serde(default)]
     pub build_version: Option<String>,
+    /// Optional platform identifier (for example `iOS`, `tvOS`, `watchOS`, `xrOS`).
+    #[serde(default)]
+    pub platform: Option<String>,
+    /// Supported `CoreSimulator` device type identifiers advertised by this runtime, if present.
+    #[serde(default)]
+    pub supported_device_types: Vec<String>,
     /// Whether `simctl` marks this runtime as available.
     pub available: bool,
 }
@@ -173,6 +179,8 @@ pub struct SimSnapshotPayload {
     pub devices: Vec<SimDeviceSummary>,
     /// Available/installed simulator runtimes from `sim.runtimes`.
     pub runtimes: Vec<SimRuntimeSummary>,
+    /// Non-fatal error when `sim.runtimes` failed while `sim.devices` succeeded.
+    pub runtimes_error: Option<String>,
     /// Standby pool summary (`None` on macOS or when pool status is unavailable).
     pub pool: Option<SimPoolStatusPayload>,
 }
@@ -1409,7 +1417,10 @@ impl DaemonClient {
         is_macos: bool,
     ) -> Result<SimSnapshotPayload, CoreError> {
         let devices = self.sim_devices()?;
-        let runtimes = self.sim_runtimes().unwrap_or_default();
+        let (runtimes, runtimes_error) = match self.sim_runtimes() {
+            Ok(list) => (list, None),
+            Err(err) => (Vec::new(), Some(err.to_string())),
+        };
         let pool = if is_macos {
             None
         } else {
@@ -1418,6 +1429,7 @@ impl DaemonClient {
         Ok(SimSnapshotPayload {
             devices,
             runtimes,
+            runtimes_error,
             pool,
         })
     }
@@ -1535,7 +1547,7 @@ impl DaemonClient {
             "sim.screenshot",
             json!({ "device": clean_device, "output_path": clean_path }),
         )?;
-        Ok(output_path.to_path_buf())
+        Ok(PathBuf::from(clean_path))
     }
 
     /// Opens a URL inside simulator `device` via `sim.openurl`.
@@ -1770,6 +1782,10 @@ fn validate_sim_url(raw: &str) -> Result<&str, CoreError> {
     let valid_scheme = !scheme.is_empty()
         && scheme
             .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic())
+        && scheme
+            .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'));
     if !valid_scheme || rest.is_empty() {
         return Err(CoreError::ConfigInvalid {
@@ -1777,6 +1793,27 @@ fn validate_sim_url(raw: &str) -> Result<&str, CoreError> {
         });
     }
     Ok(trimmed)
+}
+
+/// Returns `true` when `rt` targets iOS (by `platform`, identifier, or name).
+#[must_use]
+pub fn is_ios_runtime(rt: &SimRuntimeSummary) -> bool {
+    if let Some(plat) = rt.platform.as_deref() {
+        return plat.eq_ignore_ascii_case("ios");
+    }
+    rt.identifier.contains(".iOS-")
+        || rt.identifier.starts_with("iOS-")
+        || rt.name.starts_with("iOS")
+}
+
+/// Returns `true` when `rt` allows creating `device_type_id` (or advertises no restriction list).
+#[must_use]
+pub fn runtime_supports_device_type(rt: &SimRuntimeSummary, device_type_id: &str) -> bool {
+    rt.supported_device_types.is_empty()
+        || rt
+            .supported_device_types
+            .iter()
+            .any(|id| id == device_type_id)
 }
 
 /// Normalizes `simctl list runtimes --json` output returned by `sim.runtimes`.
@@ -1787,7 +1824,8 @@ pub fn parse_simctl_runtimes_json(value: &serde_json::Value) -> Vec<SimRuntimeSu
     };
     let mut out: Vec<SimRuntimeSummary> = entries.iter().filter_map(parse_runtime_item).collect();
     out.sort_by(|left, right| {
-        compare_dotted_version(&right.version, &left.version)
+        runtime_version_key(&left.version)
+            .cmp(&runtime_version_key(&right.version))
             .then_with(|| left.name.cmp(&right.name))
             .then_with(|| left.identifier.cmp(&right.identifier))
     });
@@ -1795,30 +1833,24 @@ pub fn parse_simctl_runtimes_json(value: &serde_json::Value) -> Vec<SimRuntimeSu
 }
 
 fn parse_runtime_item(item: &serde_json::Value) -> Option<SimRuntimeSummary> {
-    let identifier = item
-        .get("identifier")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?
-        .to_owned();
-    let name = item
-        .get("name")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map_or_else(|| identifier.clone(), str::to_owned);
-    let version = item
-        .get("version")
-        .and_then(serde_json::Value::as_str)
-        .map_or("", str::trim)
-        .to_owned();
-    let build_version = item
-        .get("buildversion")
-        .or_else(|| item.get("build_version"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    let identifier = non_empty_str(item.get("identifier"))?.to_owned();
+    let name = non_empty_str(item.get("name")).map_or_else(|| identifier.clone(), str::to_owned);
+    let version = non_empty_str(item.get("version")).unwrap_or("").to_owned();
+    let build_version = non_empty_str(
+        item.get("buildversion")
+            .or_else(|| item.get("build_version")),
+    )
+    .map(str::to_owned);
+    let platform = non_empty_str(item.get("platform")).map(str::to_owned);
+    let supported_device_types = item
+        .get("supportedDeviceTypes")
+        .and_then(serde_json::Value::as_array)
+        .map_or_default(|items| {
+            items
+                .iter()
+                .filter_map(|dt| non_empty_str(dt.get("identifier")).map(str::to_owned))
+                .collect()
+        });
     let available = item
         .get("isAvailable")
         .and_then(serde_json::Value::as_bool)
@@ -1832,23 +1864,31 @@ fn parse_runtime_item(item: &serde_json::Value) -> Option<SimRuntimeSummary> {
         name,
         version,
         build_version,
+        platform,
+        supported_device_types,
         available,
     })
 }
 
-fn compare_dotted_version(left: &str, right: &str) -> std::cmp::Ordering {
-    let parse = |raw: &str| -> Vec<u64> {
-        raw.split('.')
-            .filter_map(|seg| seg.trim().parse::<u64>().ok())
-            .collect()
-    };
-    let lp = parse(left);
-    let rp = parse(right);
-    if !lp.is_empty() && !rp.is_empty() {
-        lp.cmp(&rp).then_with(|| left.cmp(right))
-    } else {
-        left.cmp(right)
+fn non_empty_str(val: Option<&serde_json::Value>) -> Option<&str> {
+    val.and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn runtime_version_key(raw: &str) -> (u8, Vec<std::cmp::Reverse<u64>>, &str) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (1, Vec::new(), trimmed);
     }
+    let mut parts = Vec::new();
+    for seg in trimmed.split('.') {
+        let Ok(num) = seg.trim().parse::<u64>() else {
+            return (1, Vec::new(), trimmed);
+        };
+        parts.push(std::cmp::Reverse(num));
+    }
+    (0, parts, trimmed)
 }
 
 #[cfg(test)]
@@ -2281,47 +2321,105 @@ mod tests {
         let payload = json!({
             "runtimes": [
                 {
+                    "identifier": "com.apple.CoreSimulator.SimRuntime.tvOS-26-0",
+                    "name": "tvOS 26.0",
+                    "version": "26.0",
+                    "platform": "tvOS",
+                    "isAvailable": true
+                },
+                {
                     "identifier": "com.apple.CoreSimulator.SimRuntime.iOS-18-4",
                     "name": "iOS 18.4",
                     "version": "18.4",
                     "buildversion": "22E238",
+                    "platform": "iOS",
+                    "supportedDeviceTypes": [
+                        { "identifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro" }
+                    ],
                     "isAvailable": true
                 },
-                {
-                    "identifier": "   ",
-                    "name": "Ignored"
-                },
+                { "identifier": "   ", "name": "Ignored" },
                 {
                     "identifier": "com.apple.CoreSimulator.SimRuntime.iOS-26-5",
                     "name": "iOS 26.5",
                     "version": "26.5",
                     "build_version": "23F77",
+                    "platform": "iOS",
                     "availability": "(unavailable)"
-                }
+                },
+                { "identifier": "custom-1x", "name": "Dev", "version": "1x", "isAvailable": true },
+                { "identifier": "custom-10", "name": "Ten", "version": "10", "isAvailable": true },
+                { "identifier": "custom-2", "name": "Two", "version": "2", "isAvailable": true }
             ]
         });
         let runtimes = parse_simctl_runtimes_json(&payload);
-        assert_eq!(runtimes.len(), 2);
+        assert_eq!(runtimes.len(), 6);
         assert_eq!(runtimes[0].version, "26.5");
         assert!(!runtimes[0].available);
-        assert_eq!(runtimes[0].build_version.as_deref(), Some("23F77"));
-        assert_eq!(runtimes[1].version, "18.4");
-        assert!(runtimes[1].available);
+        assert!(is_ios_runtime(&runtimes[0]));
+        assert_eq!(runtimes[1].version, "26.0");
+        assert!(!is_ios_runtime(&runtimes[1]));
+        assert!(is_ios_runtime(&runtimes[2]));
+        assert!(runtime_supports_device_type(
+            &runtimes[2],
+            "com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro"
+        ));
+        assert!(!runtime_supports_device_type(
+            &runtimes[2],
+            "com.apple.CoreSimulator.SimDeviceType.iPhone-17e"
+        ));
+        let non_ios: Vec<_> = runtimes
+            .iter()
+            .skip(3)
+            .map(|r| r.version.as_str())
+            .collect();
+        assert_eq!(non_ios, vec!["10", "2", "1x"]);
     }
 
     #[test]
     fn sim_client_rejects_unsafe_operands_before_connecting() {
         let client = DaemonClient::new(PathBuf::from("/nonexistent/rpc.sock"));
-        assert!(client.sim_boot("-booted", false).is_err());
-        assert!(client.sim_boot("   ", false).is_err());
-        assert!(client.sim_create("bad\nname", "dt", None).is_err());
-        assert!(client.sim_create("Phone", "-type", None).is_err());
-        assert!(client.sim_openurl("UDID1", "example.com").is_err());
-        assert!(client.sim_openurl("UDID1", "https://bad url").is_err());
-        assert!(
-            client
-                .sim_screenshot("UDID1", Path::new("-bad.png"))
-                .is_err()
-        );
+        let cases = [
+            (
+                client.sim_boot("-booted", false).unwrap_err(),
+                "invalid simulator device",
+            ),
+            (
+                client.sim_boot("   ", false).unwrap_err(),
+                "invalid simulator device",
+            ),
+            (
+                client.sim_create("bad\nname", "dt", None).unwrap_err(),
+                "invalid simulator name",
+            ),
+            (
+                client.sim_create("Phone", "-type", None).unwrap_err(),
+                "invalid simulator device_type",
+            ),
+            (
+                client.sim_openurl("UDID1", "example.com").unwrap_err(),
+                "must include a scheme",
+            ),
+            (
+                client.sim_openurl("UDID1", "https://bad url").unwrap_err(),
+                "whitespace",
+            ),
+            (
+                client.sim_openurl("UDID1", "1http://bad").unwrap_err(),
+                "invalid or empty scheme",
+            ),
+            (
+                client
+                    .sim_screenshot("UDID1", Path::new("-bad.png"))
+                    .unwrap_err(),
+                "invalid simulator output_path",
+            ),
+        ];
+        for (err, expected) in cases {
+            assert!(
+                matches!(err, CoreError::ConfigInvalid { ref message } if message.contains(expected)),
+                "unexpected error {err:?} (expected substring {expected:?})"
+            );
+        }
     }
 }

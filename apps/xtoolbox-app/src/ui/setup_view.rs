@@ -228,6 +228,10 @@ impl AppShellWindow {
         if self.is_setup_overlay_open() {
             // Dismissing a modal also wipes the password and 2FA inputs.
             self.close_setup_overlay(window, cx);
+        } else if self.root_mode == RootMode::Workspace
+            && self.active_section == NavSection::Simulators
+            && self.dismiss_simulators_interaction(window, cx)
+        {
         } else {
             self.close_setup_reentry(cx);
         }
