@@ -639,27 +639,31 @@ fn handle_sim_unpair(
     }))
 }
 
+fn decode_listapps_stdout(device: &str, stdout: &[u8]) -> serde_json::Value {
+    if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(stdout) {
+        return parsed;
+    }
+    if let Ok(plist_val) = plist::from_bytes::<plist::Value>(stdout)
+        && let Ok(json_val) = serde_json::to_value(plist_val)
+    {
+        return serde_json::json!({
+            "device": device,
+            "apps": json_val,
+        });
+    }
+    serde_json::json!({
+        "device": device,
+        "output": String::from_utf8_lossy(stdout).trim(),
+    })
+}
+
 fn handle_sim_listapps(
     paths: &ToolboxPaths,
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, (&'static str, String)> {
     let device = require_safe_arg(params, "device")?;
     let stdout = run_simctl_checked(paths, &["listapps", device])?;
-    if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&stdout) {
-        return Ok(parsed);
-    }
-    if let Ok(plist_val) = plist::from_bytes::<plist::Value>(&stdout)
-        && let Ok(json_val) = serde_json::to_value(plist_val)
-    {
-        return Ok(serde_json::json!({
-            "device": device,
-            "apps": json_val,
-        }));
-    }
-    Ok(serde_json::json!({
-        "device": device,
-        "output": String::from_utf8_lossy(&stdout).trim(),
-    }))
+    Ok(decode_listapps_stdout(device, &stdout))
 }
 
 fn handle_sim_getenv(
@@ -2199,6 +2203,47 @@ mod tests {
         assert!(logged.contains("simctl getenv U1 HOME"));
         assert!(logged.contains("simctl keychain U1 add-root-cert /tmp/ca.pem"));
         assert!(logged.contains("simctl keychain U1 reset"));
+    }
+
+    #[test]
+    fn decode_listapps_stdout_parses_macos_openstep_ascii_plist_and_fallbacks() {
+        let openstep_plist = br#"{
+            "com.apple.mobilesafari" = {
+                ApplicationType = System;
+                CFBundleDisplayName = Safari;
+                CFBundleIdentifier = "com.apple.mobilesafari";
+                CFBundleVersion = 18;
+                CFBundleURLTypes = ( { CFBundleURLSchemes = ( http, https ); } );
+                RawData = <01020304>;
+            };
+            "dev.stackflip.Demo" = {
+                ApplicationType = User;
+                CFBundleName = Demo;
+                CFBundleShortVersionString = "1.2.3";
+            };
+        }"#;
+        let decoded = decode_listapps_stdout("U1", openstep_plist);
+        assert_eq!(decoded["device"], "U1");
+        assert_eq!(
+            decoded["apps"]["com.apple.mobilesafari"]["ApplicationType"],
+            "System"
+        );
+        assert_eq!(
+            decoded["apps"]["com.apple.mobilesafari"]["CFBundleVersion"],
+            18
+        );
+        assert_eq!(
+            decoded["apps"]["dev.stackflip.Demo"]["CFBundleShortVersionString"],
+            "1.2.3"
+        );
+
+        let raw_json = br#"{"dev.stackflip.App":{"CFBundleName":"App"}}"#;
+        let json_out = decode_listapps_stdout("U1", raw_json);
+        assert_eq!(json_out["dev.stackflip.App"]["CFBundleName"], "App");
+
+        let fallback = decode_listapps_stdout("U1", b" = invalid plist ; ");
+        assert_eq!(fallback["device"], "U1");
+        assert_eq!(fallback["output"], "= invalid plist ;");
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
