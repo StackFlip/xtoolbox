@@ -405,3 +405,17 @@ jobs:
             --title "xtoolbox ${VERSION}" \
             --generate-notes \
             ${prerelease_flag}
+
+  publish-cdn:
+    name: Publish Release to xtoolbox.dev CDN
+    needs: [prepare, sign-and-verify, publish]
+    if: startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/publish-cdn.yml
+    with:
+      artifact_name: release-bundle-${{ needs.prepare.outputs.channel }}-${{ needs.prepare.outputs.version }}
+      channel: ${{ needs.prepare.outputs.channel }}
+      publish_install_sh: true
+    secrets:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      CLOUDFLARE_ZONE_ID: ${{ secrets.CLOUDFLARE_ZONE_ID }}
