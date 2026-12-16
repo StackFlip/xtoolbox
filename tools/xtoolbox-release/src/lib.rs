@@ -855,6 +855,7 @@ impl fmt::Debug for RedactedSecretKey {
 
 struct TempDirGuard {
     path: PathBuf,
+    armed: bool,
 }
 
 impl TempDirGuard {
@@ -864,17 +865,23 @@ impl TempDirGuard {
         let nonce = TEMP_DIR_NONCE.fetch_add(1, Ordering::Relaxed);
         let path = parent.join(format!(".{prefix}-{pid}-{nonce}"));
         fs::create_dir(&path).map_err(|err| ReleaseError::io("create temp dir", &path, &err))?;
-        Ok(Self { path })
+        Ok(Self { path, armed: true })
     }
 
     fn path(&self) -> &Path {
         &self.path
     }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
 }
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
-        remove_dir_best_effort(&self.path);
+        if self.armed {
+            remove_dir_best_effort(&self.path);
+        }
     }
 }
 
@@ -1322,6 +1329,7 @@ fn promote_from_verified_bundle(
     options: &PromoteReleaseOptions,
     verified_nightly: VerifiedReleaseBundle,
 ) -> Result<PromoteReleaseReport, ReleaseError> {
+    validate_promote_dirs(&options.from_dir, &options.out_dir)?;
     let source_sums_bytes = verified_nightly.sha256sums_bytes;
     let source_sums_sig = verified_nightly.sha256sums_signature;
     let promoted = build_promoted_manifest(
@@ -1351,8 +1359,9 @@ fn promote_from_verified_bundle(
     )?;
     let reusable_sig =
         (options.verify_pubkey == public_key_base64).then_some(source_sums_sig.as_str());
+    let mut stage_guard = TempDirGuard::create_in(parent_dir(&options.out_dir)?, "promote.tmp")?;
     let _report = write_release_bundle(
-        &options.out_dir,
+        stage_guard.path(),
         &secret_key,
         SignedManifestArtifacts {
             manifest: &promoted,
@@ -1367,7 +1376,8 @@ fn promote_from_verified_bundle(
         },
     )?;
 
-    let verified_stable = verify_promoted_out_dir(options, &public_key_base64)?;
+    let verified_stable = verify_promoted_dir(stage_guard.path(), options, &public_key_base64)?;
+    commit_promoted_stage_dir(&mut stage_guard, &options.out_dir, &tarballs)?;
     Ok(PromoteReleaseReport {
         source_dir: options.from_dir.clone(),
         out_dir: options.out_dir.clone(),
@@ -1381,7 +1391,8 @@ fn promote_from_verified_bundle(
     })
 }
 
-fn verify_promoted_out_dir(
+fn verify_promoted_dir(
+    dir: &Path,
     options: &PromoteReleaseOptions,
     public_key_base64: &str,
 ) -> Result<VerifyReleaseReport, ReleaseError> {
@@ -1391,7 +1402,7 @@ fn verify_promoted_out_dir(
         public_key_base64.to_owned()
     };
     run_verify_release(&VerifyReleaseOptions {
-        dir: options.out_dir.clone(),
+        dir: dir.to_path_buf(),
         channel: Channel::Stable,
         pubkey: verify_out_pubkey,
         allow_loopback_http: options.verify.allow_loopback_http,
@@ -1400,12 +1411,84 @@ fn verify_promoted_out_dir(
     })
 }
 
+fn commit_promoted_stage_dir(
+    stage_guard: &mut TempDirGuard,
+    out_dir: &Path,
+    tarballs: &[DiscoveredTarball],
+) -> Result<(), ReleaseError> {
+    refuse_symlink_if_present(out_dir, "promoted output directory")?;
+    if !out_dir.exists() {
+        fs::rename(stage_guard.path(), out_dir)
+            .map_err(|err| ReleaseError::io("commit promoted directory", out_dir, &err))?;
+        stage_guard.disarm();
+        sync_dir(parent_dir(out_dir)?);
+        return Ok(());
+    }
+    if !out_dir.is_dir() {
+        return Err(ReleaseError::PathUnsafe {
+            path: out_dir.to_path_buf(),
+            reason: String::from("promoted output path must be a directory"),
+        });
+    }
+    let out_channel_dir = out_dir.join(Channel::Stable.as_str());
+    refuse_symlink_if_present(&out_channel_dir, "channel directory")?;
+    if out_channel_dir.exists() && !out_channel_dir.is_dir() {
+        return Err(ReleaseError::PathUnsafe {
+            path: out_channel_dir,
+            reason: String::from("promoted channel path must be a directory"),
+        });
+    }
+
+    let mut rel_files = Vec::new();
+    for item in tarballs {
+        rel_files.push(PathBuf::from(&item.filename));
+        if item.zsync_source_path.is_some() {
+            rel_files.push(PathBuf::from(format!("{}.zsync", item.filename)));
+        }
+    }
+    for name in [
+        "SHA256SUMS",
+        "SHA256SUMS.minisig",
+        "manifest.json",
+        "manifest.json.minisig",
+    ] {
+        rel_files.push(PathBuf::from(name));
+    }
+    rel_files.push(Path::new(Channel::Stable.as_str()).join("latest"));
+
+    for rel in &rel_files {
+        let dest = out_dir.join(rel);
+        refuse_symlink_if_present(&dest, "promoted destination file")?;
+        if dest.is_dir() {
+            return Err(ReleaseError::PathUnsafe {
+                path: dest,
+                reason: String::from("promoted destination file conflicts with a directory"),
+            });
+        }
+    }
+    ensure_dir(&out_channel_dir)?;
+    for rel in &rel_files {
+        let dest = out_dir.join(rel);
+        fs::rename(stage_guard.path().join(rel), &dest)
+            .map_err(|err| ReleaseError::io("commit promoted file", &dest, &err))?;
+    }
+    sync_dir(&out_channel_dir);
+    sync_dir(out_dir);
+    Ok(())
+}
+
 fn validate_promote_dirs(from_dir: &Path, out_dir: &Path) -> Result<(), ReleaseError> {
     refuse_symlink_if_present(from_dir, "source nightly directory")?;
     refuse_symlink_if_present(out_dir, "promoted output directory")?;
     let from_canon = fs::canonicalize(from_dir)
         .map_err(|err| ReleaseError::io("canonicalize source nightly dir", from_dir, &err))?;
     if out_dir.exists() {
+        if !out_dir.is_dir() {
+            return Err(ReleaseError::PathUnsafe {
+                path: out_dir.to_path_buf(),
+                reason: String::from("promoted output path must be a directory"),
+            });
+        }
         let out_canon = fs::canonicalize(out_dir)
             .map_err(|err| ReleaseError::io("canonicalize promoted output dir", out_dir, &err))?;
         if from_canon == out_canon {
@@ -4836,10 +4919,11 @@ cmp "$8" "$RELEASE_DIR/SHA256SUMS.minisig"
         build_four_target_nightly_fixture(dir.path(), &keys_1, &nightly_2);
         let verified_2 = test_verify_nightly(&nightly_2, &keys_1.public_key_base64);
         fs::write(nightly_2.join("xtoolbox-linux-x86_64.tar.gz"), b"swapped").unwrap();
+        let bad_out = dir.path().join("stable-bad-tarball");
         let swap_res = promote_from_verified_bundle(
             &rotated_promote_opts(
                 &nightly_2,
-                &dir.path().join("stable-bad-tarball"),
+                &bad_out,
                 &keys_1.public_key_base64,
                 &keys_2.secret_key_path,
             ),
@@ -4849,21 +4933,29 @@ cmp "$8" "$RELEASE_DIR/SHA256SUMS.minisig"
             swap_res,
             Err(ReleaseError::VerificationFailed(ref msg)) if msg.contains("byte-size mismatch") || msg.contains("SHA256SUMS mismatch")
         ));
+        assert!(!bad_out.exists());
+    }
+
+    fn dir_entry_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
     }
 
     #[test]
     fn copy_artifact_if_needed_enforces_byte_limit_and_cleans_up_temp_file() {
         let dir = TempDir::new().unwrap();
-        let src_ok = dir.path().join("ok.bin");
-        let src_over = dir.path().join("over.bin");
-        let dest = dir.path().join("dest.bin");
-        let out_temp = dir.path().join("stream.tmp");
+        let (src_ok, src_over) = (dir.path().join("ok.bin"), dir.path().join("over.bin"));
+        let (dest, out_temp) = (dir.path().join("dest.bin"), dir.path().join("stream.tmp"));
         fs::write(&src_ok, b"0123456789abcdef").unwrap();
         fs::write(&src_over, b"0123456789abcdefX").unwrap();
 
         copy_artifact_if_needed(&src_ok, &dest, 16).unwrap();
         assert_eq!(fs::read(&dest).unwrap(), b"0123456789abcdef");
-
         let err = copy_artifact_if_needed(&src_over, &dest, 16).unwrap_err();
         assert!(
             matches!(err, ReleaseError::ArchiveInvalid { ref message, .. } if message.contains("exceeds maximum allowed size of 16"))
@@ -4911,12 +5003,80 @@ cmp "$8" "$RELEASE_DIR/SHA256SUMS.minisig"
         assert!(
             matches!(promo_err, ReleaseError::ArchiveInvalid { ref message, .. } if message.contains("exceeds maximum allowed size"))
         );
-        assert!(!stable_out.join("xtoolbox-linux-x86_64.tar.gz").exists());
+        assert!(!stable_out.exists());
         assert!(
-            !fs::read_dir(&stable_out)
-                .unwrap()
-                .filter_map(Result::ok)
-                .any(|e| e.file_name().to_string_lossy().contains("copy.tmp"))
+            !dir_entry_names(dir.path())
+                .iter()
+                .any(|n| n.contains("promote.tmp") || n.contains("copy.tmp"))
+        );
+    }
+
+    #[test]
+    fn promote_staging_leaves_no_new_entries_and_preserves_existing_dir() {
+        let dir = TempDir::new().unwrap();
+        let keys = run_keygen(&KeygenOptions {
+            out_dir: dir.path().join("keys"),
+            force: false,
+        })
+        .unwrap();
+        let nightly_bad = dir.path().join("nightly-bad");
+        build_four_target_nightly_fixture(dir.path(), &keys, &nightly_bad);
+        let verified = test_verify_nightly(&nightly_bad, &keys.public_key_base64);
+        File::options()
+            .write(true)
+            .open(nightly_bad.join("xtoolbox-linux-x86_64.tar.gz"))
+            .unwrap()
+            .set_len(RELEASE_TARBALL_BYTES_MAX + 1)
+            .unwrap();
+
+        let existing_out = dir.path().join("existing-out");
+        fs::create_dir_all(&existing_out).unwrap();
+        fs::write(existing_out.join("keep.txt"), b"preserve-me").unwrap();
+
+        let err = promote_from_verified_bundle(
+            &rotated_promote_opts(
+                &nightly_bad,
+                &existing_out,
+                &keys.public_key_base64,
+                &keys.secret_key_path,
+            ),
+            verified,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ReleaseError::ArchiveInvalid { .. }));
+        assert_eq!(
+            dir_entry_names(&existing_out),
+            vec![String::from("keep.txt")]
+        );
+        assert_eq!(
+            fs::read(existing_out.join("keep.txt")).unwrap(),
+            b"preserve-me"
+        );
+        assert!(
+            !dir_entry_names(dir.path())
+                .iter()
+                .any(|n| n.contains("promote.tmp"))
+        );
+
+        let nightly_ok = dir.path().join("nightly-ok");
+        build_four_target_nightly_fixture(dir.path(), &keys, &nightly_ok);
+        run_promote_release(&rotated_promote_opts(
+            &nightly_ok,
+            &existing_out,
+            &keys.public_key_base64,
+            &keys.secret_key_path,
+        ))
+        .unwrap();
+        assert_eq!(
+            fs::read(existing_out.join("keep.txt")).unwrap(),
+            b"preserve-me"
+        );
+        assert!(existing_out.join("stable/latest").is_file());
+        assert!(existing_out.join("manifest.json").is_file());
+        assert!(
+            !dir_entry_names(dir.path())
+                .iter()
+                .any(|n| n.contains("promote.tmp"))
         );
     }
 
