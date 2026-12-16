@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant};
@@ -1245,27 +1246,86 @@ fn spawn_stream_pump<R: std::io::Read + Send + 'static>(
 type CapturedCommandOutput = (Vec<u8>, Vec<u8>, Option<i32>);
 
 const AUTH_OUTPUT_BYTES_MAX: u64 = 64 * 1024;
+const AUTH_OVERFLOW_DRAIN_BYTES_MAX: u64 = 1024 * 1024;
+const AUTH_DRAIN_CHUNK_BYTES: usize = 4096;
 
 const READER_FINISH_TIMEOUT: Duration = Duration::from_millis(500);
 
-fn spawn_bounded_byte_reader<R: std::io::Read + Send + 'static>(
+struct ReaderStopGuard(Arc<AtomicBool>);
+
+impl Drop for ReaderStopGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+fn read_bounded_into<R: std::io::Read>(
+    reader: &mut R,
+    stop: &AtomicBool,
+    max_bytes: u64,
+    mut sink: Option<&mut Vec<u8>>,
+) -> u64 {
+    let mut scratch = [0u8; AUTH_DRAIN_CHUNK_BYTES];
+    let mut remaining = max_bytes;
+    let mut total_read = 0_u64;
+    while remaining > 0 && !stop.load(Ordering::Acquire) {
+        let want = usize::try_from(remaining.min(AUTH_DRAIN_CHUNK_BYTES as u64))
+            .unwrap_or(AUTH_DRAIN_CHUNK_BYTES);
+        let Some(slice) = scratch.get_mut(..want) else {
+            break;
+        };
+        match reader.read(slice) {
+            Ok(0) => break,
+            Ok(count) => {
+                if let Some(chunk) = slice.get(..count)
+                    && let Some(buf) = sink.as_deref_mut()
+                {
+                    buf.extend_from_slice(chunk);
+                }
+                let bytes_read = u64::try_from(count).unwrap_or(remaining);
+                remaining = remaining.saturating_sub(bytes_read);
+                total_read = total_read.saturating_add(bytes_read);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    total_read
+}
+
+fn drain_bounded_overflow<R: std::io::Read>(
+    mut reader: R,
+    stop: &AtomicBool,
+    max_bytes: u64,
+) -> u64 {
+    read_bounded_into(&mut reader, stop, max_bytes, None)
+}
+
+fn spawn_bounded_byte_reader_with_handle<R: std::io::Read + Send + 'static>(
     stream: Option<R>,
-) -> Option<std::sync::mpsc::Receiver<Vec<u8>>> {
-    let reader = stream?;
+    stop: Arc<AtomicBool>,
+) -> Option<(
+    std::sync::mpsc::Receiver<Vec<u8>>,
+    std::thread::JoinHandle<()>,
+)> {
+    let mut reader = stream?;
     let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
-    std::thread::Builder::new()
+    let handle = std::thread::Builder::new()
         .spawn(move || {
             let mut buf = Vec::new();
-            let mut limited = reader.take(AUTH_OUTPUT_BYTES_MAX);
-            drop(limited.read_to_end(&mut buf));
+            read_bounded_into(&mut reader, &stop, AUTH_OUTPUT_BYTES_MAX, Some(&mut buf));
             drop(tx.send(buf));
-            drop(std::io::copy(
-                &mut limited.into_inner(),
-                &mut std::io::sink(),
-            ));
+            drain_bounded_overflow(reader, &stop, AUTH_OVERFLOW_DRAIN_BYTES_MAX);
         })
-        .ok()
-        .map(|_| rx)
+        .ok()?;
+    Some((rx, handle))
+}
+
+fn spawn_bounded_byte_reader<R: std::io::Read + Send + 'static>(
+    stream: Option<R>,
+    stop: Arc<AtomicBool>,
+) -> Option<std::sync::mpsc::Receiver<Vec<u8>>> {
+    spawn_bounded_byte_reader_with_handle(stream, stop).map(|(rx, _handle)| rx)
 }
 
 const GRACEFUL_CANCEL_MAX_POLLS: usize = 24;
@@ -1299,11 +1359,14 @@ pub(crate) fn run_cancellable_output(
         .spawn()
         .map_err(|err| CoreError::io(context, binary, &err))?;
     let mut stdin_guard = child.stdin.take();
-    let out_rx = spawn_bounded_byte_reader(child.stdout.take());
-    let err_rx = spawn_bounded_byte_reader(child.stderr.take());
+    let reader_stop = Arc::new(AtomicBool::new(false));
+    let _stop_guard = ReaderStopGuard(Arc::clone(&reader_stop));
+    let out_rx = spawn_bounded_byte_reader(child.stdout.take(), Arc::clone(&reader_stop));
+    let err_rx = spawn_bounded_byte_reader(child.stderr.take(), Arc::clone(&reader_stop));
     let mut status = None;
     for _ in 0..CANCELLABLE_OUTPUT_MAX_POLLS {
         if cancel.load(Ordering::Acquire) {
+            reader_stop.store(true, Ordering::Release);
             cancel_child_gracefully(&mut child, stdin_guard.take());
             drop((out_rx, err_rx));
             return Ok(None);
@@ -1318,6 +1381,7 @@ pub(crate) fn run_cancellable_output(
         std::thread::sleep(CANCEL_POLL_INTERVAL);
     }
     let Some(exit_status) = status else {
+        reader_stop.store(true, Ordering::Release);
         cancel_child_gracefully(&mut child, stdin_guard.take());
         drop((out_rx, err_rx));
         let err = std::io::Error::new(
@@ -3517,7 +3581,6 @@ pub fn parse_schema_list_json(value: &serde_json::Value) -> Result<SchemaListPay
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::sync::Arc;
     use std::thread;
 
     use tempfile::TempDir;
@@ -5074,5 +5137,54 @@ mod tests {
 
         let domain_err = sanitize_service_error_for_user("Missing Mach-O executable");
         assert_eq!(domain_err, "Missing Mach-O executable");
+    }
+
+    #[test]
+    fn bounded_byte_reader_caps_overflow_drain_and_honors_stop_signal() {
+        struct EndlessReader {
+            read_total: Arc<AtomicU64>,
+        }
+
+        impl std::io::Read for EndlessReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                buf.fill(b'x');
+                let len = u64::try_from(buf.len()).unwrap_or(0);
+                self.read_total.fetch_add(len, Ordering::SeqCst);
+                Ok(buf.len())
+            }
+        }
+
+        let total_reads = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (rx, handle) = spawn_bounded_byte_reader_with_handle(
+            Some(EndlessReader {
+                read_total: Arc::clone(&total_reads),
+            }),
+            Arc::clone(&stop),
+        )
+        .unwrap();
+        let captured = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        handle.join().unwrap();
+
+        assert_eq!(
+            u64::try_from(captured.len()).unwrap(),
+            AUTH_OUTPUT_BYTES_MAX
+        );
+        assert_eq!(
+            total_reads.load(Ordering::SeqCst),
+            AUTH_OUTPUT_BYTES_MAX + AUTH_OVERFLOW_DRAIN_BYTES_MAX
+        );
+
+        let stopped_reads = Arc::new(AtomicU64::new(0));
+        let stopped_flag = AtomicBool::new(true);
+        let drained = drain_bounded_overflow(
+            EndlessReader {
+                read_total: Arc::clone(&stopped_reads),
+            },
+            &stopped_flag,
+            AUTH_OVERFLOW_DRAIN_BYTES_MAX,
+        );
+        assert_eq!(drained, 0);
+        assert_eq!(stopped_reads.load(Ordering::SeqCst), 0);
     }
 }

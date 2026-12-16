@@ -280,12 +280,17 @@ impl DownloadClient {
                 self.fetch_bytes_with_generation(&sig_url, MINISIG_BYTES_MAX)?;
             if let (Some(m_gen), Some(s_gen)) = (manifest_gen.as_deref(), sig_gen.as_deref())
                 && m_gen != s_gen
-                && attempt < MANIFEST_GENERATION_RETRIES_MAX
             {
-                last_sig_err = Some(CoreError::ManifestSignatureInvalid {
-                    message: String::from("manifest generation changed while fetching signature"),
-                });
-                continue;
+                let err = CoreError::ManifestSignatureInvalid {
+                    message: format!(
+                        "manifest generation '{m_gen}' did not match signature generation '{s_gen}'"
+                    ),
+                };
+                if attempt < MANIFEST_GENERATION_RETRIES_MAX {
+                    last_sig_err = Some(err);
+                    continue;
+                }
+                return Err(err);
             }
             let sig_text = String::from_utf8(sig_bytes).map_err(|err| {
                 CoreError::ManifestSignatureInvalid {
@@ -693,11 +698,29 @@ fn extract_manifest_generation(headers: &ureq::http::HeaderMap) -> Option<String
 }
 
 fn manifest_signature_url(manifest_url: &str, generation: Option<&str>) -> String {
-    match generation {
-        Some(generation_id) if !manifest_url.contains('?') && !manifest_url.contains('#') => {
-            format!("{manifest_url}.minisig?generation={generation_id}")
+    let without_fragment = manifest_url
+        .split_once('#')
+        .map_or(manifest_url, |(prefix, _)| prefix);
+    let (base_path, existing_query) = without_fragment
+        .split_once('?')
+        .map_or((without_fragment, None), |(path, query)| {
+            (path, (!query.is_empty()).then_some(query))
+        });
+    if let Some(query) = existing_query {
+        let has_generation_pin = query.split('&').any(|pair| pair.starts_with("generation="));
+        if has_generation_pin {
+            return format!("{base_path}.minisig?{query}");
         }
-        _ => format!("{manifest_url}.minisig"),
+        return match generation {
+            Some(generation_id) => {
+                format!("{base_path}.minisig?{query}&generation={generation_id}")
+            }
+            None => format!("{base_path}.minisig?{query}"),
+        };
+    }
+    match generation {
+        Some(generation_id) => format!("{base_path}.minisig?generation={generation_id}"),
+        None => format!("{base_path}.minisig"),
     }
 }
 
@@ -1180,6 +1203,7 @@ mod tests {
         h_ok.join().unwrap();
         assert_eq!(pinned.xtoolbox.version, "1.0.0");
 
+        let expected_stale_sig = format!("/manifest.json.minisig?generation={gen_a}");
         let (stale_manifest_gen, next_sig_stale, retry_manifest_gen, retry_sig_gen) =
             (gen_a, gen_b.clone(), gen_b.clone(), gen_b);
         let (retry_manifest_body, stale_flip_sig, final_flip_sig) = (m2, s2.clone(), s2);
@@ -1188,7 +1212,8 @@ mod tests {
                 assert_eq!(path, "/manifest.json");
                 http_ok_with_generation(&m1, Some(&stale_manifest_gen))
             }),
-            Box::new(move |_path, _| {
+            Box::new(move |path, _| {
+                assert_eq!(path, expected_stale_sig);
                 http_ok_with_generation(&stale_flip_sig, Some(&next_sig_stale))
             }),
             Box::new(move |path, _| {
@@ -1209,6 +1234,111 @@ mod tests {
         h_flip.join().unwrap();
         assert_eq!(hits_flip.load(Ordering::SeqCst), 4);
         assert_eq!(recovered.xtoolbox.version, "2.0.0");
+    }
+
+    #[test]
+    fn manifest_fetch_rejects_persistent_generation_mismatch_without_overwriting_cache() {
+        let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let pubkey = kp.pk.to_base64();
+        let gen_first = "a".repeat(64);
+        let gen_second = "b".repeat(64);
+        let (manifest_old, sig_old) = build_signed_manifest_pair(&kp, Channel::Stable, "1.0.0");
+        let (manifest_new, sig_new) = build_signed_manifest_pair(&kp, Channel::Stable, "2.0.0");
+
+        let dir = TempDir::new().unwrap();
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(dir.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        cache_manifest_pair(&paths, &manifest_old, &sig_old).unwrap();
+
+        let (manifest_one, manifest_two) = (manifest_new.clone(), manifest_new);
+        let (sig_one, sig_two) = (sig_new.clone(), sig_new);
+        let (manifest_gen_one, manifest_gen_two) = (gen_first.clone(), gen_first);
+        let (sig_gen_one, sig_gen_two) = (gen_second.clone(), gen_second);
+        let (base_url, hits, handle) = spawn_scripted_http(vec![
+            Box::new(move |_, _| http_ok_with_generation(&manifest_one, Some(&manifest_gen_one))),
+            Box::new(move |_, _| http_ok_with_generation(&sig_one, Some(&sig_gen_one))),
+            Box::new(move |_, _| http_ok_with_generation(&manifest_two, Some(&manifest_gen_two))),
+            Box::new(move |_, _| http_ok_with_generation(&sig_two, Some(&sig_gen_two))),
+        ]);
+
+        let err = test_client()
+            .with_manifest_channel(Channel::Stable)
+            .fetch_and_verify_manifest(&paths, &format!("{base_url}/manifest.json"), &pubkey)
+            .unwrap_err();
+        handle.join().unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
+        assert!(matches!(
+            err,
+            CoreError::ManifestSignatureInvalid { ref message }
+                if message.contains("did not match signature generation")
+        ));
+        let cached = load_cached_manifest(&paths, &pubkey, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cached.xtoolbox.version, "1.0.0");
+    }
+
+    #[test]
+    fn manifest_fetch_preserves_explicit_pinned_generation_query_on_signature_url() {
+        let gen_pin = "c".repeat(64);
+        assert_eq!(
+            manifest_signature_url(
+                &format!(
+                    "https://xtoolbox.dev/manifests/stable/manifest.json?generation={gen_pin}#frag"
+                ),
+                Some(&"d".repeat(64)),
+            ),
+            format!(
+                "https://xtoolbox.dev/manifests/stable/manifest.json.minisig?generation={gen_pin}"
+            )
+        );
+        assert_eq!(
+            manifest_signature_url(
+                "https://xtoolbox.dev/manifests/stable/manifest.json?foo=1",
+                Some(&gen_pin),
+            ),
+            format!(
+                "https://xtoolbox.dev/manifests/stable/manifest.json.minisig?foo=1&generation={gen_pin}"
+            )
+        );
+
+        let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let pubkey = kp.pk.to_base64();
+        let (manifest_body, sig_body) = build_signed_manifest_pair(&kp, Channel::Stable, "1.0.0");
+        let dir = TempDir::new().unwrap();
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(dir.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+
+        let req_manifest = format!("/manifest.json?generation={gen_pin}");
+        let req_sig = format!("/manifest.json.minisig?generation={gen_pin}");
+        let (hdr_manifest, hdr_sig) = (gen_pin.clone(), gen_pin.clone());
+        let (base_url, hits, handle) = spawn_scripted_http(vec![
+            Box::new(move |path, _| {
+                assert_eq!(path, req_manifest);
+                http_ok_with_generation(&manifest_body, Some(&hdr_manifest))
+            }),
+            Box::new(move |path, _| {
+                assert_eq!(path, req_sig);
+                http_ok_with_generation(&sig_body, Some(&hdr_sig))
+            }),
+        ]);
+        let verified = test_client()
+            .with_manifest_channel(Channel::Stable)
+            .fetch_and_verify_manifest(
+                &paths,
+                &format!("{base_url}/manifest.json?generation={gen_pin}"),
+                &pubkey,
+            )
+            .unwrap();
+        handle.join().unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(verified.xtoolbox.version, "1.0.0");
     }
 
     #[test]

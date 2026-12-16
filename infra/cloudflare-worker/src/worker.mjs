@@ -383,8 +383,12 @@ async function resolveActiveManifestKey(bucket, route, url) {
   if (!route.manifestChannel) {
     return { key: route.key, cacheControl: route.cacheControl, generation: null };
   }
-  const requestedGen = url.searchParams.get("generation");
-  if (requestedGen !== null) {
+  const requestedGens = url.searchParams.getAll("generation");
+  if (requestedGens.length > 1) {
+    return { error: errorResponse(400, "duplicate manifest generation") };
+  }
+  if (requestedGens.length === 1) {
+    const requestedGen = requestedGens[0];
     if (!GENERATION_HEX_RE.test(requestedGen)) {
       return { error: errorResponse(400, "invalid manifest generation") };
     }
@@ -523,7 +527,7 @@ async function handleR2Request(request, env, route, url) {
             return errorResponse(404, "not found");
           }
           if (!("body" in obj) || obj.body === null) {
-            return errorResponse(412, "precondition failed");
+            return errorResponse(412, "precondition failed", genExtra);
           }
           const objEtag = formatStrongEtag(obj) ?? strongEtag;
           return new Response(obj.body, {
@@ -547,7 +551,7 @@ async function handleR2Request(request, env, route, url) {
     return errorResponse(404, "not found");
   }
   if (!("body" in obj) || obj.body === null) {
-    return errorResponse(412, "precondition failed");
+    return errorResponse(412, "precondition failed", genExtra);
   }
   const strongEtag = formatStrongEtag(obj);
   if (hasConditionals) {

@@ -727,6 +727,14 @@ test("serves generation-pinned manifest and signature across concurrent generati
   );
   assert.equal(badGenRes.status, 400);
 
+  const dupGenRes = await handleRequest(
+    new Request(
+      `https://xtoolbox.dev/manifests/stable/manifest.json.minisig?generation=${genA}&generation=${genB}`,
+    ),
+    env,
+  );
+  assert.equal(dupGenRes.status, 400);
+
   const missingGenRes = await handleRequest(
     new Request(
       `https://xtoolbox.dev/manifests/stable/manifest.json.minisig?generation=${"0".repeat(64)}`,
@@ -734,4 +742,33 @@ test("serves generation-pinned manifest and signature across concurrent generati
     env,
   );
   assert.equal(missingGenRes.status, 404);
+
+  // Bodyless R2 conditional GETs (ranged & full) must still include X-Manifest-Generation on 412.
+  const bodylessKey = `manifests/stable/generations/${genA}/manifest.json`;
+  const raceEnv = makeEnv({
+    async head(key) {
+      assert.equal(key, bodylessKey);
+      return { key, size: 10, etag: "v1", httpEtag: '"v1"' };
+    },
+    async get(key, options = {}) {
+      if (options.onlyIf?.etagMatches === "v1") {
+        return { key, size: 10, etag: "v2", httpEtag: '"v2"' };
+      }
+      return bucket.get(key, options);
+    },
+  });
+  for (const headers of [
+    { range: "bytes=0-3", "if-match": '"v1"' },
+    { "if-match": '"v1"' },
+  ]) {
+    const res412 = await handleRequest(
+      new Request(
+        `https://xtoolbox.dev/manifests/stable/manifest.json?generation=${genA}`,
+        { headers },
+      ),
+      raceEnv,
+    );
+    assert.equal(res412.status, 412);
+    assert.equal(res412.headers.get("x-manifest-generation"), genA);
+  }
 });
