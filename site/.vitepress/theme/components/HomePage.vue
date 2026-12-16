@@ -18,6 +18,18 @@ import ScreenshotPlaceholder from './ScreenshotPlaceholder.vue'
         />
       </div>
 
+      <a
+        href="https://discord.gg/DMDtXZbm6T"
+        target="_blank"
+        rel="noopener noreferrer"
+        class="xt-preview-pill"
+      >
+        <span class="xt-preview-dot" aria-hidden="true" />
+        <span class="xt-preview-label">Developer Preview</span>
+        <span class="xt-preview-sep" aria-hidden="true">·</span>
+        <span class="xt-preview-sub">Join Discord <span aria-hidden="true">→</span></span>
+      </a>
+
       <h1 id="hero-title" class="xt-hero-title">
         Build and run iOS apps on Linux.
       </h1>
