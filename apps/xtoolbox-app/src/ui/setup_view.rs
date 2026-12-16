@@ -2940,11 +2940,19 @@ impl AppShellWindow {
             };
             return (AppIcon::Warning, tokens.warn, false, String::from(msg));
         }
-        let subcopy = format!(
-            "iOS {} · {}",
-            view.short_label,
-            ios_runtime_subcopy(probe.is_macos, &probe.host_arch, selected)
-        );
+        let subcopy = if probe.is_macos && view.readiness == SimulatorRuntimeReadiness::SavedArchive
+        {
+            format!(
+                "iOS {} · Archive saved locally — install via Xcode to enable simulators.",
+                view.short_label,
+            )
+        } else {
+            format!(
+                "iOS {} · {}",
+                view.short_label,
+                ios_runtime_subcopy(probe.is_macos, &probe.host_arch, selected)
+            )
+        };
         let (glyph_icon, glyph_color, icon_active) = match view.readiness {
             SimulatorRuntimeReadiness::Installed if probe.is_macos => {
                 (AppIcon::ReadyOk, tokens.ok, true)

@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { buildPublishPlan, executePublishPlan } from "../scripts/publish-r2.mjs";
+import { buildPublishPlan, executePublishPlan, signR2S3Request } from "../scripts/publish-r2.mjs";
 
 function makeTempReleaseDir({
   channel = "stable",
@@ -66,6 +66,8 @@ test("orders uploads strictly: immutable -> install.sh -> manifest -> latest -> 
         CLOUDFLARE_API_TOKEN: "tok-redacted",
         CLOUDFLARE_ACCOUNT_ID: "acct-123",
         CLOUDFLARE_ZONE_ID: "zone-456",
+        R2_ACCESS_KEY_ID: "r2-key-id",
+        R2_SECRET_ACCESS_KEY: "r2-secret",
         WRANGLER_BIN: "wrangler",
       },
       execFn(cmd, args) {
@@ -73,10 +75,18 @@ test("orders uploads strictly: immutable -> install.sh -> manifest -> latest -> 
         return { stdout: "", stderr: "" };
       },
       async fetchImpl(url, init) {
+        assert.ok(init?.signal instanceof AbortSignal, `missing timeout AbortSignal on ${url}`);
         fetchCalls.push({ url, init });
-        if (init?.method === "HEAD") {
-          assert.equal(execCalls.length, 0, "preflight HEAD must precede wrangler uploads");
-          return new Response(null, { status: 404 });
+        if (url.includes(".r2.cloudflarestorage.com/")) {
+          assert.equal(init.method, "PUT");
+          assert.equal(init.headers["if-none-match"], "*");
+          assert.match(init.headers.authorization || "", /^AWS4-HMAC-SHA256 Credential=r2-key-id\//);
+          assert.match(init.headers["x-amz-content-sha256"] || "", /^[0-9a-f]{64}$/);
+          assert.equal(execCalls.length, 0, "atomic S3 PUTs must precede mutable wrangler uploads");
+          if (init.body) {
+            await new Response(init.body).arrayBuffer();
+          }
+          return new Response(null, { status: 200 });
         }
         return new Response(JSON.stringify({ success: true }), { status: 200 });
       },
@@ -84,12 +94,12 @@ test("orders uploads strictly: immutable -> install.sh -> manifest -> latest -> 
 
     assert.equal(report.ok, true);
     assert.equal(report.dry_run, false);
-    assert.equal(execCalls.length, plan.uploads.length);
+    const immutableCount = plan.uploads.filter((u) => u.phase === "immutable").length;
+    const mutableCount = plan.uploads.length - immutableCount;
+    assert.equal(execCalls.length, mutableCount);
     assert.equal(execCalls[0].cmd, "wrangler");
     assert.ok(execCalls[0].args.includes("--remote"));
-    assert.ok(execCalls[0].args.includes("public, max-age=31536000, immutable, no-transform"));
-
-    const immutableCount = plan.uploads.filter((u) => u.phase === "immutable").length;
+    assert.ok(!execCalls.some((c) => c.args.some((a) => a.includes("releases/0.1.0-nightly.3/"))));
     assert.equal(fetchCalls.length, immutableCount + 1);
     const purgeCall = fetchCalls[fetchCalls.length - 1];
     assert.equal(purgeCall.url, "https://api.cloudflare.com/client/v4/zones/zone-456/purge_cache");
@@ -161,9 +171,71 @@ test("supports install-sh-only mode and dry-run without Cloudflare credentials",
       "https://xtoolbox.dev/install.sh",
       "https://xtoolbox.dev/releases/install.sh",
     ]);
+
+    const liveExecs = [];
+    const liveReport = await executePublishPlan(plan, {
+      env: {
+        CLOUDFLARE_API_TOKEN: "tok-redacted",
+        CLOUDFLARE_ACCOUNT_ID: "acct-123",
+        CLOUDFLARE_ZONE_ID: "zone-456",
+        WRANGLER_BIN: "wrangler",
+      },
+      execFn(cmd, args) {
+        liveExecs.push({ cmd, args });
+        return { stdout: "", stderr: "" };
+      },
+      async fetchImpl(url, init) {
+        assert.ok(url.endsWith("/purge_cache"));
+        assert.ok(init?.signal instanceof AbortSignal);
+        return new Response(JSON.stringify({ success: true }), { status: 200 });
+      },
+    });
+    assert.equal(liveExecs.length, 1);
+    assert.equal(liveReport.purged_urls.length, 2);
   } finally {
     fs.rmSync(installSh, { force: true });
   }
+});
+
+test("signs R2 S3 requests with RFC 3986 encoding, sorted headers, and SigV4", () => {
+  const signed = signR2S3Request({
+    method: "PUT",
+    accountId: "acct-123",
+    bucket: "xtoolbox-releases",
+    key: "releases/0.1.0-rc+1/file (1)!*.tar.gz",
+    headers: {
+      "Content-Type": "application/gzip",
+      "If-None-Match": "*",
+    },
+    payloadSha256: "a".repeat(64),
+    accessKeyId: "ak-test",
+    secretAccessKey: "sk-test",
+    now: new Date("2026-12-16T01:02:03Z"),
+  });
+  assert.equal(
+    signed.url,
+    "https://acct-123.r2.cloudflarestorage.com/xtoolbox-releases/releases/0.1.0-rc%2B1/file%20%281%29%21%2A.tar.gz",
+  );
+  assert.equal(signed.headers["x-amz-date"], "20261216T010203Z");
+  assert.equal(
+    signed.headers.authorization,
+    "AWS4-HMAC-SHA256 Credential=ak-test/20261216/auto/s3/aws4_request, " +
+      "SignedHeaders=content-type;host;if-none-match;x-amz-content-sha256;x-amz-date, " +
+      "Signature=007d65bd05a47bdc86370c5a472dd60763adbfe9f35d2a0362acb6b0c86379fb",
+  );
+  assert.throws(
+    () =>
+      signR2S3Request({
+        method: "GET",
+        accountId: "bad/acct",
+        bucket: "xtoolbox-releases",
+        key: "releases/0.1.0/a",
+        payloadSha256: "a".repeat(64),
+        accessKeyId: "ak",
+        secretAccessKey: "sk",
+      }),
+    /Invalid Cloudflare account ID/,
+  );
 });
 
 function makeTestMinisig(trustedComment, algPrefix = "ED") {
@@ -311,6 +383,8 @@ test("GitHub release, promote, and CDN workflows enforce input switches, desktop
   assert.match(publishCdn, /if \[ "\$\{CLI_VERSION\}" != "\$\{EXPECTED_VERSION\}" \]/);
   assert.match(publishCdn, /--expected-version "\$\{EXPECTED_VERSION\}"/);
   assert.match(publishCdn, /--desktop-dir desktop-in/);
+  assert.match(publishCdn, /R2_ACCESS_KEY_ID:/);
+  assert.match(publishCdn, /R2_SECRET_ACCESS_KEY:/);
 
   assert.match(deploySite, /sync-installer:[\s\S]*needs:\s*\[verify,\s*deploy-worker\]/);
   assert.match(deploySite, /!cancelled\(\)/);
@@ -332,6 +406,8 @@ test("GitHub release, promote, and CDN workflows enforce input switches, desktop
   assert.match(releaseYml, /xtoolbox-release verify-desktop/);
   assert.match(releaseYml, /desktop-out\/xtoolbox-app-SHA256SUMS\.minisig/);
   assert.match(releaseYml, /desktop_artifact_name:\s*desktop-bundle-/);
+  assert.match(releaseYml, /R2_ACCESS_KEY_ID:/);
+  assert.match(releaseYml, /R2_SECRET_ACCESS_KEY:/);
 
   assert.match(promoteYml, /release_run_id:/);
   assert.equal(promoteYml.includes("nightly_tag"), false);
@@ -340,6 +416,8 @@ test("GitHub release, promote, and CDN workflows enforce input switches, desktop
   assert.match(promoteYml, /xtoolbox-release verify-desktop/);
   assert.match(promoteYml, /--expected-version "\$\{EXPECTED_VERSION\}"/);
   assert.match(promoteYml, /desktop_artifact_name:\s*promoted-desktop-/);
+  assert.match(promoteYml, /R2_ACCESS_KEY_ID:/);
+  assert.match(promoteYml, /R2_SECRET_ACCESS_KEY:/);
 
   // Exercise the exact strict SemVer 2.0.0 regex across all 3 release workflows and
   // verify release.yml metadata gating (-dev tag refusal vs workflow_dispatch dry-run).
@@ -412,6 +490,8 @@ test("enforces write-once immutable R2 uploads: skips identical retries and reje
     CLOUDFLARE_API_TOKEN: "tok-redacted",
     CLOUDFLARE_ACCOUNT_ID: "acct-123",
     CLOUDFLARE_ZONE_ID: "zone-456",
+    R2_ACCESS_KEY_ID: "r2-key-id",
+    R2_SECRET_ACCESS_KEY: "r2-secret",
     WRANGLER_BIN: "wrangler",
   };
   try {
@@ -419,6 +499,7 @@ test("enforces write-once immutable R2 uploads: skips identical retries and reje
     const tarItem = plan.uploads.find((u) => u.key.endsWith("xtoolbox-linux-x86_64.tar.gz"));
     const tarBytes = fs.readFileSync(tarItem.localPath);
     assert.equal(tarItem.sha256, crypto.createHash("sha256").update(tarBytes).digest("hex"));
+    const mutableCount = plan.uploads.filter((u) => u.phase !== "immutable").length;
 
     const retryExec = [];
     const retryPurges = [];
@@ -429,11 +510,24 @@ test("enforces write-once immutable R2 uploads: skips identical retries and reje
         return { stdout: "", stderr: "" };
       },
       async fetchImpl(url, init) {
-        if (url.endsWith(`/objects/${tarItem.key}`)) {
-          if (init.method === "HEAD") {
-            return new Response(null, { status: 200, headers: { "content-length": String(tarBytes.byteLength) } });
+        assert.ok(init?.signal instanceof AbortSignal);
+        if (url.endsWith(`/xtoolbox-releases/${tarItem.key}`)) {
+          if (init.method === "PUT") {
+            assert.equal(init.headers["if-none-match"], "*");
+            if (init.body) {
+              await new Response(init.body).arrayBuffer();
+            }
+            return new Response("PreconditionFailed", { status: 412 });
           }
-          return new Response(tarBytes, { status: 200 });
+          if (init.method === "GET") {
+            return new Response(tarBytes, { status: 200, headers: { "content-length": String(tarBytes.byteLength) } });
+          }
+        }
+        if (url.includes(".r2.cloudflarestorage.com/")) {
+          if (init.body) {
+            await new Response(init.body).arrayBuffer();
+          }
+          return new Response(null, { status: 200 });
         }
         if (url.includes("/purge_cache")) {
           retryPurges.push(url);
@@ -442,12 +536,22 @@ test("enforces write-once immutable R2 uploads: skips identical retries and reje
         return new Response(null, { status: 404 });
       },
     });
-    assert.equal(retryExec.length, plan.uploads.length - 1);
+    assert.equal(retryExec.length, mutableCount);
     assert.ok(!retryExec.some((c) => c.args.includes(`xtoolbox-releases/${tarItem.key}`)));
     assert.equal(retryPurges.length, 1);
     assert.equal(retryReport.uploaded_keys.find((k) => k.key === tarItem.key)?.skipped_identical, true);
+    assert.equal(
+      retryReport.uploaded_keys.find((k) => k.key.endsWith("SHA256SUMS"))?.skipped_identical,
+      false,
+    );
 
-    for (const conflictCase of ["size-mismatch", "digest-mismatch", "preflight-500"]) {
+    for (const conflictCase of [
+      "size-mismatch",
+      "digest-mismatch",
+      "get-body-too-large",
+      "put-500",
+      "get-500",
+    ]) {
       const execs = [];
       await assert.rejects(
         () =>
@@ -458,35 +562,204 @@ test("enforces write-once immutable R2 uploads: skips identical retries and reje
               return { stdout: "", stderr: "" };
             },
             async fetchImpl(url, init) {
-              if (!url.includes("/objects/")) {
-                throw new Error(`unexpected request ${url}`);
+              if (!url.includes(".r2.cloudflarestorage.com/")) {
+                throw new Error(`unexpected non-R2 request ${url}`);
               }
-              if (url.endsWith(`/objects/${tarItem.key}`)) {
-                if (conflictCase === "preflight-500") {
-                  return new Response("err", { status: 500 });
+              if (url.endsWith(`/xtoolbox-releases/${tarItem.key}`)) {
+                if (init.method === "PUT") {
+                  if (init.body) {
+                    await new Response(init.body).arrayBuffer();
+                  }
+                  if (conflictCase === "put-500") {
+                    return new Response("err", { status: 500 });
+                  }
+                  return new Response("PreconditionFailed", { status: 412 });
                 }
-                if (init.method === "HEAD") {
-                  const len = conflictCase === "size-mismatch" ? tarBytes.byteLength + 1 : tarBytes.byteLength;
-                  return new Response(null, { status: 200, headers: { "content-length": String(len) } });
+                if (conflictCase === "get-500") {
+                  return new Response("get-err", { status: 500 });
+                }
+                if (conflictCase === "size-mismatch") {
+                  return new Response("x", {
+                    status: 200,
+                    headers: { "content-length": String(tarBytes.byteLength + 1) },
+                  });
+                }
+                if (conflictCase === "get-body-too-large") {
+                  return new Response(Buffer.concat([tarBytes, Buffer.from("!")]), { status: 200 });
                 }
                 return new Response("rebuilt-bytes", { status: 200 });
               }
-              return new Response(null, { status: 404 });
+              if (init.body) {
+                await new Response(init.body).arrayBuffer();
+              }
+              return new Response(null, { status: 200 });
             },
           }),
-        conflictCase === "preflight-500"
-          ? /R2 preflight HEAD failed/
-          : /Refusing to overwrite immutable CDN object/,
+        conflictCase === "put-500"
+          ? /R2 conditional PUT failed/
+          : conflictCase === "get-500"
+            ? /R2 conflict verification GET failed/
+            : /Refusing to overwrite immutable CDN object/,
       );
-      assert.equal(execs.length, 0, `${conflictCase} must abort before uploading any objects`);
+      assert.equal(execs.length, 0, `${conflictCase} must abort before mutable uploads or cache purge`);
     }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("bounds directory traversal depth and cache purge response sizes", async () => {
+test("prevents concurrent immutable replacement race under atomic If-None-Match: *", async () => {
+  const dirA = makeTempReleaseDir({
+    channel: "stable",
+    version: "0.1.0",
+    extraFiles: { "xtoolbox-linux-x86_64.tar.gz": "tarball-writer-A" },
+  });
+  const dirB = makeTempReleaseDir({
+    channel: "stable",
+    version: "0.1.0",
+    extraFiles: { "xtoolbox-linux-x86_64.tar.gz": "tarball-writer-B" },
+  });
+  const env = {
+    CLOUDFLARE_API_TOKEN: "tok-redacted",
+    CLOUDFLARE_ACCOUNT_ID: "acct-123",
+    CLOUDFLARE_ZONE_ID: "zone-456",
+    R2_ACCESS_KEY_ID: "r2-key-id",
+    R2_SECRET_ACCESS_KEY: "r2-secret",
+    WRANGLER_BIN: "wrangler",
+  };
+  try {
+    const planA = buildPublishPlan({ dir: dirA, channel: "stable" });
+    const planB = buildPublishPlan({ dir: dirB, channel: "stable" });
+    const objects = new Map();
+    const execA = [];
+    const execB = [];
+    const purges = [];
+
+    const targetKey = "releases/0.1.0/xtoolbox-linux-x86_64.tar.gz";
+    let barrierArrivals = [];
+    const waitForBothWritersOnTarget = (tag) =>
+      new Promise((resolve) => {
+        barrierArrivals.push({ tag, resolve });
+        if (barrierArrivals.length === 2) {
+          const arrivals = barrierArrivals;
+          barrierArrivals = [];
+          const first = arrivals.find((a) => a.tag === "A") || arrivals[0];
+          const second = arrivals.find((a) => a !== first);
+          first.resolve();
+          queueMicrotask(() => second.resolve());
+        }
+      });
+
+    const makeFetch = (tag) => async (url, init) => {
+      assert.ok(init?.signal instanceof AbortSignal);
+      if (url.includes("/purge_cache")) {
+        purges.push(tag);
+        return new Response(JSON.stringify({ success: true }), { status: 200 });
+      }
+      const prefix = "https://acct-123.r2.cloudflarestorage.com/xtoolbox-releases/";
+      assert.ok(url.startsWith(prefix), `unexpected url ${url}`);
+      const key = decodeURIComponent(url.slice(prefix.length));
+      if (init.method === "PUT") {
+        assert.equal(init.headers["if-none-match"], "*");
+        const bytes = Buffer.from(await new Response(init.body).arrayBuffer());
+        if (key === targetKey) {
+          await waitForBothWritersOnTarget(tag);
+        } else {
+          await Promise.resolve();
+        }
+        if (objects.has(key)) {
+          return new Response("PreconditionFailed", { status: 412 });
+        }
+        objects.set(key, bytes);
+        return new Response(null, { status: 200 });
+      }
+      if (init.method === "GET") {
+        const stored = objects.get(key);
+        if (!stored) {
+          return new Response("NotFound", { status: 404 });
+        }
+        return new Response(stored, {
+          status: 200,
+          headers: { "content-length": String(stored.byteLength) },
+        });
+      }
+      throw new Error(`unexpected method ${init.method}`);
+    };
+
+    const [resA, resB] = await Promise.allSettled([
+      executePublishPlan(planA, {
+        env,
+        execFn: (cmd, args) => {
+          execA.push({ cmd, args });
+          return { stdout: "", stderr: "" };
+        },
+        fetchImpl: makeFetch("A"),
+      }),
+      executePublishPlan(planB, {
+        env,
+        execFn: (cmd, args) => {
+          execB.push({ cmd, args });
+          return { stdout: "", stderr: "" };
+        },
+        fetchImpl: makeFetch("B"),
+      }),
+    ]);
+
+    assert.equal(resA.status, "fulfilled");
+    assert.equal(resB.status, "rejected");
+    assert.match(resB.reason.message, /Refusing to overwrite immutable CDN object/);
+    assert.equal(
+      objects.get("releases/0.1.0/xtoolbox-linux-x86_64.tar.gz")?.toString("utf8"),
+      "tarball-writer-A",
+    );
+    assert.ok(execA.length > 0);
+    assert.equal(execB.length, 0);
+    assert.deepEqual(purges, ["A"]);
+
+    // Concurrent identical writers on a fresh store both succeed cleanly.
+    objects.clear();
+    const identA = [];
+    const identB = [];
+    const [ok1, ok2] = await Promise.all([
+      executePublishPlan(planA, {
+        env,
+        execFn: (cmd, args) => {
+          identA.push({ cmd, args });
+          return { stdout: "", stderr: "" };
+        },
+        fetchImpl: makeFetch("A"),
+      }),
+      executePublishPlan(planA, {
+        env,
+        execFn: (cmd, args) => {
+          identB.push({ cmd, args });
+          return { stdout: "", stderr: "" };
+        },
+        fetchImpl: makeFetch("B"),
+      }),
+    ]);
+    assert.equal(ok1.ok, true);
+    assert.equal(ok2.ok, true);
+    assert.equal(
+      ok1.uploaded_keys.find((u) => u.key.endsWith("xtoolbox-linux-x86_64.tar.gz"))
+        ?.skipped_identical,
+      false,
+    );
+    assert.equal(
+      ok2.uploaded_keys.find((u) => u.key.endsWith("xtoolbox-linux-x86_64.tar.gz"))
+        ?.skipped_identical,
+      true,
+    );
+  } finally {
+    fs.rmSync(dirA, { recursive: true, force: true });
+    fs.rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+test("bounds directory traversal depth, entry count, object byte ceiling, and cache purge response sizes", async () => {
   const deepDir = makeTempReleaseDir({ channel: "stable", version: "0.1.0" });
+  const wideDir = makeTempReleaseDir({ channel: "stable", version: "0.1.0" });
+  const bigDir = makeTempReleaseDir({ channel: "stable", version: "0.1.0" });
   const purgeDir = makeTempReleaseDir({ channel: "stable", version: "0.1.0" });
   try {
     let nested = deepDir;
@@ -496,7 +769,50 @@ test("bounds directory traversal depth and cache purge response sizes", async ()
     }
     assert.throws(() => buildPublishPlan({ dir: deepDir, channel: "stable" }), /safety bound/);
 
+    for (let i = 0; i < 1_025; i += 1) {
+      fs.writeFileSync(path.join(wideDir, `extra-${i}`), "");
+    }
+    assert.throws(
+      () => buildPublishPlan({ dir: wideDir, channel: "stable" }),
+      /exceeds 1024-entry safety bound/,
+    );
+
+    const overCeiling = 512 * 1024 * 1024 + 1;
+    fs.truncateSync(path.join(bigDir, "xtoolbox-linux-x86_64.tar.gz"), overCeiling);
+    assert.throws(
+      () => buildPublishPlan({ dir: bigDir, channel: "stable" }),
+      /exceeds 536870912-byte safety limit/,
+    );
+
     const plan = buildPublishPlan({ dir: purgeDir, channel: "stable" });
+    const badPlan = structuredClone(plan);
+    const badImmutable = badPlan.uploads.find((u) => u.phase === "immutable");
+    badImmutable.bytes = overCeiling;
+    let calledOnOversized = false;
+    await assert.rejects(
+      () =>
+        executePublishPlan(badPlan, {
+          env: {
+            CLOUDFLARE_API_TOKEN: "tok-redacted",
+            CLOUDFLARE_ACCOUNT_ID: "acct-123",
+            CLOUDFLARE_ZONE_ID: "zone-456",
+            R2_ACCESS_KEY_ID: "r2-key-id",
+            R2_SECRET_ACCESS_KEY: "r2-secret",
+            WRANGLER_BIN: "wrangler",
+          },
+          execFn: () => {
+            calledOnOversized = true;
+            return { stdout: "", stderr: "" };
+          },
+          fetchImpl: async () => {
+            calledOnOversized = true;
+            return new Response(null, { status: 200 });
+          },
+        }),
+      /exceeds 536870912-byte safety limit/,
+    );
+    assert.equal(calledOnOversized, false);
+
     let pulls = 0;
     await assert.rejects(
       () =>
@@ -505,12 +821,17 @@ test("bounds directory traversal depth and cache purge response sizes", async ()
             CLOUDFLARE_API_TOKEN: "tok-redacted",
             CLOUDFLARE_ACCOUNT_ID: "acct-123",
             CLOUDFLARE_ZONE_ID: "zone-456",
+            R2_ACCESS_KEY_ID: "r2-key-id",
+            R2_SECRET_ACCESS_KEY: "r2-secret",
             WRANGLER_BIN: "wrangler",
           },
           execFn: () => ({ stdout: "", stderr: "" }),
           async fetchImpl(url, init) {
-            if (init?.method === "HEAD") {
-              return new Response(null, { status: 404 });
+            if (url.includes(".r2.cloudflarestorage.com/")) {
+              if (init.body) {
+                await new Response(init.body).arrayBuffer();
+              }
+              return new Response(null, { status: 200 });
             }
             const hugeBody = new ReadableStream({
               pull(controller) {
@@ -530,6 +851,8 @@ test("bounds directory traversal depth and cache purge response sizes", async ()
     assert.ok(pulls <= 6, `expected reader cancel before consuming full stream, saw ${pulls} pulls`);
   } finally {
     fs.rmSync(deepDir, { recursive: true, force: true });
+    fs.rmSync(wideDir, { recursive: true, force: true });
+    fs.rmSync(bigDir, { recursive: true, force: true });
     fs.rmSync(purgeDir, { recursive: true, force: true });
   }
 });

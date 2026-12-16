@@ -362,10 +362,11 @@ always rejected on `stable`.
 `xtoolbox-release promote` verifies both nightly signatures, tarball digests
 and `.zsync` sidecars. The flags above also check ELF and Mach-O formats.
 Promotion rejects any prerelease `xtoolbox.version`, copies verified tarballs
-and sidecars unchanged, preserves `xtoolbox`, `components` (including `xsim.oci`)
-and `compat`, sets `channel` to `stable`, refreshes `published_at`, writes
-`stable/latest`, re-signs `manifest.json` and `SHA256SUMS`, and self-verifies
-`stable-out/`.
+and sidecars unchanged, preserves `SHA256SUMS` unchanged and reuses verified
+`SHA256SUMS.minisig` when signing with the same key (re-signing only on key
+rotation), preserves `xtoolbox`, `components` (including `xsim.oci`) and
+`compat`, sets `channel` to `stable`, refreshes `published_at`, writes
+`stable/latest`, re-signs `manifest.json`, and self-verifies `stable-out/`.
 
 ### Direct Stable Tagging (`release.yml`)
 
@@ -424,10 +425,14 @@ and the cookieless EU PostHog reverse proxy (`/e/*`).
    - **Account -> Workers Scripts: Edit**
    - **Account -> Cloudflare Pages: Edit**
    - **Zone -> Cache Purge: Purge** (scoped to `xtoolbox.dev`)
+   Also create an R2 S3 API token (**R2 -> Manage R2 API Tokens -> Object Read & Write**,
+   scoped to `xtoolbox-releases`) so immutable versioned objects (`releases/<version>/*`)
+   are written atomically via conditional `PUT` (`If-None-Match: *`) against Cloudflare R2's
+   S3-compatible API (`https://<account_id>.r2.cloudflarestorage.com`).
 5. Configure GitHub repository settings (**Settings -> Secrets and variables ->
    Actions**):
    - **Secrets:** `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`,
-     `CLOUDFLARE_ZONE_ID`
+     `CLOUDFLARE_ZONE_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`
    - **Variables:** `VITE_POSTHOG_KEY` (public `phc_...` token from the EU
      `xtoolbox-web` PostHog project; optional—analytics stay disabled when unset)
 

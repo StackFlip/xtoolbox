@@ -2306,7 +2306,7 @@ impl DaemonClient {
     }
 
     /// Fetches the combined Milestone 1 shell snapshot (`status`, `components.list`,
-    /// `doctor`, `apple.list`, `runtimes.list`).
+    /// `doctor`, `apple.list`, `runtimes.list`, and `sim.runtimes` on macOS).
     ///
     /// # Errors
     ///

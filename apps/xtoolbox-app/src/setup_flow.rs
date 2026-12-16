@@ -1380,9 +1380,20 @@ pub enum SimulatorRuntimeReadiness {
     NotInstalled,
 }
 
-fn runtime_version_matches(candidate: &str, runtime_version: &str, major_prefix: &str) -> bool {
-    candidate == runtime_version
-        || (!major_prefix.is_empty() && candidate.starts_with(major_prefix))
+fn runtime_version_matches(candidate: &str, runtime_version: &str) -> bool {
+    if candidate == runtime_version {
+        return true;
+    }
+    if let Some(family_prefix) = runtime_version.strip_suffix(".x") {
+        candidate == family_prefix
+            || candidate
+                .strip_prefix(family_prefix)
+                .is_some_and(|rest| rest.starts_with('.'))
+    } else if runtime_version.starts_with("27.") {
+        candidate == "27" || candidate.starts_with("27.")
+    } else {
+        false
+    }
 }
 
 /// Computes platform-aware readiness of an iOS Simulator runtime matching `runtime_version`.
@@ -1395,23 +1406,16 @@ pub fn simulator_runtime_readiness(
     let Some(snap) = snapshot else {
         return SimulatorRuntimeReadiness::NotInstalled;
     };
-    let major_prefix = if runtime_version.starts_with("27.") {
-        "27."
-    } else if runtime_version.starts_with("26.") {
-        "26."
-    } else {
-        runtime_version
-    };
     let installed = if is_macos {
         snap.native_sim_runtimes.iter().any(|rt| {
             rt.available
                 && crate::daemon::is_ios_runtime(rt)
-                && runtime_version_matches(&rt.version, runtime_version, major_prefix)
+                && runtime_version_matches(&rt.version, runtime_version)
         })
     } else {
         snap.prepared_runtimes
             .iter()
-            .any(|rt| runtime_version_matches(&rt.version, runtime_version, major_prefix))
+            .any(|rt| runtime_version_matches(&rt.version, runtime_version))
     };
     if installed {
         return SimulatorRuntimeReadiness::Installed;
@@ -1421,7 +1425,7 @@ pub fn simulator_runtime_readiness(
             && artifact
                 .version
                 .as_deref()
-                .is_some_and(|ver| runtime_version_matches(ver, runtime_version, major_prefix))
+                .is_some_and(|ver| runtime_version_matches(ver, runtime_version))
     });
     if has_dmg {
         SimulatorRuntimeReadiness::SavedArchive
@@ -2846,22 +2850,46 @@ mod tests {
         );
     }
 
-    #[test]
-    fn is_simulator_runtime_ready_requires_prepared_runtime_on_macos() {
-        use std::path::PathBuf;
-        use xtoolbox_core::apple_store::AppleArtifactRecord;
-        use xtoolbox_core::xsim::PreparedRuntimeInfo;
+    fn test_sim_runtime(
+        identifier: &str,
+        name: &str,
+        version: &str,
+        platform: &str,
+        available: bool,
+    ) -> crate::daemon::SimRuntimeSummary {
+        crate::daemon::SimRuntimeSummary {
+            identifier: String::from(identifier),
+            name: String::from(name),
+            version: String::from(version),
+            build_version: None,
+            platform: Some(String::from(platform)),
+            supported_device_types: Vec::new(),
+            available,
+        }
+    }
 
-        let mut snap = snapshot_with(vec![], vec![]);
-        snap.apple_artifacts = vec![AppleArtifactRecord {
+    fn test_dmg_artifact(
+        filename: &str,
+        version: &str,
+    ) -> xtoolbox_core::apple_store::AppleArtifactRecord {
+        xtoolbox_core::apple_store::AppleArtifactRecord {
             sha256: "b".repeat(64),
             kind: AppleArtifactKind::SimulatorRuntimeDmg,
-            original_filename: String::from("iOS_26.5_Simulator_Runtime.dmg"),
-            version: Some(String::from("26.5")),
+            original_filename: String::from(filename),
+            version: Some(String::from(version)),
             bytes: 1024,
             imported_at_unix: 0,
             references: vec![],
-        }];
+        }
+    }
+
+    #[test]
+    fn simulator_runtime_readiness_tracks_coresimulator_and_exact_versions() {
+        use std::path::PathBuf;
+        use xtoolbox_core::xsim::PreparedRuntimeInfo;
+
+        let mut snap = snapshot_with(vec![], vec![]);
+        snap.apple_artifacts = vec![test_dmg_artifact("iOS_26.5_Simulator_Runtime.dmg", "26.5")];
         snap.native_sim_runtimes_error = Some(String::from("sim.runtimes failed"));
         assert_eq!(
             simulator_runtime_readiness(Some(&snap), "26.5", true),
@@ -2878,43 +2906,101 @@ mod tests {
             path: PathBuf::new(),
             prefix_dir: PathBuf::new(),
         });
-        snap.native_sim_runtimes
-            .push(crate::daemon::SimRuntimeSummary {
-                identifier: String::from("com.apple.CoreSimulator.SimRuntime.tvOS-26-5"),
-                name: String::from("tvOS 26.5"),
-                version: String::from("26.5"),
-                build_version: None,
-                platform: Some(String::from("tvOS")),
-                supported_device_types: Vec::new(),
-                available: true,
-            });
-        snap.native_sim_runtimes
-            .push(crate::daemon::SimRuntimeSummary {
-                identifier: String::from("com.apple.CoreSimulator.SimRuntime.iOS-26-5"),
-                name: String::from("iOS 26.5"),
-                version: String::from("26.5"),
-                build_version: None,
-                platform: Some(String::from("iOS")),
-                supported_device_types: Vec::new(),
-                available: false,
-            });
+        snap.native_sim_runtimes.push(test_sim_runtime(
+            "com.apple.CoreSimulator.SimRuntime.tvOS-26-5",
+            "tvOS 26.5",
+            "26.5",
+            "tvOS",
+            true,
+        ));
+        snap.native_sim_runtimes.push(test_sim_runtime(
+            "com.apple.CoreSimulator.SimRuntime.iOS-26-5",
+            "iOS 26.5",
+            "26.5",
+            "iOS",
+            false,
+        ));
         assert!(!is_simulator_runtime_ready(Some(&snap), "26.5", true));
 
         snap.prepared_runtimes.clear();
-        snap.native_sim_runtimes
-            .push(crate::daemon::SimRuntimeSummary {
-                identifier: String::from("com.apple.CoreSimulator.SimRuntime.iOS-26-5"),
-                name: String::from("iOS 26.5"),
-                version: String::from("26.5"),
-                build_version: None,
-                platform: Some(String::from("iOS")),
-                supported_device_types: Vec::new(),
-                available: true,
-            });
+        snap.native_sim_runtimes.push(test_sim_runtime(
+            "com.apple.CoreSimulator.SimRuntime.iOS-26-5",
+            "iOS 26.5",
+            "26.5",
+            "iOS",
+            true,
+        ));
         assert_eq!(
             simulator_runtime_readiness(Some(&snap), "26.5", true),
             SimulatorRuntimeReadiness::Installed
         );
         assert!(is_simulator_runtime_ready(Some(&snap), "26.5", true));
+    }
+
+    #[test]
+    fn simulator_runtime_readiness_requires_exact_26_5_and_matches_27_family() {
+        use std::path::PathBuf;
+        use xtoolbox_core::xsim::PreparedRuntimeInfo;
+
+        let mut snap = snapshot_with(vec![], vec![]);
+        snap.apple_artifacts = vec![test_dmg_artifact("iOS_26.0_Simulator_Runtime.dmg", "26.0")];
+        snap.prepared_runtimes.push(PreparedRuntimeInfo {
+            id: String::from("ios-26.0"),
+            version: String::from("26.0"),
+            build_version: String::from("23A0"),
+            path: PathBuf::new(),
+            prefix_dir: PathBuf::new(),
+        });
+        snap.native_sim_runtimes.push(test_sim_runtime(
+            "com.apple.CoreSimulator.SimRuntime.iOS-26-0",
+            "iOS 26.0",
+            "26.0",
+            "iOS",
+            true,
+        ));
+
+        // An unrelated 26.0 runtime or archive never satisfies exact 26.5 selection.
+        assert_eq!(
+            simulator_runtime_readiness(Some(&snap), RECOMMENDED_IOS_RUNTIME_X86_64, true),
+            SimulatorRuntimeReadiness::NotInstalled
+        );
+        assert_eq!(
+            simulator_runtime_readiness(Some(&snap), RECOMMENDED_IOS_RUNTIME_X86_64, false),
+            SimulatorRuntimeReadiness::NotInstalled
+        );
+
+        // 27.x / 27.0 intentionally match the 27.* family, excluding 270.* lookalikes.
+        snap.native_sim_runtimes.push(test_sim_runtime(
+            "com.apple.CoreSimulator.SimRuntime.iOS-270-0",
+            "iOS 270.0",
+            "270.0",
+            "iOS",
+            true,
+        ));
+        assert_eq!(
+            simulator_runtime_readiness(Some(&snap), "27.x", true),
+            SimulatorRuntimeReadiness::NotInstalled
+        );
+        snap.apple_artifacts
+            .push(test_dmg_artifact("iOS_27.2_Simulator_Runtime.dmg", "27.2"));
+        assert_eq!(
+            simulator_runtime_readiness(Some(&snap), RECOMMENDED_IOS_RUNTIME_ARM64, false),
+            SimulatorRuntimeReadiness::SavedArchive
+        );
+        snap.native_sim_runtimes.push(test_sim_runtime(
+            "com.apple.CoreSimulator.SimRuntime.iOS-27-1",
+            "iOS 27.1",
+            "27.1",
+            "iOS",
+            true,
+        ));
+        assert_eq!(
+            simulator_runtime_readiness(Some(&snap), RECOMMENDED_IOS_RUNTIME_ARM64, true),
+            SimulatorRuntimeReadiness::Installed
+        );
+        assert_eq!(
+            simulator_runtime_readiness(Some(&snap), "27.x", true),
+            SimulatorRuntimeReadiness::Installed
+        );
     }
 }

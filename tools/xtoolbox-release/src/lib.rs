@@ -1184,11 +1184,14 @@ pub fn run_build_manifest(
     write_release_bundle(
         &options.out_dir,
         &secret_key,
-        &manifest,
-        &manifest_bytes,
-        &signature_text,
+        SignedManifestArtifacts {
+            manifest: &manifest,
+            manifest_bytes: &manifest_bytes,
+            signature_text: &signature_text,
+            public_key_base64,
+        },
         &discovered_tarballs,
-        public_key_base64,
+        Sha256SumsMode::GenerateAndSign,
     )
 }
 
@@ -1263,8 +1266,9 @@ pub fn run_verify_release(
 }
 
 /// Promotes an already-verified `nightly` release directory to `stable` in a distinct
-/// `options.out_dir`, re-signing `manifest.json`, `SHA256SUMS`, and `stable/latest` and
-/// immediately self-verifying the promoted directory.
+/// `options.out_dir`, preserving `SHA256SUMS` unchanged, reusing verified `SHA256SUMS.minisig`
+/// when signing with the same key (re-signing on key rotation), re-signing `manifest.json`
+/// and `stable/latest`, and immediately self-verifying the promoted directory.
 ///
 /// Preserves the exact verified target tarballs, `xtoolbox` release entry, managed
 /// component pins (including `xsim.oci`), and `compat` matrix while promoting `channel`
@@ -1312,30 +1316,26 @@ pub fn run_promote_release(
         &verified_nightly.verified_targets,
         &promoted,
     )?;
+    let (source_sums_bytes, source_sums_sig) = load_verified_source_sha256sums(&options.from_dir)?;
+    let reusable_sig =
+        (options.verify_pubkey == public_key_base64).then_some(source_sums_sig.as_str());
     let _report = write_release_bundle(
         &options.out_dir,
         &secret_key,
-        &promoted,
-        &manifest_bytes,
-        &signature_text,
+        SignedManifestArtifacts {
+            manifest: &promoted,
+            manifest_bytes: &manifest_bytes,
+            signature_text: &signature_text,
+            public_key_base64: public_key_base64.clone(),
+        },
         &tarballs,
-        public_key_base64.clone(),
+        Sha256SumsMode::PreserveSource {
+            sums_bytes: &source_sums_bytes,
+            reusable_signature: reusable_sig,
+        },
     )?;
 
-    let verify_out_pubkey = if options.require_production_pubkey {
-        String::from(PRODUCTION_MINISIGN_PUBKEY)
-    } else {
-        public_key_base64.clone()
-    };
-    let verified_stable = run_verify_release(&VerifyReleaseOptions {
-        dir: options.out_dir.clone(),
-        channel: Channel::Stable,
-        pubkey: verify_out_pubkey,
-        allow_loopback_http: options.verify.allow_loopback_http,
-        verify_binary_format: options.verify.verify_binary_format,
-        require_static_linux: options.verify.require_static_linux,
-    })?;
-
+    let verified_stable = verify_promoted_out_dir(options, &public_key_base64)?;
     Ok(PromoteReleaseReport {
         source_dir: options.from_dir.clone(),
         out_dir: options.out_dir.clone(),
@@ -1347,6 +1347,38 @@ pub fn run_promote_release(
         public_key_base64,
         ok: true,
     })
+}
+
+fn verify_promoted_out_dir(
+    options: &PromoteReleaseOptions,
+    public_key_base64: &str,
+) -> Result<VerifyReleaseReport, ReleaseError> {
+    let verify_out_pubkey = if options.require_production_pubkey {
+        String::from(PRODUCTION_MINISIGN_PUBKEY)
+    } else {
+        public_key_base64.to_owned()
+    };
+    run_verify_release(&VerifyReleaseOptions {
+        dir: options.out_dir.clone(),
+        channel: Channel::Stable,
+        pubkey: verify_out_pubkey,
+        allow_loopback_http: options.verify.allow_loopback_http,
+        verify_binary_format: options.verify.verify_binary_format,
+        require_static_linux: options.verify.require_static_linux,
+    })
+}
+
+fn load_verified_source_sha256sums(from_dir: &Path) -> Result<(Vec<u8>, String), ReleaseError> {
+    let sums_path = from_dir.join("SHA256SUMS");
+    let sig_path = from_dir.join("SHA256SUMS.minisig");
+    refuse_symlink_if_present(&sums_path, "source SHA256SUMS")?;
+    refuse_symlink_if_present(&sig_path, "source SHA256SUMS.minisig")?;
+    let sums_bytes = read_bounded(&sums_path, SHA256SUMS_BYTES_MAX)?;
+    let sig_bytes = read_bounded(&sig_path, MINISIG_BYTES_MAX)?;
+    let signature = String::from_utf8(sig_bytes).map_err(|err| {
+        ReleaseError::VerificationFailed(format!("source SHA256SUMS.minisig is not UTF-8: {err}"))
+    })?;
+    Ok((sums_bytes, signature))
 }
 
 fn validate_promote_dirs(from_dir: &Path, out_dir: &Path) -> Result<(), ReleaseError> {
@@ -2196,15 +2228,56 @@ fn sign_and_verify_manifest(
     Ok((sig_text, pubkey_b64))
 }
 
+struct SignedManifestArtifacts<'a> {
+    manifest: &'a SignedManifest,
+    manifest_bytes: &'a [u8],
+    signature_text: &'a str,
+    public_key_base64: String,
+}
+
+#[derive(Clone, Copy)]
+enum Sha256SumsMode<'a> {
+    GenerateAndSign,
+    PreserveSource {
+        sums_bytes: &'a [u8],
+        reusable_signature: Option<&'a str>,
+    },
+}
+
+fn stage_discovered_tarballs(
+    out_dir: &Path,
+    discovered: &[DiscoveredTarball],
+    collect_sums: bool,
+) -> Result<String, ReleaseError> {
+    let mut sums_text = String::new();
+    for item in discovered {
+        copy_artifact_if_needed(&item.source_path, &out_dir.join(&item.filename))?;
+        if let Some(zsync_src) = &item.zsync_source_path {
+            copy_artifact_if_needed(zsync_src, &out_dir.join(format!("{}.zsync", item.filename)))?;
+        }
+        if collect_sums {
+            sums_text.push_str(&item.sha256);
+            sums_text.push_str("  ");
+            sums_text.push_str(&item.filename);
+            sums_text.push('\n');
+        }
+    }
+    Ok(sums_text)
+}
+
 fn write_release_bundle(
     out_dir: &Path,
     secret_key: &RedactedSecretKey,
-    manifest: &SignedManifest,
-    manifest_bytes: &[u8],
-    signature_text: &str,
+    artifacts: SignedManifestArtifacts<'_>,
     discovered: &[DiscoveredTarball],
-    public_key_base64: String,
+    sums_mode: Sha256SumsMode<'_>,
 ) -> Result<BuildManifestReport, ReleaseError> {
+    let SignedManifestArtifacts {
+        manifest,
+        manifest_bytes,
+        signature_text,
+        public_key_base64,
+    } = artifacts;
     ensure_dir(out_dir)?;
     let manifest_path = out_dir.join("manifest.json");
     let signature_path = out_dir.join("manifest.json.minisig");
@@ -2218,23 +2291,22 @@ fn write_release_bundle(
     let (sha256sums_path, sha256sums_signature_path) = if discovered.is_empty() {
         (None, None)
     } else {
-        let mut sums_text = String::new();
-        for item in discovered {
-            copy_artifact_if_needed(&item.source_path, &out_dir.join(&item.filename))?;
-            if let Some(zsync_src) = &item.zsync_source_path {
-                copy_artifact_if_needed(
-                    zsync_src,
-                    &out_dir.join(format!("{}.zsync", item.filename)),
-                )?;
-            }
-            sums_text.push_str(&item.sha256);
-            sums_text.push_str("  ");
-            sums_text.push_str(&item.filename);
-            sums_text.push('\n');
-        }
+        let sums_text = stage_discovered_tarballs(
+            out_dir,
+            discovered,
+            matches!(sums_mode, Sha256SumsMode::GenerateAndSign),
+        )?;
+        let (sums_bytes, reusable_signature) = match sums_mode {
+            Sha256SumsMode::GenerateAndSign => (sums_text.as_bytes(), None),
+            Sha256SumsMode::PreserveSource {
+                sums_bytes,
+                reusable_signature,
+            } => (sums_bytes, reusable_signature),
+        };
         let (sums_path, sig_path) = write_signed_sha256sums(
             out_dir,
-            sums_text.as_bytes(),
+            sums_bytes,
+            reusable_signature,
             secret_key,
             &public_key_base64,
         )?;
@@ -2264,6 +2336,7 @@ fn write_release_bundle(
 fn write_signed_sha256sums(
     out_dir: &Path,
     sums: &[u8],
+    reusable_signature: Option<&str>,
     secret_key: &RedactedSecretKey,
     pubkey: &str,
 ) -> Result<(PathBuf, PathBuf), ReleaseError> {
@@ -2271,16 +2344,22 @@ fn write_signed_sha256sums(
     let sig_path = out_dir.join("SHA256SUMS.minisig");
     refuse_symlink_if_present(&sums_path, "SHA256SUMS")?;
     refuse_symlink_if_present(&sig_path, "SHA256SUMS.minisig")?;
-    let signature = minisign::sign(
-        None,
-        &secret_key.0,
-        Cursor::new(sums),
-        Some("xtoolbox SHA256SUMS"),
-        None,
-    )
-    .map_err(|err| ReleaseError::Crypto(format!("sign SHA256SUMS: {err}")))?
-    .to_string();
-    verify_sha256sums_signature(sums, &signature, pubkey)?;
+    let signature = if let Some(existing_sig) = reusable_signature {
+        verify_sha256sums_signature(sums, existing_sig, pubkey)?;
+        existing_sig.to_owned()
+    } else {
+        let fresh = minisign::sign(
+            None,
+            &secret_key.0,
+            Cursor::new(sums),
+            Some("xtoolbox SHA256SUMS"),
+            None,
+        )
+        .map_err(|err| ReleaseError::Crypto(format!("sign SHA256SUMS: {err}")))?
+        .to_string();
+        verify_sha256sums_signature(sums, &fresh, pubkey)?;
+        fresh
+    };
     write_atomic(&sums_path, sums)?;
     write_atomic(&sig_path, signature.as_bytes())?;
     Ok((sums_path, sig_path))
@@ -4489,6 +4568,93 @@ cmp "$8" "$RELEASE_DIR/SHA256SUMS.minisig"
 
         fs::write(sidecar, b"bad zsync").unwrap();
         assert!(run_verify_release(&options).is_err());
+    }
+
+    fn build_four_target_nightly_fixture(base_dir: &Path, keys: &KeygenReport, out_dir: &Path) {
+        let artifacts_dir = base_dir.join("artifacts");
+        create_four_target_artifacts_with_zsync(base_dir, &artifacts_dir);
+        let spec_path = base_dir.join("spec.json");
+        let spec_json = sample_spec_json("https://xtoolbox.dev/releases", &RELEASE_TARGETS);
+        fs::write(&spec_path, serde_json::to_vec_pretty(&spec_json).unwrap()).unwrap();
+        run_build_manifest(&BuildManifestOptions {
+            spec_path,
+            channel: Channel::Nightly,
+            out_dir: out_dir.to_path_buf(),
+            artifacts_dir: Some(artifacts_dir),
+            secret_key: SecretKeySource::File(keys.secret_key_path.clone()),
+            allow_loopback_http: false,
+            require_production_pubkey: false,
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn promote_preserves_four_target_sha256sums_and_signature_across_retries() {
+        let dir = TempDir::new().unwrap();
+        let keys_1 = run_keygen(&KeygenOptions {
+            out_dir: dir.path().join("keys-1"),
+            force: false,
+        })
+        .unwrap();
+        let keys_2 = run_keygen(&KeygenOptions {
+            out_dir: dir.path().join("keys-2"),
+            force: false,
+        })
+        .unwrap();
+        let nightly_dir = dir.path().join("nightly");
+        build_four_target_nightly_fixture(dir.path(), &keys_1, &nightly_dir);
+
+        let leniency = PromoteVerifyOptions {
+            allow_loopback_http: false,
+            verify_binary_format: false,
+            require_static_linux: false,
+        };
+        let stable_1 = dir.path().join("stable-1");
+        let stable_2 = dir.path().join("stable-2");
+        for out_dir in [&stable_1, &stable_2] {
+            run_promote_release(&PromoteReleaseOptions {
+                from_dir: nightly_dir.clone(),
+                out_dir: out_dir.clone(),
+                verify_pubkey: keys_1.public_key_base64.clone(),
+                secret_key: SecretKeySource::File(keys_1.secret_key_path.clone()),
+                published_at: Some(String::from("2026-12-16T00:00:00Z")),
+                require_production_pubkey: false,
+                verify: leniency,
+            })
+            .unwrap();
+        }
+        assert_eq!(
+            fs::read(stable_1.join("SHA256SUMS")).unwrap(),
+            fs::read(nightly_dir.join("SHA256SUMS")).unwrap()
+        );
+        assert_eq!(
+            fs::read(stable_1.join("SHA256SUMS.minisig")).unwrap(),
+            fs::read(nightly_dir.join("SHA256SUMS.minisig")).unwrap()
+        );
+        assert_eq!(
+            fs::read(stable_2.join("SHA256SUMS.minisig")).unwrap(),
+            fs::read(nightly_dir.join("SHA256SUMS.minisig")).unwrap()
+        );
+
+        let stable_rotated = dir.path().join("stable-rotated");
+        run_promote_release(&PromoteReleaseOptions {
+            from_dir: nightly_dir.clone(),
+            out_dir: stable_rotated.clone(),
+            verify_pubkey: keys_1.public_key_base64,
+            secret_key: SecretKeySource::File(keys_2.secret_key_path),
+            published_at: Some(String::from("2026-12-16T00:00:00Z")),
+            require_production_pubkey: false,
+            verify: leniency,
+        })
+        .unwrap();
+        assert_eq!(
+            fs::read(stable_rotated.join("SHA256SUMS")).unwrap(),
+            fs::read(nightly_dir.join("SHA256SUMS")).unwrap()
+        );
+        assert_ne!(
+            fs::read(stable_rotated.join("SHA256SUMS.minisig")).unwrap(),
+            fs::read(nightly_dir.join("SHA256SUMS.minisig")).unwrap()
+        );
     }
 
     #[test]

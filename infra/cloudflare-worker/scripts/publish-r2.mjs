@@ -13,12 +13,14 @@ import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 
 const VALID_CHANNELS = new Set(["stable", "nightly"]);
 const VERSION_RE = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/;
 const APPLE_ARTIFACT_RE = /\.(xip|dmg)$/i;
 const BUCKET_RE = /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/;
+const ACCOUNT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9-]{0,62}$/;
 const INSTALL_SH_MAX_BYTES = 262_144;
 const LATEST_MAX_BYTES = 1_024;
 const MANIFEST_MAX_BYTES = 1_048_576;
@@ -26,7 +28,11 @@ const MINISIG_MAX_BYTES = 4_096;
 const MAX_PUBLISH_DIR_DEPTH = 16;
 const MAX_PUBLISH_DIR_ENTRIES = 1_024;
 const MAX_PURGE_RESPONSE_BYTES = 65_536;
-const MAX_IMMUTABLE_VERIFY_BYTES = 512 * 1024 * 1024;
+const MAX_ERROR_RESPONSE_BYTES = 16_384;
+const MAX_IMMUTABLE_OBJECT_BYTES = 512 * 1024 * 1024;
+const R2_OBJECT_TIMEOUT_MS = 120_000;
+const PURGE_REQUEST_TIMEOUT_MS = 30_000;
+const EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 const IMMUTABLE_CC = "public, max-age=31536000, immutable, no-transform";
 const MANIFEST_CC = "public, max-age=60, must-revalidate, no-transform";
@@ -79,43 +85,64 @@ function assertNoAppleArtifactsRecursive(rootDir) {
   let visitedEntries = 0;
   while (stack.length > 0) {
     const { dir: current, depth } = stack.pop();
-    const entries = fs.readdirSync(current, { withFileTypes: true });
-    for (const entry of entries) {
-      visitedEntries += 1;
-      if (visitedEntries > MAX_PUBLISH_DIR_ENTRIES) {
-        throw new Error(
-          `Publish directory '${rootDir}' exceeds ${MAX_PUBLISH_DIR_ENTRIES}-entry safety bound`,
-        );
-      }
-      const full = path.join(current, entry.name);
-      if (APPLE_ARTIFACT_RE.test(entry.name)) {
-        throw new Error(
-          `ADR-002 violation: refusing Apple artifact '${full}' in CDN publish directory`,
-        );
-      }
-      if (entry.isSymbolicLink()) {
-        throw new Error(`Refusing symlink inside publish directory: '${full}'`);
-      }
-      if (entry.isDirectory()) {
-        const nextDepth = depth + 1;
-        if (nextDepth > MAX_PUBLISH_DIR_DEPTH) {
+    const dir = fs.opendirSync(current);
+    try {
+      let entry;
+      while ((entry = dir.readSync()) !== null) {
+        visitedEntries += 1;
+        if (visitedEntries > MAX_PUBLISH_DIR_ENTRIES) {
           throw new Error(
-            `Publish directory '${full}' exceeds ${MAX_PUBLISH_DIR_DEPTH}-level nesting safety bound`,
+            `Publish directory '${rootDir}' exceeds ${MAX_PUBLISH_DIR_ENTRIES}-entry safety bound`,
           );
         }
-        stack.push({ dir: full, depth: nextDepth });
+        const full = path.join(current, entry.name);
+        if (APPLE_ARTIFACT_RE.test(entry.name)) {
+          throw new Error(
+            `ADR-002 violation: refusing Apple artifact '${full}' in CDN publish directory`,
+          );
+        }
+        if (entry.isSymbolicLink()) {
+          throw new Error(`Refusing symlink inside publish directory: '${full}'`);
+        }
+        if (entry.isDirectory()) {
+          const nextDepth = depth + 1;
+          if (nextDepth > MAX_PUBLISH_DIR_DEPTH) {
+            throw new Error(
+              `Publish directory '${full}' exceeds ${MAX_PUBLISH_DIR_DEPTH}-level nesting safety bound`,
+            );
+          }
+          stack.push({ dir: full, depth: nextDepth });
+        }
       }
+    } finally {
+      dir.closeSync();
     }
   }
 }
 
-function sha256File(filePath) {
+function sha256File(filePath, maxBytes = MAX_IMMUTABLE_OBJECT_BYTES) {
   const hash = crypto.createHash("sha256");
   const buf = Buffer.allocUnsafe(65_536);
   const fd = fs.openSync(filePath, "r");
   try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) {
+      throw new Error(`Refusing non-regular file for SHA-256: '${filePath}'`);
+    }
+    if (stat.size > maxBytes) {
+      throw new Error(
+        `File '${filePath}' size ${stat.size} exceeds ${maxBytes}-byte safety limit`,
+      );
+    }
     let bytesRead = 0;
+    let totalBytes = 0;
     while ((bytesRead = fs.readSync(fd, buf, 0, buf.length, null)) > 0) {
+      totalBytes += bytesRead;
+      if (totalBytes > maxBytes) {
+        throw new Error(
+          `File '${filePath}' size ${totalBytes} exceeds ${maxBytes}-byte safety limit`,
+        );
+      }
       hash.update(buf.subarray(0, bytesRead));
     }
   } finally {
@@ -326,17 +353,23 @@ export function buildPublishPlan({
     }
     const localPath = path.join(resolvedDir, entry.name);
     const stat = assertRegularFile(localPath, entry.name);
+    const key = `releases/${version}/${entry.name}`;
+    if (stat.size > MAX_IMMUTABLE_OBJECT_BYTES) {
+      throw new Error(
+        `Immutable CDN object '${key}' size ${stat.size} exceeds ${MAX_IMMUTABLE_OBJECT_BYTES}-byte safety limit`,
+      );
+    }
     if (/^xtoolbox-(linux|macos)-(x86_64|aarch64)\.tar\.gz$/.test(entry.name)) {
       tarballCount += 1;
     }
     uploads.push({
       phase: "immutable",
-      key: `releases/${version}/${entry.name}`,
+      key,
       localPath,
       contentType,
       cacheControl: IMMUTABLE_CC,
       bytes: stat.size,
-      sha256: sha256File(localPath),
+      sha256: sha256File(localPath, MAX_IMMUTABLE_OBJECT_BYTES),
     });
   }
 
@@ -372,17 +405,23 @@ export function buildPublishPlan({
       }
       const localPath = path.join(resolvedDesktopDir, entry.name);
       const stat = assertRegularFile(localPath, entry.name);
+      const key = `releases/${version}/${matched.remoteName}`;
+      if (stat.size > MAX_IMMUTABLE_OBJECT_BYTES) {
+        throw new Error(
+          `Immutable CDN object '${key}' size ${stat.size} exceeds ${MAX_IMMUTABLE_OBJECT_BYTES}-byte safety limit`,
+        );
+      }
       if (matched.remoteName === "xtoolbox-app-SHA256SUMS.minisig") {
         assertDesktopSignatureVersion(localPath, stat.size, version);
       }
       uploads.push({
         phase: "immutable",
-        key: `releases/${version}/${matched.remoteName}`,
+        key,
         localPath,
         contentType: matched.contentType,
         cacheControl: IMMUTABLE_CC,
         bytes: stat.size,
-        sha256: sha256File(localPath),
+        sha256: sha256File(localPath, MAX_IMMUTABLE_OBJECT_BYTES),
       });
     }
     if (desktopTarballCount === 0) {
@@ -466,6 +505,7 @@ function defaultExec(cmd, args, env) {
     env: { ...process.env, ...env },
     encoding: "utf8",
     shell: false,
+    timeout: R2_OBJECT_TIMEOUT_MS,
   });
   if (res.error) {
     throw res.error;
@@ -478,15 +518,113 @@ function defaultExec(cmd, args, env) {
   return { stdout: res.stdout || "", stderr: res.stderr || "" };
 }
 
+function awsUriEncodeSegment(segment) {
+  return encodeURIComponent(segment).replace(
+    /[!'()*]/g,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+}
+
+function r2S3ObjectTarget(accountId, bucket, key) {
+  if (!ACCOUNT_ID_RE.test(accountId)) {
+    throw new Error(`Invalid Cloudflare account ID '${accountId}'`);
+  }
+  if (!BUCKET_RE.test(bucket)) {
+    throw new Error(`Invalid R2 bucket name '${bucket}'`);
+  }
+  const cleanKey = String(key || "").replace(/^\/+/, "");
+  if (!cleanKey || cleanKey.split("/").some((seg) => !seg || seg === "." || seg === "..")) {
+    throw new Error(`Unsafe R2 object key '${key}'`);
+  }
+  const encodedKey = cleanKey.split("/").map(awsUriEncodeSegment).join("/");
+  const host = `${accountId}.r2.cloudflarestorage.com`;
+  const canonicalUri = `/${awsUriEncodeSegment(bucket)}/${encodedKey}`;
+  return {
+    host,
+    canonicalUri,
+    url: `https://${host}${canonicalUri}`,
+  };
+}
+
+function formatAmzDate(now) {
+  const date = now instanceof Date ? now : new Date(now);
+  if (Number.isNaN(date.getTime())) {
+    throw new Error("Invalid timestamp for R2 SigV4 signing");
+  }
+  const iso = date.toISOString();
+  const amzDate = `${iso.slice(0, 4)}${iso.slice(5, 7)}${iso.slice(8, 10)}T${iso.slice(11, 13)}${iso.slice(14, 16)}${iso.slice(17, 19)}Z`;
+  return { amzDate, dateStamp: amzDate.slice(0, 8) };
+}
+
+function hmacSha256(key, data) {
+  return crypto.createHmac("sha256", key).update(data, "utf8").digest();
+}
+
 /**
- * Executes a validated publish plan against Cloudflare R2 and purges mutable CDN URLs.
+ * Signs an S3-compatible Cloudflare R2 object request with AWS Signature Version 4.
  */
-function r2ObjectApiUrl(accountId, bucket, key) {
-  const encodedKey = key
-    .split("/")
-    .map((segment) => encodeURIComponent(segment))
-    .join("/");
-  return `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/r2/buckets/${encodeURIComponent(bucket)}/objects/${encodedKey}`;
+export function signR2S3Request({
+  method,
+  accountId,
+  bucket,
+  key,
+  headers = {},
+  payloadSha256,
+  accessKeyId,
+  secretAccessKey,
+  now = new Date(),
+}) {
+  const target = r2S3ObjectTarget(accountId, bucket, key);
+  const { amzDate, dateStamp } = formatAmzDate(now);
+  const normalized = {};
+  for (const [rawKey, rawValue] of Object.entries(headers)) {
+    if (rawValue === undefined || rawValue === null) {
+      continue;
+    }
+    const lowerKey = rawKey.toLowerCase().trim();
+    const cleanValue = String(rawValue).trim().replace(/\s+/g, " ");
+    if (lowerKey && cleanValue !== "") {
+      normalized[lowerKey] = cleanValue;
+    }
+  }
+  normalized.host = target.host;
+  normalized["x-amz-content-sha256"] = payloadSha256;
+  normalized["x-amz-date"] = amzDate;
+
+  const sortedNames = Object.keys(normalized).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const canonicalHeaders = sortedNames.map((name) => `${name}:${normalized[name]}\n`).join("");
+  const signedHeaders = sortedNames.join(";");
+  const canonicalRequest = [
+    String(method).toUpperCase(),
+    target.canonicalUri,
+    "",
+    canonicalHeaders,
+    signedHeaders,
+    payloadSha256,
+  ].join("\n");
+
+  const canonicalRequestHash = crypto.createHash("sha256").update(canonicalRequest, "utf8").digest("hex");
+  const credentialScope = `${dateStamp}/auto/s3/aws4_request`;
+  const stringToSign = [
+    "AWS4-HMAC-SHA256",
+    amzDate,
+    credentialScope,
+    canonicalRequestHash,
+  ].join("\n");
+  const kDate = hmacSha256(`AWS4${secretAccessKey}`, dateStamp);
+  const kRegion = hmacSha256(kDate, "auto");
+  const kService = hmacSha256(kRegion, "s3");
+  const kSigning = hmacSha256(kService, "aws4_request");
+  const signature = hmacSha256(kSigning, stringToSign).toString("hex");
+  const authorization = `AWS4-HMAC-SHA256 Credential=${accessKeyId}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
+
+  return {
+    url: target.url,
+    headers: {
+      ...normalized,
+      authorization,
+    },
+  };
 }
 
 async function readBoundedResponseText(response, maxBytes) {
@@ -527,9 +665,9 @@ async function readBoundedResponseText(response, maxBytes) {
 }
 
 async function hashBoundedResponseBody(response, expectedBytes, key) {
-  if (expectedBytes > MAX_IMMUTABLE_VERIFY_BYTES) {
+  if (expectedBytes > MAX_IMMUTABLE_OBJECT_BYTES) {
     throw new Error(
-      `Immutable CDN object '${key}' size ${expectedBytes} exceeds ${MAX_IMMUTABLE_VERIFY_BYTES}-byte verification limit`,
+      `Immutable CDN object '${key}' size ${expectedBytes} exceeds ${MAX_IMMUTABLE_OBJECT_BYTES}-byte safety limit`,
     );
   }
   const hash = crypto.createHash("sha256");
@@ -537,6 +675,11 @@ async function hashBoundedResponseBody(response, expectedBytes, key) {
   if (!response.body) {
     const bytes = new Uint8Array(await response.arrayBuffer());
     totalBytes = bytes.byteLength;
+    if (totalBytes > expectedBytes || totalBytes > MAX_IMMUTABLE_OBJECT_BYTES) {
+      throw new Error(
+        `Refusing to overwrite immutable CDN object '${key}': existing body exceeds expected size ${expectedBytes}`,
+      );
+    }
     hash.update(bytes);
     return { totalBytes, sha256: hash.digest("hex") };
   }
@@ -548,7 +691,7 @@ async function hashBoundedResponseBody(response, expectedBytes, key) {
     }
     const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
     totalBytes += chunk.byteLength;
-    if (totalBytes > expectedBytes || totalBytes > MAX_IMMUTABLE_VERIFY_BYTES) {
+    if (totalBytes > expectedBytes || totalBytes > MAX_IMMUTABLE_OBJECT_BYTES) {
       await reader.cancel("remote object exceeded expected size");
       throw new Error(
         `Refusing to overwrite immutable CDN object '${key}': existing body exceeds expected size ${expectedBytes}`,
@@ -559,33 +702,119 @@ async function hashBoundedResponseBody(response, expectedBytes, key) {
   return { totalBytes, sha256: hash.digest("hex") };
 }
 
-async function inspectImmutableObject(bucket, item, { accountId, apiToken, fetchImpl }) {
-  const objectUrl = r2ObjectApiUrl(accountId, bucket, item.key);
-  const authHeaders = { authorization: `Bearer ${apiToken}` };
-  const headRes = await fetchImpl(objectUrl, { method: "HEAD", headers: authHeaders });
-  if (headRes.status === 404) {
-    return { exists: false, identical: false };
+async function publishImmutableObject(
+  bucket,
+  item,
+  { accountId, r2AccessKeyId, r2SecretAccessKey, fetchImpl },
+) {
+  if (
+    !Number.isInteger(item.bytes) ||
+    item.bytes < 0 ||
+    item.bytes > MAX_IMMUTABLE_OBJECT_BYTES
+  ) {
+    throw new Error(
+      `Immutable CDN object '${item.key}' size ${item.bytes} exceeds ${MAX_IMMUTABLE_OBJECT_BYTES}-byte safety limit`,
+    );
   }
-  if (headRes.status !== 200) {
-    throw new Error(`R2 preflight HEAD failed for '${item.key}' (HTTP ${headRes.status})`);
+  const localStat = assertRegularFile(item.localPath, item.key);
+  if (localStat.size > MAX_IMMUTABLE_OBJECT_BYTES) {
+    throw new Error(
+      `Immutable CDN object '${item.key}' size ${localStat.size} exceeds ${MAX_IMMUTABLE_OBJECT_BYTES}-byte safety limit`,
+    );
   }
-  const declaredLen = headRes.headers?.get?.("content-length");
+  if (localStat.size !== item.bytes) {
+    throw new Error(
+      `Immutable CDN object '${item.key}' local size ${localStat.size} changed since planning (${item.bytes})`,
+    );
+  }
+  const localSha256 =
+    typeof item.sha256 === "string" && /^[0-9a-f]{64}$/.test(item.sha256)
+      ? item.sha256
+      : sha256File(item.localPath, MAX_IMMUTABLE_OBJECT_BYTES);
+
+  const putReq = signR2S3Request({
+    method: "PUT",
+    accountId,
+    bucket,
+    key: item.key,
+    headers: {
+      "cache-control": item.cacheControl,
+      "content-length": String(item.bytes),
+      "content-type": item.contentType,
+      "if-none-match": "*",
+    },
+    payloadSha256: localSha256,
+    accessKeyId: r2AccessKeyId,
+    secretAccessKey: r2SecretAccessKey,
+  });
+
+  const fileStream = fs.createReadStream(item.localPath);
+  let putRes;
+  try {
+    putRes = await fetchImpl(putReq.url, {
+      method: "PUT",
+      headers: putReq.headers,
+      body: Readable.toWeb(fileStream),
+      duplex: "half",
+      signal: AbortSignal.timeout(R2_OBJECT_TIMEOUT_MS),
+    });
+  } finally {
+    fileStream.destroy();
+  }
+
+  if (putRes.status === 200 || putRes.status === 201 || putRes.status === 204) {
+    await putRes.body?.cancel?.().catch(() => {});
+    return { created: true, identical: false };
+  }
+
+  if (putRes.status !== 412) {
+    const errBody = await readBoundedResponseText(putRes, MAX_ERROR_RESPONSE_BYTES);
+    throw new Error(
+      `R2 conditional PUT failed for '${item.key}' (HTTP ${putRes.status}): ${errBody.text.slice(0, 200)}`,
+    );
+  }
+
+  await putRes.body?.cancel?.().catch(() => {});
+
+  const getReq = signR2S3Request({
+    method: "GET",
+    accountId,
+    bucket,
+    key: item.key,
+    payloadSha256: EMPTY_SHA256,
+    accessKeyId: r2AccessKeyId,
+    secretAccessKey: r2SecretAccessKey,
+  });
+  const getRes = await fetchImpl(getReq.url, {
+    method: "GET",
+    headers: getReq.headers,
+    signal: AbortSignal.timeout(R2_OBJECT_TIMEOUT_MS),
+  });
+  if (getRes.status !== 200) {
+    const errBody = await readBoundedResponseText(getRes, MAX_ERROR_RESPONSE_BYTES);
+    throw new Error(
+      `R2 conflict verification GET failed for '${item.key}' (HTTP ${getRes.status}): ${errBody.text.slice(0, 200)}`,
+    );
+  }
+
+  const declaredLen = getRes.headers?.get?.("content-length");
   if (declaredLen !== null && declaredLen !== undefined) {
-    const remoteBytes = Number(declaredLen);
-    if (!Number.isInteger(remoteBytes) || remoteBytes < 0) {
-      throw new Error(`R2 preflight HEAD returned invalid content-length '${declaredLen}' for '${item.key}'`);
+    const trimmedLen = String(declaredLen).trim();
+    const remoteBytes = /^\d+$/.test(trimmedLen) ? Number(trimmedLen) : Number.NaN;
+    if (!Number.isSafeInteger(remoteBytes) || remoteBytes < 0) {
+      await getRes.body?.cancel?.().catch(() => {});
+      throw new Error(
+        `R2 conflict verification GET returned invalid content-length '${declaredLen}' for '${item.key}'`,
+      );
     }
     if (remoteBytes !== item.bytes) {
+      await getRes.body?.cancel?.().catch(() => {});
       throw new Error(
         `Refusing to overwrite immutable CDN object '${item.key}': existing size ${remoteBytes} differs from local size ${item.bytes}`,
       );
     }
   }
-  const getRes = await fetchImpl(objectUrl, { method: "GET", headers: authHeaders });
-  if (getRes.status !== 200) {
-    throw new Error(`R2 preflight GET failed for '${item.key}' (HTTP ${getRes.status})`);
-  }
-  const localSha256 = item.sha256 || sha256File(item.localPath);
+
   const { totalBytes, sha256: remoteSha256 } = await hashBoundedResponseBody(
     getRes,
     item.bytes,
@@ -601,9 +830,12 @@ async function inspectImmutableObject(bucket, item, { accountId, apiToken, fetch
       `Refusing to overwrite immutable CDN object '${item.key}': remote SHA-256 '${remoteSha256}' differs from local SHA-256 '${localSha256}'`,
     );
   }
-  return { exists: true, identical: true };
+  return { created: false, identical: true };
 }
 
+/**
+ * Executes a validated publish plan against Cloudflare R2 and purges mutable CDN URLs.
+ */
 export async function executePublishPlan(
   plan,
   {
@@ -635,12 +867,26 @@ export async function executePublishPlan(
   const apiToken = String(env.CLOUDFLARE_API_TOKEN || "").trim();
   const accountId = String(env.CLOUDFLARE_ACCOUNT_ID || "").trim();
   const zoneId = String(env.CLOUDFLARE_ZONE_ID || "").trim();
+  const r2AccessKeyId = String(env.R2_ACCESS_KEY_ID || "").trim();
+  const r2SecretAccessKey = String(env.R2_SECRET_ACCESS_KEY || "").trim();
 
   if (!apiToken) {
     throw new Error("CLOUDFLARE_API_TOKEN is required for live R2 publish");
   }
   if (!accountId) {
     throw new Error("CLOUDFLARE_ACCOUNT_ID is required for live R2 publish");
+  }
+  if (!ACCOUNT_ID_RE.test(accountId)) {
+    throw new Error(`Invalid CLOUDFLARE_ACCOUNT_ID '${accountId}'`);
+  }
+  const hasImmutableUploads = plan.uploads.some((u) => u.phase === "immutable");
+  if (hasImmutableUploads) {
+    if (!r2AccessKeyId) {
+      throw new Error("R2_ACCESS_KEY_ID is required for live immutable R2 publish");
+    }
+    if (!r2SecretAccessKey) {
+      throw new Error("R2_SECRET_ACCESS_KEY is required for live immutable R2 publish");
+    }
   }
   if (!skipPurge && !zoneId) {
     throw new Error("CLOUDFLARE_ZONE_ID is required to purge mutable CDN URLs (or pass --skip-purge)");
@@ -651,12 +897,13 @@ export async function executePublishPlan(
     if (item.phase !== "immutable") {
       continue;
     }
-    const existing = await inspectImmutableObject(plan.bucket, item, {
+    const outcome = await publishImmutableObject(plan.bucket, item, {
       accountId,
-      apiToken,
+      r2AccessKeyId,
+      r2SecretAccessKey,
       fetchImpl,
     });
-    if (existing.exists && existing.identical) {
+    if (outcome.identical) {
       skippedImmutableKeys.add(item.key);
     }
   }
@@ -665,7 +912,7 @@ export async function executePublishPlan(
   const cmd = wranglerBin || "npx";
 
   for (const item of plan.uploads) {
-    if (skippedImmutableKeys.has(item.key)) {
+    if (item.phase === "immutable") {
       continue;
     }
     const baseArgs = wranglerBin ? [] : ["--yes", "wrangler"];
@@ -699,6 +946,7 @@ export async function executePublishPlan(
         "content-type": "application/json",
       },
       body: JSON.stringify({ files: plan.purgeUrls }),
+      signal: AbortSignal.timeout(PURGE_REQUEST_TIMEOUT_MS),
     });
     const { text, truncated } = await readBoundedResponseText(response, MAX_PURGE_RESPONSE_BYTES);
     let parsed = null;
