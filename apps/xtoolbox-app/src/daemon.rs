@@ -1247,7 +1247,7 @@ pub fn spawn_local_serve_daemon(
                 drop(process.wait());
             }
         })
-        .map_err(|err| CoreError::io("start daemon reaper", socket_path, &err))?;
+        .map_err(|err| CoreError::io("start background service reaper", socket_path, &err))?;
 
     receiver.recv().map_err(|_| CoreError::ConfigInvalid {
         message: String::from("could not confirm xtoolbox serve startup"),
@@ -2029,7 +2029,7 @@ fn runtime_version_key(raw: &str) -> (u8, std::cmp::Reverse<Vec<u64>>, &str) {
     (0, std::cmp::Reverse(parts), trimmed)
 }
 
-fn validate_artifact_path<'a>(path: &'a Path, allowed_exts: &[&str]) -> Result<&'a str, CoreError> {
+pub(crate) fn validate_safe_absolute_path(path: &Path) -> Result<&str, CoreError> {
     const ARTIFACT_PATH_BYTES_MAX: usize = 4096;
     let raw = path.to_str().ok_or_else(|| CoreError::ConfigInvalid {
         message: String::from("artifact path must be valid UTF-8"),
@@ -2045,6 +2045,14 @@ fn validate_artifact_path<'a>(path: &'a Path, allowed_exts: &[&str]) -> Result<&
             message: String::from("invalid artifact path"),
         });
     }
+    Ok(raw)
+}
+
+pub(crate) fn validate_artifact_path<'a>(
+    path: &'a Path,
+    allowed_exts: &[&str],
+) -> Result<&'a str, CoreError> {
+    let raw = validate_safe_absolute_path(path)?;
     let ext = Path::new(raw)
         .extension()
         .and_then(|e| e.to_str())
@@ -2834,6 +2842,21 @@ mod tests {
                 "unexpected error {err:?}"
             );
         }
+        assert!(validate_artifact_path(Path::new("/tmp/My App.ipa"), &["ipa"]).is_ok());
+        #[cfg(unix)]
+        {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt as _;
+
+            let non_utf8 = PathBuf::from(OsString::from_vec(vec![
+                b'/', b't', b'm', b'p', b'/', 0xff, b'.', b'i', b'p', b'a',
+            ]));
+            let err = client.upload_preflight(&non_utf8, false).unwrap_err();
+            assert!(matches!(
+                err,
+                CoreError::ConfigInvalid { ref message } if message.contains("valid UTF-8")
+            ));
+        }
     }
 
     #[test]
@@ -2863,7 +2886,16 @@ mod tests {
             }))
             .is_err()
         );
-        assert!(parse_sign_verify_json(&json!({ "mode": "dry-run", "verified": true })).is_err());
+        assert!(
+            parse_sign_verify_json(&json!({
+                "schema_version": 1, "mode": "dry-run", "app_dir": "/tmp/Sample.app",
+                "bundle_identifier": "dev.stackflip.Sample", "executable_name": "Sample",
+                "team_identifier": "TEAM123456", "code_directory_sha256": "b".repeat(64),
+                "code_resources_sha256": "c".repeat(64), "sealed_resource_count": 4,
+                "superblob_bytes": 1024, "output_ipa": null, "verified": true
+            }))
+            .is_err()
+        );
         assert!(
             parse_sign_verify_json(&json!({
                 "mode": "archive_inspection", "verified": true, "ipa": valid_ipa

@@ -12,7 +12,7 @@ use gpui_kit::{
 
 use crate::daemon::{
     AppSignVerifyReport, CredentialReadiness, DaemonConnectionState, IpaInspectSummary,
-    SignVerifyPayload, UploadAuthReadiness, UploadPreflightPayload,
+    SignVerifyPayload, UploadAuthReadiness, UploadPreflightPayload, validate_artifact_path,
 };
 use crate::setup_flow::{AppleKeyringScope, AppleSignInStatus, should_show_resume_setup_banner};
 use crate::theme::cupertino::CupertinoTokens;
@@ -212,6 +212,10 @@ impl AppShellWindow {
         };
         if !has_extension(path, &[expected_ext]) {
             Self::push_status_toast(window, cx, false, title, String::from(err_msg));
+            return;
+        }
+        if let Err(err) = validate_artifact_path(path, &[expected_ext]) {
+            Self::push_status_toast(window, cx, false, title, err.to_string());
             return;
         }
         match slot {
@@ -579,11 +583,7 @@ impl AppShellWindow {
                         auth.individual_api_key,
                         tokens,
                     ))
-                    .child(readiness_pill(
-                        "Service iris Env",
-                        auth.iris_session,
-                        tokens,
-                    ))
+                    .child(readiness_pill("Service iris", auth.iris_session, tokens))
                     .child(render_keyring_readiness_pill(apple_status, tokens)),
             )
             .child(
@@ -1191,6 +1191,11 @@ fn render_ipa_artifact_pills(
     } else {
         cupertino_pill("No Provisioning Profile", tokens.warn, tokens)
     };
+    let entry_word = if ipa.entry_count == 1 {
+        "ZIP entry"
+    } else {
+        "ZIP entries"
+    };
     div()
         .flex()
         .flex_wrap()
@@ -1203,7 +1208,7 @@ fn render_ipa_artifact_pills(
         .child(sig_pill)
         .child(prof_pill)
         .child(cupertino_pill(
-            format!("{} ZIP entries", ipa.entry_count),
+            format!("{} {entry_word}", ipa.entry_count),
             tokens.label_secondary,
             tokens,
         ))
@@ -1299,7 +1304,7 @@ pub(crate) fn format_keyring_readiness_label(apple_status: &AppleSignInStatus) -
 pub(crate) fn format_auth_readiness_note(auth: &UploadAuthReadiness) -> String {
     if auth.present_env_vars.is_empty() {
         String::from(
-            "The desktop strips ASC_* variables from its Background Service (presence only; keys are not validated until upload). Terminal commands still read your shell environment, CLI flags, and OS keyring.",
+            "The desktop does not pass ASC_* variables to its Background Service (presence only; keys are not validated until upload). Terminal commands still read your shell environment, CLI flags, and OS keyring.",
         )
     } else {
         format!(
@@ -1370,10 +1375,9 @@ pub(crate) fn build_upload_cli_snippet(
     allow_unsigned: bool,
     signed_in_account: Option<&str>,
 ) -> String {
-    let target = ipa_path.map_or_else(
-        || String::from("./App.ipa"),
-        |path| shell_quote_arg(&path.display().to_string()),
-    );
+    let target = ipa_path
+        .and_then(|path| path.to_str())
+        .map_or_else(|| String::from("./App.ipa"), shell_quote_arg);
     let mut parts = vec![String::from("xtoolbox upload"), target];
     match auth_mode {
         UploadAuthCliMode::TeamApiKey => parts.push(String::from(
@@ -1407,10 +1411,8 @@ pub(crate) fn build_upload_cli_snippet(
 pub(crate) fn build_sign_cli_snippet(selected_path: Option<&Path>) -> String {
     let app_target = selected_path
         .filter(|path| has_extension(path, &["app"]))
-        .map_or_else(
-            || String::from("./App.app"),
-            |path| shell_quote_arg(&path.display().to_string()),
-        );
+        .and_then(|path| path.to_str())
+        .map_or_else(|| String::from("./App.app"), shell_quote_arg);
     format!(
         "xtoolbox sign --app {app_target} --profile ./dist.mobileprovision --cert ./cert.pem --key ./key.pem --output-ipa ./App.ipa"
     )
@@ -1421,10 +1423,8 @@ pub(crate) fn build_sign_cli_snippet(selected_path: Option<&Path>) -> String {
 pub(crate) fn build_verify_cli_snippet(selected_path: Option<&Path>) -> String {
     let app_target = selected_path
         .filter(|path| has_extension(path, &["app"]))
-        .map_or_else(
-            || String::from("./App.app"),
-            |path| shell_quote_arg(&path.display().to_string()),
-        );
+        .and_then(|path| path.to_str())
+        .map_or_else(|| String::from("./App.app"), shell_quote_arg);
     format!("xtoolbox sign --app {app_target} --verify-only --json")
 }
 
@@ -1587,7 +1587,7 @@ mod tests {
         };
         let empty_note = format_auth_readiness_note(&empty_auth);
         assert!(!empty_note.to_ascii_lowercase().contains("daemon"));
-        assert!(empty_note.contains("strips ASC_*"));
+        assert!(empty_note.contains("does not pass ASC_*"));
 
         let env_auth = UploadAuthReadiness {
             team_api_key: CredentialReadiness::Ready,
@@ -1644,5 +1644,34 @@ mod tests {
             short_digest_prefix("0123456789abcdef0123456789"),
             "0123456789abcdef…"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_cli_snippets_fall_back_safely_for_non_utf8_paths() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let non_utf8_ipa = PathBuf::from(OsString::from_vec(vec![
+            b'/', b't', b'm', b'p', b'/', 0xff, b'.', b'i', b'p', b'a',
+        ]));
+        let non_utf8_app = PathBuf::from(OsString::from_vec(vec![
+            b'/', b't', b'm', b'p', b'/', 0xff, b'.', b'a', b'p', b'p',
+        ]));
+
+        let upload = build_upload_cli_snippet(
+            Some(&non_utf8_ipa),
+            UploadAuthCliMode::TeamApiKey,
+            UploadWaitMode::SubmitOnly,
+            false,
+            None,
+        );
+        let sign = build_sign_cli_snippet(Some(&non_utf8_app));
+        let verify = build_verify_cli_snippet(Some(&non_utf8_app));
+
+        for snippet in [upload, sign, verify] {
+            assert!(!snippet.contains('\u{FFFD}'));
+            assert!(snippet.contains("./App."));
+        }
     }
 }
