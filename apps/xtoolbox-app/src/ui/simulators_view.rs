@@ -20,7 +20,7 @@ use xtoolbox_core::xsim::ContainerEngine;
 
 use crate::daemon::{
     DaemonClient, DaemonConnectionState, DaemonShellSnapshot, SimPoolStatusPayload,
-    SimRuntimeSummary, is_ios_runtime, runtime_supports_device_type,
+    SimRuntimeSummary, is_ios_runtime,
 };
 use crate::setup_flow::should_show_resume_setup_banner;
 use crate::theme::cupertino::CupertinoTokens;
@@ -33,25 +33,13 @@ use crate::ui::cupertino_controls::{
 };
 use crate::ui::nav::NavSection;
 use crate::ui::shell_view::{AppShellWindow, should_apply_generation};
-
-const SIM_NAME_LEN_MAX: usize = 128;
-
-const DEFAULT_SIM_DEVICE_PRESET: (&str, &str) = (
-    "iPhone 17e",
-    "com.apple.CoreSimulator.SimDeviceType.iPhone-17e",
-);
-
-const SIM_DEVICE_PRESETS: [(&str, &str); 3] = [
-    DEFAULT_SIM_DEVICE_PRESET,
-    (
-        "iPhone 16 Pro",
-        "com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro",
-    ),
-    (
-        "iPad Air",
-        "com.apple.CoreSimulator.SimDeviceType.iPad-Air-11-inch-M3",
-    ),
-];
+use crate::ui::simulators_catalog::{
+    CreatorDeviceFamily, DEFAULT_SIM_DEVICE_TYPE_ID, SimFilterBarProps, SimStateFilter,
+    available_creator_families, creator_models_for_family, filter_sim_devices, pool_contains_lease,
+    render_dynamic_device_model_picker, render_filtered_empty_card, render_pool_section_rows,
+    render_sim_filter_bar, resolve_creator_device_models, resolve_new_simulator_name_for_model,
+    resolve_selected_creator_model,
+};
 
 static SCREENSHOT_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -95,11 +83,21 @@ impl PendingSimAction {
     }
 }
 
-/// Pending confirmation payload for inline Erase / Delete approval.
+/// Pending confirmation payload for inline Erase, Delete, or pool lease release approval.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PendingSimConfirm {
-    pub(crate) udid: String,
-    pub(crate) action: PendingSimAction,
+pub(crate) enum PendingSimConfirm {
+    /// Erase or delete confirmation targeting a simulator device.
+    Device {
+        /// Target simulator device UDID.
+        udid: String,
+        /// Destructive action awaiting confirmation.
+        action: PendingSimAction,
+    },
+    /// Confirmation to release an active standby pool lease.
+    PoolLease {
+        /// Standby pool lease identifier to release.
+        lease_id: String,
+    },
 }
 
 /// In-flight simulator mutation or creation lock.
@@ -152,8 +150,11 @@ pub(crate) struct SimulatorsUiState {
     pub(super) open_url_udid: Option<String>,
     pub(super) last_screenshot_path: Option<PathBuf>,
     pub(super) create_open: bool,
-    pub(super) selected_device_type_idx: usize,
+    pub(super) selected_device_type_id: String,
+    pub(super) creator_family: CreatorDeviceFamily,
     pub(super) selected_runtime_id: Option<String>,
+    pub(super) state_filter: SimStateFilter,
+    pub(super) search_input: Entity<InputState>,
     pub(super) new_device_name_input: Entity<InputState>,
     pub(super) open_url_input: Entity<InputState>,
 }
@@ -161,6 +162,8 @@ pub(crate) struct SimulatorsUiState {
 impl SimulatorsUiState {
     /// Initializes simulator inputs and idle list state inside `AppShellWindow`.
     pub(super) fn new(window: &mut Window, cx: &mut Context<'_, AppShellWindow>) -> Self {
+        let search_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder("Search name, UDID, or iOS version"));
         let new_device_name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Device name (e.g. iPhone 17e)"));
         let open_url_input = cx.new(|cx| {
@@ -179,8 +182,11 @@ impl SimulatorsUiState {
             open_url_udid: None,
             last_screenshot_path: None,
             create_open: false,
-            selected_device_type_idx: 0,
+            selected_device_type_id: String::from(DEFAULT_SIM_DEVICE_TYPE_ID),
+            creator_family: CreatorDeviceFamily::All,
             selected_runtime_id: None,
+            state_filter: SimStateFilter::All,
+            search_input,
             new_device_name_input,
             open_url_input,
         }
@@ -198,7 +204,10 @@ impl SimulatorsUiState {
         self.pending_confirm = None;
         self.open_url_udid = None;
         self.create_open = false;
+        self.selected_device_type_id = String::from(DEFAULT_SIM_DEVICE_TYPE_ID);
+        self.creator_family = CreatorDeviceFamily::All;
         self.selected_runtime_id = None;
+        self.state_filter = SimStateFilter::All;
     }
 
     /// Returns `true` while any simulator mutation or inventory refresh is in flight.
@@ -290,9 +299,17 @@ impl AppShellWindow {
                 self.sim_ui.load_state = SimulatorsLoadState::Ready;
                 reconcile_sim_targets_after_refresh(
                     &self.sim_ui.devices,
+                    self.sim_ui.pool.as_ref(),
                     &mut self.sim_ui.pending_confirm,
                     &mut self.sim_ui.open_url_udid,
                 );
+                if self
+                    .daemon_snapshot()
+                    .is_some_and(|snap| snap.doctor.os == "macos")
+                    && self.sim_ui.state_filter == SimStateFilter::Standby
+                {
+                    self.sim_ui.state_filter = SimStateFilter::All;
+                }
                 let available_ios = creator_ios_runtimes(&self.sim_ui.runtimes);
                 if let Some(selected_rt) = self.sim_ui.selected_runtime_id.as_deref()
                     && !available_ios.iter().any(|rt| rt.identifier == selected_rt)
@@ -309,6 +326,8 @@ impl AppShellWindow {
                 self.sim_ui.pending_confirm = None;
                 self.sim_ui.open_url_udid = None;
                 self.sim_ui.create_open = false;
+                self.sim_ui.selected_device_type_id = String::from(DEFAULT_SIM_DEVICE_TYPE_ID);
+                self.sim_ui.creator_family = CreatorDeviceFamily::All;
                 self.sim_ui.selected_runtime_id = None;
                 self.sim_ui.load_state = SimulatorsLoadState::Unavailable(err);
             }
@@ -362,16 +381,38 @@ impl AppShellWindow {
         cx.notify();
     }
 
-    fn confirm_pending_sim_action(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+    /// Confirms whichever inline simulator or standby pool confirmation is armed.
+    pub(super) fn confirm_pending_sim_action(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         let Some(confirm) = self.sim_ui.pending_confirm.clone() else {
             return;
         };
+        match confirm {
+            PendingSimConfirm::Device { udid, action } => {
+                self.confirm_pending_device_action(udid, action, window, cx);
+            }
+            PendingSimConfirm::PoolLease { lease_id } => {
+                self.confirm_pending_pool_release(lease_id, window, cx);
+            }
+        }
+    }
+
+    fn confirm_pending_device_action(
+        &mut self,
+        udid: String,
+        action: PendingSimAction,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         let eligible = self
             .sim_ui
             .devices
             .iter()
-            .find(|dev| dev.udid == confirm.udid)
-            .is_some_and(|dev| is_device_eligible_for_confirm(dev, confirm.action));
+            .find(|dev| dev.udid == udid)
+            .is_some_and(|dev| is_device_eligible_for_confirm(dev, action));
         if !eligible {
             self.sim_ui.pending_confirm = None;
             Self::push_status_toast(
@@ -384,11 +425,81 @@ impl AppShellWindow {
             cx.notify();
             return;
         }
-        let op = match confirm.action {
+        let op = match action {
             PendingSimAction::Erase => SimDeviceOp::Erase,
             PendingSimAction::Delete => SimDeviceOp::Delete,
         };
-        self.trigger_sim_device_action(confirm.udid, confirm.action.busy_label(), op, window, cx);
+        self.trigger_sim_device_action(udid, action.busy_label(), op, window, cx);
+    }
+
+    fn confirm_pending_pool_release(
+        &mut self,
+        lease_id: String,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if !pool_contains_lease(self.sim_ui.pool.as_ref(), &lease_id) {
+            self.sim_ui.pending_confirm = None;
+            Self::push_status_toast(
+                window,
+                cx,
+                false,
+                "Standby Pool",
+                String::from("Standby pool lease state changed; release cancelled."),
+            );
+            cx.notify();
+            return;
+        }
+        self.trigger_sim_pool_release(lease_id, window, cx);
+    }
+
+    fn trigger_sim_pool_release(
+        &mut self,
+        lease_id: String,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.sim_ui.is_locked() {
+            return;
+        }
+        self.sim_ui.pending_confirm = None;
+        self.sim_ui.busy_action = Some(ActiveSimAction {
+            label: "Releasing standby lease…",
+        });
+        let client = self.daemon_client.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    client
+                        .sim_pool_release(&lease_id)
+                        .map(|payload| format!("Released standby lease {}.", payload.lease_id))
+                        .map_err(|err| err.to_string())
+                })
+                .await;
+            drop(this.update_in(cx, |shell, window, cx| {
+                shell.finish_sim_pool_release(result, window, cx);
+            }));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn finish_sim_pool_release(
+        &mut self,
+        result: Result<String, String>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.sim_ui.busy_action = None;
+        match result {
+            Ok(msg) => {
+                Self::push_status_toast(window, cx, true, "Standby Pool", msg);
+                self.trigger_simulators_refresh(true, cx);
+            }
+            Err(err) => Self::push_status_toast(window, cx, false, "Standby Pool", err),
+        }
+        cx.notify();
     }
 
     /// Submits the inline Create Simulator form via `sim.create`.
@@ -400,11 +511,13 @@ impl AppShellWindow {
         if !self.sim_ui.create_open || self.sim_ui.is_locked() {
             return;
         }
-        if !selected_creator_preset_supported(
+        let models = resolve_creator_device_models(
             &self.sim_ui.runtimes,
             self.sim_ui.selected_runtime_id.as_deref(),
-            self.sim_ui.selected_device_type_idx,
-        ) {
+        );
+        let Some(selected_model) =
+            resolve_selected_creator_model(&models, &self.sim_ui.selected_device_type_id).cloned()
+        else {
             Self::push_status_toast(
                 window,
                 cx,
@@ -413,25 +526,21 @@ impl AppShellWindow {
                 String::from("Selected device model is not supported by this iOS runtime."),
             );
             return;
-        }
+        };
         let raw_name = self
             .sim_ui
             .new_device_name_input
             .read(cx)
             .value()
             .to_string();
-        let name = match resolve_new_simulator_name(&raw_name, self.sim_ui.selected_device_type_idx)
-        {
+        let name = match resolve_new_simulator_name_for_model(&raw_name, &selected_model.name) {
             Ok(valid) => valid,
             Err(err) => {
                 Self::push_status_toast(window, cx, false, "New Simulator", err);
                 return;
             }
         };
-        let (_, device_type) = SIM_DEVICE_PRESETS
-            .get(self.sim_ui.selected_device_type_idx)
-            .copied()
-            .unwrap_or(DEFAULT_SIM_DEVICE_PRESET);
+        let device_type = selected_model.identifier;
         let runtime = self.sim_ui.selected_runtime_id.clone();
         self.sim_ui.busy_action = Some(ActiveSimAction {
             label: "Creating simulator…",
@@ -442,7 +551,7 @@ impl AppShellWindow {
                 .background_executor()
                 .spawn(async move {
                     client
-                        .sim_create(&name, device_type, runtime.as_deref())
+                        .sim_create(&name, &device_type, runtime.as_deref())
                         .map(|created| format!("Created {} ({}).", created.name, created.udid))
                         .map_err(|err| err.to_string())
                 })
@@ -641,19 +750,33 @@ impl AppShellWindow {
     }
 
     fn sync_creator_preset_to_runtime(&mut self) {
-        let selected_rt = self.sim_ui.selected_runtime_id.as_deref();
-        if selected_creator_preset_supported(
+        sync_creator_selection(
             &self.sim_ui.runtimes,
-            selected_rt,
-            self.sim_ui.selected_device_type_idx,
-        ) {
-            return;
-        }
-        if let Some(first_supported) = SIM_DEVICE_PRESETS.iter().position(|(_, dt)| {
-            preset_supported_for_creator(&self.sim_ui.runtimes, selected_rt, dt)
-        }) {
-            self.sim_ui.selected_device_type_idx = first_supported;
-        }
+            self.sim_ui.selected_runtime_id.as_deref(),
+            &mut self.sim_ui.creator_family,
+            &mut self.sim_ui.selected_device_type_id,
+        );
+    }
+
+    /// Selects a device family filter inside the **New Simulator** model picker.
+    pub(super) fn select_creator_device_family(
+        &mut self,
+        family: CreatorDeviceFamily,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.sim_ui.creator_family = family;
+        self.sync_creator_preset_to_runtime();
+        cx.notify();
+    }
+
+    /// Clears active simulator search text and state filtering, restoring window focus.
+    pub(super) fn clear_sim_filters(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.sim_ui.state_filter = SimStateFilter::All;
+        self.sim_ui
+            .search_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.focus_handle.focus(window, cx);
+        cx.notify();
     }
 
     fn close_sim_url_editor(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
@@ -682,7 +805,7 @@ impl AppShellWindow {
         cx.notify();
     }
 
-    fn arm_sim_confirm(
+    pub(super) fn arm_sim_confirm(
         &mut self,
         confirm: PendingSimConfirm,
         window: &mut Window,
@@ -715,6 +838,11 @@ impl AppShellWindow {
             self.sim_ui.create_open = false;
             self.focus_handle.focus(window, cx);
             cx.notify();
+            return true;
+        }
+        let has_query = !self.sim_ui.search_input.read(cx).value().is_empty();
+        if has_query || self.sim_ui.state_filter != SimStateFilter::All {
+            self.clear_sim_filters(window, cx);
             return true;
         }
         false
@@ -888,15 +1016,13 @@ impl AppShellWindow {
     ) -> Div {
         let locked = self.sim_ui.is_locked();
         let selected_rt = self.sim_ui.selected_runtime_id.as_deref();
-        let can_create = selected_creator_preset_supported(
-            &self.sim_ui.runtimes,
-            selected_rt,
-            self.sim_ui.selected_device_type_idx,
-        );
-        let device_bar = render_device_preset_bar(
-            self.sim_ui.selected_device_type_idx,
-            &self.sim_ui.runtimes,
-            selected_rt,
+        let models = resolve_creator_device_models(&self.sim_ui.runtimes, selected_rt);
+        let can_create =
+            resolve_selected_creator_model(&models, &self.sim_ui.selected_device_type_id).is_some();
+        let device_bar = render_dynamic_device_model_picker(
+            &models,
+            self.sim_ui.creator_family,
+            &self.sim_ui.selected_device_type_id,
             locked,
             tokens,
             cx,
@@ -914,7 +1040,7 @@ impl AppShellWindow {
             ))
             .child(cupertino_settings_row(
                 "Device model",
-                "CoreSimulator device type preset",
+                "Supported CoreSimulator device models",
                 device_bar.into_any_element(),
                 true,
                 tokens,
@@ -930,7 +1056,7 @@ impl AppShellWindow {
         }
         if !can_create {
             card = card.child(creator_notice_row(
-                "No built-in device preset is supported by the selected runtime.",
+                "No supported device model is available for the selected runtime.",
                 tokens,
             ));
         }
@@ -1247,50 +1373,87 @@ impl AppShellWindow {
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
-        let groups = group_devices_by_runtime(&self.sim_ui.devices);
-        let actions_locked = self.sim_ui.is_locked();
+        let raw_query = self.sim_ui.search_input.read(cx).value();
+        let filtered = filter_sim_devices(
+            &self.sim_ui.devices,
+            self.sim_ui.state_filter,
+            raw_query.as_ref(),
+            is_macos,
+        );
+        let filter_bar = render_sim_filter_bar(
+            &SimFilterBarProps {
+                search_input: &self.sim_ui.search_input,
+                state_filter: self.sim_ui.state_filter,
+                is_macos,
+                matched_count: filtered.len(),
+                total_count: self.sim_ui.devices.len(),
+            },
+            self.icons.icon(AppIcon::Search, false),
+            tokens,
+            cx,
+        );
+        let mut stack = div().flex().flex_col().gap_4().child(filter_bar);
+        if filtered.is_empty() {
+            return stack.child(render_filtered_empty_card(tokens, cx));
+        }
+
+        let groups = group_device_refs_by_runtime(&filtered);
         let platform = if is_macos {
             SimHostPlatform::MacOs
         } else {
             SimHostPlatform::Linux
         };
-        let mut stack = div().flex().flex_col().gap_4();
-
         for (runtime_id, list) in groups {
-            let heading = format_runtime_heading(&runtime_id);
-            let total = list.len();
-            let mut card = cupertino_settings_group(tokens);
-            for (idx, device) in list.into_iter().enumerate() {
-                let url_open = self.sim_ui.open_url_udid.as_deref() == Some(device.udid.as_str());
-                let confirm_action = self
-                    .sim_ui
-                    .pending_confirm
-                    .as_ref()
-                    .filter(|confirm| confirm.udid == device.udid)
-                    .map(|confirm| confirm.action);
-                card = card.child(self.render_device_row(
-                    &DeviceRowView {
-                        device,
-                        platform,
-                        actions_locked,
-                        url_editor_open: url_open,
-                        confirm_action,
-                        show_divider: idx + 1 < total,
-                    },
-                    tokens,
-                    cx,
-                ));
-            }
-            stack = stack.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(section_heading(&heading, tokens))
-                    .child(card),
-            );
+            stack = stack.child(self.render_runtime_device_group(
+                &runtime_id,
+                list,
+                platform,
+                tokens,
+                cx,
+            ));
         }
         stack
+    }
+
+    fn render_runtime_device_group(
+        &self,
+        runtime_id: &str,
+        list: Vec<&SimDeviceSummary>,
+        platform: SimHostPlatform,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let actions_locked = self.sim_ui.is_locked();
+        let heading = format_runtime_heading(runtime_id);
+        let total = list.len();
+        let mut card = cupertino_settings_group(tokens);
+        for (idx, device) in list.into_iter().enumerate() {
+            let url_open = self.sim_ui.open_url_udid.as_deref() == Some(device.udid.as_str());
+            let confirm_action = match self.sim_ui.pending_confirm.as_ref() {
+                Some(PendingSimConfirm::Device { udid, action }) if udid == &device.udid => {
+                    Some(*action)
+                }
+                _ => None,
+            };
+            card = card.child(self.render_device_row(
+                &DeviceRowView {
+                    device,
+                    platform,
+                    actions_locked,
+                    url_editor_open: url_open,
+                    confirm_action,
+                    show_divider: idx + 1 < total,
+                },
+                tokens,
+                cx,
+            ));
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(section_heading(&heading, tokens))
+            .child(card)
     }
 
     fn render_device_row(
@@ -1462,7 +1625,20 @@ impl AppShellWindow {
             .child(render_linux_engine_row(snap, locked, tokens, cx))
             .child(render_prepared_runtimes_row(snap, has_pool, tokens, cx));
         if let Some(pool) = self.sim_ui.pool.as_ref() {
-            group = group.child(render_pool_row(pool, tokens));
+            let pending_release_lease = match self.sim_ui.pending_confirm.as_ref() {
+                Some(PendingSimConfirm::PoolLease { lease_id }) => Some(lease_id.as_str()),
+                _ => None,
+            };
+            let pool_rows = render_pool_section_rows(
+                pool,
+                pending_release_lease,
+                locked,
+                &self.typography.mono_family,
+                &self.icons.icon(AppIcon::Warning, true),
+                tokens,
+                cx,
+            );
+            group = group.children(pool_rows);
         }
         Some(
             div()
@@ -1666,35 +1842,6 @@ fn creator_notice_row(message: &'static str, tokens: &CupertinoTokens) -> Div {
         .text_size(px(11.5))
         .text_color(tokens.warn)
         .child(message)
-}
-
-fn render_device_preset_bar(
-    selected_idx: usize,
-    runtimes: &[SimRuntimeSummary],
-    selected_rt: Option<&str>,
-    locked: bool,
-    tokens: &CupertinoTokens,
-    cx: &mut Context<'_, AppShellWindow>,
-) -> Div {
-    let mut bar = cupertino_segmented_bar(tokens);
-    for (idx, (label, dt_id)) in SIM_DEVICE_PRESETS.iter().enumerate() {
-        let supported = preset_supported_for_creator(runtimes, selected_rt, dt_id);
-        let btn = cupertino_segment_button(
-            SharedString::from(format!("sim-preset-{idx}")),
-            label,
-            selected_idx == idx,
-            tokens,
-        );
-        bar = bar.child(if supported && !locked {
-            btn.on_click(cx.listener(move |this, _, _, cx| {
-                this.sim_ui.selected_device_type_idx = idx;
-                cx.notify();
-            }))
-        } else {
-            btn.opacity(0.45)
-        });
-    }
-    bar
 }
 
 fn render_create_footer(
@@ -2100,7 +2247,7 @@ fn render_confirm_device_button(
     .when(!locked, |btn| {
         btn.on_click(cx.listener(move |this, _, window, cx| {
             this.arm_sim_confirm(
-                PendingSimConfirm {
+                PendingSimConfirm::Device {
                     udid: udid.clone(),
                     action,
                 },
@@ -2195,31 +2342,6 @@ const fn engine_label(engine: ContainerEngine) -> &'static str {
         ContainerEngine::Podman => "Podman",
         ContainerEngine::Docker => "Docker",
     }
-}
-
-fn render_pool_row(pool: &SimPoolStatusPayload, tokens: &CupertinoTokens) -> Div {
-    let pills = div()
-        .flex()
-        .items_center()
-        .gap_2()
-        .child(cupertino_pill(
-            format!("{} available", pool.available),
-            tokens.ok,
-            tokens,
-        ))
-        .child(cupertino_pill(
-            format!("{} leased", pool.leased),
-            tokens.label_secondary,
-            tokens,
-        ))
-        .into_any_element();
-    cupertino_settings_row(
-        "Standby pool",
-        "Pre-warmed simulator slots ready for CI or quick boot",
-        pills,
-        false,
-        tokens,
-    )
 }
 
 fn render_macos_runtimes_section(
@@ -2385,38 +2507,25 @@ pub(crate) fn creator_ios_runtimes(runtimes: &[SimRuntimeSummary]) -> Vec<&SimRu
         .collect()
 }
 
-/// Returns `true` when `device_type_id` is supported by the explicit or default iOS runtime.
-#[must_use]
-pub(crate) fn preset_supported_for_creator(
+/// Synchronizes creator family and selected device model against available runtime models.
+pub(crate) fn sync_creator_selection(
     runtimes: &[SimRuntimeSummary],
     selected_runtime_id: Option<&str>,
-    device_type_id: &str,
-) -> bool {
-    let ios = creator_ios_runtimes(runtimes);
-    if let Some(rt_id) = selected_runtime_id {
-        return ios
-            .into_iter()
-            .find(|rt| rt.identifier == rt_id)
-            .is_some_and(|rt| runtime_supports_device_type(rt, device_type_id));
+    creator_family: &mut CreatorDeviceFamily,
+    selected_device_type_id: &mut String,
+) {
+    let models = resolve_creator_device_models(runtimes, selected_runtime_id);
+    let families = available_creator_families(&models);
+    if !families.contains(creator_family) {
+        *creator_family = CreatorDeviceFamily::All;
     }
-    ios.is_empty()
-        || ios
-            .into_iter()
-            .any(|rt| runtime_supports_device_type(rt, device_type_id))
-}
-
-/// Returns `true` when the currently selected creator preset is supported by the target runtime.
-#[must_use]
-pub(crate) fn selected_creator_preset_supported(
-    runtimes: &[SimRuntimeSummary],
-    selected_runtime_id: Option<&str>,
-    preset_idx: usize,
-) -> bool {
-    let (_, dt_id) = SIM_DEVICE_PRESETS
-        .get(preset_idx)
-        .copied()
-        .unwrap_or(DEFAULT_SIM_DEVICE_PRESET);
-    preset_supported_for_creator(runtimes, selected_runtime_id, dt_id)
+    let visible = creator_models_for_family(&models, *creator_family);
+    let still_valid = visible
+        .iter()
+        .any(|model| model.identifier == *selected_device_type_id);
+    if !still_valid && let Some(first) = visible.first().copied().or_else(|| models.first()) {
+        selected_device_type_id.clone_from(&first.identifier);
+    }
 }
 
 /// Maps `device` onto the UI lifecycle phase used for action gating and confirmations.
@@ -2485,20 +2594,19 @@ pub(crate) fn format_runtime_heading(runtime_id: &str) -> String {
     trimmed.to_owned()
 }
 
-/// Groups devices by owning runtime identifier, ordering groups by runtime version descending
-/// and devices within each group as `Booted` -> `Standby` -> `Shutdown` -> unavailable.
+/// Groups borrowed device references by owning runtime identifier using canonical display order.
 #[must_use]
-pub(crate) fn group_devices_by_runtime(
-    devices: &[SimDeviceSummary],
-) -> Vec<(String, Vec<&SimDeviceSummary>)> {
-    let mut by_runtime: BTreeMap<String, Vec<&SimDeviceSummary>> = BTreeMap::new();
-    for device in devices {
+pub(crate) fn group_device_refs_by_runtime<'a>(
+    devices: &[&'a SimDeviceSummary],
+) -> Vec<(String, Vec<&'a SimDeviceSummary>)> {
+    let mut by_runtime: BTreeMap<String, Vec<&'a SimDeviceSummary>> = BTreeMap::new();
+    for &device in devices {
         by_runtime
             .entry(device.runtime_id.clone())
             .or_default()
             .push(device);
     }
-    let mut groups: Vec<(String, Vec<&SimDeviceSummary>)> = by_runtime.into_iter().collect();
+    let mut groups: Vec<(String, Vec<&'a SimDeviceSummary>)> = by_runtime.into_iter().collect();
     groups.sort_by(|left, right| compare_runtime_ids_desc(&left.0, &right.0));
     for (_, list) in &mut groups {
         list.sort_by(|left, right| {
@@ -2548,17 +2656,22 @@ fn runtime_sort_parts(runtime_id: &str) -> (String, Vec<u64>) {
     (platform.to_owned(), nums)
 }
 
-/// Clears pending destructive confirmations or Open URL prompts invalidated by a device refresh.
+/// Clears pending destructive confirmations, pool lease confirmations, or Open URL prompts
+/// invalidated by a simulator refresh.
 pub(crate) fn reconcile_sim_targets_after_refresh(
     devices: &[SimDeviceSummary],
+    pool: Option<&SimPoolStatusPayload>,
     pending_confirm: &mut Option<PendingSimConfirm>,
     open_url_udid: &mut Option<String>,
 ) {
-    if let Some(confirm) = pending_confirm.as_ref()
-        && !devices.iter().any(|dev| {
-            dev.udid == confirm.udid && is_device_eligible_for_confirm(dev, confirm.action)
-        })
-    {
+    let confirm_valid = match pending_confirm.as_ref() {
+        None => true,
+        Some(PendingSimConfirm::Device { udid, action }) => devices
+            .iter()
+            .any(|dev| dev.udid == *udid && is_device_eligible_for_confirm(dev, *action)),
+        Some(PendingSimConfirm::PoolLease { lease_id }) => pool_contains_lease(pool, lease_id),
+    };
+    if !confirm_valid {
         *pending_confirm = None;
     }
     if let Some(udid) = open_url_udid.as_deref()
@@ -2568,39 +2681,6 @@ pub(crate) fn reconcile_sim_targets_after_refresh(
     {
         *open_url_udid = None;
     }
-}
-
-/// Validates and defaults the new simulator display name from `raw_input` and `preset_idx`.
-///
-/// # Errors
-///
-/// Returns a user-facing validation error if the non-empty name starts with `'-'`, contains
-/// control characters, or exceeds [`SIM_NAME_LEN_MAX`].
-pub(crate) fn resolve_new_simulator_name(
-    raw_input: &str,
-    preset_idx: usize,
-) -> Result<String, String> {
-    let trimmed = raw_input.trim();
-    if trimmed.is_empty() {
-        let default_name = SIM_DEVICE_PRESETS
-            .get(preset_idx)
-            .map_or(DEFAULT_SIM_DEVICE_PRESET.0, |item| item.0);
-        return Ok(default_name.to_owned());
-    }
-    if trimmed.starts_with('-') {
-        return Err(String::from("Simulator name cannot start with '-'."));
-    }
-    if trimmed.chars().any(char::is_control) {
-        return Err(String::from(
-            "Simulator name cannot contain control characters.",
-        ));
-    }
-    if trimmed.len() > SIM_NAME_LEN_MAX {
-        return Err(format!(
-            "Simulator name must be at most {SIM_NAME_LEN_MAX} bytes."
-        ));
-    }
-    Ok(trimmed.to_owned())
 }
 
 /// Builds a collision-resistant screenshot destination path under `<cache_dir>/screenshots`.
@@ -2685,7 +2765,7 @@ mod tests {
 
     #[test]
     fn group_devices_by_runtime_sorts_booted_then_standby_then_shutdown() {
-        let devices = vec![
+        let devices = [
             sim_dev(
                 "U-SHUT",
                 "Alpha",
@@ -2708,7 +2788,8 @@ mod tests {
                 true,
             ),
         ];
-        let groups = group_devices_by_runtime(&devices);
+        let refs: Vec<&SimDeviceSummary> = devices.iter().collect();
+        let groups = group_device_refs_by_runtime(&refs);
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].0, "com.apple.CoreSimulator.SimRuntime.iOS-26-5");
         assert_eq!(groups[0].1[0].udid, "U-BOOT");
@@ -2759,33 +2840,70 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_sim_targets_clears_incompatible_confirm_and_non_booted_url_editor() {
+    fn reconcile_sim_targets_clears_incompatible_device_confirm_and_url_editor() {
         let booted = vec![sim_dev("U1", "Phone", "Booted", "iOS-26-5", true)];
-        let mut erase_on_booted = Some(PendingSimConfirm {
+        let mut erase_on_booted = Some(PendingSimConfirm::Device {
             udid: String::from("U1"),
             action: PendingSimAction::Erase,
         });
         let mut open_url = Some(String::from("U1"));
-        reconcile_sim_targets_after_refresh(&booted, &mut erase_on_booted, &mut open_url);
+        reconcile_sim_targets_after_refresh(&booted, None, &mut erase_on_booted, &mut open_url);
         assert!(erase_on_booted.is_none());
         assert_eq!(open_url.as_deref(), Some("U1"));
 
         let shutdown = vec![sim_dev("U1", "Phone", "Shutdown", "iOS-26-5", true)];
-        let mut erase_on_shutdown = Some(PendingSimConfirm {
+        let mut erase_on_shutdown = Some(PendingSimConfirm::Device {
             udid: String::from("U1"),
             action: PendingSimAction::Erase,
         });
-        reconcile_sim_targets_after_refresh(&shutdown, &mut erase_on_shutdown, &mut open_url);
+        reconcile_sim_targets_after_refresh(&shutdown, None, &mut erase_on_shutdown, &mut open_url);
         assert!(erase_on_shutdown.is_some());
         assert!(open_url.is_none());
 
         let unavail = vec![sim_dev("U1", "Phone", "Shutdown", "iOS-26-5", false)];
-        let mut delete_on_unavail = Some(PendingSimConfirm {
+        let mut delete_on_unavail = Some(PendingSimConfirm::Device {
             udid: String::from("U1"),
             action: PendingSimAction::Delete,
         });
-        reconcile_sim_targets_after_refresh(&unavail, &mut delete_on_unavail, &mut open_url);
+        reconcile_sim_targets_after_refresh(&unavail, None, &mut delete_on_unavail, &mut open_url);
         assert!(delete_on_unavail.is_some());
+    }
+
+    #[test]
+    fn reconcile_sim_targets_clears_missing_or_invalid_pool_lease_confirm() {
+        let pool = SimPoolStatusPayload {
+            pool: Some(String::from("default")),
+            available: 1,
+            leased: 1,
+            slots: vec![
+                serde_json::json!({ "lease_id": "L-1", "state": "leased" }),
+                serde_json::json!({ "lease_id": "-bad", "state": "leased" }),
+            ],
+        };
+        let mut open_url = None;
+        let mut matching = Some(PendingSimConfirm::PoolLease {
+            lease_id: String::from("L-1"),
+        });
+        reconcile_sim_targets_after_refresh(&[], Some(&pool), &mut matching, &mut open_url);
+        assert!(matching.is_some());
+
+        let mut missing = Some(PendingSimConfirm::PoolLease {
+            lease_id: String::from("L-GONE"),
+        });
+        reconcile_sim_targets_after_refresh(&[], Some(&pool), &mut missing, &mut open_url);
+        assert!(missing.is_none());
+
+        let mut dropped_pool = Some(PendingSimConfirm::PoolLease {
+            lease_id: String::from("L-1"),
+        });
+        reconcile_sim_targets_after_refresh(&[], None, &mut dropped_pool, &mut open_url);
+        assert!(dropped_pool.is_none());
+
+        let mut invalid_flag = Some(PendingSimConfirm::PoolLease {
+            lease_id: String::from("-bad"),
+        });
+        reconcile_sim_targets_after_refresh(&[], Some(&pool), &mut invalid_flag, &mut open_url);
+        assert!(invalid_flag.is_none());
     }
 
     #[test]
@@ -2825,8 +2943,8 @@ mod tests {
     }
 
     #[test]
-    fn creator_preset_compatibility_blocks_zero_supported_presets_and_handles_default_runtime() {
-        let old_ios = vec![SimRuntimeSummary {
+    fn sync_creator_selection_tracks_supported_models_and_blocks_unknown_runtime() {
+        let runtimes = vec![SimRuntimeSummary {
             identifier: String::from("com.apple.CoreSimulator.SimRuntime.iOS-17-5"),
             name: String::from("iOS 17.5"),
             version: String::from("17.5"),
@@ -2837,37 +2955,30 @@ mod tests {
             )],
             available: true,
         }];
-        for idx in 0..SIM_DEVICE_PRESETS.len() {
-            assert!(!selected_creator_preset_supported(
-                &old_ios,
-                Some("com.apple.CoreSimulator.SimRuntime.iOS-17-5"),
-                idx
-            ));
-        }
+        let mut family = CreatorDeviceFamily::IPad;
+        let mut selected = String::from(DEFAULT_SIM_DEVICE_TYPE_ID);
+        sync_creator_selection(
+            &runtimes,
+            Some("com.apple.CoreSimulator.SimRuntime.iOS-17-5"),
+            &mut family,
+            &mut selected,
+        );
+        assert_eq!(family, CreatorDeviceFamily::All);
+        assert_eq!(selected, "com.apple.CoreSimulator.SimDeviceType.iPhone-15");
 
-        let ios_18 = vec![SimRuntimeSummary {
-            identifier: String::from("com.apple.CoreSimulator.SimRuntime.iOS-18-4"),
-            name: String::from("iOS 18.4"),
-            version: String::from("18.4"),
-            build_version: None,
-            platform: Some(String::from("iOS")),
-            supported_device_types: vec![crate::daemon::SimDeviceTypeInfo::from_identifier(
-                "com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro",
-            )],
-            available: true,
-        }];
-        assert!(!selected_creator_preset_supported(&ios_18, None, 0));
-        assert!(selected_creator_preset_supported(&ios_18, None, 1));
+        let unknown_models = resolve_creator_device_models(&runtimes, Some("unknown-rt"));
+        assert_eq!(unknown_models, Vec::new());
+        assert!(resolve_selected_creator_model(&unknown_models, &selected).is_none());
     }
 
     #[test]
     fn resolve_new_simulator_name_and_screenshot_path_enforce_safety_bounds() {
         assert_eq!(
-            resolve_new_simulator_name("   ", 1).unwrap(),
+            resolve_new_simulator_name_for_model("   ", "iPhone 16 Pro").unwrap(),
             "iPhone 16 Pro"
         );
-        assert!(resolve_new_simulator_name("-flag", 0).is_err());
-        assert!(resolve_new_simulator_name("bad\nname", 0).is_err());
+        assert!(resolve_new_simulator_name_for_model("-flag", "iPhone 17e").is_err());
+        assert!(resolve_new_simulator_name_for_model("bad\nname", "iPhone 17e").is_err());
         let p1 = build_screenshot_output_path(Path::new("/tmp/cache"), "12AB-34CD-EF", 42, 1);
         let p2 = build_screenshot_output_path(Path::new("/tmp/cache"), "12AB-34CD-EF", 42, 2);
         assert_eq!(

@@ -256,6 +256,16 @@ impl AppShellWindow {
             },
         )
         .detach();
+        cx.subscribe_in(
+            &self.sim_ui.search_input,
+            window,
+            |_this, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
     }
 
     /// Points the custom color picker at the currently effective accent color
