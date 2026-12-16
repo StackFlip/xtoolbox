@@ -1,12 +1,11 @@
-//! Milestone 1 Cupertino split-view desktop shell hosting the 30-icon `AppIcon`
-//! sidebar, live OS & override theme synchronization, async daemon auto-start,
-//! and the **Setup**, **Appearance**, and **About** views, plus the Setup modal
-//! layer.
+//! Cupertino split-view desktop shell hosting the `AppIcon` sidebar, live OS &
+//! override theme synchronization, async daemon auto-start, and the Setup,
+//! Workspace, and Settings views plus modal overlays.
 
 use std::collections::BTreeSet;
 
 use gpui_kit::component::color_picker::{ColorPickerEvent, ColorPickerState};
-use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::input::InputEvent;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::{
     App, Bounds, Div, Entity, FocusHandle, FontWeight, KeyDownEvent, Render, SharedString,
@@ -22,6 +21,7 @@ use crate::prefs::{
 };
 use crate::setup_flow::{
     RootMode, SetupUiState, reconcile_startup_root_mode, resolve_initial_root_mode,
+    scan_resumable_apple_downloads,
 };
 use crate::theme::cupertino::{
     AccentPalette, AccentPreference, AppearancePreference, CupertinoTokens, SystemAccent,
@@ -54,6 +54,22 @@ pub const DEFAULT_WINDOW_HEIGHT: f32 = 700.0;
 pub const MIN_WINDOW_WIDTH: f32 = 820.0;
 /// Minimum window height in logical pixels.
 pub const MIN_WINDOW_HEIGHT: f32 = 540.0;
+
+/// Tracks whether the shared component install log belongs to Overview or Xcode SDK setup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ComponentLogOrigin {
+    Overview,
+    XcodeSdk,
+}
+
+/// Returns `true` when non-empty component log lines match the expected `origin`.
+pub(super) const fn should_show_component_log(
+    origin: Option<ComponentLogOrigin>,
+    expected: ComponentLogOrigin,
+    has_lines: bool,
+) -> bool {
+    has_lines && matches!(origin, Some(active) if active as u8 == expected as u8)
+}
 
 /// Signal driving startup Setup Assistant reconciliation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,32 +121,16 @@ pub struct AppShellWindow {
     pub(super) busy_artifact_sha: Option<String>,
     pub(super) busy_component: Option<ActiveComponentOp>,
     pub(super) component_install_log: Vec<String>,
+    pub(super) component_log_origin: Option<ComponentLogOrigin>,
     pub(super) toasts: Vec<CupertinoToast>,
     pub(super) next_toast_id: u64,
     pub(super) focus_handle: FocusHandle,
-    pub(super) apple_email_input: Entity<InputState>,
     pub(super) accent_picker_state: Entity<ColorPickerState>,
-}
-
-/// Text inputs owned by the Apple Account sign-in dialog.
-struct AppleSignInInputs {
-    email: Entity<InputState>,
-}
-
-impl AppleSignInInputs {
-    fn new(window: &mut Window, cx: &mut Context<'_, AppShellWindow>) -> Self {
-        Self {
-            email: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("Account label (optional, default: apple-developer)")
-            }),
-        }
-    }
 }
 
 impl AppShellWindow {
     /// Initializes theme state, loads `<CONFIG>/desktop.toml` & shims, starts
-    /// background daemon auto-connect, and builds the Milestone 1 shell entity.
+    /// background daemon auto-connect, and builds the desktop shell entity.
     #[must_use]
     pub fn new(
         launch: ResolvedLaunch,
@@ -151,7 +151,6 @@ impl AppShellWindow {
             &setup_ui.host_probe,
         );
         let daemon_client = DaemonClient::new(launch.socket_path.clone());
-        let inputs = AppleSignInInputs::new(window, cx);
         let initial_accent = prefs
             .accent
             .resolve_palette(&SystemAccent::default())
@@ -191,10 +190,10 @@ impl AppShellWindow {
             busy_artifact_sha: None,
             busy_component: None,
             component_install_log: Vec::new(),
+            component_log_origin: None,
             toasts: Vec::new(),
             next_toast_id: 0,
             focus_handle: cx.focus_handle(),
-            apple_email_input: inputs.email,
             accent_picker_state,
         };
         shell.sync_theme(window, cx);
@@ -212,8 +211,7 @@ impl AppShellWindow {
         shell
     }
 
-    /// Subscribes to the custom accent picker and binds `Enter` inside the
-    /// Apple Account sign-in inputs to the active dialog step.
+    /// Subscribes to the custom accent picker and input return/change handlers.
     fn wire_overlay_subscriptions(&self, window: &Window, cx: &mut Context<'_, Self>) {
         cx.subscribe_in(
             &self.accent_picker_state,
@@ -222,16 +220,6 @@ impl AppShellWindow {
                 if let ColorPickerEvent::Change(Some(color)) = event {
                     let custom = AccentPreference::Custom(hsla_to_rgb_hex(*color));
                     this.apply_accent(custom, window, cx);
-                }
-            },
-        )
-        .detach();
-        cx.subscribe_in(
-            &self.apple_email_input,
-            window,
-            |this, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.submit_active_apple_step(window, cx);
                 }
             },
         )
@@ -433,6 +421,11 @@ impl AppShellWindow {
         self.active_section = section;
         match section {
             NavSection::Simulators => self.trigger_simulators_refresh(false, cx),
+            NavSection::AppleStore => {
+                self.setup_ui.resumable_downloads =
+                    scan_resumable_apple_downloads(&self.launch.paths);
+                self.trigger_host_probe(cx);
+            }
             NavSection::ToolsMcp => {
                 self.refresh_shims();
                 self.trigger_tools_refresh(false, cx);
@@ -1196,7 +1189,9 @@ mod tests {
                 checks: vec![],
             },
             apple_artifacts: vec![],
+            apple_artifacts_error: None,
             prepared_runtimes: vec![],
+            prepared_runtimes_error: None,
         }
     }
 
@@ -1336,5 +1331,29 @@ mod tests {
             advance_startup_sync(during_reconnect, StartupSyncSignal::SnapshotArrived, true);
         assert!(fire_retry);
         assert_eq!(settled, StartupSetupSync::Settled);
+    }
+
+    #[test]
+    fn component_log_origin_gates_visibility_cleanly() {
+        assert!(!should_show_component_log(
+            Some(ComponentLogOrigin::Overview),
+            ComponentLogOrigin::Overview,
+            false
+        ));
+        assert!(should_show_component_log(
+            Some(ComponentLogOrigin::Overview),
+            ComponentLogOrigin::Overview,
+            true
+        ));
+        assert!(!should_show_component_log(
+            Some(ComponentLogOrigin::Overview),
+            ComponentLogOrigin::XcodeSdk,
+            true
+        ));
+        assert!(should_show_component_log(
+            Some(ComponentLogOrigin::XcodeSdk),
+            ComponentLogOrigin::XcodeSdk,
+            true
+        ));
     }
 }

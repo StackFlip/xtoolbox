@@ -414,6 +414,11 @@ pub fn cupertino_pill(
 ) -> Div {
     let mut fill = color;
     fill.a = 0.14;
+    let fg = if color == tokens.accent {
+        tokens.accent_text
+    } else {
+        color
+    };
     div()
         .flex()
         .flex_none()
@@ -427,7 +432,7 @@ pub fn cupertino_pill(
         .border_color(tokens.separator)
         .text_size(px(11.))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(color)
+        .text_color(fg)
         .child(label.into())
 }
 
@@ -507,6 +512,8 @@ pub fn cupertino_tinted_button(
     let label_str: SharedString = label.into();
     let fg = if disabled {
         tokens.label_tertiary
+    } else if tint == tokens.accent {
+        tokens.accent_text
     } else {
         tint
     };

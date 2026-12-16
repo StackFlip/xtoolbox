@@ -264,7 +264,7 @@ impl AppShellWindow {
                         self.icons
                             .icon(icon, true)
                             .size(px(20.))
-                            .text_color(tokens.accent),
+                            .text_color(tokens.accent_text),
                     ),
             )
             .child(
@@ -346,7 +346,7 @@ impl AppShellWindow {
             busy,
             tokens,
         )
-        .text_color(tokens.accent)
+        .text_color(tokens.accent_text)
         .when(!busy, |btn| {
             btn.on_click(cx.listener(|shell, _, _, cx| {
                 shell.open_xcode_import_overlay(cx);

@@ -33,7 +33,7 @@ use crate::ui::setup_view::{
     LOG_POLL_INTERVAL, STREAMING_LOG_CHANNEL_CAPACITY, clear_finished_task_status,
     drain_log_channel,
 };
-use crate::ui::shell_view::AppShellWindow;
+use crate::ui::shell_view::{AppShellWindow, ComponentLogOrigin, should_show_component_log};
 
 /// Upper bound on streaming lines kept in the per-component output log card.
 pub const COMPONENT_LOG_LINES_MAX: usize = 80;
@@ -173,9 +173,14 @@ impl AppShellWindow {
                     ),
                 )
             })
-            .when(!self.component_install_log.is_empty(), |this| {
-                this.child(self.render_component_log_card(tokens, cx))
-            })
+            .when(
+                should_show_component_log(
+                    self.component_log_origin,
+                    ComponentLogOrigin::Overview,
+                    !self.component_install_log.is_empty(),
+                ),
+                |this| this.child(self.render_component_log_card(tokens, cx)),
+            )
             .child(self.render_advanced_section(tokens, cx))
     }
 
@@ -638,6 +643,7 @@ impl AppShellWindow {
                                 move |this, _, _, cx| {
                                     if !clear_disabled {
                                         this.component_install_log.clear();
+                                        this.component_log_origin = None;
                                         clear_finished_task_status(&mut this.setup_ui.task_status);
                                         cx.notify();
                                     }
@@ -817,7 +823,7 @@ impl AppShellWindow {
                         .icon(meta.icon, is_active)
                         .size(px(15.))
                         .text_color(if is_active {
-                            tokens.accent
+                            tokens.accent_text
                         } else {
                             tokens.label_tertiary
                         }),
@@ -946,6 +952,7 @@ impl AppShellWindow {
             kind: ComponentOpKind::Install,
         });
         self.component_install_log.clear();
+        self.component_log_origin = Some(ComponentLogOrigin::Overview);
 
         let (log_tx, log_rx) =
             std::sync::mpsc::sync_channel::<String>(STREAMING_LOG_CHANNEL_CAPACITY);
@@ -1786,7 +1793,9 @@ mod tests {
                 checks: vec![],
             },
             apple_artifacts: artifacts,
+            apple_artifacts_error: None,
             prepared_runtimes: Vec::<PreparedRuntimeInfo>::new(),
+            prepared_runtimes_error: None,
         }
     }
 

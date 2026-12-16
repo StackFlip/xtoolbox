@@ -1829,7 +1829,7 @@ pub(crate) fn format_symbolicated_frame_line(frame: &SymbolicatedFrame) -> Strin
 #[must_use]
 pub(crate) fn format_usb_mode_label(raw_mode: &str) -> String {
     match raw_mode {
-        "plan_only" => String::from("Prepare Deployment Plan"),
+        "plan_only" => String::from("Deployment Plan"),
         other => other.to_owned(),
     }
 }
@@ -2328,10 +2328,7 @@ mod tests {
         assert_eq!(state.binary_paths.len(), 1);
         assert_eq!(state.schema_filter, SchemaCategoryFilter::Simulator);
 
-        assert_eq!(
-            format_usb_mode_label("plan_only"),
-            "Prepare Deployment Plan"
-        );
+        assert_eq!(format_usb_mode_label("plan_only"), "Deployment Plan");
         assert_eq!(format_usb_mode_label("usb"), "usb");
         assert_eq!(
             sanitize_catalog_summary("Stop RPC daemon"),

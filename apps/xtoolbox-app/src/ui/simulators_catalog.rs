@@ -630,7 +630,7 @@ fn render_creator_models_toggle(
     let text_color = if locked {
         tokens.label_tertiary
     } else {
-        tokens.accent
+        tokens.accent_text
     };
     let hover_bg = tokens.fill_tertiary;
     div()

@@ -65,7 +65,10 @@ use crate::ui::cupertino_controls::{
     tabular_font,
 };
 use crate::ui::nav::NavSection;
-use crate::ui::shell_view::{AppShellWindow, StartupSetupSync, StartupSyncSignal};
+use crate::ui::shell_view::{
+    AppShellWindow, ComponentLogOrigin, StartupSetupSync, StartupSyncSignal,
+    should_show_component_log,
+};
 use crate::ui::upload_sign_view::shell_quote_arg;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(180);
@@ -155,7 +158,7 @@ impl AppShellWindow {
     pub(super) fn trigger_host_probe(&mut self, cx: &mut Context<'_, Self>) {
         self.setup_ui.pending_confirm_delete = None;
         let paths = self.launch.paths.clone();
-        let is_sandboxed = self.launch.sandbox_root.is_some();
+        let is_sandboxed = self.launch.is_ephemeral_sandbox;
         cx.spawn(async move |this, cx| {
             let (probe, partials) = cx
                 .background_executor()
@@ -864,6 +867,7 @@ impl AppShellWindow {
             label: String::from("Configuring Xcode SDK from saved archive…"),
         };
         self.component_install_log.clear();
+        self.component_log_origin = Some(ComponentLogOrigin::XcodeSdk);
         let (log_tx, log_rx) = std::sync::mpsc::sync_channel(STREAMING_LOG_CHANNEL_CAPACITY);
         Self::start_component_log_drainer(log_rx, cx);
 
@@ -1094,7 +1098,7 @@ impl AppShellWindow {
         cx: &mut Context<'_, Self>,
     ) {
         let paths = self.launch.paths.clone();
-        let is_sandboxed = self.launch.sandbox_root.is_some();
+        let is_sandboxed = self.launch.is_ephemeral_sandbox;
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -1136,7 +1140,7 @@ impl AppShellWindow {
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
-        let sandbox_tag = self.launch.sandbox_root.as_ref().map(|_| {
+        let sandbox_tag = self.launch.ephemeral_sandbox_root().map(|_| {
             div()
                 .text_size(px(11.))
                 .font(tabular_font(
@@ -1353,7 +1357,7 @@ impl AppShellWindow {
                 self.icons
                     .icon(icon, true)
                     .size(px(icon_px))
-                    .text_color(tokens.accent),
+                    .text_color(tokens.accent_text),
             )
     }
 
@@ -1368,6 +1372,11 @@ impl AppShellWindow {
         bg.a = 0.10;
         let mut border = color;
         border.a = 0.28;
+        let icon_color = if color == tokens.accent {
+            tokens.accent_text
+        } else {
+            color
+        };
         Some(
             div()
                 .flex()
@@ -1380,10 +1389,12 @@ impl AppShellWindow {
                 .border_1()
                 .border_color(border)
                 .child(
-                    div()
-                        .flex_none()
-                        .pt(px(1.))
-                        .child(self.icons.icon(icon, true).size(px(14.)).text_color(color)),
+                    div().flex_none().pt(px(1.)).child(
+                        self.icons
+                            .icon(icon, true)
+                            .size(px(14.))
+                            .text_color(icon_color),
+                    ),
                 )
                 .child(
                     div()
@@ -1900,7 +1911,7 @@ impl AppShellWindow {
     ) -> AnyElement {
         let (icon, color) = match (ready, installing) {
             (true, _) => (AppIcon::ReadyOk, tokens.ok),
-            (false, true) => (AppIcon::Refresh, tokens.accent),
+            (false, true) => (AppIcon::Refresh, tokens.accent_text),
             (false, false) => {
                 // Hollow ring: pending, nothing running yet.
                 return div()
@@ -2340,7 +2351,7 @@ impl AppShellWindow {
                     .child(div().flex_none().pt(px(1.)).child(action_btn)),
             )
             .when(drawer_open, |this| {
-                let cmd = completion_cli_command(cli_shell, self.launch.sandbox_root.is_some());
+                let cmd = completion_cli_command(cli_shell, self.launch.is_ephemeral_sandbox);
                 this.child(self.render_drawer_box(CMD_COMPLETIONS, cmd, tokens, cx))
             })
     }
@@ -2388,9 +2399,14 @@ impl AppShellWindow {
                     .child(self.render_xcode_required_row(true, tokens, cx))
                     .child(self.render_ios_runtime_optional_row(tokens, cx)),
             )
-            .when(!self.component_install_log.is_empty(), |this| {
-                this.child(self.render_component_log_card(tokens, cx))
-            })
+            .when(
+                should_show_component_log(
+                    self.component_log_origin,
+                    ComponentLogOrigin::XcodeSdk,
+                    !self.component_install_log.is_empty(),
+                ),
+                |this| this.child(self.render_component_log_card(tokens, cx)),
+            )
             .child(
                 div()
                     .pt_1()
@@ -2417,7 +2433,7 @@ impl AppShellWindow {
         let stats = self.setup_ui.host_probe.disk_space?;
         let tier = classify_apple_storage(Some(stats));
         let (pill_label, bar_color, guidance) =
-            apple_storage_meta(tier, self.launch.sandbox_root.is_some(), tokens);
+            apple_storage_meta(tier, self.launch.is_ephemeral_sandbox, tokens);
         let fill_ratio = apple_storage_headroom_fraction(stats).clamp(0.03, 1.0);
 
         Some(
@@ -2470,7 +2486,7 @@ impl AppShellWindow {
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
-        let refresh_hover = tokens.accent_pressed;
+        let refresh_hover = tokens.accent_text;
         let title_group = div()
             .flex()
             .items_center()
@@ -2513,7 +2529,7 @@ impl AppShellWindow {
                     .cursor_pointer()
                     .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(tokens.accent)
+                    .text_color(tokens.accent_text)
                     .hover(move |style| style.text_color(refresh_hover))
                     .child("Refresh")
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -2675,7 +2691,7 @@ impl AppShellWindow {
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
-        let hover_color = tokens.accent_pressed;
+        let hover_color = tokens.accent_text;
         div()
             .flex()
             .flex_wrap()
@@ -2695,7 +2711,7 @@ impl AppShellWindow {
                     .flex_none()
                     .cursor_pointer()
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(tokens.accent)
+                    .text_color(tokens.accent_text)
                     .hover(move |style| style.text_color(hover_color))
                     .child("Sign out")
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -2904,7 +2920,7 @@ impl AppShellWindow {
         let (glyph_icon, glyph_color, icon_active) = if view.ready && probe.is_macos {
             (AppIcon::ReadyOk, tokens.ok, true)
         } else if view.ready {
-            (AppIcon::Download, tokens.accent, false)
+            (AppIcon::Download, tokens.accent_text, false)
         } else {
             (AppIcon::Download, tokens.label_tertiary, false)
         };
@@ -3695,12 +3711,12 @@ fn xcode_readiness_presentation(
         ),
         XcodeReadiness::Downloaded if !xtool_installed => (
             AppIcon::AppleStore,
-            tokens.accent,
+            tokens.accent_text,
             "Install xtool first to configure the Xcode SDK from your saved archive",
         ),
         XcodeReadiness::Downloaded => (
             AppIcon::AppleStore,
-            tokens.accent,
+            tokens.accent_text,
             "Xcode archive saved locally — configure the SDK to build iOS apps",
         ),
         XcodeReadiness::NotInstalled => (

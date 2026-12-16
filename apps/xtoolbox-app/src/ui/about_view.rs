@@ -117,7 +117,7 @@ impl AppShellWindow {
                             .text_color(tokens.label_tertiary)
                             .child(format!("Version {}", env!("CARGO_PKG_VERSION"))),
                     )
-                    .when_some(self.launch.sandbox_root.as_ref(), |this, root| {
+                    .when_some(self.launch.ephemeral_sandbox_root(), |this, root| {
                         this.child(
                             div()
                                 .text_size(px(11.))

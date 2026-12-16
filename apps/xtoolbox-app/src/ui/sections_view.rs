@@ -27,7 +27,7 @@ impl AppShellWindow {
             .icons
             .icon(AppIcon::Setup, true)
             .size(px(18.))
-            .text_color(tokens.accent);
+            .text_color(tokens.accent_text);
         let (title, detail) = resume_banner_copy(has_doctor_failure(
             self.daemon_snapshot(),
             &self.setup_ui.host_probe,

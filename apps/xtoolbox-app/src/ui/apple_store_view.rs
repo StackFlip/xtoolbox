@@ -15,7 +15,7 @@ use crate::ui::cupertino_controls::{
     cupertino_pill, cupertino_settings_group, cupertino_tinted_button, cupertino_warning_callout,
     section_heading, tabular_font,
 };
-use crate::ui::shell_view::AppShellWindow;
+use crate::ui::shell_view::{AppShellWindow, ComponentLogOrigin, should_show_component_log};
 
 const SHA_PREFIX_CHARS: usize = 12;
 
@@ -31,9 +31,14 @@ impl AppShellWindow {
             .flex_col()
             .gap_5()
             .when_some(self.render_task_banner(tokens), ParentElement::child)
-            .when(!self.component_install_log.is_empty(), |this| {
-                this.child(self.render_component_log_card(tokens, cx))
-            })
+            .when(
+                should_show_component_log(
+                    self.component_log_origin,
+                    ComponentLogOrigin::XcodeSdk,
+                    !self.component_install_log.is_empty(),
+                ),
+                |this| this.child(self.render_component_log_card(tokens, cx)),
+            )
             .child(self.render_apple_account_section(tokens, cx))
             .when_some(
                 self.render_apple_storage_card(tokens, cx),

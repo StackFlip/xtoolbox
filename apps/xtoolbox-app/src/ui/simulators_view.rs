@@ -1650,7 +1650,7 @@ impl AppShellWindow {
                     this.child(
                         div()
                             .text_size(px(11.5))
-                            .text_color(tokens.accent)
+                            .text_color(tokens.accent_text)
                             .child(active.label),
                     )
                 }),
