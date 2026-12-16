@@ -13,8 +13,8 @@ interface Props {
   alt: string
   /** Window bar title */
   windowTitle: string
-  /** Aspect ratio matching the requested capture ("16/9" or "16/10") */
-  aspect?: '16/9' | '16/10'
+  /** Aspect ratio matching the requested capture ("16/9", "16/10", or "4/3") */
+  aspect?: '16/9' | '16/10' | '4/3'
   /** Intrinsic width & height matching the @2x capture to prevent CLS */
   intrinsicWidth?: number
   intrinsicHeight?: number
