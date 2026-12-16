@@ -159,8 +159,12 @@ pub struct ResolvedLaunch {
     pub paths: ToolboxPaths,
     /// Requested Setup vs. Workspace entry override.
     pub entry_mode: EntryMode,
-    /// Populated when isolated via `--sandbox`, `--home`, or `XTOOLBOX_HOME`.
+    /// Populated when isolated via `--sandbox`, `--home`, or `XTOOLBOX_HOME`; propagated to
+    /// child processes as `XTOOLBOX_HOME`.
     pub sandbox_root: Option<PathBuf>,
+    /// `true` only when `--sandbox` created a fresh per-run directory for `sandbox_root`;
+    /// `false` for a `--home` or `XTOOLBOX_HOME` location the user chose themselves.
+    pub is_ephemeral_sandbox: bool,
     /// Effective `STATE/rpc.sock` target for daemon communication.
     pub socket_path: PathBuf,
     /// Emit pure JSON in `--dry-run`.
@@ -179,6 +183,17 @@ pub struct ResolvedLaunch {
     pub icon_svg_dir: Option<PathBuf>,
     /// Executable path used to locate sibling `xtoolbox` and `fonts/`.
     pub current_exe: Option<PathBuf>,
+}
+
+impl ResolvedLaunch {
+    /// Returns the per-run directory created by `--sandbox`, or `None` when the data root
+    /// is the default location or one the user chose via `--home` / `XTOOLBOX_HOME`.
+    #[must_use]
+    pub fn ephemeral_sandbox_root(&self) -> Option<&Path> {
+        self.is_ephemeral_sandbox
+            .then_some(self.sandbox_root.as_deref())
+            .flatten()
+    }
 }
 
 /// Parses CLI arguments without consulting process globals.
@@ -281,6 +296,8 @@ pub fn resolve_app_id(float_window: bool, gpui_app_id: Option<&str>) -> String {
 pub fn resolve_launch(flags: &LaunchFlags, env: &LaunchEnv) -> Result<ResolvedLaunch, String> {
     let mut snapshot = env.env_snapshot.clone();
     let mut sandbox_root = snapshot.xtoolbox_home.clone();
+    // `--home` wins over `--sandbox`, so only a directory this run created is ephemeral.
+    let is_ephemeral_sandbox = flags.sandbox && flags.home_override.is_none();
 
     if let Some(home) = &flags.home_override {
         validate_abs_path(home, "--home")?;
@@ -308,6 +325,7 @@ pub fn resolve_launch(flags: &LaunchFlags, env: &LaunchEnv) -> Result<ResolvedLa
         paths,
         entry_mode: flags.entry_mode,
         sandbox_root,
+        is_ephemeral_sandbox,
         socket_path,
         json: flags.json,
         app_id: resolve_app_id(flags.float_window, env.gpui_app_id.as_deref()),
@@ -498,6 +516,11 @@ mod tests {
         let resolved_sandbox = resolve_launch(&sandbox_flags, &env).unwrap();
         assert_eq!(resolved_sandbox.app_id, FLOATING_APP_ID);
         assert!(!resolved_sandbox.prefer_sf);
+        assert!(resolved_sandbox.is_ephemeral_sandbox);
+        assert_eq!(
+            resolved_sandbox.ephemeral_sandbox_root(),
+            resolved_sandbox.sandbox_root.as_deref()
+        );
         let root = resolved_sandbox.sandbox_root.unwrap();
         assert!(root.is_dir());
         assert_eq!(resolved_sandbox.paths.data_dir(), root.join("data"));
@@ -569,5 +592,87 @@ mod tests {
         };
         let sf_from_env = resolve_launch(&LaunchFlags::default(), &sf_env).unwrap();
         assert!(sf_from_env.prefer_sf);
+    }
+
+    /// Builds a [`LaunchEnv`] with a private `XDG_RUNTIME_DIR` and an optional `XTOOLBOX_HOME`.
+    fn isolation_env(dir: &TempDir, xtoolbox_home: Option<PathBuf>) -> LaunchEnv {
+        let runtime = dir.path().join("run");
+        fs::create_dir_all(&runtime).unwrap();
+        LaunchEnv {
+            env_snapshot: EnvSnapshot {
+                home: Some(dir.path().join("user-home")),
+                xtoolbox_home,
+                ..EnvSnapshot::default()
+            },
+            xdg_runtime_dir: Some(runtime),
+            ..LaunchEnv::default()
+        }
+    }
+
+    #[test]
+    fn home_flag_and_xtoolbox_home_env_are_never_an_ephemeral_sandbox() {
+        let dir = TempDir::new().unwrap();
+        let chosen = dir.path().join("chosen-home");
+        let home_flags = LaunchFlags {
+            home_override: Some(chosen.clone()),
+            ..LaunchFlags::default()
+        };
+
+        // `XTOOLBOX_HOME`: still propagated to child processes, never ephemeral.
+        let env_home = isolation_env(&dir, Some(chosen.clone()));
+        let from_env = resolve_launch(&LaunchFlags::default(), &env_home).unwrap();
+        assert_eq!(from_env.sandbox_root.as_deref(), Some(chosen.as_path()));
+        assert!(!from_env.is_ephemeral_sandbox);
+        assert!(from_env.ephemeral_sandbox_root().is_none());
+
+        // `--home`: still propagated to child processes, never ephemeral.
+        let env_bare = isolation_env(&dir, None);
+        let from_home = resolve_launch(&home_flags, &env_bare).unwrap();
+        assert_eq!(from_home.sandbox_root.as_deref(), Some(chosen.as_path()));
+        assert!(!from_home.is_ephemeral_sandbox);
+        assert!(from_home.ephemeral_sandbox_root().is_none());
+
+        // `--home` wins over `--sandbox`: no per-run directory is created or reported.
+        let home_and_sandbox = LaunchFlags {
+            sandbox: true,
+            ..home_flags
+        };
+        let from_both = resolve_launch(&home_and_sandbox, &env_bare).unwrap();
+        assert_eq!(from_both.sandbox_root.as_deref(), Some(chosen.as_path()));
+        assert!(!from_both.is_ephemeral_sandbox);
+        assert!(from_both.ephemeral_sandbox_root().is_none());
+        assert_eq!(fs::read_dir(dir.path().join("run")).unwrap().count(), 0);
+
+        // No isolation at all: nothing to propagate and nothing ephemeral.
+        let plain = resolve_launch(&LaunchFlags::default(), &env_bare).unwrap();
+        assert!(plain.sandbox_root.is_none());
+        assert!(!plain.is_ephemeral_sandbox);
+        assert!(plain.ephemeral_sandbox_root().is_none());
+    }
+
+    #[test]
+    fn sandbox_flag_reports_its_fresh_directory_as_the_ephemeral_sandbox() {
+        let dir = TempDir::new().unwrap();
+        let inherited = dir.path().join("inherited-home");
+        let sandbox_flags = LaunchFlags {
+            sandbox: true,
+            ..LaunchFlags::default()
+        };
+
+        let from_sandbox = resolve_launch(&sandbox_flags, &isolation_env(&dir, None)).unwrap();
+        assert!(from_sandbox.is_ephemeral_sandbox);
+        let ephemeral = from_sandbox.ephemeral_sandbox_root().unwrap();
+        assert!(ephemeral.is_dir());
+        assert!(ephemeral.starts_with(dir.path().join("run")));
+        assert_eq!(from_sandbox.sandbox_root.as_deref(), Some(ephemeral));
+
+        // `--sandbox` replaces an inherited `XTOOLBOX_HOME` with its own per-run directory.
+        let env_home = isolation_env(&dir, Some(inherited.clone()));
+        let over_env = resolve_launch(&sandbox_flags, &env_home).unwrap();
+        assert!(over_env.is_ephemeral_sandbox);
+        let replaced = over_env.ephemeral_sandbox_root().unwrap();
+        assert_ne!(replaced, inherited.as_path());
+        assert_ne!(replaced, ephemeral);
+        assert_eq!(over_env.paths.data_dir(), replaced.join("data"));
     }
 }

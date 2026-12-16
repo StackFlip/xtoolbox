@@ -8,6 +8,31 @@ use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{Anchor, App, Hsla, Rgba, SharedString, WindowAppearance, px, rgb};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+/// Near-black label (`#1E1E1E`) painted over accent fills too light for a white label.
+const ACCENT_FOREGROUND_DARK_HEX: u32 = 0x001e_1e1e;
+/// White label (`#FFFFFF`) painted over dark and saturated accent fills.
+const ACCENT_FOREGROUND_LIGHT_HEX: u32 = 0x00ff_ffff;
+/// WCAG 2.x minimum contrast for large text and UI components (3:1). The white Cupertino
+/// label is kept on an accent fill only while it clears this ratio.
+pub const ACCENT_FOREGROUND_CONTRAST_MIN: f64 = 3.0;
+/// WCAG 2.x AA minimum contrast for body text (4.5:1), required of accent-tinted text on
+/// every opaque surface of its appearance.
+pub const ACCENT_TEXT_CONTRAST_MIN: f64 = 4.5;
+/// Blend increment, in percent, tried while deriving accent-tinted text. `100 / 4` bounds
+/// the search at 26 candidates, the last of which is the pure black or white anchor.
+const ACCENT_TEXT_MIX_STEP_PCT: usize = 4;
+/// Share of black (or white, for near-black accents) blended into a pressed accent fill.
+const ACCENT_PRESSED_MIX_PCT: u32 = 14;
+/// Relative luminance (about `#3F3F3F`) below which darkening an accent by
+/// [`ACCENT_PRESSED_MIX_PCT`] is imperceptible, so its pressed fill lightens instead.
+const ACCENT_PRESSED_LIGHTEN_LUMINANCE_MAX: f64 = 0.05;
+/// Darkest opaque Light surface (`--mac-sidebar`): the binding case for dark tinted text.
+const LIGHT_SIDEBAR_HEX: u32 = 0x00eb_ebef;
+/// Lightest opaque Dark surface (`--mac-elevated`): the binding case for light tinted text.
+const DARK_ELEVATED_HEX: u32 = 0x0038_383c;
+/// [`SystemAccent::source`] value used when no OS or desktop-portal accent was detected.
+const SYSTEM_ACCENT_SOURCE_DEFAULT: &str = "Default";
+
 /// User-selected window appearance preference.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -124,22 +149,27 @@ impl AccentColor {
     }
 
     /// Computes primary, pressed, and contrasting foreground colors for this accent.
+    ///
+    /// The foreground follows the same WCAG rule as custom accents
+    /// ([`accent_foreground_hex`]), so a preset and a custom color of the same hex agree:
+    /// the light Orange, Yellow, and Green fills carry the dark label.
     #[must_use]
     pub fn palette(self) -> AccentPalette {
-        let (accent_hex, pressed_hex, fg_hex) = match self {
-            Self::Blue => (0x0000_88ff, 0x0000_73db, 0x00ff_ffff),
-            Self::Purple => (0x00cb_30e0, 0x00b2_24c7, 0x00ff_ffff),
-            Self::Pink => (0x00ff_2d55, 0x00e0_2247, 0x00ff_ffff),
-            Self::Red => (0x00ff_383c, 0x00e0_2c30, 0x00ff_ffff),
-            Self::Orange => (0x00ff_8d28, 0x00e0_781b, 0x00ff_ffff),
-            Self::Yellow => (0x00ff_cc00, 0x00e0_b200, 0x001e_1e1e),
-            Self::Green => (0x0034_c759, 0x0028_ae4a, 0x00ff_ffff),
-            Self::Graphite => (0x008e_8e93, 0x0075_757a, 0x00ff_ffff),
+        let pressed_hex = match self {
+            Self::Blue => 0x0000_73db,
+            Self::Purple => 0x00b2_24c7,
+            Self::Pink => 0x00e0_2247,
+            Self::Red => 0x00e0_2c30,
+            Self::Orange => 0x00e0_781b,
+            Self::Yellow => 0x00e0_b200,
+            Self::Green => 0x0028_ae4a,
+            Self::Graphite => 0x0075_757a,
         };
+        let accent_hex = self.swatch_hex();
         AccentPalette {
             accent: rgb(accent_hex).into(),
             pressed: rgb(pressed_hex).into(),
-            foreground: rgb(fg_hex).into(),
+            foreground: rgb(accent_foreground_hex(accent_hex)).into(),
         }
     }
 
@@ -180,29 +210,94 @@ impl AccentPalette {
     #[must_use]
     pub fn from_rgb_hex(hex: u32) -> Self {
         let clean = hex & 0x00ff_ffff;
-        let r = ((clean >> 16) & 0xff) as u8;
-        let g = ((clean >> 8) & 0xff) as u8;
-        let b = (clean & 0xff) as u8;
-        let pressed_hex = (u32::from(scale_channel(r, 86)) << 16)
-            | (u32::from(scale_channel(g, 86)) << 8)
-            | u32::from(scale_channel(b, 86));
-        let luma = (0.299 * f64::from(r) + 0.587 * f64::from(g) + 0.114 * f64::from(b)) / 255.0;
-        let fg_hex = if luma >= 0.60 {
-            0x001e_1e1e
-        } else {
-            0x00ff_ffff
-        };
         Self {
             accent: rgb(clean).into(),
-            pressed: rgb(pressed_hex).into(),
-            foreground: rgb(fg_hex).into(),
+            pressed: rgb(accent_pressed_hex(clean)).into(),
+            foreground: rgb(accent_foreground_hex(clean)).into(),
         }
     }
 }
 
-fn scale_channel(channel: u8, pct: u16) -> u8 {
-    let scaled = (u16::from(channel) * pct) / 100;
-    u8::try_from(scaled.min(255)).unwrap_or(channel)
+/// Linearizes one 8-bit sRGB channel per the WCAG 2.x relative-luminance definition.
+fn linear_channel(channel: u8) -> f64 {
+    let srgb = f64::from(channel) / 255.0;
+    if srgb <= 0.040_45 {
+        srgb / 12.92
+    } else {
+        ((srgb + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// WCAG 2.x relative luminance of a `24-bit` RGB hex color, from `0.0` (black) to `1.0` (white).
+#[must_use]
+pub fn relative_luminance(hex: u32) -> f64 {
+    let [_, red, green, blue] = hex.to_be_bytes();
+    0.2126 * linear_channel(red) + 0.7152 * linear_channel(green) + 0.0722 * linear_channel(blue)
+}
+
+/// WCAG 2.x contrast ratio between two `24-bit` RGB hex colors, from `1.0` to `21.0`.
+#[must_use]
+pub fn contrast_ratio(first_hex: u32, second_hex: u32) -> f64 {
+    let first = relative_luminance(first_hex);
+    let second = relative_luminance(second_hex);
+    (first.max(second) + 0.05) / (first.min(second) + 0.05)
+}
+
+/// Picks the label color painted over an accent fill: the white Cupertino label while it
+/// keeps [`ACCENT_FOREGROUND_CONTRAST_MIN`] against `accent_hex`, otherwise near-black.
+///
+/// Every fill too light for the white label gives the dark one more than 5:1, so the
+/// result always clears the 3:1 minimum.
+#[must_use]
+pub fn accent_foreground_hex(accent_hex: u32) -> u32 {
+    if contrast_ratio(ACCENT_FOREGROUND_LIGHT_HEX, accent_hex) >= ACCENT_FOREGROUND_CONTRAST_MIN {
+        ACCENT_FOREGROUND_LIGHT_HEX
+    } else {
+        ACCENT_FOREGROUND_DARK_HEX
+    }
+}
+
+/// Derives the pressed fill of a custom accent: darkened by [`ACCENT_PRESSED_MIX_PCT`],
+/// or lightened by the same share when the accent is too dark for that to show.
+fn accent_pressed_hex(accent_hex: u32) -> u32 {
+    if relative_luminance(accent_hex) < ACCENT_PRESSED_LIGHTEN_LUMINANCE_MAX {
+        mix_rgb_hex(accent_hex, 0x00ff_ffff, ACCENT_PRESSED_MIX_PCT)
+    } else {
+        mix_rgb_hex(accent_hex, 0x0000_0000, ACCENT_PRESSED_MIX_PCT)
+    }
+}
+
+/// Derives accent-tinted text for one appearance: `accent_hex` itself when it already clears
+/// [`ACCENT_TEXT_CONTRAST_MIN`] against `surface_hex`, otherwise the first blend toward
+/// `anchor_hex` (black on Light surfaces, white on Dark ones) that does.
+fn accent_text_hex(accent_hex: u32, surface_hex: u32, anchor_hex: u32) -> u32 {
+    for pct in (0..=100_u32).step_by(ACCENT_TEXT_MIX_STEP_PCT) {
+        let candidate = mix_rgb_hex(accent_hex, anchor_hex, pct);
+        if contrast_ratio(candidate, surface_hex) >= ACCENT_TEXT_CONTRAST_MIN {
+            return candidate;
+        }
+    }
+    anchor_hex
+}
+
+/// Blends `pct` percent of `anchor_hex` into `source_hex`, channel by channel.
+fn mix_rgb_hex(source_hex: u32, anchor_hex: u32, pct: u32) -> u32 {
+    let mut mixed = [0_u8; 4];
+    let channels = source_hex
+        .to_be_bytes()
+        .into_iter()
+        .zip(anchor_hex.to_be_bytes());
+    // Skip the unused high byte so the result stays a clean `0x00RR_GGBB`.
+    for (slot, (source, anchor)) in mixed.iter_mut().zip(channels).skip(1) {
+        *slot = mix_channel(source, anchor, pct);
+    }
+    u32::from_be_bytes(mixed)
+}
+
+fn mix_channel(source: u8, anchor: u8, pct: u32) -> u8 {
+    let share = pct.min(100);
+    let blended = (u32::from(source) * (100 - share) + u32::from(anchor) * share) / 100;
+    u8::try_from(blended).unwrap_or(anchor)
 }
 
 /// Validates `[0.0, 1.0]` sRGB channels and packs them into `0x00RR_GGBB`.
@@ -284,13 +379,19 @@ impl AccentPreference {
         }
     }
 
-    /// Human-readable description displayed in Settings / Appearance and toast previews.
+    /// Human-readable description displayed beneath the Accent color setting.
+    ///
+    /// Names what the user chose in OS-neutral terms; it never exposes where the system
+    /// accent was read from.
     #[must_use]
     pub fn describe(self, system: &SystemAccent) -> String {
         match self {
-            Self::System => format!("Following {} ({})", system.source, system.label),
-            Self::Preset(color) => format!("{} preset", color.label()),
-            Self::Custom(hex) => format!("Custom {}", format_rgb_hex(hex)),
+            Self::System if system.is_detected() => {
+                String::from("Matches your system accent color")
+            }
+            Self::System => format!("Uses {} when a system accent is unavailable", system.label),
+            Self::Preset(color) => color.label().to_owned(),
+            Self::Custom(hex) => format!("Custom ({})", format_rgb_hex(hex)),
         }
     }
 }
@@ -331,7 +432,8 @@ pub struct SystemAccent {
     pub hex: u32,
     /// Display name or `#RRGGBB` hex label.
     pub label: String,
-    /// Human-readable source label (`macOS System Settings`, `Linux Desktop Portal`, `Default`).
+    /// Internal source label (`macOS System Settings`, `Desktop Portal`, or `Default`);
+    /// diagnostic only and never shown in Settings.
     pub source: &'static str,
     /// Derived fill, pressed, and readable foreground colors.
     pub palette: AccentPalette,
@@ -342,9 +444,18 @@ impl Default for SystemAccent {
         Self {
             hex: AccentColor::Blue.swatch_hex(),
             label: String::from(AccentColor::Blue.label()),
-            source: "Default",
+            source: SYSTEM_ACCENT_SOURCE_DEFAULT,
             palette: AccentColor::Blue.palette(),
         }
+    }
+}
+
+impl SystemAccent {
+    /// Returns `true` when the accent came from the OS or desktop portal rather than the
+    /// built-in Blue fallback.
+    #[must_use]
+    pub fn is_detected(&self) -> bool {
+        self.source != SYSTEM_ACCENT_SOURCE_DEFAULT
     }
 }
 
@@ -520,6 +631,9 @@ pub struct CupertinoTokens {
     pub accent_pressed: Hsla,
     /// Contrasting foreground text painted over `accent`.
     pub accent_foreground: Hsla,
+    /// Accent-tinted text, links, and glyphs drawn directly on a surface: `accent` when it is
+    /// already readable there, otherwise darkened (Light) or lightened (Dark) to WCAG AA.
+    pub accent_text: Hsla,
     /// Standard bordered push-button surface (`#FFFFFF` Light / lifted gray Dark).
     pub button_surface: Hsla,
     /// Hovered bordered push-button surface.
@@ -554,7 +668,7 @@ impl CupertinoTokens {
         accent_hover.l = (accent_hover.l + 0.04).min(0.95);
         Self {
             window: rgb(0x00f5_f5f7).into(),
-            sidebar: rgb(0x00eb_ebef).into(),
+            sidebar: rgb(LIGHT_SIDEBAR_HEX).into(),
             panel: rgb(0x00ff_ffff).into(),
             inset: rgb(0x00f2_f2f5).into(),
             elevated: rgb(0x00ff_ffff).into(),
@@ -570,6 +684,12 @@ impl CupertinoTokens {
             accent_hover,
             accent_pressed: palette.pressed,
             accent_foreground: palette.foreground,
+            accent_text: rgb(accent_text_hex(
+                hsla_to_rgb_hex(palette.accent),
+                LIGHT_SIDEBAR_HEX,
+                0x0000_0000,
+            ))
+            .into(),
             button_surface: rgb(0x00ff_ffff).into(),
             button_hover: rgb(0x00f5_f5f7).into(),
             button_border: rgba(0x0000_0000, 0.12),
@@ -595,7 +715,7 @@ impl CupertinoTokens {
             sidebar: rgb(0x0020_2022).into(),
             panel: rgb(0x002d_2d30).into(),
             inset: rgb(0x001b_1b1d).into(),
-            elevated: rgb(0x0038_383c).into(),
+            elevated: rgb(DARK_ELEVATED_HEX).into(),
             separator: rgba(0x00ff_ffff, 0.10),
             label: rgba(0x00ff_ffff, 0.88),
             label_secondary: rgba(0x00ff_ffff, 0.56),
@@ -608,6 +728,12 @@ impl CupertinoTokens {
             accent_hover,
             accent_pressed: palette.pressed,
             accent_foreground: palette.foreground,
+            accent_text: rgb(accent_text_hex(
+                hsla_to_rgb_hex(palette.accent),
+                DARK_ELEVATED_HEX,
+                0x00ff_ffff,
+            ))
+            .into(),
             button_surface: rgba(0x00ff_ffff, 0.08),
             button_hover: rgba(0x00ff_ffff, 0.13),
             button_border: rgba(0x00ff_ffff, 0.10),
@@ -711,7 +837,7 @@ fn apply_surface_colors(theme: &mut Theme, tokens: &CupertinoTokens) {
     theme.colors.muted_foreground = tokens.label_secondary;
     theme.colors.border = tokens.separator;
     theme.colors.input = tokens.separator;
-    theme.colors.caret = tokens.accent;
+    theme.colors.caret = tokens.accent_text;
     theme.colors.ring = tokens.accent;
     theme.colors.selection = tokens.control_pressed;
     theme.colors.popover = tokens.elevated;
@@ -756,9 +882,11 @@ fn apply_control_colors(theme: &mut Theme, tokens: &CupertinoTokens) {
     theme.colors.info = tokens.accent;
     theme.colors.warning = tokens.warn;
     theme.colors.danger = tokens.err;
-    theme.colors.link = tokens.accent;
-    theme.colors.link_hover = tokens.accent_pressed;
-    theme.colors.link_active = tokens.accent_pressed;
+    // Links are text on a surface, so every state uses the readable tint rather than the
+    // raw fill (whose pressed shade can vanish against the window).
+    theme.colors.link = tokens.accent_text;
+    theme.colors.link_hover = tokens.accent_text;
+    theme.colors.link_active = tokens.accent_text;
 }
 
 #[cfg(test)]
@@ -766,6 +894,49 @@ mod tests {
     use std::collections::HashSet;
 
     use super::*;
+
+    const WHITE_HEX: u32 = 0x00ff_ffff;
+    const BLACK_HEX: u32 = 0x0000_0000;
+
+    /// The five opaque surfaces accent-tinted text can be drawn on.
+    fn surface_hexes(tokens: &CupertinoTokens) -> [u32; 5] {
+        [
+            tokens.window,
+            tokens.sidebar,
+            tokens.panel,
+            tokens.inset,
+            tokens.elevated,
+        ]
+        .map(hsla_to_rgb_hex)
+    }
+
+    /// Asserts every contrast guarantee the tokens make for one accent in one appearance.
+    fn assert_accent_tokens_readable(appearance: WindowAppearance, accent_hex: u32) {
+        let palette = AccentPalette::from_rgb_hex(accent_hex);
+        let tokens = CupertinoTokens::for_appearance_palette(appearance, palette);
+        let label = hsla_to_rgb_hex(tokens.accent_foreground);
+        let context = format!("{} on {appearance:?}", format_rgb_hex(accent_hex));
+
+        // The fill is exactly the chosen color; only what is drawn over or beside it adapts.
+        assert_eq!(hsla_to_rgb_hex(tokens.accent), accent_hex, "{context}");
+        assert!(
+            contrast_ratio(label, accent_hex) >= ACCENT_FOREGROUND_CONTRAST_MIN,
+            "label on fill: {context}"
+        );
+        assert!(
+            contrast_ratio(label, hsla_to_rgb_hex(tokens.accent_pressed))
+                >= ACCENT_FOREGROUND_CONTRAST_MIN,
+            "label on pressed fill: {context}"
+        );
+        let tint = hsla_to_rgb_hex(tokens.accent_text);
+        for surface in surface_hexes(&tokens) {
+            assert!(
+                contrast_ratio(tint, surface) >= ACCENT_TEXT_CONTRAST_MIN,
+                "tinted text on {}: {context}",
+                format_rgb_hex(surface)
+            );
+        }
+    }
 
     #[test]
     fn light_cupertino_and_dark_sequoia_surfaces_match_palette() {
@@ -818,6 +989,157 @@ mod tests {
             AccentColor::Blue.palette().foreground,
             Hsla::from(rgb(0x00ff_ffff))
         );
+    }
+
+    #[test]
+    fn wcag_luminance_and_contrast_match_reference_values() {
+        assert!(relative_luminance(BLACK_HEX).abs() < 1e-12);
+        assert!((relative_luminance(WHITE_HEX) - 1.0).abs() < 1e-12);
+        assert!((contrast_ratio(WHITE_HEX, BLACK_HEX) - 21.0).abs() < 1e-9);
+        assert!((contrast_ratio(BLACK_HEX, WHITE_HEX) - 21.0).abs() < 1e-9);
+        assert!((contrast_ratio(0x0012_3456, 0x0012_3456) - 1.0).abs() < 1e-12);
+        // The well-known AA boundary: #767676 passes 4.5:1 on white, #777777 does not.
+        assert!(contrast_ratio(0x0076_7676, WHITE_HEX) >= 4.5);
+        assert!(contrast_ratio(0x0077_7777, WHITE_HEX) < 4.5);
+        // Bits above the 24-bit color are ignored.
+        assert!((relative_luminance(0xff00_0000) - relative_luminance(BLACK_HEX)).abs() < 1e-12);
+        // Luminance weights green far above blue, unlike a plain channel average.
+        assert!(relative_luminance(0x0000_ff00) > relative_luminance(0x00ff_0000));
+        assert!(relative_luminance(0x00ff_0000) > relative_luminance(0x0000_00ff));
+    }
+
+    #[test]
+    fn accent_foreground_is_dark_on_bright_fills_and_white_on_dark_or_saturated_fills() {
+        for bright in [
+            WHITE_HEX,
+            0x00ff_ff00,
+            0x00ff_cc00,
+            0x00ff_9cb1,
+            0x0034_c759,
+        ] {
+            assert_eq!(
+                accent_foreground_hex(bright),
+                ACCENT_FOREGROUND_DARK_HEX,
+                "{}",
+                format_rgb_hex(bright)
+            );
+        }
+        for deep in [
+            BLACK_HEX,
+            0x0000_88ff,
+            0x00cb_30e0,
+            0x00ff_383c,
+            0x008e_8e93,
+        ] {
+            assert_eq!(
+                accent_foreground_hex(deep),
+                ACCENT_FOREGROUND_LIGHT_HEX,
+                "{}",
+                format_rgb_hex(deep)
+            );
+        }
+        // A preset and a custom color of the same hex always agree on the label.
+        for accent in AccentColor::ALL {
+            assert_eq!(
+                accent.palette().foreground,
+                AccentPalette::from_rgb_hex(accent.swatch_hex()).foreground,
+                "{}",
+                accent.label()
+            );
+        }
+        let dark_label: Vec<&str> = AccentColor::ALL
+            .into_iter()
+            .filter(|accent| {
+                accent.palette().foreground == Hsla::from(rgb(ACCENT_FOREGROUND_DARK_HEX))
+            })
+            .map(AccentColor::label)
+            .collect();
+        assert_eq!(dark_label, ["Orange", "Yellow", "Green"]);
+    }
+
+    #[test]
+    fn custom_white_and_black_accents_stay_readable_in_light_and_dark() {
+        for appearance in [WindowAppearance::Light, WindowAppearance::Dark] {
+            assert_accent_tokens_readable(appearance, WHITE_HEX);
+            assert_accent_tokens_readable(appearance, BLACK_HEX);
+        }
+        let white = AccentPalette::from_rgb_hex(WHITE_HEX);
+        let black = AccentPalette::from_rgb_hex(BLACK_HEX);
+        assert_eq!(white.foreground, Hsla::from(rgb(0x001e_1e1e)));
+        assert_eq!(black.foreground, Hsla::from(rgb(WHITE_HEX)));
+        // Pressed feedback survives at both extremes: white darkens, black lightens.
+        assert_eq!(hsla_to_rgb_hex(white.pressed), 0x00db_dbdb);
+        assert_eq!(hsla_to_rgb_hex(black.pressed), 0x0023_2323);
+
+        // Tinted text keeps the accent where it is already readable and adapts where it
+        // would vanish: white on Light surfaces, black on Dark surfaces.
+        let tint = |tokens: CupertinoTokens| hsla_to_rgb_hex(tokens.accent_text);
+        assert_eq!(tint(CupertinoTokens::dark_with_palette(white)), WHITE_HEX);
+        assert_eq!(tint(CupertinoTokens::light_with_palette(black)), BLACK_HEX);
+        assert_ne!(tint(CupertinoTokens::light_with_palette(white)), WHITE_HEX);
+        assert_ne!(tint(CupertinoTokens::dark_with_palette(black)), BLACK_HEX);
+    }
+
+    #[test]
+    fn every_preset_and_a_sweep_of_custom_accents_stay_readable_in_light_and_dark() {
+        for appearance in [WindowAppearance::Light, WindowAppearance::Dark] {
+            for accent in AccentColor::ALL {
+                let tokens = CupertinoTokens::for_appearance(appearance, accent);
+                // Presets keep their exact macOS fill in both appearances.
+                assert_eq!(hsla_to_rgb_hex(tokens.accent), accent.swatch_hex());
+                assert_accent_tokens_readable(appearance, accent.swatch_hex());
+            }
+            // 16 levels per channel: 4,096 colors covering every corner of the RGB cube.
+            for level in 0_u32..4096 {
+                let red = ((level >> 8) & 0xf) * 0x11;
+                let green = ((level >> 4) & 0xf) * 0x11;
+                let blue = (level & 0xf) * 0x11;
+                assert_accent_tokens_readable(appearance, (red << 16) | (green << 8) | blue);
+            }
+        }
+    }
+
+    #[test]
+    fn accent_description_is_os_neutral_and_never_names_the_detection_source() {
+        let fallback = SystemAccent::default();
+        let detected = SystemAccent {
+            hex: 0x00ff_9cb1,
+            label: format_rgb_hex(0x00ff_9cb1),
+            source: "Desktop Portal",
+            palette: AccentPalette::from_rgb_hex(0x00ff_9cb1),
+        };
+        assert!(!fallback.is_detected());
+        assert!(detected.is_detected());
+        assert_eq!(
+            AccentPreference::System.describe(&detected),
+            "Matches your system accent color"
+        );
+        assert_eq!(
+            AccentPreference::System.describe(&fallback),
+            "Uses Blue when a system accent is unavailable"
+        );
+        assert_eq!(
+            AccentPreference::Preset(AccentColor::Graphite).describe(&detected),
+            "Graphite"
+        );
+        assert_eq!(
+            AccentPreference::Custom(0xff12_ab0f).describe(&fallback),
+            "Custom (#12AB0F)"
+        );
+
+        let every = [
+            AccentPreference::System,
+            AccentPreference::Preset(AccentColor::Blue),
+            AccentPreference::Custom(WHITE_HEX),
+        ];
+        for system in [&fallback, &detected] {
+            for pref in every {
+                let text = pref.describe(system);
+                for banned in ["Desktop Portal", "macOS", "Following", "Default", "preset"] {
+                    assert!(!text.contains(banned), "'{text}' contains '{banned}'");
+                }
+            }
+        }
     }
 
     #[test]

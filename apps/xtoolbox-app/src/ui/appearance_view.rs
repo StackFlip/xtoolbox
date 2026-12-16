@@ -1,41 +1,40 @@
-//! Cupertino **Settings / Appearance** page: System/Light/Dark appearance
-//! switcher, the accent row (`Auto` system accent, the 8 macOS swatches, and a
-//! custom color picker), toast preview, and live typography/environment
-//! inspection.
+//! Cupertino **Settings / Appearance** page: the System/Light/Dark appearance
+//! switcher and the accent row (`Auto` system accent, the 8 preset swatches, and
+//! a custom color picker).
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::color_picker::ColorPicker;
 use gpui_kit::component::{Icon, Sizable as _};
-use gpui_kit::{Anchor, Div, SharedString, Window, div, prelude::*, px};
+use gpui_kit::{Anchor, Div, SharedString, Window, WindowAppearance, div, prelude::*, px};
 
 use crate::theme::cupertino::{
     AccentColor, AccentPreference, AppearancePreference, CupertinoTokens, appearance_label,
 };
 use crate::ui::cupertino_controls::{
-    CupertinoButtonLabel, CupertinoButtonSize, CupertinoButtonVariant, accent_auto_pill,
-    accent_custom_ring, accent_swatch_button, cupertino_button, cupertino_card,
-    cupertino_segment_button, cupertino_segmented_bar, cupertino_settings_group,
-    cupertino_settings_row, metadata_row, mono_metadata_row, section_heading,
+    accent_auto_pill, accent_custom_ring, accent_swatch_button, cupertino_segment_button,
+    cupertino_segmented_bar, cupertino_settings_group, cupertino_settings_row, section_heading,
 };
 use crate::ui::shell_view::AppShellWindow;
 
-impl AppShellWindow {
-    /// Renders the Settings / Appearance page.
-    pub(super) fn render_appearance_page(
-        &self,
-        window: &Window,
-        tokens: &CupertinoTokens,
-        cx: &mut Context<'_, Self>,
-    ) -> Div {
-        div()
-            .flex()
-            .flex_col()
-            .gap_5()
-            .child(self.render_theme_section(window, tokens, cx))
-            .child(self.render_typography_card(tokens))
+/// Describes the selected appearance beneath the `Appearance` setting.
+///
+/// `effective` is the appearance the window is using right now; it is only named for
+/// [`AppearancePreference::System`], where it is not already implied by the selection.
+fn appearance_description(pref: AppearancePreference, effective: WindowAppearance) -> String {
+    match pref {
+        AppearancePreference::System => format!(
+            "Matches your system settings ({})",
+            appearance_label(effective)
+        ),
+        AppearancePreference::Light => String::from("Always use Light appearance"),
+        AppearancePreference::Dark => String::from("Always use Dark appearance"),
     }
+}
 
-    fn render_theme_section(
+impl AppShellWindow {
+    /// Renders the Settings / Appearance page: one `Theme` group holding the
+    /// `Appearance` and `Accent color` rows.
+    pub(super) fn render_appearance_page(
         &self,
         window: &Window,
         tokens: &CupertinoTokens,
@@ -49,8 +48,7 @@ impl AppShellWindow {
             .child(
                 cupertino_settings_group(tokens)
                     .child(self.render_appearance_row(window, tokens, cx))
-                    .child(self.render_accent_row(tokens, cx))
-                    .child(Self::render_toast_preview_row(tokens, cx)),
+                    .child(self.render_accent_row(tokens, cx)),
             )
     }
 
@@ -60,16 +58,7 @@ impl AppShellWindow {
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
-        let effective = self.effective_appearance(window);
-        let desc = format!(
-            "Using macOS {} palette ({})",
-            appearance_label(effective),
-            if matches!(self.prefs.appearance, AppearancePreference::System) {
-                "following OS"
-            } else {
-                "manual override"
-            }
-        );
+        let desc = appearance_description(self.prefs.appearance, self.effective_appearance(window));
 
         let mut seg = cupertino_segmented_bar(tokens);
         for pref in AppearancePreference::ALL {
@@ -81,9 +70,12 @@ impl AppShellWindow {
                     active,
                     tokens,
                 )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.set_appearance(pref, window, cx);
-                })),
+                // Re-selecting the active segment is a no-op: nothing to save or redraw.
+                .when(!active, |this| {
+                    this.on_click(cx.listener(move |shell, _, window, cx| {
+                        shell.set_appearance(pref, window, cx);
+                    }))
+                }),
             );
         }
 
@@ -107,9 +99,11 @@ impl AppShellWindow {
                     auto_active,
                     tokens,
                 )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.set_accent(AccentPreference::System, window, cx);
-                })),
+                .when(!auto_active, |this| {
+                    this.on_click(cx.listener(|shell, _, window, cx| {
+                        shell.set_accent(AccentPreference::System, window, cx);
+                    }))
+                }),
             );
         for accent in AccentColor::ALL {
             let active = self.prefs.accent == AccentPreference::Preset(accent);
@@ -121,15 +115,19 @@ impl AppShellWindow {
                     Icon::new(IconName::Check),
                     tokens,
                 )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.set_accent(AccentPreference::Preset(accent), window, cx);
-                })),
+                .when(!active, |this| {
+                    this.on_click(cx.listener(move |shell, _, window, cx| {
+                        shell.set_accent(AccentPreference::Preset(accent), window, cx);
+                    }))
+                }),
             );
         }
         let featured = AccentColor::ALL
             .into_iter()
             .map(|accent| accent.palette().accent)
             .collect();
+        // The picker reports its own changes; re-picking the active custom color is ignored
+        // by `apply_accent`, so no click handler is needed on the ring.
         let picker = ColorPicker::new(&self.accent_picker_state)
             .featured_colors(featured)
             .small()
@@ -143,100 +141,48 @@ impl AppShellWindow {
             "Accent color",
             &desc,
             controls.into_any_element(),
-            true,
-            tokens,
-        )
-    }
-
-    fn render_toast_preview_row(tokens: &CupertinoTokens, cx: &mut Context<'_, Self>) -> Div {
-        let preview_btn = cupertino_button(
-            "appearance-test-toast",
-            CupertinoButtonLabel::Text("Preview Toast"),
-            CupertinoButtonVariant::Bordered,
-            CupertinoButtonSize::Medium,
             false,
             tokens,
         )
-        .on_click(cx.listener(|this, _, window, cx| {
-            let accent = this.prefs.accent.describe(&this.system_accent);
-            Self::push_status_toast(
-                window,
-                cx,
-                true,
-                "Appearance",
-                format!("Cupertino theme updated ({accent})."),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn appearance_description_names_the_effective_mode_only_when_following_the_system() {
+        assert_eq!(
+            appearance_description(AppearancePreference::System, WindowAppearance::Dark),
+            "Matches your system settings (Dark)"
+        );
+        assert_eq!(
+            appearance_description(AppearancePreference::System, WindowAppearance::VibrantLight),
+            "Matches your system settings (Light)"
+        );
+        // A forced mode describes itself and ignores what the system is doing.
+        for effective in [WindowAppearance::Light, WindowAppearance::Dark] {
+            assert_eq!(
+                appearance_description(AppearancePreference::Light, effective),
+                "Always use Light appearance"
             );
-        }))
-        .into_any_element();
-
-        cupertino_settings_row(
-            "In-app notifications",
-            "Preview the floating toast banner with the current light/dark and accent tokens",
-            preview_btn,
-            false,
-            tokens,
-        )
+            assert_eq!(
+                appearance_description(AppearancePreference::Dark, effective),
+                "Always use Dark appearance"
+            );
+        }
     }
 
-    fn render_typography_card(&self, tokens: &CupertinoTokens) -> Div {
-        let target = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
-        let mono = &self.typography.mono_family;
-
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(section_heading("Typography & Environment", tokens))
-            .child(
-                cupertino_card("Runtime Surface Summary", tokens)
-                    .child(metadata_row(
-                        "UI Font",
-                        self.typography.ui_family.clone(),
-                        true,
-                        tokens,
-                    ))
-                    .child(metadata_row(
-                        "UI Font Source",
-                        self.typography.ui_source.label(),
-                        true,
-                        tokens,
-                    ))
-                    .child(metadata_row(
-                        "Monospace Font",
-                        format!(
-                            "{} ({})",
-                            self.typography.mono_family, self.typography.mono_source
-                        ),
-                        true,
-                        tokens,
-                    ))
-                    .child(metadata_row(
-                        "Icon Registry",
-                        self.icons.source_label(),
-                        true,
-                        tokens,
-                    ))
-                    .child(metadata_row(
-                        "Window App ID",
-                        self.launch.app_id.clone(),
-                        true,
-                        tokens,
-                    ))
-                    .child(mono_metadata_row(
-                        "Data Directory",
-                        self.launch.paths.data_dir().display().to_string(),
-                        mono.clone(),
-                        true,
-                        tokens,
-                    ))
-                    .child(mono_metadata_row(
-                        "Local Service",
-                        self.launch.socket_path.display().to_string(),
-                        mono.clone(),
-                        true,
-                        tokens,
-                    ))
-                    .child(metadata_row("Host Target", target, false, tokens)),
-            )
+    #[test]
+    fn appearance_description_is_os_neutral_for_every_choice() {
+        for pref in AppearancePreference::ALL {
+            for effective in [WindowAppearance::Light, WindowAppearance::Dark] {
+                let text = appearance_description(pref, effective);
+                for banned in ["macOS", "palette", "following OS", "manual override"] {
+                    assert!(!text.contains(banned), "'{text}' contains '{banned}'");
+                }
+            }
+        }
     }
 }

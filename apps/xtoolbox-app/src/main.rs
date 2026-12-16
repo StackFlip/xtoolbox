@@ -12,6 +12,16 @@ use xtoolbox_app::launch::{LaunchEnv, LaunchMode, ResolvedLaunch, parse_args, re
 use xtoolbox_app::ui::run_app;
 use xtoolbox_core::PRODUCT_NAME;
 
+/// Usage fragment for the developer-only Apple `SF Pro` / SF Symbols preview flags.
+///
+/// Release builds still parse `--sf` and `--sf-symbols` but do not advertise them, because
+/// the Apple-licensed fonts and symbols they point at are never bundled or redistributed.
+#[cfg(debug_assertions)]
+const USAGE_DEV_SF_FLAGS: &str = " [--sf] [--sf-symbols <dir>]";
+/// Empty in release builds; see the debug definition for the flags it withholds.
+#[cfg(not(debug_assertions))]
+const USAGE_DEV_SF_FLAGS: &str = "";
+
 #[expect(
     clippy::disallowed_methods,
     reason = "binary entry point parses CLI argv and captures environment snapshot once"
@@ -40,8 +50,8 @@ fn run_entry(
                 stdout,
                 format_args!(
                     "Usage: {PRODUCT_NAME}-app [--float] [--sandbox] [--setup] \
-                     [--from-installer] [--sf] [--ui-font <family>] \
-                     [--mono-font <family>] [--font-dir <dir>] [--sf-symbols <dir>] \
+                     [--from-installer]{USAGE_DEV_SF_FLAGS} [--ui-font <family>] \
+                     [--mono-font <family>] [--font-dir <dir>] \
                      [--home <abs-path>] [--socket <path>] [--dry-run] [--json] \
                      [-h|--help] [-V|--version]"
                 ),
@@ -138,8 +148,12 @@ mod tests {
         assert!(help_text.contains("--sandbox"));
         assert!(help_text.contains("--setup"));
         assert!(help_text.contains("--from-installer"));
-        assert!(help_text.contains("--sf"));
-        assert!(help_text.contains("--sf-symbols"));
+        assert!(help_text.contains("--ui-font <family>"));
+        assert!(help_text.contains("--font-dir <dir>"));
+        // Apple SF preview flags are advertised to developers only, never in release builds.
+        assert_eq!(help_text.contains("--sf"), cfg!(debug_assertions));
+        assert_eq!(help_text.contains("--sf-symbols"), cfg!(debug_assertions));
+        assert!(!help_text.contains("  "));
         assert!(help_text.contains("--dry-run"));
         assert!(help_text.contains("--json"));
         assert_eq!(help_err, b"");

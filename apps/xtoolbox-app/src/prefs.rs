@@ -229,6 +229,26 @@ pub fn set_setup_dismissed(
     Ok(prefs)
 }
 
+/// Updates only `appearance` and `accent` in `<CONFIG>/desktop.toml`, re-reading the file
+/// first so fields written elsewhere since startup (`apple_account`, `setup_dismissed`)
+/// are preserved rather than overwritten from a stale in-memory copy.
+///
+/// # Errors
+///
+/// Propagates [`DesktopPrefs`] load or save errors; an unreadable or malformed file is
+/// reported and left untouched instead of being replaced with defaults.
+pub fn save_visual_prefs(
+    paths: &ToolboxPaths,
+    appearance: AppearancePreference,
+    accent: AccentPreference,
+) -> Result<DesktopPrefs, CoreError> {
+    let mut prefs = DesktopPrefs::load(paths)?;
+    prefs.appearance = appearance;
+    prefs.accent = accent;
+    prefs.save(paths)?;
+    Ok(prefs)
+}
+
 /// Persists or clears the active Apple Account email label in `<CONFIG>/desktop.toml`
 /// (cookies are never persisted in TOML; they live exclusively in the OS keyring).
 ///
@@ -369,6 +389,59 @@ mod tests {
             DesktopPrefs::load(&paths),
             Err(CoreError::FileTooLarge { .. })
         ));
+    }
+
+    #[test]
+    fn save_visual_prefs_preserves_account_and_setup_state_already_on_disk() {
+        use crate::theme::cupertino::AccentColor;
+
+        let (_dir, paths) = temp_paths();
+
+        // Absent file: starts from defaults and persists only the visual choice.
+        let first = save_visual_prefs(
+            &paths,
+            AppearancePreference::Light,
+            AccentPreference::Preset(AccentColor::Green),
+        )
+        .unwrap();
+        assert_eq!(first.appearance, AppearancePreference::Light);
+        assert_eq!(first.apple_account, None);
+        assert!(!first.setup_dismissed);
+        assert_eq!(DesktopPrefs::load(&paths).unwrap(), first);
+
+        // Another writer signs in and finishes Setup after this window loaded its prefs.
+        set_apple_account(&paths, Some(String::from("dev@example.com"))).unwrap();
+        set_setup_dismissed(&paths, true).unwrap();
+
+        let merged = save_visual_prefs(
+            &paths,
+            AppearancePreference::Dark,
+            AccentPreference::Custom(0x00ff_9cb1),
+        )
+        .unwrap();
+        let expected = DesktopPrefs {
+            appearance: AppearancePreference::Dark,
+            accent: AccentPreference::Custom(0x00ff_9cb1),
+            setup_dismissed: true,
+            apple_account: Some(String::from("dev@example.com")),
+        };
+        assert_eq!(merged, expected);
+        assert_eq!(DesktopPrefs::load(&paths).unwrap(), expected);
+    }
+
+    #[test]
+    fn save_visual_prefs_reports_a_malformed_file_without_overwriting_it() {
+        let (_dir, paths) = temp_paths();
+        let malformed: &[u8] = b"apple_account = \"dev@example.com\"\nunknown = 42\n";
+        write_atomic(&DesktopPrefs::file_path(&paths), malformed).unwrap();
+
+        let outcome =
+            save_visual_prefs(&paths, AppearancePreference::Dark, AccentPreference::System);
+        assert!(matches!(outcome, Err(CoreError::ConfigParse { .. })));
+        assert_eq!(
+            fs::read(DesktopPrefs::file_path(&paths)).unwrap(),
+            malformed
+        );
     }
 
     #[cfg(unix)]

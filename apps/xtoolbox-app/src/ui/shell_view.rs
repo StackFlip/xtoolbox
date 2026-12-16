@@ -17,8 +17,8 @@ use gpui_kit::{
 use crate::daemon::{DaemonClient, DaemonConnectionState, connect_or_start_daemon};
 use crate::launch::ResolvedLaunch;
 use crate::prefs::{
-    DesktopPrefs, ShimInventory, inspect_shims, set_bare_shims_preserving_named, set_named_shim,
-    set_update_channel,
+    DesktopPrefs, ShimInventory, inspect_shims, save_visual_prefs, set_bare_shims_preserving_named,
+    set_named_shim, set_update_channel,
 };
 use crate::setup_flow::{
     RootMode, SetupUiState, reconcile_startup_root_mode, resolve_initial_root_mode,
@@ -433,7 +433,10 @@ impl AppShellWindow {
         self.active_section = section;
         match section {
             NavSection::Simulators => self.trigger_simulators_refresh(false, cx),
-            NavSection::ToolsMcp => self.trigger_tools_refresh(false, cx),
+            NavSection::ToolsMcp => {
+                self.refresh_shims();
+                self.trigger_tools_refresh(false, cx);
+            }
             NavSection::About => self.refresh_shims(),
             _ => {}
         }
@@ -446,10 +449,11 @@ impl AppShellWindow {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        self.prefs.appearance = pref;
-        if let Err(err) = self.prefs.save(&self.launch.paths) {
-            Self::push_status_toast(window, cx, false, "Preferences", err.to_string());
+        if self.prefs.appearance == pref {
+            return;
         }
+        self.prefs.appearance = pref;
+        self.persist_visual_prefs(window, cx);
         self.sync_theme(window, cx);
         cx.notify();
     }
@@ -473,12 +477,23 @@ impl AppShellWindow {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        self.prefs.accent = accent;
-        if let Err(err) = self.prefs.save(&self.launch.paths) {
-            Self::push_status_toast(window, cx, false, "Preferences", err.to_string());
+        if self.prefs.accent == accent {
+            return;
         }
+        self.prefs.accent = accent;
+        self.persist_visual_prefs(window, cx);
         self.sync_theme(window, cx);
         cx.notify();
+    }
+
+    /// Writes the in-memory appearance and accent over the latest `<CONFIG>/desktop.toml`,
+    /// adopting the merged result so fields changed on disk since startup (such as
+    /// `apple_account`) are kept instead of being overwritten from this window's copy.
+    fn persist_visual_prefs(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        match save_visual_prefs(&self.launch.paths, self.prefs.appearance, self.prefs.accent) {
+            Ok(merged) => self.prefs = merged,
+            Err(err) => Self::push_status_toast(window, cx, false, "Preferences", err.to_string()),
+        }
     }
 
     pub(super) fn invalidate_update_summary_only(&mut self) {
@@ -858,9 +873,8 @@ impl AppShellWindow {
     fn render_top_bar(&self, tokens: &CupertinoTokens, cx: &mut Context<'_, Self>) -> Div {
         let sandbox_badge = self
             .launch
-            .sandbox_root
-            .is_some()
-            .then(|| cupertino_pill("Sandbox", tokens.warn, tokens));
+            .ephemeral_sandbox_root()
+            .map(|_root| cupertino_pill("Sandbox", tokens.warn, tokens));
         let service_badge = match &self.daemon_state {
             DaemonConnectionState::Connecting => {
                 Some(cupertino_pill("Connecting…", tokens.accent, tokens).into_any_element())
