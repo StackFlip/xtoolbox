@@ -255,7 +255,12 @@ XTOOLBOX_SKIP_SETUP=1 \
 ### `nightly` Channel
 
 1. Trigger **Actions -> Release -> Run workflow** (`workflow_dispatch`) with
-   `channel: nightly`, or push a prerelease tag such as `v0.1.0-nightly.1`.
+   `channel: nightly` (leaving `version` empty runs an unpublished dry-run
+   artifact at the current `Cargo.toml` version), or bump
+   `[workspace.package].version` in `Cargo.toml` plus `[package].version` in
+   `apps/xtoolbox-app/Cargo.toml` and `apps/xtoolbox-apple-auth/Cargo.toml` to a
+   prerelease version such as `0.1.0-nightly.1` before pushing `v0.1.0-nightly.1`
+   or passing an explicit `version` to `workflow_dispatch`.
 2. `.github/workflows/release.yml` runs six jobs:
    - `prepare` (`contents: read`): resolves and validates strict SemVer 2.0.0
      `version` (defaulting an empty `workflow_dispatch` version to
@@ -284,14 +289,15 @@ XTOOLBOX_SKIP_SETUP=1 \
      `release-bundle` and `desktop-bundle` artifacts. `release/components.template.json`
      keeps `min_version_to_apply: "0.1.0-0"` so `0.1.0-nightly.*` releases can
      install and self-update cleanly.
-   - `publish` (`contents: write`, `refs/tags/v*` only): downloads both
+   - `publish` (`contents: write`, `push` on `refs/tags/v*` only): downloads both
      verified bundles and creates the GitHub Release (attaching CLI tarballs,
      `.zsync` sidecars, `SHA256SUMS{.minisig}`, `manifest.json{.minisig}`,
      all four desktop `xtoolbox-app-<os>-<arch>.tar.gz` archives,
      `xtoolbox-app-SHA256SUMS{.minisig}`, and `<channel>/latest`, marked
      `--prerelease` for `nightly`).
-   - `publish-cdn` (`refs/tags/v*` only): invokes `.github/workflows/publish-cdn.yml`
-     with both `artifact_name` and `desktop_artifact_name`.
+   - `publish-cdn` (`push` on `refs/tags/v*` only): invokes
+     `.github/workflows/publish-cdn.yml` with both `artifact_name` and
+     `desktop_artifact_name`.
 3. Publish `manifest.json` and `manifest.json.minisig` to
    `https://xtoolbox.dev/manifests/nightly/`. Under `https://xtoolbox.dev/releases/`,
    publish `SHA256SUMS`, `SHA256SUMS.minisig`, CLI tarballs, `.zsync` sidecars,
@@ -322,7 +328,7 @@ always rejected on `stable`.
    `gh run download`, promotes `nightly-in` to `stable-out`, runs
    `verify-desktop --expected-version <ver> --use-production-pubkey --require-all-targets`
    on `desktop-in` (and `publish-r2.mjs` independently asserts the desktop
-   `.minisig` trusted comment matches `xtoolbox-desktop:<version>`), enforces the
+   `.minisig` trusted comment matches `xtoolbox-app:<version>`), enforces the
    ADR-002 zero-`.xip`/`.dmg` check, and (when `publish_to_cdn` is enabled) invokes
    `.github/workflows/publish-cdn.yml` with both `artifact_name` and
    `desktop_artifact_name`.
@@ -372,7 +378,7 @@ Alternatively, to cut a `stable` release directly from a git tag:
 5. After `.github/workflows/release.yml` finishes, verify the published CLI and
    desktop release directories locally using
    `xtoolbox-release verify-release --dir <dir> --channel stable --use-production-pubkey --verify-binary-format --require-static-linux`
-   and `xtoolbox-release verify-desktop --dir <desktop-dir> --use-production-pubkey --require-all-targets`.
+   and `xtoolbox-release verify-desktop --dir <desktop-dir> --expected-version <ver> --use-production-pubkey --require-all-targets`.
 
 ---
 
@@ -438,7 +444,7 @@ curl -fsSI https://xtoolbox.dev/install.sh
 curl -fsSI https://xtoolbox.dev/releases/install.sh
 
 # 2. HTTP Range (206), Content-Range, strong ETag, no Content-Encoding
-curl -fsSI -H 'Range: bytes=0-4095' \
+curl -fsS -D - -o /dev/null -H 'Range: bytes=0-4095' \
   https://xtoolbox.dev/releases/<ver>/xtoolbox-linux-x86_64.tar.gz
 
 # 3. Signed manifest pair + ADR-002 guardrail (must return 403)

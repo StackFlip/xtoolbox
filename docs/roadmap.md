@@ -233,13 +233,13 @@ Items explicitly deferred until after v1.0 ships:
 
 ## Current Verification Baseline
 
-On Linux, `just check` passed **730 offline and loopback tests** across the
+On Linux, `just check` passed **732 offline and loopback tests** across the
 seven suites below. The release matrix dry runs, VitePress docs build, script
 checks, and earlier live rehearsals are excluded from that count.
 
 | Suite | Command Scope | Passing Tests | Caveats |
 | --- | --- | --- | --- |
-| Root workspace (`just rust-check`) | `fmt`, `check --workspace --all-targets --offline`, `clippy --offline -D warnings`, `doc --offline -D warnings`, `test --workspace --offline` | **432** (`329` core, `16` CLI binary, `87` across 9 CLI integration suites) | Offline/loopback/mocked tests; `apple_auth.rs` legacy plaintext `POST /signin` (SRP-6a/Hashcash/Olympus pending), real OS keyrings, live CDN MobileAsset/`.zsync` downloads, real-world Apple distribution cert / provisioning profile / App Store acceptance for `xtoolbox sign` (synthetic P-256 fixtures only), authenticated App Store Connect upload, and live iOS 27 Tailnet/LLDB sessions remain unverified |
+| Root workspace (`just rust-check`) | `fmt`, `check --workspace --all-targets --offline`, `clippy --offline -D warnings`, `doc --offline -D warnings`, `test --workspace --offline` | **434** (`331` core, `16` CLI binary, `87` across 9 CLI integration suites) | Offline/loopback/mocked tests; `apple_auth.rs` legacy plaintext `POST /signin` (SRP-6a/Hashcash/Olympus pending), real OS keyrings, live CDN MobileAsset/`.zsync` downloads, real-world Apple distribution cert / provisioning profile / App Store acceptance for `xtoolbox sign` (synthetic P-256 fixtures only), authenticated App Store Connect upload, and live iOS 27 Tailnet/LLDB sessions remain unverified |
 | `apps/xtoolbox-app` (`just app-check`) | `fmt`, `check --all-targets --offline`, `clippy --offline -D warnings`, `doc --offline -D warnings`, `cargo test --offline` | **187** (`185` lib, `2` bin) | Headless `gpui-kit` unit/CLI/0600-socket tests only; never opens live GPUI windows or touches GPU; packaged separately via `scripts/build-desktop-release.sh` |
 | `apps/xtoolbox-apple-auth` (`just apple-auth-check`) | `fmt`, `check --all-targets --offline`, `clippy --offline -D warnings`, `doc --offline -D warnings`, `cargo test --offline` | **8** (`8` lib, `0` bin) | Headless CLI, URL-guard, `0700` temp profile, cookie redaction, cancellable persistence, and macOS helper pipe tests only; live WebView sign-in awaits real Apple Account verification; Linux CI runs on `ubuntu-22.04` while Linux binds `webkit2gtk-4.0` / `libsoup2.4`; `macos_webview.rs` requires macOS CI for native compilation |
 | `actions/setup-xsim` (`just actions-check`) | `node --test actions/setup-xsim/scripts/setup-xsim.test.mjs` | **10** | Three supported plans, Linux arm64 rejection, DMG mount fixtures and hosted cache exclusion. Hosted execution awaits Stage 4.5 |

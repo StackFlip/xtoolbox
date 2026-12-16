@@ -39,7 +39,6 @@ jobs:
       channel: ${{ steps.meta.outputs.channel }}
       version: ${{ steps.meta.outputs.version }}
       spec_path: ${{ steps.meta.outputs.spec_path }}
-      enforce_version: ${{ steps.meta.outputs.enforce_version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -74,13 +73,11 @@ jobs:
               spec_path = os.environ.get("INPUT_SPEC_PATH", "")
               raw_version = os.environ.get("INPUT_VERSION", "").strip()
               version = raw_version if raw_version else workspace_version
-              enforce_version = "true"
           else:
               if not github_ref.startswith("refs/tags/v"):
                   sys.exit(f"unexpected ref for release workflow: {github_ref!r}")
               version = ref_name[1:] if ref_name.startswith("v") else ref_name
               spec_path = "release/components.template.json"
-              enforce_version = "true"
 
           semver_re = re.compile(
               r"\A(?P<major>0|[1-9][0-9]*)\.(?P<minor>0|[1-9][0-9]*)\.(?P<patch>0|[1-9][0-9]*)"
@@ -120,30 +117,28 @@ jobs:
           if not resolved_spec.is_file():
               sys.exit(f"spec_path does not exist: {spec_path!r}")
 
-          if enforce_version == "true":
-              manifest_checks = [
-                  ("Cargo.toml", ("workspace", "package", "version")),
-                  ("apps/xtoolbox-app/Cargo.toml", ("package", "version")),
-                  ("apps/xtoolbox-apple-auth/Cargo.toml", ("package", "version")),
-              ]
-              for rel_path, key_path in manifest_checks:
-                  with open(repo_root / rel_path, "rb") as fh:
-                      parsed_toml = tomllib.load(fh)
-                  actual = parsed_toml
-                  for key in key_path:
-                      actual = actual[key]
-                  if actual != version:
-                      sys.exit(
-                          f"release version '{version}' does not match {rel_path} "
-                          f"[{'.'.join(key_path[:-1])}].{key_path[-1]} '{actual}'"
-                      )
+          manifest_checks = [
+              ("Cargo.toml", ("workspace", "package", "version")),
+              ("apps/xtoolbox-app/Cargo.toml", ("package", "version")),
+              ("apps/xtoolbox-apple-auth/Cargo.toml", ("package", "version")),
+          ]
+          for rel_path, key_path in manifest_checks:
+              with open(repo_root / rel_path, "rb") as fh:
+                  parsed_toml = tomllib.load(fh)
+              actual = parsed_toml
+              for key in key_path:
+                  actual = actual[key]
+              if actual != version:
+                  sys.exit(
+                      f"release version '{version}' does not match {rel_path} "
+                      f"[{'.'.join(key_path[:-1])}].{key_path[-1]} '{actual}'"
+                  )
 
           out_path = os.environ["GITHUB_OUTPUT"]
           with open(out_path, "a", encoding="utf-8") as fh:
               fh.write(f"channel={channel}\n")
               fh.write(f"version={version}\n")
               fh.write(f"spec_path={spec_path}\n")
-              fh.write(f"enforce_version={enforce_version}\n")
           PY
 
       - name: Install Rust toolchain
@@ -203,21 +198,13 @@ jobs:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: "-C target-feature=+crt-static"
           TARGET: ${{ matrix.target }}
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
-          ENFORCE_VERSION: ${{ needs.prepare.outputs.enforce_version }}
         run: |
           set -eu
-          if [ "${ENFORCE_VERSION}" = "true" ]; then
-            ./scripts/build-release.sh \
-              --target "${TARGET}" \
-              --out-dir dist \
-              --emit-zsync \
-              --expected-version "${RELEASE_VERSION}"
-          else
-            ./scripts/build-release.sh \
-              --target "${TARGET}" \
-              --out-dir dist \
-              --emit-zsync
-          fi
+          ./scripts/build-release.sh \
+            --target "${TARGET}" \
+            --out-dir dist \
+            --emit-zsync \
+            --expected-version "${RELEASE_VERSION}"
 
       - name: Upload target tarball and zsync sidecar
         uses: actions/upload-artifact@v4
@@ -272,14 +259,12 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
-          ENFORCE_VERSION: ${{ needs.prepare.outputs.enforce_version }}
         run: |
           set -eu
-          set -- --target "$TARGET" --out-dir dist-desktop
-          if [ "$ENFORCE_VERSION" = "true" ]; then
-            set -- "$@" --expected-version "$RELEASE_VERSION"
-          fi
-          ./scripts/build-desktop-release.sh "$@"
+          ./scripts/build-desktop-release.sh \
+            --target "$TARGET" \
+            --out-dir dist-desktop \
+            --expected-version "$RELEASE_VERSION"
 
       - name: Upload separate desktop archive and checksum
         uses: actions/upload-artifact@v4
@@ -432,7 +417,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: [prepare, sign-and-verify]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -488,7 +473,7 @@ jobs:
   publish-cdn:
     name: Publish Release to xtoolbox.dev CDN
     needs: [prepare, sign-and-verify, publish]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     uses: ./.github/workflows/publish-cdn.yml
     with:
       artifact_name: release-bundle-${{ needs.prepare.outputs.channel }}-${{ needs.prepare.outputs.version }}

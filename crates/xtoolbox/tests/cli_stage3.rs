@@ -127,7 +127,7 @@ mod stage3_cli_tests {
             "schema": 1,
             "channel": "stable",
             "published_at": "2026-12-08T00:00:00Z",
-            "xtoolbox": { "version": "0.1.0", "min_version_to_apply": "0.1.0-dev", "assets": {} },
+            "xtoolbox": { "version": "0.1.0", "min_version_to_apply": "0.1.0-0", "assets": {} },
             "components": {
                 "xsim": {
                     "version": ver,
@@ -178,6 +178,8 @@ mod stage3_cli_tests {
     fn run_manifest_cli(home: &Path, prefix: &[&str], url: &str, pubkey: &str) -> Output {
         let mut args: Vec<&str> = prefix.to_vec();
         args.extend([
+            "--channel",
+            "stable",
             "--manifest-url",
             url,
             "--manifest-pubkey",

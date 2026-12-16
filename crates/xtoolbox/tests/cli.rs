@@ -98,7 +98,7 @@ mod cli_tests {
             "schema": 1,
             "channel": "stable",
             "published_at": "2026-12-03T00:00:00Z",
-            "xtoolbox": { "version": "0.1.0", "min_version_to_apply": "0.1.0-dev", "assets": {} },
+            "xtoolbox": { "version": "0.1.0", "min_version_to_apply": "0.1.0-0", "assets": {} },
             "components": {
                 "xtool": {
                     "version": ver,
@@ -200,7 +200,10 @@ mod cli_tests {
         assert!(status.status.success());
         assert_eq!(status.stderr, [] as [u8; 0]);
         let parsed: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
-        assert_eq!(parsed["channel"], "stable");
+        let expected_channel = xtoolbox_core::config::ToolboxConfig::default()
+            .effective_channel(env!("CARGO_PKG_VERSION"))
+            .as_str();
+        assert_eq!(parsed["channel"], expected_channel);
         assert_eq!(parsed["bare_shims"], false);
         assert_eq!(parsed["swift_provider"], "isolated-swiftly");
 
@@ -221,6 +224,8 @@ mod cli_tests {
     fn run_manifest_cli(home: &Path, prefix: &[&str], url: &str, pubkey: &str) -> Output {
         let mut args: Vec<&str> = prefix.to_vec();
         args.extend([
+            "--channel",
+            "stable",
             "--manifest-url",
             url,
             "--manifest-pubkey",
@@ -410,6 +415,8 @@ mod cli_tests {
             &[
                 "update",
                 "--check",
+                "--channel",
+                "stable",
                 "--manifest-url",
                 &url,
                 "--manifest-pubkey",

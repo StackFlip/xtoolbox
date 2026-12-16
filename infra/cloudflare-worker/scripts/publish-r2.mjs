@@ -36,11 +36,13 @@ const ALLOWED_VERSION_FILES = [
 ];
 
 const ALLOWED_DESKTOP_FILES = [
-  [/^xtoolbox-(app|desktop)-(linux|macos)-(x86_64|aarch64)\.tar\.gz$/, "application/gzip"],
+  [/^xtoolbox-app-(linux|macos)-(x86_64|aarch64)\.tar\.gz$/, "application/gzip"],
   [/^SHA256SUMS$/, "text/plain; charset=utf-8", "xtoolbox-app-SHA256SUMS"],
   [/^SHA256SUMS\.minisig$/, "text/plain; charset=utf-8", "xtoolbox-app-SHA256SUMS.minisig"],
-  [/^xtoolbox-(app|desktop)-SHA256SUMS(\.minisig)?$/, "text/plain; charset=utf-8"],
+  [/^xtoolbox-app-SHA256SUMS(\.minisig)?$/, "text/plain; charset=utf-8"],
 ];
+
+const BASE64_RECORD_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 
 function assertRegularFile(filePath, label) {
   let stat;
@@ -107,6 +109,17 @@ function matchDesktopFile(name) {
   return null;
 }
 
+function decodeStrictBase64(line, label, sigPath) {
+  if (!line || line.length % 4 !== 0 || !BASE64_RECORD_RE.test(line)) {
+    throw new Error(`Desktop signature '${sigPath}' has malformed ${label} record`);
+  }
+  const decoded = Buffer.from(line, "base64");
+  if (decoded.toString("base64") !== line) {
+    throw new Error(`Desktop signature '${sigPath}' has non-canonical ${label} record`);
+  }
+  return decoded;
+}
+
 function assertDesktopSignatureVersion(sigPath, statSize, expectedVersion) {
   if (statSize === 0 || statSize > MINISIG_MAX_BYTES) {
     throw new Error(`Desktop signature '${sigPath}' size ${statSize} is out of bounds`);
@@ -121,8 +134,16 @@ function assertDesktopSignatureVersion(sigPath, statSize, expectedVersion) {
   ) {
     throw new Error(`Desktop signature '${sigPath}' is missing trusted comment metadata`);
   }
+  const sigBytes = decodeStrictBase64(lines[1], "signature", sigPath);
+  if (sigBytes.length !== 74 || sigBytes[0] !== 0x45 || sigBytes[1] !== 0x44) {
+    throw new Error(`Desktop signature '${sigPath}' has invalid minisign signature body`);
+  }
+  const globalSigBytes = decodeStrictBase64(lines[3], "global signature", sigPath);
+  if (globalSigBytes.length !== 64) {
+    throw new Error(`Desktop signature '${sigPath}' has invalid minisign global signature`);
+  }
   const commentLine = lines[2];
-  const expectedLine = `trusted comment: xtoolbox-desktop:${expectedVersion}`;
+  const expectedLine = `trusted comment: xtoolbox-app:${expectedVersion}`;
   if (commentLine !== expectedLine) {
     throw new Error(
       `Desktop signature '${sigPath}' metadata '${commentLine}' does not match release version '${expectedVersion}'`,

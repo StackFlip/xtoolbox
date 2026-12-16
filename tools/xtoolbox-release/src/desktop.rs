@@ -29,7 +29,7 @@ pub const DESKTOP_TARBALL_BYTES_MAX: u64 = 512 * 1024 * 1024;
 
 const DESKTOP_SUMS_FILENAME: &str = "xtoolbox-app-SHA256SUMS";
 const DESKTOP_SUMS_SIG_FILENAME: &str = "xtoolbox-app-SHA256SUMS.minisig";
-const DESKTOP_TRUSTED_COMMENT_PREFIX: &str = "xtoolbox-desktop:";
+const DESKTOP_TRUSTED_COMMENT_PREFIX: &str = "xtoolbox-app:";
 const DESKTOP_DIR_ENTRIES_MAX: usize = 256;
 
 /// Options for [`run_sign_desktop`].
@@ -91,7 +91,7 @@ pub struct VerifyDesktopReport {
     /// Sorted list of verified platform targets.
     pub verified_targets: Vec<String>,
     /// Number of archive entries recorded in `xtoolbox-app-SHA256SUMS`.
-    pub sha256sums_entries: usize,
+    pub sha256sums_entries: u64,
     /// Path to the verified `xtoolbox-app-SHA256SUMS.minisig` file.
     pub sha256sums_signature_path: PathBuf,
     /// Always `true` once signature and archive checks succeed.
@@ -208,7 +208,7 @@ pub fn run_verify_desktop(
         dir: options.dir.clone(),
         version,
         verified_targets,
-        sha256sums_entries: sums.len(),
+        sha256sums_entries: u64::try_from(sums.len()).unwrap_or(u64::MAX),
         sha256sums_signature_path: options.dir.join(DESKTOP_SUMS_SIG_FILENAME),
         ok: true,
     })

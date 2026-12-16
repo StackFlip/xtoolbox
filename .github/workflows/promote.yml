@@ -114,6 +114,7 @@ jobs:
         env:
           XTOOLBOX_MINISIGN_SECRET_KEY: ${{ secrets.XTOOLBOX_MINISIGN_SECRET_KEY }}
           VERIFY_FORMAT: ${{ steps.meta.outputs.verify_binary_format }}
+          EXPECTED_VERSION: ${{ steps.meta.outputs.version }}
         run: |
           set -eu
           if [ -z "${XTOOLBOX_MINISIGN_SECRET_KEY}" ]; then
@@ -133,9 +134,13 @@ jobs:
             ${extra_flags} \
             --json
           PROMOTED_VERSION="$(tr -d '\r\n' < stable-out/stable/latest)"
+          if [ "${PROMOTED_VERSION}" != "${EXPECTED_VERSION}" ]; then
+            echo "Promoted version '${PROMOTED_VERSION}' does not match input version '${EXPECTED_VERSION}'" >&2
+            exit 1
+          fi
           ./tools/xtoolbox-release/target/release/xtoolbox-release verify-desktop \
             --dir desktop-in \
-            --expected-version "${PROMOTED_VERSION}" \
+            --expected-version "${EXPECTED_VERSION}" \
             --use-production-pubkey \
             --require-all-targets \
             --json

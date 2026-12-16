@@ -412,7 +412,7 @@ impl SignedManifest {
             Version::parse(current_version).map_err(|err| CoreError::ManifestInvalid {
                 message: format!("invalid current xtoolbox version '{current_version}': {err}"),
             })?;
-        if current < required {
+        if current.cmp_precedence(&required).is_lt() {
             return Err(CoreError::MinVersionRequired {
                 required: self.xtoolbox.min_version_to_apply.clone(),
                 current: current_version.to_owned(),
@@ -849,7 +849,7 @@ fn validate_manifest(
             message: format!("xtoolbox.min_version_to_apply is not valid SemVer: {err}"),
         }
     })?;
-    if xtoolbox_ver < min_ver {
+    if xtoolbox_ver.cmp_precedence(&min_ver).is_lt() {
         return Err(CoreError::ManifestInvalid {
             message: format!(
                 "xtoolbox.version '{}' is older than xtoolbox.min_version_to_apply '{}'",
@@ -1289,9 +1289,37 @@ pub(crate) mod tests {
         manifest.xtoolbox.min_version_to_apply = "0.1.0-0".to_owned();
         validate_manifest(&manifest, false)?;
         manifest.check_min_version("0.1.0-nightly.1")?;
-        assert!(is_valid_semver("1.2.3+ci-linux"));
-        assert!(!is_valid_semver("01.2.3"));
         Ok(())
+    }
+
+    #[test]
+    fn min_version_uses_semver_precedence_ignoring_build_metadata() -> TestResult {
+        let mut manifest: SignedManifest =
+            serde_json::from_slice(&sample_manifest_json("1.2.3+ci-b"))?;
+        manifest.xtoolbox.version = "1.2.3+ci-a".to_owned();
+        validate_manifest(&manifest, false)?;
+        manifest.check_min_version("1.2.3+ci-a")?;
+        assert!(matches!(
+            manifest.check_min_version("1.2.2+zz"),
+            Err(CoreError::MinVersionRequired { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn is_valid_semver_accepts_and_rejects_strict_versions() {
+        for valid in ["0.1.0", "0.1.0-0", "0.1.0-nightly.1", "1.2.3+ci-linux"] {
+            assert!(
+                is_valid_semver(valid),
+                "expected '{valid}' to be valid SemVer"
+            );
+        }
+        for invalid in ["01.2.3", "1.2.3+abc..foo", "v0.1.0", "1.2"] {
+            assert!(
+                !is_valid_semver(invalid),
+                "expected '{invalid}' to be rejected as invalid SemVer"
+            );
+        }
     }
 
     #[test]
@@ -1302,7 +1330,7 @@ pub(crate) mod tests {
             Some(&keypair.pk),
             &keypair.sk,
             Cursor::new(payload),
-            Some("xtoolbox-desktop:0.1.0-nightly.1"),
+            Some("xtoolbox-app:0.1.0-nightly.1"),
             Some("desktop checksums"),
         )?
         .to_string();
@@ -1311,7 +1339,7 @@ pub(crate) mod tests {
             &sig_text,
             &keypair.pk.to_base64(),
         )?;
-        assert_eq!(comment, "xtoolbox-desktop:0.1.0-nightly.1");
+        assert_eq!(comment, "xtoolbox-app:0.1.0-nightly.1");
 
         let tampered_sig = sig_text.replace("0.1.0-nightly.1", "0.2.0");
         assert!(matches!(

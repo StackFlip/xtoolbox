@@ -159,6 +159,14 @@ test("supports install-sh-only mode and dry-run without Cloudflare credentials",
   }
 });
 
+function makeTestMinisig(trustedComment, algPrefix = "ED") {
+  const sig = Buffer.concat([Buffer.from(algPrefix, "ascii"), Buffer.alloc(72, 0x11)]).toString(
+    "base64",
+  );
+  const globalSig = Buffer.alloc(64, 0x22).toString("base64");
+  return `untrusted comment: desktop\n${sig}\ntrusted comment: ${trustedComment}\n${globalSig}\n`;
+}
+
 test("plans all four build-desktop-release matrix archives and SHA256SUMS", () => {
   const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
   const matrixOut = execFileSync(
@@ -183,7 +191,7 @@ test("plans all four build-desktop-release matrix archives and SHA256SUMS", () =
     );
     fs.writeFileSync(
       path.join(desktopDir, "xtoolbox-app-SHA256SUMS.minisig"),
-      "untrusted comment: desktop\nsig\ntrusted comment: xtoolbox-desktop:0.1.0\ngsig\n",
+      makeTestMinisig("xtoolbox-app:0.1.0"),
     );
     const plan = buildPublishPlan({ dir, desktopDir, channel: "stable" });
     const keys = plan.uploads.map((u) => u.key);
@@ -195,11 +203,35 @@ test("plans all four build-desktop-release matrix archives and SHA256SUMS", () =
 
     fs.writeFileSync(
       path.join(desktopDir, "xtoolbox-app-SHA256SUMS.minisig"),
-      "untrusted comment: desktop\nsig\ntrusted comment: xtoolbox-desktop:0.2.0\ngsig\n",
+      makeTestMinisig("xtoolbox-app:0.2.0"),
     );
     assert.throws(
       () => buildPublishPlan({ dir, desktopDir, channel: "stable" }),
       /does not match release version '0\.1\.0'/,
+    );
+    fs.writeFileSync(
+      path.join(desktopDir, "xtoolbox-app-SHA256SUMS.minisig"),
+      "untrusted comment: desktop\n\ntrusted comment: xtoolbox-app:0.1.0\n\n",
+    );
+    assert.throws(
+      () => buildPublishPlan({ dir, desktopDir, channel: "stable" }),
+      /malformed signature record/,
+    );
+    fs.writeFileSync(
+      path.join(desktopDir, "xtoolbox-app-SHA256SUMS.minisig"),
+      "untrusted comment: desktop\nsig\ntrusted comment: xtoolbox-app:0.1.0\ngsig\n",
+    );
+    assert.throws(
+      () => buildPublishPlan({ dir, desktopDir, channel: "stable" }),
+      /malformed signature record/,
+    );
+    fs.writeFileSync(
+      path.join(desktopDir, "xtoolbox-app-SHA256SUMS.minisig"),
+      makeTestMinisig("xtoolbox-app:0.1.0", "Ed"),
+    );
+    assert.throws(
+      () => buildPublishPlan({ dir, desktopDir, channel: "stable" }),
+      /invalid minisign signature body/,
     );
     fs.writeFileSync(
       path.join(desktopDir, "xtoolbox-app-SHA256SUMS.minisig"),
@@ -252,19 +284,26 @@ test("GitHub release, promote, and CDN workflows enforce input switches, desktop
 
   assert.match(releaseYml, /needs:\s*\[prepare,\s*build,\s*build-desktop\]/);
   assert.equal(releaseYml.includes("0.1.0-nightly."), false);
-  assert.match(releaseYml, /enforce_version = "true"/);
+  assert.equal(releaseYml.includes("enforce_version"), false);
+  assert.equal(releaseYml.includes("ENFORCE_VERSION"), false);
+  const tagPushGuards = releaseYml.match(
+    /if: github\.event_name == 'push' && startsWith\(github\.ref, 'refs\/tags\/v'\)/g,
+  );
+  assert.equal(tagPushGuards?.length, 2);
+  assert.match(releaseYml, /--expected-version "\$\{RELEASE_VERSION\}"/);
+  assert.match(releaseYml, /--expected-version "\$RELEASE_VERSION"/);
   assert.match(releaseYml, /xtoolbox-release sign-desktop/);
   assert.match(releaseYml, /--version "\$\{RELEASE_VERSION\}"/);
   assert.match(releaseYml, /xtoolbox-release verify-desktop/);
-  assert.match(releaseYml, /--expected-version "\$\{RELEASE_VERSION\}"/);
   assert.match(releaseYml, /desktop-out\/xtoolbox-app-SHA256SUMS\.minisig/);
   assert.match(releaseYml, /desktop_artifact_name:\s*desktop-bundle-/);
 
   assert.match(promoteYml, /release_run_id:/);
   assert.equal(promoteYml.includes("nightly_tag"), false);
   assert.match(promoteYml, /cannot be promoted to the 'stable' channel/);
+  assert.match(promoteYml, /PROMOTED_VERSION.*EXPECTED_VERSION/s);
   assert.match(promoteYml, /xtoolbox-release verify-desktop/);
-  assert.match(promoteYml, /--expected-version "\$\{PROMOTED_VERSION\}"/);
+  assert.match(promoteYml, /--expected-version "\$\{EXPECTED_VERSION\}"/);
   assert.match(promoteYml, /desktop_artifact_name:\s*promoted-desktop-/);
 
   // Exercise the exact strict SemVer 2.0.0 regex embedded in both workflows via Python.
@@ -305,7 +344,7 @@ test("remaps desktop SHA256SUMS and SHA256SUMS.minisig to xtoolbox-app-SHA256SUM
     );
     fs.writeFileSync(
       path.join(remapDesktopDir, "SHA256SUMS.minisig"),
-      "untrusted comment: desktop\nsig\ntrusted comment: xtoolbox-desktop:0.1.0\ngsig\n",
+      makeTestMinisig("xtoolbox-app:0.1.0"),
     );
     const plan = buildPublishPlan({ dir, desktopDir: remapDesktopDir, channel: "stable" });
     const keys = plan.uploads.map((u) => u.key);

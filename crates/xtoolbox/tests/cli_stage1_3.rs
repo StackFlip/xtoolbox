@@ -134,7 +134,7 @@ mod stage1_3_tests {
             "schema": 1,
             "channel": "stable",
             "published_at": "2026-12-03T00:00:00Z",
-            "xtoolbox": { "version": "0.1.0", "min_version_to_apply": "0.1.0-dev", "assets": {} },
+            "xtoolbox": { "version": "0.1.0", "min_version_to_apply": "0.1.0-0", "assets": {} },
             "components": {
                 "xtool": {
                     "version": "1.22.2",
@@ -173,6 +173,8 @@ mod stage1_3_tests {
     ) -> Output {
         let mut args: Vec<&str> = prefix.to_vec();
         args.extend([
+            "--channel",
+            "stable",
             "--manifest-url",
             url,
             "--manifest-pubkey",
@@ -717,6 +719,8 @@ mod stage1_3_tests {
                 "update",
                 "--check",
                 "--background",
+                "--channel",
+                "stable",
                 "--manifest-url",
                 url,
                 "--manifest-pubkey",
@@ -746,7 +750,7 @@ mod stage1_3_tests {
                 "schema": 1,
                 "channel": "stable",
                 "published_at": "2026-12-03T00:00:00Z",
-                "xtoolbox": { "version": "9.9.9", "min_version_to_apply": "0.1.0-dev", "assets": {} },
+                "xtoolbox": { "version": "9.9.9", "min_version_to_apply": "0.1.0-0", "assets": {} },
                 "components": {},
                 "compat": []
             }),
