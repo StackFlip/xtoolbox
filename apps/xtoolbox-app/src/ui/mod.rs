@@ -12,6 +12,7 @@ pub mod setup_modals;
 pub mod setup_view;
 pub mod shell_view;
 pub mod simulators_catalog;
+pub mod simulators_ops;
 pub mod simulators_view;
 pub mod tools_mcp_view;
 pub mod upload_sign_view;

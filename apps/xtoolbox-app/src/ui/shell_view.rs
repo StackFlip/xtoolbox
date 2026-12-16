@@ -257,6 +257,16 @@ impl AppShellWindow {
         )
         .detach();
         cx.subscribe_in(
+            &self.sim_ui.clone_name_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_clone_simulator(window, cx);
+                }
+            },
+        )
+        .detach();
+        cx.subscribe_in(
             &self.sim_ui.search_input,
             window,
             |_this, _, event: &InputEvent, _window, cx| {

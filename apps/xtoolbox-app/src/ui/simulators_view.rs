@@ -19,8 +19,9 @@ use xtoolbox_core::runner::SimDeviceSummary;
 use xtoolbox_core::xsim::ContainerEngine;
 
 use crate::daemon::{
-    DaemonClient, DaemonConnectionState, DaemonShellSnapshot, SimPoolStatusPayload,
-    SimRuntimeSummary, is_ios_runtime,
+    DaemonClient, DaemonConnectionState, DaemonShellSnapshot, SimKeychainAction,
+    SimPoolStatusPayload, SimRuntimeSummary, is_ios_runtime, validate_artifact_path,
+    validate_cert_path,
 };
 use crate::setup_flow::should_show_resume_setup_banner;
 use crate::theme::cupertino::CupertinoTokens;
@@ -40,6 +41,14 @@ use crate::ui::simulators_catalog::{
     render_sim_filter_bar, resolve_creator_device_models, resolve_new_simulator_name_for_model,
     resolve_selected_creator_model,
 };
+use crate::ui::simulators_ops::{
+    CloneDrawerProps, DeviceAppsLoadState, DeviceDrawer, InstalledAppsFilter, SimPickerTarget,
+    SimToolsTab, ToolsDrawerProps, default_apps_filter, default_clone_name, format_clone_toast,
+    format_keychain_toast, format_run_app_toast, is_device_eligible_for_clone,
+    is_device_eligible_for_run_app, is_device_eligible_for_tools,
+    reconcile_device_drawer_after_refresh, render_clone_drawer, render_tools_drawer,
+    sim_path_prompt_options, validate_clone_name,
+};
 
 static SCREENSHOT_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -58,13 +67,15 @@ pub(crate) enum SimulatorsLoadState {
 pub(crate) enum PendingSimAction {
     Erase,
     Delete,
+    ResetKeychain,
 }
 
 impl PendingSimAction {
-    const fn button_label(self) -> &'static str {
+    pub(super) const fn button_label(self) -> &'static str {
         match self {
             Self::Erase => "Erase",
             Self::Delete => "Delete",
+            Self::ResetKeychain => "Reset Keychain",
         }
     }
 
@@ -72,6 +83,7 @@ impl PendingSimAction {
         match self {
             Self::Erase => "Erase Device",
             Self::Delete => "Delete Device",
+            Self::ResetKeychain => "Reset Keychain",
         }
     }
 
@@ -79,6 +91,7 @@ impl PendingSimAction {
         match self {
             Self::Erase => "Erasing simulator…",
             Self::Delete => "Deleting simulator…",
+            Self::ResetKeychain => "Resetting keychain…",
         }
     }
 }
@@ -116,6 +129,7 @@ pub(super) enum SimDeviceOp {
     Erase,
     Delete,
     Viewer,
+    ResetKeychain,
 }
 
 /// Normalized lifecycle phase governing row actions and confirmation eligibility.
@@ -147,7 +161,10 @@ pub(crate) struct SimulatorsUiState {
     pub(super) pool: Option<SimPoolStatusPayload>,
     pub(super) busy_action: Option<ActiveSimAction>,
     pub(super) pending_confirm: Option<PendingSimConfirm>,
-    pub(super) open_url_udid: Option<String>,
+    pub(super) device_drawer: Option<DeviceDrawer>,
+    pub(super) apps_load_generation: u64,
+    pub(super) apps_state: DeviceAppsLoadState,
+    pub(super) apps_filter: InstalledAppsFilter,
     pub(super) last_screenshot_path: Option<PathBuf>,
     pub(super) create_open: bool,
     pub(super) selected_device_type_id: String,
@@ -157,6 +174,7 @@ pub(crate) struct SimulatorsUiState {
     pub(super) search_input: Entity<InputState>,
     pub(super) new_device_name_input: Entity<InputState>,
     pub(super) open_url_input: Entity<InputState>,
+    pub(super) clone_name_input: Entity<InputState>,
 }
 
 impl SimulatorsUiState {
@@ -169,6 +187,8 @@ impl SimulatorsUiState {
         let open_url_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("https://example.com or myapp://route")
         });
+        let clone_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Cloned simulator name"));
         Self {
             load_state: SimulatorsLoadState::Idle,
             load_generation: 0,
@@ -179,7 +199,10 @@ impl SimulatorsUiState {
             pool: None,
             busy_action: None,
             pending_confirm: None,
-            open_url_udid: None,
+            device_drawer: None,
+            apps_load_generation: 0,
+            apps_state: DeviceAppsLoadState::Idle,
+            apps_filter: InstalledAppsFilter::User,
             last_screenshot_path: None,
             create_open: false,
             selected_device_type_id: String::from(DEFAULT_SIM_DEVICE_TYPE_ID),
@@ -189,6 +212,7 @@ impl SimulatorsUiState {
             search_input,
             new_device_name_input,
             open_url_input,
+            clone_name_input,
         }
     }
 
@@ -202,7 +226,10 @@ impl SimulatorsUiState {
         self.runtimes_error = None;
         self.pool = None;
         self.pending_confirm = None;
-        self.open_url_udid = None;
+        self.device_drawer = None;
+        self.apps_load_generation = self.apps_load_generation.wrapping_add(1);
+        self.apps_state = DeviceAppsLoadState::Idle;
+        self.apps_filter = InstalledAppsFilter::User;
         self.create_open = false;
         self.selected_device_type_id = String::from(DEFAULT_SIM_DEVICE_TYPE_ID);
         self.creator_family = CreatorDeviceFamily::All;
@@ -227,7 +254,7 @@ struct DeviceRowView<'a> {
     device: &'a SimDeviceSummary,
     platform: SimHostPlatform,
     actions_locked: bool,
-    url_editor_open: bool,
+    device_drawer: Option<&'a DeviceDrawer>,
     confirm_action: Option<PendingSimAction>,
     show_divider: bool,
 }
@@ -297,17 +324,17 @@ impl AppShellWindow {
                 self.sim_ui.runtimes_error = snapshot.runtimes_error;
                 self.sim_ui.pool = snapshot.pool;
                 self.sim_ui.load_state = SimulatorsLoadState::Ready;
-                reconcile_sim_targets_after_refresh(
+                if reconcile_sim_targets_after_refresh(
                     &self.sim_ui.devices,
                     self.sim_ui.pool.as_ref(),
                     &mut self.sim_ui.pending_confirm,
-                    &mut self.sim_ui.open_url_udid,
-                );
-                if self
-                    .daemon_snapshot()
-                    .is_some_and(|snap| snap.doctor.os == "macos")
-                    && self.sim_ui.state_filter == SimStateFilter::Standby
-                {
+                    &mut self.sim_ui.device_drawer,
+                ) {
+                    self.sim_ui.apps_load_generation =
+                        self.sim_ui.apps_load_generation.wrapping_add(1);
+                    self.sim_ui.apps_state = DeviceAppsLoadState::Idle;
+                }
+                if self.is_macos_host() && self.sim_ui.state_filter == SimStateFilter::Standby {
                     self.sim_ui.state_filter = SimStateFilter::All;
                 }
                 let available_ios = creator_ios_runtimes(&self.sim_ui.runtimes);
@@ -324,7 +351,10 @@ impl AppShellWindow {
                 self.sim_ui.runtimes_error = None;
                 self.sim_ui.pool = None;
                 self.sim_ui.pending_confirm = None;
-                self.sim_ui.open_url_udid = None;
+                self.sim_ui.device_drawer = None;
+                self.sim_ui.apps_load_generation = self.sim_ui.apps_load_generation.wrapping_add(1);
+                self.sim_ui.apps_state = DeviceAppsLoadState::Idle;
+                self.sim_ui.apps_filter = InstalledAppsFilter::User;
                 self.sim_ui.create_open = false;
                 self.sim_ui.selected_device_type_id = String::from(DEFAULT_SIM_DEVICE_TYPE_ID);
                 self.sim_ui.creator_family = CreatorDeviceFamily::All;
@@ -428,6 +458,7 @@ impl AppShellWindow {
         let op = match action {
             PendingSimAction::Erase => SimDeviceOp::Erase,
             PendingSimAction::Delete => SimDeviceOp::Delete,
+            PendingSimAction::ResetKeychain => SimDeviceOp::ResetKeychain,
         };
         self.trigger_sim_device_action(udid, action.busy_label(), op, window, cx);
     }
@@ -636,14 +667,41 @@ impl AppShellWindow {
         cx.notify();
     }
 
+    fn is_macos_host(&self) -> bool {
+        self.daemon_snapshot()
+            .is_some_and(|snap| snap.doctor.os == "macos")
+    }
+
     /// Submits the inline Open URL input for the selected booted simulator.
     pub(super) fn submit_open_url(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         if self.sim_ui.is_locked() {
             return;
         }
-        let Some(udid) = self.sim_ui.open_url_udid.clone() else {
+        let Some(DeviceDrawer::Tools {
+            udid,
+            tab: SimToolsTab::OpenUrl,
+        }) = self.sim_ui.device_drawer.clone()
+        else {
             return;
         };
+        let eligible = self
+            .sim_ui
+            .devices
+            .iter()
+            .find(|dev| dev.udid == udid)
+            .is_some_and(is_device_eligible_for_tools);
+        if !eligible {
+            self.close_device_drawer(window, cx);
+            Self::push_status_toast(
+                window,
+                cx,
+                false,
+                "Open URL",
+                String::from("Simulator state changed; Open URL cancelled."),
+            );
+            cx.notify();
+            return;
+        }
         let url = self.sim_ui.open_url_input.read(cx).value().to_string();
         self.sim_ui.busy_action = Some(ActiveSimAction {
             label: "Opening URL…",
@@ -676,10 +734,560 @@ impl AppShellWindow {
         self.sim_ui.busy_action = None;
         match res {
             Ok(msg) => {
-                self.close_sim_url_editor(window, cx);
+                self.close_device_drawer(window, cx);
                 Self::push_status_toast(window, cx, true, "Simulator", msg);
             }
             Err(err) => Self::push_status_toast(window, cx, false, "Open URL", err),
+        }
+        cx.notify();
+    }
+
+    /// Prompts for a `.app` bundle directory and installs/launches it via `sim.run`.
+    pub(super) fn trigger_run_app_picker(
+        &mut self,
+        udid: String,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.sim_ui.is_locked() {
+            return;
+        }
+        let is_macos = self.is_macos_host();
+        let eligible = self
+            .sim_ui
+            .devices
+            .iter()
+            .find(|dev| dev.udid == udid)
+            .is_some_and(|dev| is_device_eligible_for_run_app(dev, is_macos));
+        if !eligible {
+            return;
+        }
+        let receiver = cx.prompt_for_paths(sim_path_prompt_options(
+            SimPickerTarget::AppBundle,
+            is_macos,
+        ));
+        cx.spawn_in(window, async move |this, cx| {
+            let result = receiver.await;
+            drop(this.update_in(cx, |shell, window, cx| match result {
+                Ok(Ok(Some(paths))) => {
+                    if let Some(path) = paths.into_iter().next() {
+                        shell.launch_picked_sim_app(udid, &path, window, cx);
+                    }
+                }
+                Ok(Err(err)) => Self::push_status_toast(
+                    window,
+                    cx,
+                    false,
+                    "File Picker",
+                    format!("Could not open file picker: {err}"),
+                ),
+                Ok(Ok(None)) | Err(_) => {}
+            }));
+        })
+        .detach();
+    }
+
+    fn launch_picked_sim_app(
+        &mut self,
+        udid: String,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.sim_ui.is_locked() {
+            Self::push_status_toast(
+                window,
+                cx,
+                false,
+                "Simulator Busy",
+                String::from("Wait for the current simulator operation to finish first."),
+            );
+            return;
+        }
+        let is_macos = self.is_macos_host();
+        let eligible = self
+            .sim_ui
+            .devices
+            .iter()
+            .find(|dev| dev.udid == udid)
+            .is_some_and(|dev| is_device_eligible_for_run_app(dev, is_macos));
+        if !eligible {
+            Self::push_status_toast(
+                window,
+                cx,
+                false,
+                "Run App",
+                String::from("Simulator state changed; app launch cancelled."),
+            );
+            return;
+        }
+        if let Err(err) = validate_artifact_path(path, &["app"]) {
+            Self::push_status_toast(window, cx, false, "Run App", err.to_string());
+            return;
+        }
+        let app_path = path.to_path_buf();
+        let target_udid = udid.clone();
+        self.sim_ui.busy_action = Some(ActiveSimAction {
+            label: "Launching app…",
+        });
+        let client = self.daemon_client.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    client
+                        .sim_run(&app_path, Some(&udid), true)
+                        .map(|outcome| format_run_app_toast(&outcome))
+                        .map_err(|err| err.to_string())
+                })
+                .await;
+            drop(this.update_in(cx, |shell, window, cx| {
+                shell.finish_run_sim_app(target_udid, res, window, cx);
+            }));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn finish_run_sim_app(
+        &mut self,
+        udid: String,
+        result: Result<String, String>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.sim_ui.busy_action = None;
+        match result {
+            Ok(msg) => {
+                Self::push_status_toast(window, cx, true, "Run App", msg);
+                self.trigger_simulators_refresh(true, cx);
+                if matches!(
+                    &self.sim_ui.device_drawer,
+                    Some(DeviceDrawer::Tools {
+                        udid: active,
+                        tab: SimToolsTab::Apps
+                    }) if active == &udid
+                ) {
+                    self.trigger_load_sim_apps(udid, cx);
+                }
+            }
+            Err(err) => Self::push_status_toast(window, cx, false, "Run App", err),
+        }
+        cx.notify();
+    }
+
+    /// Toggles the inline Clone drawer on a shutdown simulator row.
+    pub(super) fn toggle_clone_drawer(
+        &mut self,
+        udid: String,
+        device_name: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.sim_ui.is_locked() {
+            return;
+        }
+        let same = matches!(
+            &self.sim_ui.device_drawer,
+            Some(DeviceDrawer::Clone { udid: active }) if active == &udid
+        );
+        self.close_device_drawer(window, cx);
+        self.sim_ui.create_open = false;
+        self.sim_ui.pending_confirm = None;
+        if same {
+            self.focus_handle.focus(window, cx);
+        } else {
+            let default_name = default_clone_name(device_name);
+            self.sim_ui.device_drawer = Some(DeviceDrawer::Clone { udid });
+            self.sim_ui.clone_name_input.update(cx, |input, cx| {
+                input.set_value(default_name, window, cx);
+                input.focus(window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    /// Validates and submits the inline Clone drawer via `sim.clone`.
+    pub(super) fn submit_clone_simulator(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.sim_ui.is_locked() {
+            return;
+        }
+        let Some(DeviceDrawer::Clone { udid }) = self.sim_ui.device_drawer.clone() else {
+            return;
+        };
+        let eligible = self
+            .sim_ui
+            .devices
+            .iter()
+            .find(|dev| dev.udid == udid)
+            .is_some_and(is_device_eligible_for_clone);
+        if !eligible {
+            self.close_device_drawer(window, cx);
+            Self::push_status_toast(
+                window,
+                cx,
+                false,
+                "Clone Simulator",
+                String::from("Simulator state changed; clone cancelled."),
+            );
+            cx.notify();
+            return;
+        }
+        let raw_name = self.sim_ui.clone_name_input.read(cx).value().to_string();
+        let new_name = match validate_clone_name(&raw_name) {
+            Ok(valid) => valid,
+            Err(err) => {
+                Self::push_status_toast(window, cx, false, "Clone Simulator", err);
+                return;
+            }
+        };
+        self.start_sim_clone(udid, new_name, window, cx);
+    }
+
+    fn start_sim_clone(
+        &mut self,
+        udid: String,
+        new_name: String,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.sim_ui.busy_action = Some(ActiveSimAction {
+            label: "Cloning simulator…",
+        });
+        let client = self.daemon_client.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    client
+                        .sim_clone(&udid, &new_name)
+                        .map(|payload| format_clone_toast(&payload))
+                        .map_err(|err| err.to_string())
+                })
+                .await;
+            drop(this.update_in(cx, |shell, window, cx| {
+                shell.finish_clone_simulator(res, window, cx);
+            }));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn finish_clone_simulator(
+        &mut self,
+        result: Result<String, String>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.sim_ui.busy_action = None;
+        match result {
+            Ok(msg) => {
+                self.close_device_drawer(window, cx);
+                Self::push_status_toast(window, cx, true, "Simulator", msg);
+                self.trigger_simulators_refresh(true, cx);
+            }
+            Err(err) => Self::push_status_toast(window, cx, false, "Clone Simulator", err),
+        }
+        cx.notify();
+    }
+
+    /// Toggles the inline Tools drawer on a booted simulator row.
+    pub(super) fn toggle_tools_drawer(
+        &mut self,
+        udid: String,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.sim_ui.is_locked() {
+            return;
+        }
+        let same = matches!(
+            &self.sim_ui.device_drawer,
+            Some(DeviceDrawer::Tools { udid: active, .. }) if active == &udid
+        );
+        self.close_device_drawer(window, cx);
+        self.sim_ui.create_open = false;
+        self.sim_ui.pending_confirm = None;
+        if same {
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+        } else {
+            self.sim_ui.device_drawer = Some(DeviceDrawer::Tools {
+                udid: udid.clone(),
+                tab: SimToolsTab::Apps,
+            });
+            self.trigger_load_sim_apps(udid, cx);
+        }
+    }
+
+    /// Switches the active tab inside an open Tools drawer.
+    pub(super) fn select_tools_tab(
+        &mut self,
+        tab: SimToolsTab,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(DeviceDrawer::Tools { udid, tab: current }) = self.sim_ui.device_drawer.as_mut()
+        else {
+            return;
+        };
+        *current = tab;
+        let udid = udid.clone();
+        match tab {
+            SimToolsTab::OpenUrl => {
+                self.sim_ui
+                    .open_url_input
+                    .update(cx, |input, cx| input.focus(window, cx));
+            }
+            SimToolsTab::Apps => {
+                if matches!(
+                    self.sim_ui.apps_state,
+                    DeviceAppsLoadState::Idle | DeviceAppsLoadState::Error(_)
+                ) {
+                    self.trigger_load_sim_apps(udid, cx);
+                    return;
+                }
+            }
+            SimToolsTab::Keychain => {}
+        }
+        cx.notify();
+    }
+
+    /// Loads installed applications for `udid` via `sim.listapps`.
+    pub(super) fn trigger_load_sim_apps(&mut self, udid: String, cx: &mut Context<'_, Self>) {
+        let req_gen = self.sim_ui.apps_load_generation.wrapping_add(1);
+        self.sim_ui.apps_load_generation = req_gen;
+        self.sim_ui.apps_state = DeviceAppsLoadState::Loading;
+        let target_udid = udid.clone();
+        let client = self.daemon_client.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { client.sim_listapps(&udid).map_err(|err| err.to_string()) })
+                .await;
+            drop(this.update(cx, |shell, cx| {
+                if !should_apply_generation(shell.sim_ui.apps_load_generation, req_gen) {
+                    return;
+                }
+                let still_open = matches!(
+                    &shell.sim_ui.device_drawer,
+                    Some(DeviceDrawer::Tools { udid: active, .. }) if active == &target_udid
+                );
+                if !still_open {
+                    return;
+                }
+                match result {
+                    Ok(apps) => {
+                        shell.sim_ui.apps_filter = default_apps_filter(&apps);
+                        shell.sim_ui.apps_state = DeviceAppsLoadState::Ready(apps);
+                    }
+                    Err(err) => {
+                        shell.sim_ui.apps_state = DeviceAppsLoadState::Error(err);
+                    }
+                }
+                cx.notify();
+            }));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Terminates `bundle_id` inside booted simulator `udid` via `sim.terminate`.
+    pub(super) fn trigger_sim_terminate(
+        &mut self,
+        udid: String,
+        bundle_id: String,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.sim_ui.is_locked() {
+            return;
+        }
+        let eligible = self
+            .sim_ui
+            .devices
+            .iter()
+            .find(|dev| dev.udid == udid)
+            .is_some_and(is_device_eligible_for_tools);
+        if !eligible {
+            Self::push_status_toast(
+                window,
+                cx,
+                false,
+                "Terminate App",
+                String::from("Simulator state changed; terminate cancelled."),
+            );
+            return;
+        }
+        self.sim_ui.busy_action = Some(ActiveSimAction {
+            label: "Terminating app…",
+        });
+        let target_udid = udid.clone();
+        let client = self.daemon_client.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    client
+                        .sim_terminate(&udid, &bundle_id)
+                        .map(|_| format!("Terminated {bundle_id}."))
+                        .map_err(|err| err.to_string())
+                })
+                .await;
+            drop(this.update_in(cx, |shell, window, cx| {
+                shell.finish_sim_terminate(target_udid, res, window, cx);
+            }));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn finish_sim_terminate(
+        &mut self,
+        udid: String,
+        res: Result<String, String>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.sim_ui.busy_action = None;
+        match res {
+            Ok(msg) => {
+                Self::push_status_toast(window, cx, true, "Simulator", msg);
+                if matches!(
+                    &self.sim_ui.device_drawer,
+                    Some(DeviceDrawer::Tools {
+                        udid: active,
+                        tab: SimToolsTab::Apps
+                    }) if active == &udid
+                ) {
+                    self.trigger_load_sim_apps(udid, cx);
+                }
+            }
+            Err(err) => Self::push_status_toast(window, cx, false, "Terminate App", err),
+        }
+        cx.notify();
+    }
+
+    /// Prompts for a certificate file and installs it into `udid` via `sim.keychain`.
+    pub(super) fn trigger_keychain_cert_picker(
+        &mut self,
+        udid: String,
+        action: SimKeychainAction,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if matches!(action, SimKeychainAction::Reset) || self.sim_ui.is_locked() {
+            return;
+        }
+        let eligible = self
+            .sim_ui
+            .devices
+            .iter()
+            .find(|dev| dev.udid == udid)
+            .is_some_and(is_device_eligible_for_tools);
+        if !eligible {
+            return;
+        }
+        let receiver = cx.prompt_for_paths(sim_path_prompt_options(
+            SimPickerTarget::Certificate,
+            self.is_macos_host(),
+        ));
+        cx.spawn_in(window, async move |this, cx| {
+            let result = receiver.await;
+            drop(this.update_in(cx, |shell, window, cx| match result {
+                Ok(Ok(Some(paths))) => {
+                    if let Some(path) = paths.into_iter().next() {
+                        shell.apply_picked_keychain_cert(udid, action, &path, window, cx);
+                    }
+                }
+                Ok(Err(err)) => Self::push_status_toast(
+                    window,
+                    cx,
+                    false,
+                    "File Picker",
+                    format!("Could not open file picker: {err}"),
+                ),
+                Ok(Ok(None)) | Err(_) => {}
+            }));
+        })
+        .detach();
+    }
+
+    fn apply_picked_keychain_cert(
+        &mut self,
+        udid: String,
+        action: SimKeychainAction,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.sim_ui.is_locked() {
+            Self::push_status_toast(
+                window,
+                cx,
+                false,
+                "Simulator Busy",
+                String::from("Wait for the current simulator operation to finish first."),
+            );
+            return;
+        }
+        let eligible = self
+            .sim_ui
+            .devices
+            .iter()
+            .find(|dev| dev.udid == udid)
+            .is_some_and(is_device_eligible_for_tools);
+        if !eligible {
+            Self::push_status_toast(
+                window,
+                cx,
+                false,
+                "Keychain",
+                String::from("Simulator state changed; certificate import cancelled."),
+            );
+            return;
+        }
+        if let Err(err) = validate_cert_path(path) {
+            Self::push_status_toast(window, cx, false, "Keychain", err.to_string());
+            return;
+        }
+        let cert_path = path.to_path_buf();
+        self.sim_ui.busy_action = Some(ActiveSimAction {
+            label: "Updating keychain…",
+        });
+        let client = self.daemon_client.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    client
+                        .sim_keychain(&udid, action, Some(&cert_path))
+                        .map(|_| format_keychain_toast(action))
+                        .map_err(|err| err.to_string())
+                })
+                .await;
+            drop(this.update_in(cx, |shell, window, cx| {
+                shell.finish_sim_keychain(res, window, cx);
+            }));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn finish_sim_keychain(
+        &mut self,
+        res: Result<String, String>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.sim_ui.busy_action = None;
+        match res {
+            Ok(msg) => Self::push_status_toast(window, cx, true, "Keychain", msg),
+            Err(err) => Self::push_status_toast(window, cx, false, "Keychain", err),
         }
         cx.notify();
     }
@@ -741,7 +1349,7 @@ impl AppShellWindow {
     fn open_sim_creator(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         self.sim_ui.create_open = true;
         self.sim_ui.pending_confirm = None;
-        self.close_sim_url_editor(window, cx);
+        self.close_device_drawer(window, cx);
         self.sync_creator_preset_to_runtime();
         self.sim_ui
             .new_device_name_input
@@ -779,30 +1387,18 @@ impl AppShellWindow {
         cx.notify();
     }
 
-    fn close_sim_url_editor(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        self.sim_ui.open_url_udid = None;
+    /// Closes any active inline device drawer and resets transient drawer inputs and app state.
+    pub(super) fn close_device_drawer(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.sim_ui.device_drawer = None;
+        self.sim_ui.apps_load_generation = self.sim_ui.apps_load_generation.wrapping_add(1);
+        self.sim_ui.apps_state = DeviceAppsLoadState::Idle;
+        self.sim_ui.apps_filter = InstalledAppsFilter::User;
         self.sim_ui
             .open_url_input
             .update(cx, |input, cx| input.set_value("", window, cx));
-    }
-
-    fn open_sim_url_editor(
-        &mut self,
-        udid: String,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let same = self.sim_ui.open_url_udid.as_deref() == Some(udid.as_str());
-        self.close_sim_url_editor(window, cx);
-        self.sim_ui.create_open = false;
-        self.sim_ui.pending_confirm = None;
-        if !same {
-            self.sim_ui.open_url_udid = Some(udid);
-            self.sim_ui
-                .open_url_input
-                .update(cx, |input, cx| input.focus(window, cx));
-        }
-        cx.notify();
+        self.sim_ui
+            .clone_name_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
     }
 
     pub(super) fn arm_sim_confirm(
@@ -812,7 +1408,7 @@ impl AppShellWindow {
         cx: &mut Context<'_, Self>,
     ) {
         self.sim_ui.create_open = false;
-        self.close_sim_url_editor(window, cx);
+        self.close_device_drawer(window, cx);
         self.sim_ui.pending_confirm = Some(confirm);
         cx.notify();
     }
@@ -828,8 +1424,8 @@ impl AppShellWindow {
             cx.notify();
             return true;
         }
-        if self.sim_ui.open_url_udid.is_some() {
-            self.close_sim_url_editor(window, cx);
+        if self.sim_ui.device_drawer.is_some() {
+            self.close_device_drawer(window, cx);
             self.focus_handle.focus(window, cx);
             cx.notify();
             return true;
@@ -966,7 +1562,7 @@ impl AppShellWindow {
         let ready = matches!(self.sim_ui.load_state, SimulatorsLoadState::Ready);
         let locked = self.sim_ui.is_locked();
         let has_secondary_cta = self.sim_ui.create_open
-            || self.sim_ui.open_url_udid.is_some()
+            || self.sim_ui.device_drawer.is_some()
             || self.sim_ui.pending_confirm.is_some();
         let new_variant = if ready && !has_secondary_cta && !self.sim_ui.devices.is_empty() {
             CupertinoButtonVariant::Filled
@@ -1428,7 +2024,6 @@ impl AppShellWindow {
         let total = list.len();
         let mut card = cupertino_settings_group(tokens);
         for (idx, device) in list.into_iter().enumerate() {
-            let url_open = self.sim_ui.open_url_udid.as_deref() == Some(device.udid.as_str());
             let confirm_action = match self.sim_ui.pending_confirm.as_ref() {
                 Some(PendingSimConfirm::Device { udid, action }) if udid == &device.udid => {
                     Some(*action)
@@ -1440,7 +2035,7 @@ impl AppShellWindow {
                     device,
                     platform,
                     actions_locked,
-                    url_editor_open: url_open,
+                    device_drawer: self.sim_ui.device_drawer.as_ref(),
                     confirm_action,
                     show_divider: idx + 1 < total,
                 },
@@ -1494,9 +2089,51 @@ impl AppShellWindow {
                     cx,
                 ))
             })
-            .when(row.url_editor_open, |this| {
-                this.child(self.render_open_url_bar(row.actions_locked, tokens, cx))
-            })
+            .when_some(
+                self.render_matching_device_drawer(
+                    device,
+                    row.device_drawer,
+                    row.actions_locked,
+                    tokens,
+                    cx,
+                ),
+                ParentElement::child,
+            )
+    }
+
+    fn render_matching_device_drawer(
+        &self,
+        device: &SimDeviceSummary,
+        drawer: Option<&DeviceDrawer>,
+        locked: bool,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<Div> {
+        match drawer? {
+            DeviceDrawer::Clone { udid } if udid == &device.udid => Some(render_clone_drawer(
+                &CloneDrawerProps {
+                    clone_name_input: &self.sim_ui.clone_name_input,
+                    locked,
+                },
+                tokens,
+                cx,
+            )),
+            DeviceDrawer::Tools { udid, tab } if udid == &device.udid => Some(render_tools_drawer(
+                &ToolsDrawerProps {
+                    udid: &device.udid,
+                    tab: *tab,
+                    apps_state: &self.sim_ui.apps_state,
+                    apps_filter: self.sim_ui.apps_filter,
+                    open_url_input: &self.sim_ui.open_url_input,
+                    mono_family: &self.typography.mono_family,
+                    locked,
+                },
+                self.icons.icon(AppIcon::Error, true),
+                tokens,
+                cx,
+            )),
+            _ => None,
+        }
     }
 
     fn render_device_leading(
@@ -1549,61 +2186,6 @@ impl AppShellWindow {
                     .text_color(state_color),
             )
             .child(label_col)
-    }
-
-    fn render_open_url_bar(
-        &self,
-        locked: bool,
-        tokens: &CupertinoTokens,
-        cx: &mut Context<'_, Self>,
-    ) -> Div {
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_4()
-            .py(px(9.))
-            .bg(tokens.inset)
-            .border_t_1()
-            .border_color(tokens.separator)
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .child(Input::new(&self.sim_ui.open_url_input).disabled(locked)),
-            )
-            .child(
-                cupertino_button(
-                    "sim-openurl-send",
-                    CupertinoButtonLabel::Text("Open"),
-                    CupertinoButtonVariant::Filled,
-                    CupertinoButtonSize::Medium,
-                    locked,
-                    tokens,
-                )
-                .when(!locked, |btn| {
-                    btn.on_click(cx.listener(|this, _, window, cx| {
-                        this.submit_open_url(window, cx);
-                    }))
-                }),
-            )
-            .child(
-                cupertino_button(
-                    "sim-openurl-cancel",
-                    CupertinoButtonLabel::Text("Cancel"),
-                    CupertinoButtonVariant::Borderless,
-                    CupertinoButtonSize::Medium,
-                    locked,
-                    tokens,
-                )
-                .when(!locked, |btn| {
-                    btn.on_click(cx.listener(|this, _, window, cx| {
-                        this.close_sim_url_editor(window, cx);
-                        this.focus_handle.focus(window, cx);
-                        cx.notify();
-                    }))
-                }),
-            )
     }
 
     fn render_simulators_env_section(
@@ -1666,6 +2248,10 @@ fn render_inline_confirm_bar(
             format!("Erase all apps and settings on {}?", device.name)
         }
         PendingSimAction::Delete => format!("Permanently delete simulator {}?", device.name),
+        PendingSimAction::ResetKeychain => format!(
+            "Reset simulator keychain and custom certificates on {}?",
+            device.name
+        ),
     };
     div()
         .flex()
@@ -1980,6 +2566,10 @@ fn render_booted_device_actions(
     let device = row.device;
     let locked = row.actions_locked;
     let udid = device.udid.clone();
+    let tools_open = matches!(
+        row.device_drawer,
+        Some(DeviceDrawer::Tools { udid: active, .. }) if active == &device.udid
+    );
 
     div()
         .flex()
@@ -2013,13 +2603,10 @@ fn render_booted_device_actions(
                 cx,
             ))
         })
+        .child(render_run_app_button(&udid, locked, tokens, cx))
         .child(render_screenshot_button(&udid, locked, tokens, cx))
-        .child(render_open_url_toggle_button(
-            &udid,
-            row.url_editor_open,
-            locked,
-            tokens,
-            cx,
+        .child(render_tools_toggle_button(
+            &udid, tools_open, locked, tokens, cx,
         ))
         .child(render_op_device_button(
             DeviceOpBtn {
@@ -2033,6 +2620,28 @@ fn render_booted_device_actions(
             tokens,
             cx,
         ))
+}
+
+fn render_run_app_button(
+    udid: &str,
+    locked: bool,
+    tokens: &CupertinoTokens,
+    cx: &mut Context<'_, AppShellWindow>,
+) -> impl IntoElement {
+    let u_run = udid.to_owned();
+    cupertino_button(
+        SharedString::from(format!("sim-run-app-{udid}")),
+        CupertinoButtonLabel::Text("Run App…"),
+        CupertinoButtonVariant::Bordered,
+        CupertinoButtonSize::Medium,
+        locked,
+        tokens,
+    )
+    .when(!locked, |btn| {
+        btn.on_click(cx.listener(move |this, _, window, cx| {
+            this.trigger_run_app_picker(u_run.clone(), window, cx);
+        }))
+    })
 }
 
 fn render_screenshot_button(
@@ -2057,21 +2666,17 @@ fn render_screenshot_button(
     })
 }
 
-fn render_open_url_toggle_button(
+fn render_tools_toggle_button(
     udid: &str,
-    url_editor_open: bool,
+    tools_open: bool,
     locked: bool,
     tokens: &CupertinoTokens,
     cx: &mut Context<'_, AppShellWindow>,
 ) -> impl IntoElement {
-    let u_url = udid.to_owned();
+    let u_tools = udid.to_owned();
     cupertino_button(
-        SharedString::from(format!("sim-url-{udid}")),
-        CupertinoButtonLabel::Text(if url_editor_open {
-            "Close URL"
-        } else {
-            "Open URL"
-        }),
+        SharedString::from(format!("sim-tools-{udid}")),
+        CupertinoButtonLabel::Text(if tools_open { "Hide Tools" } else { "Tools" }),
         CupertinoButtonVariant::Bordered,
         CupertinoButtonSize::Medium,
         locked,
@@ -2079,7 +2684,31 @@ fn render_open_url_toggle_button(
     )
     .when(!locked, |btn| {
         btn.on_click(cx.listener(move |this, _, window, cx| {
-            this.open_sim_url_editor(u_url.clone(), window, cx);
+            this.toggle_tools_drawer(u_tools.clone(), window, cx);
+        }))
+    })
+}
+
+fn render_clone_toggle_button(
+    device: &SimDeviceSummary,
+    clone_open: bool,
+    locked: bool,
+    tokens: &CupertinoTokens,
+    cx: &mut Context<'_, AppShellWindow>,
+) -> impl IntoElement {
+    let u_clone = device.udid.clone();
+    let name_clone = device.name.clone();
+    cupertino_button(
+        SharedString::from(format!("sim-clone-{}", device.udid)),
+        CupertinoButtonLabel::Text(if clone_open { "Close Clone" } else { "Clone" }),
+        CupertinoButtonVariant::Bordered,
+        CupertinoButtonSize::Medium,
+        locked,
+        tokens,
+    )
+    .when(!locked, |btn| {
+        btn.on_click(cx.listener(move |this, _, window, cx| {
+            this.toggle_clone_drawer(u_clone.clone(), &name_clone, window, cx);
         }))
     })
 }
@@ -2117,6 +2746,7 @@ fn render_standby_device_actions(
                 }))
             }),
         )
+        .child(render_run_app_button(&device.udid, locked, tokens, cx))
         .child(render_op_device_button(
             DeviceOpBtn {
                 id: format!("sim-shutdown-{}", device.udid),
@@ -2139,6 +2769,10 @@ fn render_shutdown_device_actions(
     let device = row.device;
     let locked = row.actions_locked;
     let u_boot = device.udid.clone();
+    let clone_open = matches!(
+        row.device_drawer,
+        Some(DeviceDrawer::Clone { udid: active }) if active == &device.udid
+    );
     div()
         .flex()
         .flex_wrap()
@@ -2179,6 +2813,10 @@ fn render_shutdown_device_actions(
                 cx,
             ))
         })
+        .child(render_run_app_button(&device.udid, locked, tokens, cx))
+        .child(render_clone_toggle_button(
+            device, clone_open, locked, tokens, cx,
+        ))
         .child(render_confirm_device_button(
             device,
             PendingSimAction::Erase,
@@ -2230,7 +2868,9 @@ fn render_confirm_device_button(
     let udid = device.udid.clone();
     let variant = match action {
         PendingSimAction::Erase => CupertinoButtonVariant::Bordered,
-        PendingSimAction::Delete => CupertinoButtonVariant::Borderless,
+        PendingSimAction::Delete | PendingSimAction::ResetKeychain => {
+            CupertinoButtonVariant::Borderless
+        }
     };
     let el = cupertino_button(
         SharedString::from(format!("sim-{action:?}-{}", device.udid)),
@@ -2241,7 +2881,11 @@ fn render_confirm_device_button(
         tokens,
     )
     .when(
-        !locked && matches!(action, PendingSimAction::Delete),
+        !locked
+            && matches!(
+                action,
+                PendingSimAction::Delete | PendingSimAction::ResetKeychain
+            ),
         |btn| btn.text_color(tokens.err),
     )
     .when(!locked, |btn| {
@@ -2424,6 +3068,10 @@ fn execute_sim_device_op(
             .sim_viewer(udid)
             .map(|launched| format!("Opened simulator viewer (PID {}).", launched.pid))
             .map_err(|err| err.to_string()),
+        SimDeviceOp::ResetKeychain => client
+            .sim_keychain(udid, SimKeychainAction::Reset, None)
+            .map(|_| format_keychain_toast(SimKeychainAction::Reset))
+            .map_err(|err| err.to_string()),
     }
 }
 
@@ -2558,6 +3206,9 @@ pub(crate) fn is_device_eligible_for_confirm(
         PendingSimAction::Delete => {
             !device.available || device.state.eq_ignore_ascii_case("Shutdown")
         }
+        PendingSimAction::ResetKeychain => {
+            device.available && device.state.eq_ignore_ascii_case("Booted")
+        }
     }
 }
 
@@ -2656,14 +3307,14 @@ fn runtime_sort_parts(runtime_id: &str) -> (String, Vec<u64>) {
     (platform.to_owned(), nums)
 }
 
-/// Clears pending destructive confirmations, pool lease confirmations, or Open URL prompts
-/// invalidated by a simulator refresh.
+/// Clears pending destructive confirmations, pool lease confirmations, or inline drawers
+/// invalidated by a simulator refresh. Returns `true` when `device_drawer` was cleared.
 pub(crate) fn reconcile_sim_targets_after_refresh(
     devices: &[SimDeviceSummary],
     pool: Option<&SimPoolStatusPayload>,
     pending_confirm: &mut Option<PendingSimConfirm>,
-    open_url_udid: &mut Option<String>,
-) {
+    device_drawer: &mut Option<DeviceDrawer>,
+) -> bool {
     let confirm_valid = match pending_confirm.as_ref() {
         None => true,
         Some(PendingSimConfirm::Device { udid, action }) => devices
@@ -2674,13 +3325,7 @@ pub(crate) fn reconcile_sim_targets_after_refresh(
     if !confirm_valid {
         *pending_confirm = None;
     }
-    if let Some(udid) = open_url_udid.as_deref()
-        && !devices.iter().any(|dev| {
-            dev.udid == udid && dev.available && dev.state.eq_ignore_ascii_case("Booted")
-        })
-    {
-        *open_url_udid = None;
-    }
+    reconcile_device_drawer_after_refresh(devices, device_drawer)
 }
 
 /// Builds a collision-resistant screenshot destination path under `<cache_dir>/screenshots`.
@@ -2840,33 +3485,99 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_sim_targets_clears_incompatible_device_confirm_and_url_editor() {
+    fn reconcile_sim_targets_clears_incompatible_device_confirm_and_drawer() {
         let booted = vec![sim_dev("U1", "Phone", "Booted", "iOS-26-5", true)];
         let mut erase_on_booted = Some(PendingSimConfirm::Device {
             udid: String::from("U1"),
             action: PendingSimAction::Erase,
         });
-        let mut open_url = Some(String::from("U1"));
-        reconcile_sim_targets_after_refresh(&booted, None, &mut erase_on_booted, &mut open_url);
+        let mut drawer = Some(DeviceDrawer::Tools {
+            udid: String::from("U1"),
+            tab: SimToolsTab::OpenUrl,
+        });
+        assert!(!reconcile_sim_targets_after_refresh(
+            &booted,
+            None,
+            &mut erase_on_booted,
+            &mut drawer,
+        ));
         assert!(erase_on_booted.is_none());
-        assert_eq!(open_url.as_deref(), Some("U1"));
+        assert!(matches!(drawer, Some(DeviceDrawer::Tools { .. })));
 
         let shutdown = vec![sim_dev("U1", "Phone", "Shutdown", "iOS-26-5", true)];
         let mut erase_on_shutdown = Some(PendingSimConfirm::Device {
             udid: String::from("U1"),
             action: PendingSimAction::Erase,
         });
-        reconcile_sim_targets_after_refresh(&shutdown, None, &mut erase_on_shutdown, &mut open_url);
+        assert!(reconcile_sim_targets_after_refresh(
+            &shutdown,
+            None,
+            &mut erase_on_shutdown,
+            &mut drawer,
+        ));
         assert!(erase_on_shutdown.is_some());
-        assert!(open_url.is_none());
+        assert!(drawer.is_none());
 
         let unavail = vec![sim_dev("U1", "Phone", "Shutdown", "iOS-26-5", false)];
         let mut delete_on_unavail = Some(PendingSimConfirm::Device {
             udid: String::from("U1"),
             action: PendingSimAction::Delete,
         });
-        reconcile_sim_targets_after_refresh(&unavail, None, &mut delete_on_unavail, &mut open_url);
+        assert!(!reconcile_sim_targets_after_refresh(
+            &unavail,
+            None,
+            &mut delete_on_unavail,
+            &mut drawer,
+        ));
         assert!(delete_on_unavail.is_some());
+    }
+
+    #[test]
+    fn reset_keychain_confirm_and_clone_drawer_enforce_lifecycle_eligibility() {
+        let booted = sim_dev("U1", "Phone", "Booted", "iOS-26-5", true);
+        let shutdown = sim_dev("U1", "Phone", "Shutdown", "iOS-26-5", true);
+        let unavail_booted = sim_dev("U1", "Phone", "Booted", "iOS-26-5", false);
+
+        assert!(is_device_eligible_for_confirm(
+            &booted,
+            PendingSimAction::ResetKeychain
+        ));
+        assert!(!is_device_eligible_for_confirm(
+            &shutdown,
+            PendingSimAction::ResetKeychain
+        ));
+        assert!(!is_device_eligible_for_confirm(
+            &unavail_booted,
+            PendingSimAction::ResetKeychain
+        ));
+
+        let mut confirm = Some(PendingSimConfirm::Device {
+            udid: String::from("U1"),
+            action: PendingSimAction::ResetKeychain,
+        });
+        let mut clone_drawer = Some(DeviceDrawer::Clone {
+            udid: String::from("U1"),
+        });
+        assert!(reconcile_sim_targets_after_refresh(
+            std::slice::from_ref(&booted),
+            None,
+            &mut confirm,
+            &mut clone_drawer,
+        ));
+        assert!(confirm.is_some());
+        assert!(clone_drawer.is_none());
+
+        let mut shutdown_clone = Some(DeviceDrawer::Clone {
+            udid: String::from("U1"),
+        });
+        assert!(!reconcile_sim_targets_after_refresh(
+            std::slice::from_ref(&shutdown),
+            None,
+            &mut confirm,
+            &mut shutdown_clone,
+        ));
+        assert!(confirm.is_none());
+        assert!(shutdown_clone.is_some());
     }
 
     #[test]
@@ -2880,29 +3591,49 @@ mod tests {
                 serde_json::json!({ "lease_id": "-bad", "state": "leased" }),
             ],
         };
-        let mut open_url = None;
+        let mut drawer = None;
         let mut matching = Some(PendingSimConfirm::PoolLease {
             lease_id: String::from("L-1"),
         });
-        reconcile_sim_targets_after_refresh(&[], Some(&pool), &mut matching, &mut open_url);
+        assert!(!reconcile_sim_targets_after_refresh(
+            &[],
+            Some(&pool),
+            &mut matching,
+            &mut drawer
+        ));
         assert!(matching.is_some());
 
         let mut missing = Some(PendingSimConfirm::PoolLease {
             lease_id: String::from("L-GONE"),
         });
-        reconcile_sim_targets_after_refresh(&[], Some(&pool), &mut missing, &mut open_url);
+        assert!(!reconcile_sim_targets_after_refresh(
+            &[],
+            Some(&pool),
+            &mut missing,
+            &mut drawer
+        ));
         assert!(missing.is_none());
 
         let mut dropped_pool = Some(PendingSimConfirm::PoolLease {
             lease_id: String::from("L-1"),
         });
-        reconcile_sim_targets_after_refresh(&[], None, &mut dropped_pool, &mut open_url);
+        assert!(!reconcile_sim_targets_after_refresh(
+            &[],
+            None,
+            &mut dropped_pool,
+            &mut drawer
+        ));
         assert!(dropped_pool.is_none());
 
         let mut invalid_flag = Some(PendingSimConfirm::PoolLease {
             lease_id: String::from("-bad"),
         });
-        reconcile_sim_targets_after_refresh(&[], Some(&pool), &mut invalid_flag, &mut open_url);
+        assert!(!reconcile_sim_targets_after_refresh(
+            &[],
+            Some(&pool),
+            &mut invalid_flag,
+            &mut drawer
+        ));
         assert!(invalid_flag.is_none());
     }
 
