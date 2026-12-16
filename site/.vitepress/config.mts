@@ -3,12 +3,12 @@ import { defineConfig } from 'vitepress'
 const SITE_URL = 'https://xtoolbox.dev'
 const SITE_TITLE = 'xtoolbox'
 const SITE_DESCRIPTION =
-  'The unified cross-platform toolchain for iOS development. Manage Swift, xtool, Apple Artifacts, xsim, xdev, signing, and App Store Connect uploads from one static binary.'
+  'Build, run, test, and ship iOS apps on Linux, with native Xcode passthrough on macOS. One static Rust binary for Swift, xtool, xsim, xdev, signing, and App Store Connect.'
 
 export default defineConfig({
   lang: 'en-US',
   title: SITE_TITLE,
-  titleTemplate: ':title | xtoolbox.dev',
+  titleTemplate: ':title | xtoolbox',
   description: SITE_DESCRIPTION,
   cleanUrls: true,
   lastUpdated: false,
@@ -23,14 +23,14 @@ export default defineConfig({
     ['meta', { name: 'theme-color', content: '#101114', media: '(prefers-color-scheme: dark)' }],
     ['meta', { name: 'theme-color', content: '#ffffff', media: '(prefers-color-scheme: light)' }],
     ['meta', { property: 'og:type', content: 'website' }],
-    ['meta', { property: 'og:site_name', content: 'xtoolbox.dev' }],
-    ['meta', { property: 'og:title', content: 'xtoolbox: Build and run iOS apps on Linux & macOS' }],
+    ['meta', { property: 'og:site_name', content: 'xtoolbox' }],
+    ['meta', { property: 'og:title', content: 'xtoolbox - Build and run iOS apps on Linux' }],
     ['meta', { property: 'og:description', content: SITE_DESCRIPTION }],
     ['meta', { property: 'og:image', content: `${SITE_URL}/og-image.png` }],
     ['meta', { property: 'og:image:width', content: '1200' }],
     ['meta', { property: 'og:image:height', content: '630' }],
     ['meta', { name: 'twitter:card', content: 'summary_large_image' }],
-    ['meta', { name: 'twitter:title', content: 'xtoolbox: Build and run iOS apps on Linux & macOS' }],
+    ['meta', { name: 'twitter:title', content: 'xtoolbox - Build and run iOS apps on Linux' }],
     ['meta', { name: 'twitter:description', content: SITE_DESCRIPTION }],
     ['meta', { name: 'twitter:image', content: `${SITE_URL}/og-image.png` }],
   ],

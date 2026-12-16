@@ -2,9 +2,9 @@
 layout: page
 sidebar: false
 footer: true
-title: Unified iOS Toolchain for Linux & macOS
-titleTemplate: xtoolbox.dev | :title
-description: The unified cross-platform toolchain for iOS development. Manage Swift, xtool, Apple Artifacts, xsim, xdev, signing, and App Store Connect uploads from one static binary.
+title: Build and run iOS apps on Linux
+titleTemplate: xtoolbox - :title
+description: Build, run, test, and ship iOS apps on Linux, with native Xcode passthrough on macOS. One static Rust binary for Swift, xtool, xsim, xdev, signing, and App Store Connect.
 ---
 
 <HomePage />
