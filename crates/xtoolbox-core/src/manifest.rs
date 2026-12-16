@@ -38,11 +38,10 @@ pub const COMPAT_RULES_MAX: usize = 128;
 
 /// Compiled-in `StackFlip` minisign public key (base64).
 ///
-/// Replace with the official `StackFlip` CI release signing public key before
-/// cutting the first public release; the corresponding secret key lives only
-/// in CI secrets (ADR-002).
+/// Official `StackFlip` CI release signing public key (ADR-002). The
+/// corresponding secret key lives only in CI secrets.
 pub const PRODUCTION_MINISIGN_PUBKEY: &str =
-    "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
+    "RWRnWsxbtW+bAQOUz+x4G/QwZuaQHKS+QxKnklz8K40gr3lqXBZfYAaH";
 
 /// Release stream for signed manifests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

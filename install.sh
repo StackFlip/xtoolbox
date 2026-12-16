@@ -302,7 +302,7 @@ main() {
 
     fetch_file "${sums_url}" "${sums_file}" "${SUMS_MAX_BYTES}"
     if [ "${verify_signature}" = "1" ]; then
-        pubkey="${XTOOLBOX_MINISIGN_PUBKEY:-RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3}"
+        pubkey="${XTOOLBOX_MINISIGN_PUBKEY:-RWRnWsxbtW+bAQOUz+x4G/QwZuaQHKS+QxKnklz8K40gr3lqXBZfYAaH}"
         sums_sig_file="${TMP_DIR}/SHA256SUMS.minisig"
         fetch_file "${sums_url}.minisig" "${sums_sig_file}" "${SUMS_SIG_MAX_BYTES}"
         minisign -V -q -P "${pubkey}" -m "${sums_file}" -x "${sums_sig_file}" ||
