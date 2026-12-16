@@ -1,9 +1,9 @@
-//! Cupertino **Settings / About** page: application version & update check,
-//! `Stable` / `Nightly` channel switcher, `xdev` / `xsim` / bare shim toggles,
-//! Welcome & Setup re-entry button, and Privacy / Open Source Licenses sheets.
+//! Cupertino **Settings / About** page: application identity, version & update
+//! check, `Stable` / `Nightly` channel switcher, data folder, Welcome & Setup
+//! re-entry, and Privacy / Open Source Licenses sheets.
 
-use gpui_kit::component::{WindowExt as _, switch::Switch};
-use gpui_kit::{AnyElement, Div, FontWeight, SharedString, Window, div, prelude::*, px};
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::{ClipboardItem, Div, FontWeight, SharedString, Window, div, prelude::*, px};
 use xtoolbox_core::TOOLBOX_VERSION;
 use xtoolbox_core::manifest::Channel;
 
@@ -13,33 +13,46 @@ use crate::theme::phosphor_assets::BrandIconSize;
 use crate::ui::cupertino_controls::{
     CupertinoButtonLabel, CupertinoButtonSize, CupertinoButtonVariant, app_brand_icon,
     cupertino_button, cupertino_segment_button, cupertino_segmented_bar, cupertino_settings_group,
-    cupertino_settings_row, cupertino_settings_row_custom, mono_code_chip, section_heading,
+    cupertino_settings_row, section_heading,
 };
 use crate::ui::shell_view::AppShellWindow;
 
 const PRIVACY_SUMMARY: &str = "\
-xtoolbox runs locally on your workstation and stores its state inside your \
-configured XTOOLBOX_HOME (or XDG user directories).\n\n\
-Zero Telemetry: xtoolbox never sends analytics, crash telemetry, usage metrics, \
-Apple Account credentials, session cookies, App Store Connect API keys (.p8), \
-or presigned upload URLs anywhere.\n\n\
-Credential Isolation: Apple IDMSA tokens are held in your OS keyring (or \
-zeroized in memory on ephemeral sessions) and never logged, serialized to \
---json output, or transmitted over STATE/rpc.sock.";
+xtoolbox runs on your computer. It does not collect analytics, usage metrics, \
+or crash reports, and StackFlip does not receive information about you or your \
+projects.\n\n\
+Apple Account: When you sign in, your Apple credentials and session are saved \
+in your operating system's keychain or keyring. They are sent only to Apple, \
+when xtoolbox signs in or downloads Xcode and simulator runtimes for you.\n\n\
+App Store Connect: Uploads and API key sign-in talk directly to Apple's App \
+Store Connect servers. Your API keys and builds are never sent to StackFlip.\n\n\
+Updates: To check for and install tool updates, xtoolbox downloads signed \
+release information and tool packages. These requests never include your \
+Apple credentials.";
 
 const CORE_LICENSES_SUMMARY: &[(&str, &str, &str)] = &[
     (
         "xtoolbox",
         "MIT License · StackFlip",
-        "Core Rust CLI, local background service, component store, and desktop client.",
+        "Desktop app, command-line tool, and local background service.",
     ),
     (
         "gpui-kit & gpui-component",
         "Apache-2.0 License",
-        "GPU-accelerated UI runtime, accessibility root, overlays, switches, sheets, \
-         and notifications.",
+        "User interface framework: windows, controls, sheets, and notifications.",
     ),
 ];
+
+const THIRD_PARTY_LICENSES_NOTE: &str = "\
+xtoolbox also uses open source Rust libraries. Each library and its license is \
+listed in the project's Cargo manifests and source repository.";
+
+/// Formats the Version row summary with the live `xtoolbox CLI` version.
+#[must_use]
+fn format_version_summary(channel: &str, cli_version: &str) -> String {
+    assert_ne!(channel, "");
+    format!("Ready on {channel} channel · xtoolbox CLI v{cli_version}")
+}
 
 impl AppShellWindow {
     /// Renders the Settings / About page.
@@ -55,7 +68,6 @@ impl AppShellWindow {
             .gap_5()
             .child(self.render_about_identity_card(window.scale_factor(), tokens))
             .child(self.render_about_app_section(tokens, cx))
-            .child(self.render_about_shims_section(tokens, cx))
             .child(Self::render_about_legal_section(tokens, cx))
     }
 
@@ -103,10 +115,7 @@ impl AppShellWindow {
                         div()
                             .text_size(px(11.5))
                             .text_color(tokens.label_tertiary)
-                            .child(format!(
-                                "Desktop v{} · Core CLI v{TOOLBOX_VERSION}",
-                                env!("CARGO_PKG_VERSION")
-                            )),
+                            .child(format!("Version {}", env!("CARGO_PKG_VERSION"))),
                     )
                     .when_some(self.launch.sandbox_root.as_ref(), |this, root| {
                         this.child(
@@ -137,86 +146,93 @@ impl AppShellWindow {
                 cupertino_settings_group(tokens)
                     .child(self.render_version_row(tokens, cx))
                     .child(self.render_channel_row(tokens, cx))
+                    .child(self.render_data_folder_row(tokens, cx))
                     .child(Self::render_welcome_row(tokens, cx)),
             )
     }
 
     fn render_version_row(&self, tokens: &CupertinoTokens, cx: &mut Context<'_, Self>) -> Div {
-        let app_ver = env!("CARGO_PKG_VERSION");
-        let desc = self
-            .last_update_summary
-            .clone()
-            .unwrap_or_else(|| format!("Desktop {app_ver} · Core CLI {TOOLBOX_VERSION}"));
+        let desc = self.last_update_summary.clone().unwrap_or_else(|| {
+            let cli_version = self
+                .daemon_snapshot()
+                .map_or(TOOLBOX_VERSION, |snap| snap.status.version.as_str());
+            format_version_summary(self.shims.channel.as_str(), cli_version)
+        });
         let btn_label = if self.checking_updates {
             "Checking…"
         } else {
             "Check for Updates"
         };
         let check_disabled = self.checking_updates || self.is_component_action_locked();
-        let trailing = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_2()
-            .child(mono_code_chip(
-                format!("v{app_ver}"),
-                self.typography.mono_family.clone(),
-                tokens,
-            ))
-            .child(
-                cupertino_button(
-                    "about-check-updates",
-                    CupertinoButtonLabel::Text(btn_label),
-                    CupertinoButtonVariant::Bordered,
-                    CupertinoButtonSize::Medium,
-                    check_disabled,
-                    tokens,
-                )
-                .when(!check_disabled, |btn| {
-                    btn.on_click(cx.listener(|this, _, window, cx| {
-                        this.trigger_update_check(window, cx);
-                    }))
-                }),
-            )
-            .into_any_element();
+        let trailing = cupertino_button(
+            "about-check-updates",
+            CupertinoButtonLabel::Text(btn_label),
+            CupertinoButtonVariant::Bordered,
+            CupertinoButtonSize::Medium,
+            check_disabled,
+            tokens,
+        )
+        .when(!check_disabled, |btn| {
+            btn.on_click(cx.listener(|this, _, window, cx| {
+                this.trigger_update_check(window, cx);
+            }))
+        })
+        .into_any_element();
 
         cupertino_settings_row("Version", &desc, trailing, true, tokens)
     }
 
     fn render_channel_row(&self, tokens: &CupertinoTokens, cx: &mut Context<'_, Self>) -> Div {
         let current = self.shims.channel;
-        let control = cupertino_segmented_bar(tokens)
-            .child(
-                cupertino_segment_button(
-                    "channel-stable",
-                    "Stable",
-                    current == Channel::Stable,
-                    tokens,
-                )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.switch_channel(Channel::Stable, window, cx);
-                })),
-            )
-            .child(
-                cupertino_segment_button(
-                    "channel-nightly",
-                    "Nightly",
-                    current == Channel::Nightly,
-                    tokens,
-                )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.switch_channel(Channel::Nightly, window, cx);
-                })),
-            )
-            .into_any_element();
+        let mut control = cupertino_segmented_bar(tokens);
+        for (id, label, channel) in [
+            ("channel-stable", "Stable", Channel::Stable),
+            ("channel-nightly", "Nightly", Channel::Nightly),
+        ] {
+            let active = current == channel;
+            control = control.child(cupertino_segment_button(id, label, active, tokens).when(
+                !active,
+                |btn| {
+                    btn.on_click(cx.listener(move |this, _, window, cx| {
+                        this.switch_channel(channel, window, cx);
+                    }))
+                },
+            ));
+        }
 
         cupertino_settings_row(
             "Update channel",
             "Release channel used for tool updates",
-            control,
+            control.into_any_element(),
             true,
             tokens,
         )
+    }
+
+    fn render_data_folder_row(&self, tokens: &CupertinoTokens, cx: &mut Context<'_, Self>) -> Div {
+        let data_dir = self.launch.paths.data_dir().display().to_string();
+        let copy_value = data_dir.clone();
+        let btn = cupertino_button(
+            "about-copy-data-folder",
+            CupertinoButtonLabel::Text("Copy Path"),
+            CupertinoButtonVariant::Bordered,
+            CupertinoButtonSize::Medium,
+            false,
+            tokens,
+        )
+        .on_click(cx.listener(move |_this, _, window, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(copy_value.clone()));
+            Self::push_status_toast(
+                window,
+                cx,
+                true,
+                "Data Folder",
+                String::from("Copied data folder path to clipboard."),
+            );
+        }))
+        .into_any_element();
+
+        cupertino_settings_row("Data folder", &data_dir, btn, true, tokens)
     }
 
     fn render_welcome_row(tokens: &CupertinoTokens, cx: &mut Context<'_, Self>) -> Div {
@@ -242,95 +258,10 @@ impl AppShellWindow {
         )
     }
 
-    fn render_about_shims_section(
-        &self,
-        tokens: &CupertinoTokens,
-        cx: &mut Context<'_, Self>,
-    ) -> Div {
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(section_heading("CLI & Shims", tokens))
-            .child(
-                cupertino_settings_group(tokens)
-                    .child(self.render_named_shim_row(
-                        NamedShimSpec {
-                            name: "xdev",
-                            title: "xdev shim",
-                            desc_prefix: "Enable sibling xdev CLI shim in ",
-                            switch_id: "toggle-xdev-shim",
-                            a11y_label: "Toggle xdev shim",
-                            checked: self.shims.xdev_enabled,
-                        },
-                        tokens,
-                        cx,
-                    ))
-                    .child(self.render_named_shim_row(
-                        NamedShimSpec {
-                            name: "xsim",
-                            title: "xsim shim",
-                            desc_prefix: "Enable xsim simulator CLI shim in ",
-                            switch_id: "toggle-xsim-shim",
-                            a11y_label: "Toggle xsim shim",
-                            checked: self.shims.xsim_enabled,
-                        },
-                        tokens,
-                        cx,
-                    ))
-                    .child(self.render_bare_shims_row(tokens, cx)),
-            )
-    }
-
-    fn render_named_shim_row(
-        &self,
-        spec: NamedShimSpec,
-        tokens: &CupertinoTokens,
-        cx: &mut Context<'_, Self>,
-    ) -> Div {
-        let bin_display = self.shims.bin_dir.display().to_string();
-        let suffix = format!("/{}", spec.name);
-        let desc = format_shim_desc(
-            spec.desc_prefix,
-            &bin_display,
-            &suffix,
-            &self.typography.mono_family,
-            tokens,
-        );
-        let shim_name = spec.name;
-        let control = Switch::new(spec.switch_id)
-            .checked(spec.checked)
-            .accessibility_label(spec.a11y_label)
-            .on_change(cx.listener(move |this, checked: &bool, window, cx| {
-                this.toggle_named_shim(shim_name, *checked, window, cx);
-            }))
-            .into_any_element();
-        cupertino_settings_row_custom(spec.title, desc, control, true, tokens)
-    }
-
-    fn render_bare_shims_row(&self, tokens: &CupertinoTokens, cx: &mut Context<'_, Self>) -> Div {
-        let bin_display = self.shims.bin_dir.display().to_string();
-        let desc = format_shim_desc(
-            "Expose bare xtool, swift, and simctl symlinks in ",
-            &bin_display,
-            "",
-            &self.typography.mono_family,
-            tokens,
-        );
-        let control = Switch::new("toggle-bare-shims")
-            .checked(self.shims.bare_shims_enabled)
-            .accessibility_label("Toggle bare tool shims")
-            .on_change(cx.listener(|this, checked: &bool, window, cx| {
-                this.toggle_bare_shims(*checked, window, cx);
-            }))
-            .into_any_element();
-        cupertino_settings_row_custom("Bare tool shims", desc, control, false, tokens)
-    }
-
     fn render_about_legal_section(tokens: &CupertinoTokens, cx: &mut Context<'_, Self>) -> Div {
         let privacy_btn = cupertino_button(
             "about-view-privacy",
-            CupertinoButtonLabel::Text("View policy"),
+            CupertinoButtonLabel::Text("View privacy notice"),
             CupertinoButtonVariant::Bordered,
             CupertinoButtonSize::Medium,
             false,
@@ -362,8 +293,8 @@ impl AppShellWindow {
             .child(
                 cupertino_settings_group(tokens)
                     .child(cupertino_settings_row(
-                        "Privacy policy",
-                        "Local-first execution, zero telemetry, and strict credential isolation",
+                        "Privacy",
+                        "Runs locally with no analytics; Apple credentials stay in your keychain",
                         privacy_btn,
                         true,
                         tokens,
@@ -381,7 +312,7 @@ impl AppShellWindow {
     fn open_privacy_sheet(&self, window: &mut Window, cx: &mut Context<'_, Self>) {
         let tokens = self.effective_tokens(window);
         window.open_sheet(cx, move |sheet, _, _| {
-            sheet.title("Privacy Policy").size(px(460.)).child(
+            sheet.title("Privacy").size(px(460.)).child(
                 div()
                     .py_3()
                     .text_size(px(13.))
@@ -421,53 +352,20 @@ impl AppShellWindow {
                     "Bundled regular & filled vector UI icons.",
                     Some((PHOSPHOR_LICENSE_TEXT, &mono_font)),
                     &tokens,
-                ));
+                ))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .line_height(px(17.))
+                        .text_color(tokens.label_secondary)
+                        .child(THIRD_PARTY_LICENSES_NOTE),
+                );
             sheet
                 .title("Open Source Licenses")
                 .size(px(540.))
                 .child(body)
         });
     }
-}
-
-#[derive(Clone, Copy)]
-struct NamedShimSpec {
-    name: &'static str,
-    title: &'static str,
-    desc_prefix: &'static str,
-    switch_id: &'static str,
-    a11y_label: &'static str,
-    checked: bool,
-}
-
-fn format_shim_desc(
-    prefix: &str,
-    bin_dir: &str,
-    suffix: &str,
-    mono_font: &SharedString,
-    tokens: &CupertinoTokens,
-) -> AnyElement {
-    div()
-        .flex()
-        .items_center()
-        .gap_1()
-        .flex_wrap()
-        .min_w_0()
-        .text_size(px(12.))
-        .text_color(tokens.label_secondary)
-        .child(prefix.to_owned())
-        .child(
-            div()
-                .min_w_0()
-                .font(crate::ui::cupertino_controls::tabular_font(
-                    mono_font.clone(),
-                    FontWeight::NORMAL,
-                ))
-                .text_size(px(11.5))
-                .text_color(tokens.label)
-                .child(format!("{bin_dir}{suffix}")),
-        )
-        .into_any_element()
 }
 
 fn license_block(
@@ -536,4 +434,53 @@ fn license_block(
         );
     }
     card
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_summary_names_channel_and_xtoolbox_cli_once() {
+        let summary = format_version_summary("stable", "0.4.2");
+        assert_eq!(summary, "Ready on stable channel · xtoolbox CLI v0.4.2");
+        assert!(!summary.contains("Core CLI"));
+        assert!(!summary.contains("Desktop"));
+        assert_eq!(summary.matches("0.4.2").count(), 1);
+    }
+
+    #[test]
+    fn privacy_and_license_copy_is_plain_and_does_not_overclaim() {
+        for banned in [
+            "IDMSA",
+            "rpc.sock",
+            "STATE/",
+            "--json",
+            "XTOOLBOX_HOME",
+            "ephemeral",
+            "presigned",
+            "never sends",
+            "Zero Telemetry",
+        ] {
+            assert!(
+                !PRIVACY_SUMMARY.contains(banned),
+                "privacy leaked '{banned}'"
+            );
+        }
+        assert!(PRIVACY_SUMMARY.contains("keychain or keyring"));
+        assert!(PRIVACY_SUMMARY.contains("directly to Apple"));
+        assert!(PRIVACY_SUMMARY.contains("does not collect analytics"));
+
+        for (name, license, note) in CORE_LICENSES_SUMMARY {
+            assert_ne!(*name, "");
+            assert_ne!(*license, "");
+            for banned in ["accessibility root", "0600", "RPC", "Core Rust CLI"] {
+                assert!(
+                    !note.contains(banned),
+                    "{name} license note leaked '{banned}'"
+                );
+            }
+        }
+        assert!(THIRD_PARTY_LICENSES_NOTE.contains("Cargo manifests"));
+    }
 }

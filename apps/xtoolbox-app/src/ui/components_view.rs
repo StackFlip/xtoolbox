@@ -19,7 +19,7 @@ use crate::daemon::{
 use crate::setup_flow::{
     ActiveAppleDownloadKind, SetupHostProbe, TaskStatus, XcodeReadiness, component_active_version,
     core_setup_needs_privileged_packages, has_doctor_failure, is_build_tools_ready,
-    xcode_readiness_state,
+    is_component_installed, xcode_readiness_state,
 };
 use crate::theme::cupertino::CupertinoTokens;
 use crate::theme::icons::AppIcon;
@@ -1274,14 +1274,14 @@ fn hero_copy(
             AppIcon::Refresh,
             tokens.accent,
             "Updates available",
-            format!("{count} update(s) ready on the {channel} channel."),
+            format_updates_ready(*count, channel),
         ),
         OverviewHeroState::Ready { updates_verified } => (
             AppIcon::ReadyOk,
             tokens.ok,
             "iOS development is ready",
             String::from(if *updates_verified {
-                "Your iOS Build Tools and Xcode are configured and up to date."
+                "Your iOS Build Tools are up to date, and Xcode is configured."
             } else {
                 "Your iOS Build Tools and Xcode are configured and ready."
             }),
@@ -1456,15 +1456,14 @@ fn advanced_visible_components(
     components: &[ComponentEntrySummary],
 ) -> Vec<&ComponentEntrySummary> {
     let mut ordered = Vec::new();
-    for priority_id in ["xtool", "swift", "xdev", "xtoolbox"] {
+    for priority_id in ["xtool", "swift", "xdev", "xsim", "xtoolbox"] {
         if let Some(entry) = components.iter().find(|c| c.component == priority_id) {
             ordered.push(entry);
         }
     }
     for entry in components {
-        let hidden = entry.component == "xsim";
         let already = ordered.iter().any(|item| item.component == entry.component);
-        if !hidden && !already {
+        if !already {
             ordered.push(entry);
         }
     }
@@ -1553,14 +1552,30 @@ fn simulator_env_row_status(
                 (
                     "Ready",
                     tokens.ok,
-                    format!("{count} iOS Simulator runtime(s) ready"),
+                    format!(
+                        "{count} iOS Simulator {} ready",
+                        plural_word(count, "runtime", "runtimes")
+                    ),
+                    true,
+                )
+            } else if is_component_installed(Some(data), "xsim") {
+                (
+                    "Ready",
+                    tokens.ok,
+                    format!(
+                        "{count} prepared {} ready",
+                        plural_word(count, "runtime", "runtimes")
+                    ),
                     true,
                 )
             } else {
                 (
                     "Saved",
                     tokens.accent,
-                    format!("{count} simulator runtime(s) saved"),
+                    format!(
+                        "{count} saved {}",
+                        plural_word(count, "runtime", "runtimes")
+                    ),
                     false,
                 )
             }
@@ -1631,6 +1646,11 @@ fn component_display_meta(id: &str) -> ComponentDisplayMeta {
             description: "Optional helper CLI for device logs and dev workflows",
             icon: AppIcon::ShellShims,
         },
+        "xsim" => ComponentDisplayMeta {
+            title: "xsim",
+            description: "Runs iOS Simulator devices on Linux",
+            icon: AppIcon::Simulators,
+        },
         _ => ComponentDisplayMeta {
             title: "Component",
             description: "Optional development tool",
@@ -1662,6 +1682,17 @@ fn component_versions_detail(entry: &ComponentEntrySummary) -> Option<String> {
         (true, Some(prev)) => Some(format!("Rollback target: {prev}")),
         (true, None) => None,
     }
+}
+
+/// Formats the hero subtitle for `count` available updates on `channel`.
+fn format_updates_ready(count: usize, channel: &str) -> String {
+    let noun = plural_word(count, "update", "updates");
+    format!("{count} {noun} ready on the {channel} channel.")
+}
+
+/// Picks the singular or plural noun for `count` (`1 update`, `2 updates`).
+const fn plural_word(count: usize, singular: &'static str, plural: &'static str) -> &'static str {
+    if count == 1 { singular } else { plural }
 }
 
 fn append_bounded_component_logs(log: &mut Vec<String>, batch: Vec<String>) {
@@ -1897,7 +1928,7 @@ mod tests {
     }
 
     #[test]
-    fn advanced_component_policy_hides_xsim_avoids_self_install_and_gates_update() {
+    fn advanced_component_policy_shows_xsim_avoids_self_install_and_gates_update() {
         let all = vec![
             entry("xtoolbox", None, None, vec![], None, false),
             entry("xsim", None, None, vec![], None, false),
@@ -1907,7 +1938,12 @@ mod tests {
         ];
         let visible = advanced_visible_components(&all);
         let ids: Vec<&str> = visible.iter().map(|e| e.component.as_str()).collect();
-        assert_eq!(ids, vec!["xtool", "swift", "xdev", "xtoolbox"]);
+        assert_eq!(ids, vec!["xtool", "swift", "xdev", "xsim", "xtoolbox"]);
+        assert_eq!(
+            advanced_component_action(&all[1], &BTreeSet::new()),
+            Some(AdvancedActionKind::Install),
+            "stable xsim must be installable from Advanced"
+        );
 
         let empty = BTreeSet::new();
         let updatable = BTreeSet::from([String::from("xtool")]);
@@ -1946,7 +1982,7 @@ mod tests {
 
     #[test]
     fn component_copy_contains_no_internal_plumbing_jargon() {
-        for id in ["xtoolbox", "xtool", "swift", "xdev", "future"] {
+        for id in ["xtoolbox", "xtool", "swift", "xdev", "xsim", "future"] {
             let meta = component_display_meta(id);
             assert_ne!(meta.description, "");
             for banned in [
@@ -1967,29 +2003,7 @@ mod tests {
             }
         }
 
-        let linux_probe = base_probe(false);
-        let mac_probe = base_probe(true);
-        let mut prepared = base_snapshot(vec![], vec![]);
-        prepared.prepared_runtimes.push(PreparedRuntimeInfo {
-            id: String::from("ios-26.5"),
-            version: String::from("26.5"),
-            build_version: String::from("23F1"),
-            path: PathBuf::from("/tmp/rt"),
-            prefix_dir: PathBuf::from("/tmp/prefix"),
-        });
         let tokens = CupertinoTokens::dark(crate::theme::cupertino::AccentColor::Blue);
-        let (linux_pill, _, linux_saved_detail, linux_icon_ready) =
-            simulator_env_row_status(Some(&prepared), linux_probe.is_macos, &tokens);
-        assert_eq!(linux_pill, "Saved");
-        assert!(!linux_icon_ready);
-        assert_eq!(linux_saved_detail, "1 simulator runtime(s) saved");
-        assert!(!linux_saved_detail.contains("ready"));
-        let (mac_pill, _, mac_ready_detail, mac_icon_ready) =
-            simulator_env_row_status(Some(&prepared), mac_probe.is_macos, &tokens);
-        assert_eq!(mac_pill, "Ready");
-        assert!(mac_icon_ready);
-        assert_eq!(mac_ready_detail, "1 iOS Simulator runtime(s) ready");
-
         let unverified = hero_copy(
             &OverviewHeroState::Ready {
                 updates_verified: false,
@@ -2003,7 +2017,27 @@ mod tests {
             },
             &tokens,
         );
-        assert!(verified.3.contains("up to date"));
+        assert_eq!(
+            verified.3,
+            "Your iOS Build Tools are up to date, and Xcode is configured."
+        );
+        assert!(!verified.3.contains("Xcode are"));
+        let one_update = hero_copy(
+            &OverviewHeroState::UpdatesAvailable {
+                count: 1,
+                channel: String::from("stable"),
+            },
+            &tokens,
+        );
+        assert_eq!(one_update.3, "1 update ready on the stable channel.");
+        let two_updates = hero_copy(
+            &OverviewHeroState::UpdatesAvailable {
+                count: 2,
+                channel: String::from("nightly"),
+            },
+            &tokens,
+        );
+        assert_eq!(two_updates.3, "2 updates ready on the nightly channel.");
 
         let comp_busy = hero_copy(
             &OverviewHeroState::Installing(HeroInstallKind::Component),
@@ -2015,6 +2049,87 @@ mod tests {
             &tokens,
         );
         assert_eq!(sdk_busy.2, "Configuring Xcode SDK");
+    }
+
+    fn prepared_runtime(id: &str) -> PreparedRuntimeInfo {
+        PreparedRuntimeInfo {
+            id: id.to_owned(),
+            version: String::from("26.5"),
+            build_version: String::from("23F1"),
+            path: PathBuf::from("/tmp/rt"),
+            prefix_dir: PathBuf::from("/tmp/prefix"),
+        }
+    }
+
+    #[test]
+    fn simulator_row_is_ready_with_xsim_and_plural_safe_everywhere() {
+        let tokens = CupertinoTokens::dark(crate::theme::cupertino::AccentColor::Blue);
+        let mut prepared = base_snapshot(vec![], vec![]);
+        prepared
+            .prepared_runtimes
+            .push(prepared_runtime("ios-26.5"));
+
+        let (linux_pill, _, linux_detail, linux_ready) =
+            simulator_env_row_status(Some(&prepared), false, &tokens);
+        assert_eq!(linux_pill, "Saved", "no xsim installed yet");
+        assert!(!linux_ready);
+        assert_eq!(linux_detail, "1 saved runtime");
+        assert!(!linux_detail.contains("ready"));
+
+        let (mac_pill, _, mac_detail, mac_ready) =
+            simulator_env_row_status(Some(&prepared), true, &tokens);
+        assert_eq!(mac_pill, "Ready");
+        assert!(mac_ready);
+        assert_eq!(mac_detail, "1 iOS Simulator runtime ready");
+
+        let mut with_xsim = base_snapshot(
+            vec![entry(
+                "xsim",
+                Some("0.2.0"),
+                None,
+                vec!["0.2.0"],
+                None,
+                false,
+            )],
+            vec![],
+        );
+        with_xsim
+            .prepared_runtimes
+            .push(prepared_runtime("ios-26.5"));
+        let (pill, color, detail, ready) =
+            simulator_env_row_status(Some(&with_xsim), false, &tokens);
+        assert_eq!(pill, "Ready");
+        assert_eq!(color, tokens.ok);
+        assert!(ready, "ready row renders Open Simulators");
+        assert_eq!(detail, "1 prepared runtime ready");
+
+        with_xsim
+            .prepared_runtimes
+            .push(prepared_runtime("ios-18.4"));
+        let (_, _, two_detail, _) = simulator_env_row_status(Some(&with_xsim), false, &tokens);
+        assert_eq!(two_detail, "2 prepared runtimes ready");
+        prepared
+            .prepared_runtimes
+            .push(prepared_runtime("ios-18.4"));
+        let (_, _, saved_two, _) = simulator_env_row_status(Some(&prepared), false, &tokens);
+        assert_eq!(saved_two, "2 saved runtimes");
+
+        let empty_xsim = base_snapshot(
+            vec![entry(
+                "xsim",
+                Some("0.2.0"),
+                None,
+                vec!["0.2.0"],
+                None,
+                false,
+            )],
+            vec![],
+        );
+        let (empty_pill, _, _, empty_ready) =
+            simulator_env_row_status(Some(&empty_xsim), false, &tokens);
+        assert_eq!(empty_pill, "Optional", "xsim without runtimes is not ready");
+        assert!(!empty_ready);
+        assert_eq!(plural_word(0, "update", "updates"), "updates");
     }
 
     #[test]

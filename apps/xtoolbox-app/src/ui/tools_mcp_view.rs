@@ -1,10 +1,12 @@
-//! Cupertino **Settings / Tools & MCP** page: stdio MCP client config, loopback
-//! Browser Hub commands, live `schema.list` tool catalog, `.ips` crash log
-//! symbolication (`symbolicate`), live USB/`usbmuxd` + LLDB readiness (`device.usb`),
-//! and live host diagnostics (`doctor`).
+//! Cupertino **Settings / Tools & MCP** page: `Command Line` toggles for the
+//! `xdev`, `xsim`, and direct toolchain commands, stdio MCP client config,
+//! loopback Browser Hub commands, live `schema.list` tool catalog, `.ips` crash
+//! log symbolication (`symbolicate`), live USB/`usbmuxd` + LLDB readiness
+//! (`device.usb`), and live host diagnostics (`doctor`).
 
 use std::path::{Path, PathBuf};
 
+use gpui_kit::component::switch::Switch;
 use gpui_kit::{
     AnyElement, ClipboardItem, Div, FontWeight, Hsla, PathPromptOptions, SharedString, Window, div,
     prelude::*, px,
@@ -16,8 +18,8 @@ use xtoolbox_core::doctor::{CheckStatus, DoctorCheck, DoctorReport};
 use xtoolbox_core::hub::DEFAULT_HUB_BIND;
 
 use crate::daemon::{
-    DaemonConnectionState, SYMBOLICATE_BINARIES_MAX, SchemaCommandSummary, ToolsSnapshotPayload,
-    validate_ips_report_path, validate_macho_binary_path,
+    DaemonConnectionState, DaemonShellSnapshot, SYMBOLICATE_BINARIES_MAX, SchemaCommandSummary,
+    ToolsSnapshotPayload, validate_ips_report_path, validate_macho_binary_path,
 };
 use crate::setup_flow::should_show_resume_setup_banner;
 use crate::theme::cupertino::CupertinoTokens;
@@ -25,14 +27,47 @@ use crate::theme::icons::AppIcon;
 use crate::ui::cupertino_controls::{
     CupertinoButtonLabel, CupertinoButtonSize, CupertinoButtonVariant, command_drawer_well,
     cupertino_button, cupertino_inline_error, cupertino_pill, cupertino_segment_button,
-    cupertino_segmented_bar, cupertino_settings_group, cupertino_settings_row, metadata_row,
-    mono_code_chip, section_heading,
+    cupertino_segmented_bar, cupertino_settings_group, cupertino_settings_row,
+    cupertino_settings_row_custom, metadata_row, mono_code_chip, section_heading,
 };
 use crate::ui::shell_view::{AppShellWindow, should_apply_generation};
 use crate::ui::upload_sign_view::shell_quote_arg;
 
 const BACKTRACE_PREVIEW_FRAMES_MAX: usize = 40;
+
+/// Plain-English copy for the `xdev` command toggle in **Command Line**.
+const XDEV_SHIM_SPEC: NamedShimSpec = NamedShimSpec {
+    name: "xdev",
+    title: "xdev command",
+    desc_prefix: "Make xdev available in Terminal in ",
+    switch_id: "toggle-xdev-shim",
+    a11y_label: "Toggle xdev command",
+};
+
+/// Plain-English copy for the `xsim` command toggle in **Command Line**.
+const XSIM_SHIM_SPEC: NamedShimSpec = NamedShimSpec {
+    name: "xsim",
+    title: "xsim command",
+    desc_prefix: "Make xsim simulator CLI available in ",
+    switch_id: "toggle-xsim-shim",
+    a11y_label: "Toggle xsim command",
+};
+
+const BARE_SHIMS_TITLE: &str = "Direct toolchain commands";
+const BARE_SHIMS_DESC_PREFIX: &str = "Make xtool, swift, and simctl available directly in ";
+const BARE_SHIMS_A11Y_LABEL: &str = "Toggle direct toolchain commands";
+
+/// Static copy and identifiers for a named command toggle row.
+#[derive(Clone, Copy)]
+struct NamedShimSpec {
+    name: &'static str,
+    title: &'static str,
+    desc_prefix: &'static str,
+    switch_id: &'static str,
+    a11y_label: &'static str,
+}
 const DIGEST_PREFIX_CHARS: usize = 16;
+const TAILNET_ADDRESS_PLACEHOLDER: &str = "<device-tailscale-ip>";
 
 /// Active background operation owned by the **Tools & MCP** page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -384,19 +419,95 @@ impl AppShellWindow {
             this.child(self.render_resume_setup_banner(tokens, cx))
         });
 
+        let command_line = self.render_command_line_section(tokens, cx);
         match &self.daemon_state {
-            DaemonConnectionState::Connecting => {
-                page.child(render_tools_service_card(None, tokens, cx))
-            }
-            DaemonConnectionState::Offline(err) => {
-                page.child(render_tools_service_card(Some(err.as_str()), tokens, cx))
-            }
+            DaemonConnectionState::Connecting => page
+                .child(render_tools_service_card(false, tokens, cx))
+                .child(command_line),
+            DaemonConnectionState::Offline(_) => page
+                .child(render_tools_service_card(true, tokens, cx))
+                .child(command_line),
             DaemonConnectionState::Connected(snap) => page
+                .child(command_line)
                 .child(self.render_mcp_and_hub_section(tokens, cx))
                 .child(self.render_symbolicator_section(tokens, cx))
                 .child(self.render_device_lldb_section(tokens, cx))
-                .child(self.render_host_diagnostics_section(&snap.doctor, tokens, cx)),
+                .child(self.render_host_diagnostics_section(snap, tokens, cx)),
         }
+    }
+
+    fn render_command_line_section(
+        &self,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(section_heading("Command Line", tokens))
+            .child(
+                cupertino_settings_group(tokens)
+                    .child(self.render_named_shim_row(
+                        XDEV_SHIM_SPEC,
+                        self.shims.xdev_enabled,
+                        tokens,
+                        cx,
+                    ))
+                    .child(self.render_named_shim_row(
+                        XSIM_SHIM_SPEC,
+                        self.shims.xsim_enabled,
+                        tokens,
+                        cx,
+                    ))
+                    .child(self.render_bare_shims_row(tokens, cx)),
+            )
+    }
+
+    fn render_named_shim_row(
+        &self,
+        spec: NamedShimSpec,
+        checked: bool,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let bin_display = self.shims.bin_dir.display().to_string();
+        let suffix = format!("/{}", spec.name);
+        let desc = format_shim_desc(
+            spec.desc_prefix,
+            &bin_display,
+            &suffix,
+            &self.typography.mono_family,
+            tokens,
+        );
+        let shim_name = spec.name;
+        let control = Switch::new(spec.switch_id)
+            .checked(checked)
+            .accessibility_label(spec.a11y_label)
+            .on_change(cx.listener(move |this, checked: &bool, window, cx| {
+                this.toggle_named_shim(shim_name, *checked, window, cx);
+            }))
+            .into_any_element();
+        cupertino_settings_row_custom(spec.title, desc, control, true, tokens)
+    }
+
+    fn render_bare_shims_row(&self, tokens: &CupertinoTokens, cx: &mut Context<'_, Self>) -> Div {
+        let bin_display = self.shims.bin_dir.display().to_string();
+        let desc = format_shim_desc(
+            BARE_SHIMS_DESC_PREFIX,
+            &bin_display,
+            "",
+            &self.typography.mono_family,
+            tokens,
+        );
+        let control = Switch::new("toggle-bare-shims")
+            .checked(self.shims.bare_shims_enabled)
+            .accessibility_label(BARE_SHIMS_A11Y_LABEL)
+            .on_change(cx.listener(|this, checked: &bool, window, cx| {
+                this.toggle_bare_shims(*checked, window, cx);
+            }))
+            .into_any_element();
+        cupertino_settings_row_custom(BARE_SHIMS_TITLE, desc, control, false, tokens)
     }
 
     fn render_mcp_and_hub_section(
@@ -503,13 +614,10 @@ impl AppShellWindow {
         let any_busy = self.tools_ui.busy.is_some();
         let expanded = self.tools_ui.catalog_disclosure == CatalogDisclosure::Expanded;
         let status_subtitle = match self.tools_ui.snapshot.as_ref().map(|snap| &snap.schema) {
-            None => String::from("Loading unified CLI, RPC, and MCP tool catalog…"),
+            None => String::from("Loading available tools…"),
             Some(Ok(schema)) => {
                 let word = if schema.count == 1 { "tool" } else { "tools" };
-                format!(
-                    "{} {word} registered · schema v{}",
-                    schema.count, schema.schema_version
-                )
+                format!("{} {word} available to AI agents", schema.count)
             }
             Some(Err(err)) => format!("Could not load schema catalog: {err}"),
         };
@@ -586,7 +694,7 @@ impl AppShellWindow {
         match self.tools_ui.snapshot.as_ref().map(|snap| &snap.schema) {
             None => container.child(metadata_row(
                 "Catalog",
-                "Waiting for schema.list response…",
+                "Loading available tools…",
                 false,
                 tokens,
             )),
@@ -658,7 +766,7 @@ impl AppShellWindow {
             ))
             .child(cupertino_settings_row(
                 "Local symbolication",
-                "Resolves Mach-O LC_SYMTAB symbols locally (.dSYM DWARF source lines are post-v1)",
+                "Resolves symbols from Mach-O binaries locally; dSYM source-line mapping is not supported yet",
                 render_symbolicate_cta(running, busy || !has_ips, tokens, cx).into_any_element(),
                 true,
                 tokens,
@@ -721,7 +829,9 @@ impl AppShellWindow {
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
-        let device_cmd = build_device_cli_snippet(self.tools_ui.device_cli_mode);
+        let is_macos = self.setup_ui.host_probe.is_macos;
+        let device_mode = effective_device_cli_mode(self.tools_ui.device_cli_mode, is_macos);
+        let device_cmd = build_device_cli_snippet(device_mode);
         let body = match self.tools_ui.snapshot.as_ref().map(|snap| &snap.usb) {
             None => div().px_4().child(metadata_row(
                 "USB Status",
@@ -738,22 +848,19 @@ impl AppShellWindow {
                     self.icons.icon(AppIcon::Error, true),
                     tokens,
                 )),
-            Some(Ok(usb)) => {
-                render_usb_readiness_block(usb, self.setup_ui.host_probe.is_macos, tokens)
-            }
+            Some(Ok(usb)) => render_usb_readiness_block(usb, is_macos, tokens),
         };
 
         let group = cupertino_settings_group(tokens)
             .child(body)
             .child(cupertino_settings_row(
                 "Device & debugger CLI",
-                "Prepare Linux LLDB shadow tree or inspect plan-only USB/Tailnet deployment steps",
-                render_device_mode_bar(self.tools_ui.device_cli_mode, tokens, cx)
-                    .into_any_element(),
+                device_cli_row_description(is_macos),
+                render_device_mode_bar(device_mode, is_macos, tokens, cx).into_any_element(),
                 false,
                 tokens,
             ))
-            .child(self.render_device_command_well(device_cmd, tokens, cx));
+            .child(self.render_device_command_well(device_mode, device_cmd, tokens, cx));
 
         div()
             .flex()
@@ -765,11 +872,12 @@ impl AppShellWindow {
 
     fn render_device_command_well(
         &self,
+        device_mode: DeviceCliMode,
         device_cmd: String,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
-        let hint = device_cli_hint(self.tools_ui.device_cli_mode);
+        let hint = device_cli_hint(device_mode);
         div()
             .flex()
             .flex_col()
@@ -805,10 +913,11 @@ impl AppShellWindow {
 
     fn render_host_diagnostics_section(
         &self,
-        fallback_doctor: &DoctorReport,
+        snap: &DaemonShellSnapshot,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
+        let fallback_doctor = &snap.doctor;
         let doctor_err = self
             .tools_ui
             .snapshot
@@ -820,11 +929,19 @@ impl AppShellWindow {
             .as_ref()
             .and_then(|snap| snap.doctor.as_ref().ok())
             .unwrap_or(fallback_doctor);
-        let header_controls = self.render_doctor_header_controls(report, tokens, cx);
+        let report_text = format_doctor_report_text(
+            report,
+            &DoctorReportContext {
+                desktop_version: env!("CARGO_PKG_VERSION"),
+                cli_version: &snap.status.version,
+                data_dir: self.launch.paths.data_dir(),
+            },
+        );
+        let header_controls = self.render_doctor_header_controls(report_text, tokens, cx);
 
         let mut group = cupertino_settings_group(tokens).child(cupertino_settings_row(
             "Host target",
-            &format!("{} ({})", report.os, report.arch),
+            &format_host_target(&report.os, &report.arch),
             header_controls.into_any_element(),
             true,
             tokens,
@@ -866,7 +983,7 @@ impl AppShellWindow {
 
     fn render_doctor_header_controls(
         &self,
-        report: &DoctorReport,
+        report_text: String,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
@@ -883,7 +1000,7 @@ impl AppShellWindow {
                     label: "Copy Report",
                     toast_title: "Host Diagnostics",
                     toast_message: "Copied diagnostic report to clipboard.",
-                    value: format_doctor_report_text(report),
+                    value: report_text,
                     disabled: false,
                 },
                 tokens,
@@ -912,17 +1029,11 @@ impl AppShellWindow {
 }
 
 fn render_tools_service_card(
-    offline_err: Option<&str>,
+    offline: bool,
     tokens: &CupertinoTokens,
     cx: &mut Context<'_, AppShellWindow>,
 ) -> Div {
-    let (title, detail) = match offline_err {
-        Some(err) => ("Background Service Unavailable", err.to_owned()),
-        None => (
-            "Connecting to Background Service…",
-            String::from("Waiting for the local service before loading developer tools and MCP."),
-        ),
-    };
+    let (title, detail) = tools_service_card_copy(offline);
     cupertino_settings_group(tokens).child(
         div()
             .flex()
@@ -952,7 +1063,7 @@ fn render_tools_service_card(
                             .child(detail),
                     ),
             )
-            .when(offline_err.is_some(), |this| {
+            .when(offline, |this| {
                 this.child(
                     cupertino_button(
                         "tools-service-retry",
@@ -1384,7 +1495,7 @@ fn render_usb_readiness_block(
                 .gap_2()
                 .child(cupertino_pill(pill_label, pill_color, tokens))
                 .child(cupertino_pill(
-                    format!("Mode: {}", format_usb_mode_label(&usb.mode)),
+                    format_usb_mode_label(&usb.mode),
                     tokens.label_secondary,
                     tokens,
                 )),
@@ -1400,7 +1511,7 @@ fn render_usb_readiness_block(
     }
 
     let subcopy = if is_macos {
-        "macOS ships native CoreDevice/usbmuxd and Xcode LLDB support; Linux hosts can generate an isolated LLDB shadow tree below."
+        "macOS includes native device support and Xcode's LLDB debugger. Copy a deployment plan command below for USB or Tailscale devices."
     } else {
         usb.ios26_wireless_limitation.as_str()
     };
@@ -1426,19 +1537,12 @@ fn render_usb_readiness_block(
 
 fn render_device_mode_bar(
     current: DeviceCliMode,
+    is_macos: bool,
     tokens: &CupertinoTokens,
     cx: &mut Context<'_, AppShellWindow>,
 ) -> Div {
     let mut bar = cupertino_segmented_bar(tokens);
-    for (id, label, mode) in [
-        ("tools-dev-lldb", "LLDB Shadow", DeviceCliMode::LldbShadow),
-        ("tools-dev-usb", "USB Plan", DeviceCliMode::UsbPlan),
-        (
-            "tools-dev-tailnet",
-            "Tailnet Plan",
-            DeviceCliMode::TailnetPlan,
-        ),
-    ] {
+    for (id, label, mode) in device_cli_mode_options(is_macos) {
         let active = current == mode;
         bar = bar.child(
             cupertino_segment_button(id, label, active, tokens).when(!active, |btn| {
@@ -1609,7 +1713,9 @@ pub(crate) fn build_device_cli_snippet(mode: DeviceCliMode) -> String {
     match mode {
         DeviceCliMode::LldbShadow => String::from("xtoolbox lldb-setup --json"),
         DeviceCliMode::UsbPlan => String::from("xtoolbox device usb --json"),
-        DeviceCliMode::TailnetPlan => String::from("xtoolbox device tailnet 100.64.0.2 --json"),
+        DeviceCliMode::TailnetPlan => {
+            format!("xtoolbox device tailnet {TAILNET_ADDRESS_PLACEHOLDER} --json")
+        }
     }
 }
 
@@ -1723,7 +1829,7 @@ pub(crate) fn format_symbolicated_frame_line(frame: &SymbolicatedFrame) -> Strin
 #[must_use]
 pub(crate) fn format_usb_mode_label(raw_mode: &str) -> String {
     match raw_mode {
-        "plan_only" => String::from("Plan Only"),
+        "plan_only" => String::from("Prepare Deployment Plan"),
         other => other.to_owned(),
     }
 }
@@ -1754,20 +1860,39 @@ pub(crate) const fn hub_cli_hint(mode: HubCliMode) -> Option<&'static str> {
 #[must_use]
 pub(crate) const fn device_cli_hint(mode: DeviceCliMode) -> Option<&'static str> {
     match mode {
-        DeviceCliMode::TailnetPlan => {
-            Some("Replace 100.64.0.2 with your iOS device's Tailnet address.")
-        }
+        DeviceCliMode::TailnetPlan => Some(
+            "Replace <device-tailscale-ip> with your iOS device's Tailscale address before running.",
+        ),
         DeviceCliMode::LldbShadow | DeviceCliMode::UsbPlan => None,
     }
 }
 
+/// Desktop and data-folder context included in the copyable host diagnostic report.
+pub(crate) struct DoctorReportContext<'a> {
+    /// Desktop app version (`CARGO_PKG_VERSION`).
+    pub desktop_version: &'a str,
+    /// Connected `xtoolbox CLI` background service version.
+    pub cli_version: &'a str,
+    /// Active `xtoolbox` data directory.
+    pub data_dir: &'a Path,
+}
+
 /// Formats a complete copyable plain-text host diagnostic report from `doctor`.
 #[must_use]
-pub(crate) fn format_doctor_report_text(report: &DoctorReport) -> String {
-    let mut lines = vec![format!(
-        "xtoolbox host diagnostics ({}/{})",
-        report.os, report.arch
-    )];
+pub(crate) fn format_doctor_report_text(
+    report: &DoctorReport,
+    context: &DoctorReportContext<'_>,
+) -> String {
+    let mut lines = vec![
+        String::from("xtoolbox host diagnostics"),
+        format!("Desktop Version: {}", context.desktop_version),
+        format!("xtoolbox CLI Version: {}", context.cli_version),
+        format!("Data Directory: {}", context.data_dir.display()),
+        format!(
+            "Host Target: {}",
+            format_host_target(&report.os, &report.arch)
+        ),
+    ];
     for check in &report.checks {
         let tag = match check.status {
             CheckStatus::Ok => "OK",
@@ -1780,6 +1905,73 @@ pub(crate) fn format_doctor_report_text(report: &DoctorReport) -> String {
         ));
     }
     lines.join("\n")
+}
+
+/// Formats a `doctor` OS/arch pair as a human-readable host target (`Linux (x86_64)`).
+#[must_use]
+pub(crate) fn format_host_target(os: &str, arch: &str) -> String {
+    let os_label = match os {
+        "linux" => "Linux",
+        "macos" => "macOS",
+        other => other,
+    };
+    format!("{os_label} ({arch})")
+}
+
+/// Returns the title and detail shown while the background service is connecting or offline.
+///
+/// The offline copy never echoes the raw connection error, which can contain local socket paths.
+#[must_use]
+pub(crate) const fn tools_service_card_copy(offline: bool) -> (&'static str, &'static str) {
+    if offline {
+        (
+            "Background Service Unavailable",
+            "Connect the background service to run host diagnostics and view connected tools.",
+        )
+    } else {
+        (
+            "Connecting to Background Service…",
+            "Waiting for the local service before loading developer tools and MCP.",
+        )
+    }
+}
+
+/// Returns the device CLI modes offered on this host; LLDB debug helpers are Linux-only.
+#[must_use]
+pub(crate) fn device_cli_mode_options(
+    is_macos: bool,
+) -> Vec<(&'static str, &'static str, DeviceCliMode)> {
+    let mut options = Vec::with_capacity(3);
+    if !is_macos {
+        options.push(("tools-dev-lldb", "LLDB Helpers", DeviceCliMode::LldbShadow));
+    }
+    options.push(("tools-dev-usb", "USB Plan", DeviceCliMode::UsbPlan));
+    options.push((
+        "tools-dev-tailnet",
+        "Tailnet Plan",
+        DeviceCliMode::TailnetPlan,
+    ));
+    options
+}
+
+/// Maps a stored device CLI mode to one offered on this host (never LLDB helpers on macOS).
+#[must_use]
+pub(crate) fn effective_device_cli_mode(mode: DeviceCliMode, is_macos: bool) -> DeviceCliMode {
+    if is_macos && mode == DeviceCliMode::LldbShadow {
+        DeviceCliMode::UsbPlan
+    } else {
+        mode
+    }
+}
+
+/// Returns the host-appropriate description for the device & debugger CLI row.
+#[must_use]
+pub(crate) const fn device_cli_row_description(is_macos: bool) -> &'static str {
+    if is_macos {
+        "Prepare deployment plan steps for USB or Tailscale devices"
+    } else {
+        "Set up LLDB debug helpers or prepare deployment plan steps for USB or Tailscale devices"
+    }
 }
 
 fn format_binaries_summary(binaries: &[PathBuf]) -> String {
@@ -1815,6 +2007,36 @@ fn short_uuid_prefix(raw: &str) -> String {
         let prefix: String = trimmed.chars().take(DIGEST_PREFIX_CHARS).collect();
         format!("{prefix}…")
     }
+}
+
+fn format_shim_desc(
+    prefix: &str,
+    bin_dir: &str,
+    suffix: &str,
+    mono_font: &SharedString,
+    tokens: &CupertinoTokens,
+) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .flex_wrap()
+        .min_w_0()
+        .text_size(px(12.))
+        .text_color(tokens.label_secondary)
+        .child(prefix.to_owned())
+        .child(
+            div()
+                .min_w_0()
+                .font(crate::ui::cupertino_controls::tabular_font(
+                    mono_font.clone(),
+                    FontWeight::NORMAL,
+                ))
+                .text_size(px(11.5))
+                .text_color(tokens.label)
+                .child(format!("{bin_dir}{suffix}")),
+        )
+        .into_any_element()
 }
 
 fn render_mcp_config_preview(
@@ -1861,7 +2083,6 @@ mod tests {
             build_hub_cli_snippet(HubCliMode::TokenAuth),
             build_device_cli_snippet(DeviceCliMode::LldbShadow),
             build_device_cli_snippet(DeviceCliMode::UsbPlan),
-            build_device_cli_snippet(DeviceCliMode::TailnetPlan),
             build_symbolicate_cli_snippet(None, &[]),
             build_symbolicate_cli_snippet(
                 Some(Path::new("/tmp/My Crash.ips")),
@@ -1873,7 +2094,101 @@ mod tests {
             assert!(!snippet.contains('\u{FFFD}'));
         }
         assert!(build_hub_cli_snippet(HubCliMode::TokenAuth).contains("--token-env"));
-        assert!(build_device_cli_snippet(DeviceCliMode::TailnetPlan).contains("100.64.0.2"));
+        let tailnet = build_device_cli_snippet(DeviceCliMode::TailnetPlan);
+        assert_eq!(
+            tailnet,
+            "xtoolbox device tailnet <device-tailscale-ip> --json"
+        );
+        assert!(!tailnet.contains("100.64."));
+        let hint = device_cli_hint(DeviceCliMode::TailnetPlan).unwrap();
+        assert!(hint.contains(TAILNET_ADDRESS_PLACEHOLDER));
+        assert_eq!(device_cli_hint(DeviceCliMode::UsbPlan), None);
+    }
+
+    #[test]
+    fn device_cli_modes_hide_linux_lldb_helpers_on_macos_and_avoid_jargon() {
+        let mac: Vec<DeviceCliMode> = device_cli_mode_options(true)
+            .into_iter()
+            .map(|(_, _, mode)| mode)
+            .collect();
+        assert_eq!(
+            mac,
+            vec![DeviceCliMode::UsbPlan, DeviceCliMode::TailnetPlan]
+        );
+        let linux = device_cli_mode_options(false);
+        assert_eq!(linux.len(), 3);
+        assert_eq!(linux[0].1, "LLDB Helpers");
+        assert_eq!(
+            effective_device_cli_mode(DeviceCliMode::LldbShadow, true),
+            DeviceCliMode::UsbPlan
+        );
+        assert_eq!(
+            effective_device_cli_mode(DeviceCliMode::LldbShadow, false),
+            DeviceCliMode::LldbShadow
+        );
+        assert_eq!(
+            effective_device_cli_mode(DeviceCliMode::TailnetPlan, true),
+            DeviceCliMode::TailnetPlan
+        );
+        for is_macos in [true, false] {
+            let desc = device_cli_row_description(is_macos);
+            assert!(desc.contains("deployment plan steps"));
+            for banned in ["shadow", "plan-only", "Plan Only"] {
+                assert!(!desc.contains(banned), "device copy leaked '{banned}'");
+            }
+            for (_, label, _) in device_cli_mode_options(is_macos) {
+                assert!(!label.contains("Shadow"));
+            }
+        }
+        assert!(!device_cli_row_description(true).contains("LLDB"));
+    }
+
+    #[test]
+    fn command_line_copy_is_plain_english_with_stable_switch_ids() {
+        assert_eq!(XDEV_SHIM_SPEC.switch_id, "toggle-xdev-shim");
+        assert_eq!(XSIM_SHIM_SPEC.switch_id, "toggle-xsim-shim");
+        assert_eq!(XDEV_SHIM_SPEC.title, "xdev command");
+        assert_eq!(XSIM_SHIM_SPEC.title, "xsim command");
+        assert_eq!(
+            XDEV_SHIM_SPEC.desc_prefix,
+            "Make xdev available in Terminal in "
+        );
+        assert_eq!(
+            XSIM_SHIM_SPEC.desc_prefix,
+            "Make xsim simulator CLI available in "
+        );
+        assert_eq!(BARE_SHIMS_TITLE, "Direct toolchain commands");
+        for copy in [
+            XDEV_SHIM_SPEC.title,
+            XDEV_SHIM_SPEC.desc_prefix,
+            XDEV_SHIM_SPEC.a11y_label,
+            XSIM_SHIM_SPEC.title,
+            XSIM_SHIM_SPEC.desc_prefix,
+            XSIM_SHIM_SPEC.a11y_label,
+            BARE_SHIMS_TITLE,
+            BARE_SHIMS_DESC_PREFIX,
+            BARE_SHIMS_A11Y_LABEL,
+        ] {
+            let lower = copy.to_ascii_lowercase();
+            for banned in ["sibling", "bare", "shim", "symlink"] {
+                assert!(!lower.contains(banned), "'{copy}' leaked '{banned}'");
+            }
+        }
+    }
+
+    #[test]
+    fn offline_service_copy_never_echoes_raw_socket_errors() {
+        let (title, detail) = tools_service_card_copy(true);
+        assert_eq!(title, "Background Service Unavailable");
+        assert_eq!(
+            detail,
+            "Connect the background service to run host diagnostics and view connected tools."
+        );
+        for banned in ["rpc.sock", "STATE", "/", "os error"] {
+            assert!(!detail.contains(banned));
+        }
+        let (connecting, _) = tools_service_card_copy(false);
+        assert!(connecting.starts_with("Connecting"));
     }
 
     #[cfg(unix)]
@@ -2013,7 +2328,11 @@ mod tests {
         assert_eq!(state.binary_paths.len(), 1);
         assert_eq!(state.schema_filter, SchemaCategoryFilter::Simulator);
 
-        assert_eq!(format_usb_mode_label("plan_only"), "Plan Only");
+        assert_eq!(
+            format_usb_mode_label("plan_only"),
+            "Prepare Deployment Plan"
+        );
+        assert_eq!(format_usb_mode_label("usb"), "usb");
         assert_eq!(
             sanitize_catalog_summary("Stop RPC daemon"),
             "Stop RPC background service"
@@ -2031,6 +2350,20 @@ mod tests {
                 detail: String::from("ok"),
             }],
         };
-        assert!(format_doctor_report_text(&doc).contains("[WARN] fuse: /dev/fuse present"));
+        let text = format_doctor_report_text(
+            &doc,
+            &DoctorReportContext {
+                desktop_version: "0.3.0",
+                cli_version: "0.3.1",
+                data_dir: Path::new("/tmp/xtoolbox-data"),
+            },
+        );
+        assert!(text.contains("[WARN] fuse: /dev/fuse present"));
+        assert!(text.contains("Desktop Version: 0.3.0"));
+        assert!(text.contains("xtoolbox CLI Version: 0.3.1"));
+        assert!(text.contains("Data Directory: /tmp/xtoolbox-data"));
+        assert!(text.contains("Host Target: Linux (x86_64)"));
+        assert_eq!(format_host_target("macos", "aarch64"), "macOS (aarch64)");
+        assert_eq!(format_host_target("freebsd", "x86_64"), "freebsd (x86_64)");
     }
 }

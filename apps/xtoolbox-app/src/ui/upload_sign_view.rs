@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use gpui_kit::{
-    AnyElement, ClipboardItem, Div, FontWeight, Hsla, PathPromptOptions, SharedString, Window, div,
+    AnyElement, ClipboardItem, Div, FontWeight, PathPromptOptions, SharedString, Window, div,
     prelude::*, px,
 };
 
@@ -372,12 +372,13 @@ impl AppShellWindow {
 
         match &self.daemon_state {
             DaemonConnectionState::Connecting => {
-                page.child(render_upload_service_card(None, tokens, cx))
+                page.child(render_upload_service_card(false, tokens, cx))
             }
-            DaemonConnectionState::Offline(err) => {
-                page.child(render_upload_service_card(Some(err.as_str()), tokens, cx))
+            DaemonConnectionState::Offline(_) => {
+                page.child(render_upload_service_card(true, tokens, cx))
             }
             DaemonConnectionState::Connected(_) => page
+                .child(render_upload_sign_intro(tokens))
                 .child(self.render_upload_preflight_section(tokens, cx))
                 .child(self.render_upload_command_card(tokens, cx))
                 .child(self.render_sign_verify_section(tokens, cx)),
@@ -572,21 +573,10 @@ impl AppShellWindow {
                     .text_size(px(12.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(tokens.label)
-                    .child("Background Service Environment"),
+                    .child("Upload credentials"),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(readiness_pill("Team API Key", auth.team_api_key, tokens))
-                    .child(readiness_pill(
-                        "Individual API Key",
-                        auth.individual_api_key,
-                        tokens,
-                    ))
-                    .child(readiness_pill("Service iris", auth.iris_session, tokens))
+                render_service_credential_pills(auth, tokens)
                     .child(render_keyring_readiness_pill(apple_status, tokens)),
             )
             .child(
@@ -638,8 +628,8 @@ impl AppShellWindow {
                 tokens,
             ))
             .child(cupertino_settings_row(
-                "Processing poll",
-                "Wait for App Store Connect build processing after commit",
+                "Wait for App Store processing",
+                "Keep the command running until App Store Connect finishes processing the build",
                 render_wait_mode_bar(self.upload_ui.wait_mode, tokens, cx).into_any_element(),
                 true,
                 tokens,
@@ -702,6 +692,10 @@ impl AppShellWindow {
             display_filename,
         );
         let (drawer_cmd, copy_spec) = self.sign_verify_cli_drawer_spec();
+        let target_note = sign_cli_target_note(
+            self.upload_ui.verify_path.as_deref(),
+            self.upload_ui.sign_cli_mode,
+        );
         let sign_copy_btn = copy_clipboard_button(copy_spec, tokens, cx);
         let actions = self.render_sign_verify_actions(busy, has_target, tokens, cx);
 
@@ -726,12 +720,29 @@ impl AppShellWindow {
                 true,
                 tokens,
             ))
-            .child(div().px_4().py(px(12.)).child(command_drawer_well(
-                drawer_cmd,
-                self.typography.mono_family.clone(),
-                sign_copy_btn,
-                tokens,
-            )));
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .px_4()
+                    .py(px(12.))
+                    .child(command_drawer_well(
+                        drawer_cmd,
+                        self.typography.mono_family.clone(),
+                        sign_copy_btn,
+                        tokens,
+                    ))
+                    .when_some(target_note, |this, note| {
+                        this.child(
+                            div()
+                                .text_size(px(11.5))
+                                .line_height(px(16.))
+                                .text_color(tokens.warn)
+                                .child(note),
+                        )
+                    }),
+            );
 
         div()
             .flex()
@@ -921,8 +932,9 @@ fn render_verified_app_block(
         .child(metadata_row(
             "Sealed Resources",
             format!(
-                "{} {file_word} · {} SuperBlob bytes",
-                report.sealed_resource_count, report.superblob_bytes
+                "{} {file_word} · Code signature ({})",
+                report.sealed_resource_count,
+                format_artifact_bytes(report.superblob_bytes)
             ),
             true,
             tokens,
@@ -961,17 +973,11 @@ fn copy_clipboard_button(
 }
 
 fn render_upload_service_card(
-    offline_err: Option<&str>,
+    offline: bool,
     tokens: &CupertinoTokens,
     cx: &mut Context<'_, AppShellWindow>,
 ) -> Div {
-    let (title, detail) = match offline_err {
-        Some(err) => ("Background Service Unavailable", err.to_owned()),
-        None => (
-            "Connecting to Background Service…",
-            String::from("Waiting for the local service before running upload or signing checks."),
-        ),
-    };
+    let (title, detail) = upload_service_card_copy(offline);
     cupertino_settings_group(tokens).child(
         div()
             .flex()
@@ -1001,7 +1007,7 @@ fn render_upload_service_card(
                             .child(detail),
                     ),
             )
-            .when(offline_err.is_some(), |this| {
+            .when(offline, |this| {
                 this.child(
                     cupertino_button(
                         "upload-service-retry",
@@ -1185,7 +1191,7 @@ fn render_ipa_artifact_pills(
     tokens: &CupertinoTokens,
 ) -> Div {
     let sig_pill = if ipa.has_code_signature {
-        cupertino_pill("_CodeSignature Present", tokens.ok, tokens)
+        cupertino_pill("Code Signature Present", tokens.ok, tokens)
     } else {
         cupertino_pill("No Code Signature", tokens.warn, tokens)
     };
@@ -1259,12 +1265,93 @@ fn render_ipa_archive_inspection_block(ipa: &IpaInspectSummary, tokens: &Cuperti
         .child(render_ipa_artifact_pills(ipa, false, tokens))
 }
 
-fn readiness_pill(label: &str, readiness: CredentialReadiness, tokens: &CupertinoTokens) -> Div {
-    let (suffix, color): (&str, Hsla) = match readiness {
-        CredentialReadiness::Ready => ("Env Present", tokens.ok),
-        CredentialReadiness::NotConfigured => ("Not in Service Env", tokens.label_secondary),
-    };
-    cupertino_pill(format!("{label} · {suffix}"), color, tokens)
+fn render_service_credential_pills(auth: &UploadAuthReadiness, tokens: &CupertinoTokens) -> Div {
+    let detected = detected_service_credential_labels(auth);
+    let mut row = div().flex().flex_wrap().items_center().gap_2();
+    if detected.is_empty() {
+        row = row.child(cupertino_pill(
+            CREDENTIALS_AT_UPLOAD_PILL,
+            tokens.label_secondary,
+            tokens,
+        ));
+    }
+    for label in detected {
+        row = row.child(cupertino_pill(
+            format!("{label} · Detected"),
+            tokens.ok,
+            tokens,
+        ));
+    }
+    row
+}
+
+/// Neutral pill shown when the background service environment holds no upload credentials.
+const CREDENTIALS_AT_UPLOAD_PILL: &str = "Credentials read when you run the command";
+
+/// Returns user-facing labels for credential kinds detected in the background service environment.
+#[must_use]
+pub(crate) fn detected_service_credential_labels(auth: &UploadAuthReadiness) -> Vec<&'static str> {
+    let mut labels = Vec::with_capacity(3);
+    for (label, readiness) in [
+        ("Team API Key", auth.team_api_key),
+        ("Individual API Key", auth.individual_api_key),
+        ("Apple Account", auth.iris_session),
+    ] {
+        if readiness == CredentialReadiness::Ready {
+            labels.push(label);
+        }
+    }
+    labels
+}
+
+/// Returns the title and detail of the connecting/offline card without echoing raw socket errors.
+#[must_use]
+pub(crate) const fn upload_service_card_copy(offline: bool) -> (&'static str, &'static str) {
+    if offline {
+        (
+            "Background Service Unavailable",
+            "Could not reach the local background service. Click Reconnect to try again.",
+        )
+    } else {
+        (
+            "Connecting to Background Service…",
+            "Waiting for the local service before running upload or signing checks.",
+        )
+    }
+}
+
+/// Explains upfront what the desktop does itself versus the Terminal commands it prepares.
+const UPLOAD_SIGN_INTRO: &str = "Check an .ipa and inspect app signatures here. \
+Uploading and signing run from Terminal: copy the ready-to-run commands below.";
+
+fn render_upload_sign_intro(tokens: &CupertinoTokens) -> Div {
+    div()
+        .text_size(px(12.))
+        .line_height(px(17.))
+        .text_color(tokens.label_secondary)
+        .child(UPLOAD_SIGN_INTRO)
+}
+
+/// Explains when the signing or verification command cannot target the selected `.ipa`.
+#[must_use]
+pub(crate) fn sign_cli_target_note(
+    selected_path: Option<&Path>,
+    mode: SignCliMode,
+) -> Option<&'static str> {
+    let path = selected_path?;
+    if !has_extension(path, &["ipa"]) {
+        return None;
+    }
+    Some(match mode {
+        SignCliMode::Sign => {
+            "Signing needs an extracted .app bundle. Replace ./App.app with your app bundle path, \
+             or choose a .app above."
+        }
+        SignCliMode::Verify => {
+            "Signature verification needs an extracted .app bundle. Choose a .app above to copy \
+             this command."
+        }
+    })
 }
 
 fn render_keyring_readiness_pill(
@@ -1286,14 +1373,14 @@ fn render_keyring_readiness_pill(
     cupertino_pill(label, color, tokens)
 }
 
-/// Formats non-secret OS keyring upload readiness without assuming `iris` scope.
+/// Formats non-secret OS keyring upload readiness without assuming Apple Account upload scope.
 #[must_use]
 pub(crate) fn format_keyring_readiness_label(apple_status: &AppleSignInStatus) -> &'static str {
     match apple_status {
         AppleSignInStatus::SignedIn {
             scope: AppleKeyringScope::DownloadAndIris,
             ..
-        } => "OS Keyring · iris Ready",
+        } => "OS Keyring · Apple Account Ready",
         AppleSignInStatus::SignedIn {
             scope: AppleKeyringScope::DownloadOnly,
             ..
@@ -1302,16 +1389,16 @@ pub(crate) fn format_keyring_readiness_label(apple_status: &AppleSignInStatus) -
     }
 }
 
-/// Formats honest readiness notes distinguishing Background Service env from CLI shell env.
+/// Formats honest readiness notes distinguishing the background service from your shell.
 #[must_use]
 pub(crate) fn format_auth_readiness_note(auth: &UploadAuthReadiness) -> String {
     if auth.present_env_vars.is_empty() {
         String::from(
-            "The desktop does not pass ASC_* variables to its Background Service (presence only; keys are not validated until upload). Terminal commands still read your shell environment, CLI flags, and OS keyring.",
+            "Your API keys and Apple Account session stay in your shell environment and OS keyring; the desktop app does not copy them into its background service. The upload command below reads them when you run it in Terminal.",
         )
     } else {
         format!(
-            "Detected in Background Service env: {} (presence only; keys are not validated until upload). Terminal commands read your shell environment, CLI flags, and OS keyring.",
+            "Also found in the background service environment: {} (presence only; keys are checked when you upload). The upload command below reads your shell environment, CLI flags, and OS keyring.",
             auth.present_env_vars.join(", ")
         )
     }
@@ -1579,7 +1666,7 @@ mod tests {
         };
         assert_eq!(
             format_keyring_readiness_label(&iris_ready),
-            "OS Keyring · iris Ready"
+            "OS Keyring · Apple Account Ready"
         );
 
         let empty_auth = UploadAuthReadiness {
@@ -1590,7 +1677,11 @@ mod tests {
         };
         let empty_note = format_auth_readiness_note(&empty_auth);
         assert!(!empty_note.to_ascii_lowercase().contains("daemon"));
-        assert!(empty_note.contains("does not pass ASC_*"));
+        assert!(empty_note.contains("stay in your shell environment and OS keyring"));
+        assert_eq!(
+            detected_service_credential_labels(&empty_auth),
+            Vec::<&str>::new()
+        );
 
         let env_auth = UploadAuthReadiness {
             team_api_key: CredentialReadiness::Ready,
@@ -1600,7 +1691,11 @@ mod tests {
         };
         let env_note = format_auth_readiness_note(&env_auth);
         assert!(!env_note.to_ascii_lowercase().contains("daemon"));
-        assert!(env_note.contains("Background Service env"));
+        assert!(env_note.contains("background service environment"));
+        assert_eq!(
+            detected_service_credential_labels(&env_auth),
+            vec!["Team API Key", "Individual API Key"]
+        );
 
         let payload_no_auth = dummy_preflight_payload(empty_auth);
         let toast_none = format_preflight_toast(&payload_no_auth, &download_only);
@@ -1612,6 +1707,50 @@ mod tests {
             toast_iris,
             "IPA preflight passed for dev.stackflip.Sample (1.0)."
         );
+    }
+
+    #[test]
+    fn upload_copy_hides_socket_errors_codenames_and_explains_app_requirement() {
+        let (title, detail) = upload_service_card_copy(true);
+        assert_eq!(title, "Background Service Unavailable");
+        for banned in ["rpc.sock", "STATE", "/"] {
+            assert!(!detail.contains(banned));
+        }
+        assert!(upload_service_card_copy(false).0.starts_with("Connecting"));
+
+        for copy in [
+            format_keyring_readiness_label(&AppleSignInStatus::SignedIn {
+                account: String::from("dev@example.com"),
+                scope: AppleKeyringScope::DownloadAndIris,
+            }),
+            CREDENTIALS_AT_UPLOAD_PILL,
+            UPLOAD_SIGN_INTRO,
+        ] {
+            assert!(!copy.contains("iris"), "'{copy}' leaked codename");
+            assert!(!copy.contains("Service Env"));
+        }
+        let iris_auth = UploadAuthReadiness {
+            team_api_key: CredentialReadiness::NotConfigured,
+            individual_api_key: CredentialReadiness::NotConfigured,
+            iris_session: CredentialReadiness::Ready,
+            present_env_vars: Vec::new(),
+        };
+        assert_eq!(
+            detected_service_credential_labels(&iris_auth),
+            vec!["Apple Account"]
+        );
+
+        let ipa = Path::new("/tmp/Sample.ipa");
+        let sign_note = sign_cli_target_note(Some(ipa), SignCliMode::Sign).unwrap();
+        assert!(sign_note.contains(".app bundle"));
+        assert!(sign_note.contains("./App.app"));
+        let verify_note = sign_cli_target_note(Some(ipa), SignCliMode::Verify).unwrap();
+        assert!(verify_note.contains(".app bundle"));
+        assert_eq!(
+            sign_cli_target_note(Some(Path::new("/tmp/My.app")), SignCliMode::Sign),
+            None
+        );
+        assert_eq!(sign_cli_target_note(None, SignCliMode::Verify), None);
     }
 
     fn dummy_preflight_payload(auth: UploadAuthReadiness) -> UploadPreflightPayload {

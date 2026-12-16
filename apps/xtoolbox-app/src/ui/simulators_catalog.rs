@@ -386,6 +386,42 @@ pub(crate) fn resolve_creator_device_models(
     }
 }
 
+/// Caption shown beside the creator's device model picker.
+pub(crate) const CREATOR_MODELS_CAPTION: &str = "Device models";
+
+/// Caption shown when no runtime reports device models and the standard set is offered.
+pub(crate) const CREATOR_MODELS_FALLBACK_CAPTION: &str = "Showing standard iPhone and iPad models";
+
+/// Returns `true` when [`resolve_creator_device_models`] falls back to the curated standard set.
+#[must_use]
+pub(crate) fn uses_curated_fallback_models(
+    runtimes: &[SimRuntimeSummary],
+    selected_runtime_id: Option<&str>,
+) -> bool {
+    let ios = creator_ios_runtimes(runtimes);
+    if let Some(rt_id) = selected_runtime_id {
+        return ios
+            .into_iter()
+            .find(|rt| rt.identifier == rt_id)
+            .is_some_and(|rt| rt.supported_device_types.is_empty());
+    }
+    ios.into_iter()
+        .all(|rt| rt.supported_device_types.is_empty())
+}
+
+/// Returns the device model caption, noting when the standard iPhone and iPad set is shown.
+#[must_use]
+pub(crate) fn creator_device_models_caption(
+    runtimes: &[SimRuntimeSummary],
+    selected_runtime_id: Option<&str>,
+) -> &'static str {
+    if uses_curated_fallback_models(runtimes, selected_runtime_id) {
+        CREATOR_MODELS_FALLBACK_CAPTION
+    } else {
+        CREATOR_MODELS_CAPTION
+    }
+}
+
 fn classify_creator_family(model: &SimDeviceTypeInfo) -> Option<CreatorDeviceFamily> {
     let family = model
         .product_family
@@ -1045,6 +1081,51 @@ mod tests {
                 .map(|dt| SimDeviceTypeInfo::from_identifier(dt))
                 .collect(),
             available,
+        }
+    }
+
+    #[test]
+    fn creator_models_caption_flags_standard_fallback_only_when_used() {
+        let reported = vec![ios_rt(
+            "com.apple.CoreSimulator.SimRuntime.iOS-26-5",
+            "26.5",
+            &["com.apple.CoreSimulator.SimDeviceType.iPhone-17e"],
+            true,
+        )];
+        let bare = vec![ios_rt(
+            "com.apple.CoreSimulator.SimRuntime.iOS-18-4",
+            "18.4",
+            &[],
+            true,
+        )];
+        assert_eq!(
+            creator_device_models_caption(&reported, None),
+            "Device models"
+        );
+        assert_eq!(
+            creator_device_models_caption(&bare, None),
+            "Showing standard iPhone and iPad models"
+        );
+        assert_eq!(
+            creator_device_models_caption(&[], None),
+            CREATOR_MODELS_FALLBACK_CAPTION
+        );
+        assert_eq!(
+            creator_device_models_caption(
+                &bare,
+                Some("com.apple.CoreSimulator.SimRuntime.iOS-18-4")
+            ),
+            CREATOR_MODELS_FALLBACK_CAPTION
+        );
+        assert_eq!(
+            creator_device_models_caption(&bare, Some("missing")),
+            CREATOR_MODELS_CAPTION,
+            "a missing runtime yields no models, not the standard set"
+        );
+        assert!(uses_curated_fallback_models(&[], None));
+        assert!(!uses_curated_fallback_models(&reported, None));
+        for caption in [CREATOR_MODELS_CAPTION, CREATOR_MODELS_FALLBACK_CAPTION] {
+            assert!(!caption.contains("CoreSimulator"));
         }
     }
 

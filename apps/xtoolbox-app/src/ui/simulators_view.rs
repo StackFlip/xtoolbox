@@ -15,6 +15,7 @@ use gpui_kit::{
     prelude::*, px,
 };
 use xtoolbox_core::apple_store::AppleArtifactKind;
+use xtoolbox_core::manifest::ComponentId;
 use xtoolbox_core::runner::SimDeviceSummary;
 use xtoolbox_core::xsim::ContainerEngine;
 
@@ -37,10 +38,11 @@ use crate::ui::shell_view::{AppShellWindow, should_apply_generation};
 use crate::ui::simulators_catalog::{
     CreatorDeviceFamily, CreatorModelPickerProps, CreatorModelsExpansion,
     DEFAULT_SIM_DEVICE_TYPE_ID, SimFilterBarProps, SimStateFilter, available_creator_families,
-    creator_models_for_family, filter_sim_devices, pool_contains_lease,
-    render_dynamic_device_model_picker, render_filtered_empty_card, render_pool_section_rows,
-    render_pool_unavailable_row, render_sim_filter_bar, resolve_creator_device_models,
-    resolve_new_simulator_name_for_model, resolve_selected_creator_model,
+    creator_device_models_caption, creator_models_for_family, filter_sim_devices,
+    pool_contains_lease, render_dynamic_device_model_picker, render_filtered_empty_card,
+    render_pool_section_rows, render_pool_unavailable_row, render_sim_filter_bar,
+    resolve_creator_device_models, resolve_new_simulator_name_for_model,
+    resolve_selected_creator_model,
 };
 use crate::ui::simulators_ops::{
     AppsPostRunAction, CloneDrawerProps, DeviceAppsLoadState, DeviceDrawer, InstalledAppsFilter,
@@ -1743,7 +1745,7 @@ impl AppShellWindow {
             ))
             .child(cupertino_settings_row(
                 "Device model",
-                "Supported CoreSimulator device models",
+                creator_device_models_caption(&self.sim_ui.runtimes, selected_rt),
                 device_bar.into_any_element(),
                 true,
                 tokens,
@@ -1753,7 +1755,7 @@ impl AppShellWindow {
             card = card.child(runtime_row);
         } else if self.sim_ui.runtimes_error.is_some() {
             card = card.child(creator_notice_row(
-                "Could not load installed iOS runtimes — creation will use the backend default runtime.",
+                "Could not load installed iOS runtimes — creation will use the default runtime.",
                 tokens,
             ));
         }
@@ -1963,11 +1965,41 @@ impl AppShellWindow {
         }
     }
 
+    fn render_install_xsim_button(
+        &self,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> gpui_kit::Stateful<Div> {
+        let install_locked = self.sim_ui.is_locked() || self.is_component_action_locked();
+        let installing = self
+            .busy_component
+            .as_ref()
+            .is_some_and(|op| op.component == ComponentId::Xsim.as_str());
+        cupertino_button(
+            "sim-install-xsim",
+            CupertinoButtonLabel::Text(if installing {
+                "Installing…"
+            } else {
+                "Install xsim"
+            }),
+            CupertinoButtonVariant::Filled,
+            CupertinoButtonSize::Large,
+            install_locked,
+            tokens,
+        )
+        .when(!install_locked, |btn| {
+            btn.on_click(cx.listener(|this, _, window, cx| {
+                this.trigger_component_install(ComponentId::Xsim, window, cx);
+            }))
+        })
+    }
+
     fn render_linux_engine_missing_card(
         &self,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
+        let install_btn = self.render_install_xsim_button(tokens, cx);
         let copy_btn = cupertino_button(
             "sim-install-cmd-copy",
             CupertinoButtonLabel::Text("Copy"),
@@ -2011,10 +2043,12 @@ impl AppShellWindow {
                         .text_color(tokens.label_secondary)
                         .child(
                             "Simulator devices appear here once xsim and an iOS simulator \
-                             runtime are installed. Choose your container engine below, \
-                             fetch a runtime in Xcode & Runtimes, or run:",
+                             runtime are installed. Install xsim here, choose your container \
+                             engine below, and fetch a runtime in Xcode & Runtimes. You can \
+                             also install it from Terminal:",
                         ),
                 )
+                .child(div().flex().child(install_btn))
                 .child(command_drawer_well(
                     "xtoolbox install xsim",
                     self.typography.mono_family.clone(),
@@ -2522,7 +2556,7 @@ fn render_new_sim_toggle_btn(
     cupertino_button(
         "sim-header-new",
         CupertinoButtonLabel::Text(if create_open {
-            "Close Creator"
+            "Cancel"
         } else {
             "New Simulator"
         }),
@@ -3058,7 +3092,7 @@ fn render_linux_engine_row(
     }
     cupertino_settings_row(
         "Container engine",
-        "OCI engine used for Linux simulator isolation",
+        "Container engine used for Linux simulators",
         bar.into_any_element(),
         true,
         tokens,
