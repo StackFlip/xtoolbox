@@ -1,0 +1,1299 @@
+//! Cupertino **Workspace / Upload & Sign** page: local `.ipa` preflight
+//! (`upload.preflight`), host credential readiness indicators, cryptographic
+//! `.app` vs archive-only `.ipa` signature inspection (`sign.verify`), and
+//! secret-free `xtoolbox upload` / `xtoolbox sign` CLI drawers.
+
+use std::path::{Path, PathBuf};
+
+use gpui_kit::{
+    AnyElement, ClipboardItem, Div, FontWeight, Hsla, PathPromptOptions, SharedString, Window, div,
+    prelude::*, px,
+};
+
+use crate::daemon::{
+    AppSignVerifyReport, CredentialReadiness, DaemonConnectionState, IpaInspectSummary,
+    SignVerifyPayload, UploadAuthReadiness, UploadPreflightPayload,
+};
+use crate::setup_flow::should_show_resume_setup_banner;
+use crate::theme::cupertino::CupertinoTokens;
+use crate::theme::icons::AppIcon;
+use crate::ui::cupertino_controls::{
+    CupertinoButtonLabel, CupertinoButtonSize, CupertinoButtonVariant, command_drawer_well,
+    cupertino_button, cupertino_inline_error, cupertino_pill, cupertino_segment_button,
+    cupertino_segmented_bar, cupertino_settings_group, cupertino_settings_row, metadata_row,
+    mono_code_chip, section_heading,
+};
+use crate::ui::shell_view::{AppShellWindow, should_apply_generation};
+
+const DIGEST_PREFIX_CHARS: usize = 16;
+
+/// Active asynchronous operation on the **Upload & Sign** page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UploadSignBusy {
+    Preflight,
+    Verify,
+}
+
+/// Whether local preflight permits an unsigned `.ipa` archive.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UploadSignatureMode {
+    #[default]
+    RequireSigned,
+    AllowUnsigned,
+}
+
+/// Selected authentication mechanism for the `xtoolbox upload` command snippet.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UploadAuthCliMode {
+    #[default]
+    TeamApiKey,
+    IndividualApiKey,
+    AppleAccountIris,
+}
+
+/// Whether the generated `xtoolbox upload` command waits for App Store Connect processing.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UploadWaitMode {
+    #[default]
+    SubmitOnly,
+    WaitForProcessing,
+}
+
+/// UI state owned by the **Workspace / Upload & Sign** view (0 bools).
+#[derive(Debug, Default)]
+pub(crate) struct UploadSignUiState {
+    pub(super) busy: Option<UploadSignBusy>,
+    pub(super) preflight_generation: u64,
+    pub(super) verify_generation: u64,
+    pub(super) ipa_path: Option<PathBuf>,
+    pub(super) signature_mode: UploadSignatureMode,
+    pub(super) auth_cli_mode: UploadAuthCliMode,
+    pub(super) wait_mode: UploadWaitMode,
+    pub(super) preflight_outcome: Option<Result<UploadPreflightPayload, String>>,
+    pub(super) verify_path: Option<PathBuf>,
+    pub(super) verify_outcome: Option<Result<SignVerifyPayload, String>>,
+}
+
+impl UploadSignUiState {
+    /// Cancels pending UI updates and clears daemon-derived inspection results on reconnect/offline.
+    pub(super) fn invalidate_for_daemon_reconnect(&mut self) {
+        self.preflight_generation = self.preflight_generation.wrapping_add(1);
+        self.verify_generation = self.verify_generation.wrapping_add(1);
+        self.busy = None;
+        self.preflight_outcome = None;
+        self.verify_outcome = None;
+    }
+}
+
+impl AppShellWindow {
+    fn pick_upload_ipa(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.upload_ui.busy.is_some() {
+            return;
+        }
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(SharedString::from("Select signed .ipa archive")),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            drop(this.update_in(cx, |shell, window, cx| {
+                shell.apply_picked_upload_ipa(&path, window, cx);
+            }));
+        })
+        .detach();
+    }
+
+    fn apply_picked_upload_ipa(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.upload_ui.busy.is_some() {
+            return;
+        }
+        if !has_extension(path, &["ipa"]) {
+            Self::push_status_toast(
+                window,
+                cx,
+                false,
+                "Upload Preflight",
+                String::from("Select an .ipa archive file."),
+            );
+            return;
+        }
+        self.upload_ui.ipa_path = Some(path.to_path_buf());
+        self.upload_ui.preflight_outcome = None;
+        self.upload_ui.preflight_generation = self.upload_ui.preflight_generation.wrapping_add(1);
+        cx.notify();
+    }
+
+    fn trigger_upload_preflight(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.upload_ui.busy.is_some() {
+            return;
+        }
+        let Some(path) = self.upload_ui.ipa_path.clone() else {
+            return;
+        };
+        let allow_unsigned = matches!(
+            self.upload_ui.signature_mode,
+            UploadSignatureMode::AllowUnsigned
+        );
+        let request_gen = self.upload_ui.preflight_generation.wrapping_add(1);
+        self.upload_ui.preflight_generation = request_gen;
+        self.upload_ui.busy = Some(UploadSignBusy::Preflight);
+        let client = self.daemon_client.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    client
+                        .upload_preflight(&path, allow_unsigned)
+                        .map_err(|err| err.to_string())
+                })
+                .await;
+            drop(this.update_in(cx, |shell, window, cx| {
+                if !should_apply_generation(shell.upload_ui.preflight_generation, request_gen) {
+                    return;
+                }
+                shell.finish_upload_preflight(result, window, cx);
+            }));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn finish_upload_preflight(
+        &mut self,
+        result: Result<UploadPreflightPayload, String>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.upload_ui.busy = None;
+        match result {
+            Ok(payload) => {
+                let summary = format!(
+                    "Preflight ready for {} ({}).",
+                    payload.ipa.bundle_id, payload.ipa.short_version
+                );
+                self.upload_ui.preflight_outcome = Some(Ok(payload));
+                Self::push_status_toast(window, cx, true, "Upload Preflight", summary);
+            }
+            Err(err) => {
+                self.upload_ui.preflight_outcome = Some(Err(err.clone()));
+                Self::push_status_toast(window, cx, false, "Upload Preflight", err);
+            }
+        }
+        cx.notify();
+    }
+
+    fn pick_sign_verify_target(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.upload_ui.busy.is_some() {
+            return;
+        }
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: true,
+            multiple: false,
+            prompt: Some(SharedString::from("Select .app bundle or .ipa archive")),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            drop(this.update_in(cx, |shell, window, cx| {
+                shell.apply_picked_verify_target(&path, window, cx);
+            }));
+        })
+        .detach();
+    }
+
+    fn apply_picked_verify_target(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.upload_ui.busy.is_some() {
+            return;
+        }
+        if !has_extension(path, &["app", "ipa"]) {
+            Self::push_status_toast(
+                window,
+                cx,
+                false,
+                "Signature Verification",
+                String::from("Select a .app bundle directory or .ipa archive."),
+            );
+            return;
+        }
+        self.upload_ui.verify_path = Some(path.to_path_buf());
+        self.upload_ui.verify_outcome = None;
+        self.upload_ui.verify_generation = self.upload_ui.verify_generation.wrapping_add(1);
+        cx.notify();
+    }
+
+    fn trigger_sign_verify(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.upload_ui.busy.is_some() {
+            return;
+        }
+        let Some(path) = self.upload_ui.verify_path.clone() else {
+            return;
+        };
+        let request_gen = self.upload_ui.verify_generation.wrapping_add(1);
+        self.upload_ui.verify_generation = request_gen;
+        self.upload_ui.busy = Some(UploadSignBusy::Verify);
+        let client = self.daemon_client.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { client.sign_verify(&path).map_err(|err| err.to_string()) })
+                .await;
+            drop(this.update_in(cx, |shell, window, cx| {
+                if !should_apply_generation(shell.upload_ui.verify_generation, request_gen) {
+                    return;
+                }
+                shell.finish_sign_verify(result, window, cx);
+            }));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn finish_sign_verify(
+        &mut self,
+        result: Result<SignVerifyPayload, String>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.upload_ui.busy = None;
+        match result {
+            Ok(payload) => {
+                let (ok, msg) = match &payload {
+                    SignVerifyPayload::AppBundle(rep) if rep.verified => {
+                        (true, String::from("Distribution signature verified."))
+                    }
+                    SignVerifyPayload::AppBundle(_) => (
+                        false,
+                        String::from("Signature verification completed without verified status."),
+                    ),
+                    SignVerifyPayload::IpaArchiveInspection(_) => (
+                        true,
+                        String::from(
+                            "IPA archive inspected (cryptographic verification requires .app).",
+                        ),
+                    ),
+                };
+                self.upload_ui.verify_outcome = Some(Ok(payload));
+                Self::push_status_toast(window, cx, ok, "Signature Verification", msg);
+            }
+            Err(err) => {
+                self.upload_ui.verify_outcome = Some(Err(err.clone()));
+                Self::push_status_toast(window, cx, false, "Signature Verification", err);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Renders the **Workspace / Upload & Sign** page.
+    pub(super) fn render_upload_sign_page(
+        &self,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let show_resume =
+            should_show_resume_setup_banner(self.daemon_snapshot(), self.setup_ui.banner_dismissed);
+        let page = div().flex().flex_col().gap_5().when(show_resume, |this| {
+            this.child(self.render_resume_setup_banner(tokens, cx))
+        });
+
+        match &self.daemon_state {
+            DaemonConnectionState::Connecting => {
+                page.child(render_upload_service_card(None, tokens, cx))
+            }
+            DaemonConnectionState::Offline(err) => {
+                page.child(render_upload_service_card(Some(err.as_str()), tokens, cx))
+            }
+            DaemonConnectionState::Connected(_) => page
+                .child(self.render_upload_preflight_section(tokens, cx))
+                .child(self.render_upload_command_card(tokens, cx))
+                .child(self.render_sign_verify_section(tokens, cx)),
+        }
+    }
+
+    fn render_upload_preflight_section(
+        &self,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let busy = self.upload_ui.busy.is_some();
+        let checking = self.upload_ui.busy == Some(UploadSignBusy::Preflight);
+        let has_ipa = self.upload_ui.ipa_path.is_some();
+        let ipa_label = self
+            .upload_ui
+            .ipa_path
+            .as_deref()
+            .map_or_else(|| String::from("No .ipa selected"), display_filename);
+        let ipa_controls = render_ipa_picker_controls(has_ipa, busy, tokens, cx);
+        let policy_bar =
+            render_signature_policy_bar(self.upload_ui.signature_mode, busy, tokens, cx);
+        let run_disabled = !has_ipa || busy;
+        let run_btn = cupertino_button(
+            "upload-run-preflight",
+            CupertinoButtonLabel::Text(if checking {
+                "Checking…"
+            } else {
+                "Run Preflight"
+            }),
+            CupertinoButtonVariant::Filled,
+            CupertinoButtonSize::Large,
+            run_disabled,
+            tokens,
+        )
+        .when(!run_disabled, |btn| {
+            btn.on_click(cx.listener(|this, _, window, cx| {
+                this.trigger_upload_preflight(window, cx);
+            }))
+        });
+
+        let mut card = cupertino_settings_group(tokens)
+            .child(cupertino_settings_row(
+                "IPA archive",
+                &ipa_label,
+                ipa_controls.into_any_element(),
+                true,
+                tokens,
+            ))
+            .child(cupertino_settings_row(
+                "Signature policy",
+                "Require embedded signature files or inspect an unsigned archive",
+                policy_bar.into_any_element(),
+                true,
+                tokens,
+            ))
+            .child(cupertino_settings_row(
+                "Local preflight",
+                "Inspects Info.plist, checksums, and host upload readiness without uploading",
+                run_btn.into_any_element(),
+                self.upload_ui.preflight_outcome.is_some(),
+                tokens,
+            ));
+
+        if let Some(outcome) = self.upload_ui.preflight_outcome.as_ref() {
+            card = card.child(self.render_preflight_outcome(outcome, tokens, cx));
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(section_heading("App Store Connect Preflight", tokens))
+            .child(card)
+    }
+
+    fn render_preflight_outcome(
+        &self,
+        outcome: &Result<UploadPreflightPayload, String>,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        match outcome {
+            Err(err) => div().p_4().child(cupertino_inline_error(
+                err.clone(),
+                self.icons.icon(AppIcon::Error, true),
+                tokens,
+            )),
+            Ok(payload) => div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .px_4()
+                .py(px(12.))
+                .bg(tokens.inset)
+                .child(self.render_ipa_summary_rows(&payload.ipa, tokens, cx))
+                .child(self.render_auth_readiness_block(&payload.auth, tokens)),
+        }
+    }
+
+    fn render_ipa_summary_rows(
+        &self,
+        ipa: &IpaInspectSummary,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let sha_row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .py(px(4.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(tokens.label_secondary)
+                            .child("SHA-256"),
+                    )
+                    .child(mono_code_chip(
+                        short_digest_prefix(&ipa.checksums.sha256_hex),
+                        self.typography.mono_family.clone(),
+                        tokens,
+                    )),
+            )
+            .child(copy_clipboard_button(
+                "upload-copy-ipa-sha",
+                "Copy Digest",
+                "Upload Preflight",
+                "Copied IPA SHA-256 digest to clipboard.",
+                ipa.checksums.sha256_hex.clone(),
+                tokens,
+                cx,
+            ));
+
+        div()
+            .flex()
+            .flex_col()
+            .child(metadata_row(
+                "Archive",
+                format!(
+                    "{} ({})",
+                    ipa.file_name,
+                    format_artifact_bytes(ipa.file_size)
+                ),
+                true,
+                tokens,
+            ))
+            .child(metadata_row(
+                "Bundle ID",
+                ipa.bundle_id.clone(),
+                true,
+                tokens,
+            ))
+            .child(metadata_row(
+                "Version",
+                format!(
+                    "{} ({}) · {}",
+                    ipa.short_version, ipa.bundle_version, ipa.platform
+                ),
+                true,
+                tokens,
+            ))
+            .child(render_ipa_artifact_pills(ipa, tokens))
+            .child(sha_row)
+    }
+
+    fn render_auth_readiness_block(
+        &self,
+        auth: &UploadAuthReadiness,
+        tokens: &CupertinoTokens,
+    ) -> Div {
+        let account = self.setup_ui.host_probe.apple_status.account();
+        let iris_effective =
+            if account.is_some() && auth.iris_session == CredentialReadiness::NotConfigured {
+                "Apple Account · OS Keyring Saved"
+            } else if auth.iris_session == CredentialReadiness::Ready {
+                "Apple Account (iris) · Env Ready"
+            } else {
+                "Apple Account (iris) · Not Configured"
+            };
+        let iris_color = if account.is_some() || auth.iris_session == CredentialReadiness::Ready {
+            tokens.ok
+        } else {
+            tokens.label_secondary
+        };
+
+        let mut note = String::from(
+            "Credentials remain in environment variables or your OS keyring and are never stored by the desktop UI.",
+        );
+        if !auth.present_env_vars.is_empty() {
+            note = format!(
+                "Detected daemon env: {}. Values stay isolated and are never displayed.",
+                auth.present_env_vars.join(", ")
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .pt(px(6.))
+            .border_t_1()
+            .border_color(tokens.separator)
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(tokens.label)
+                    .child("Upload Credential Readiness"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(readiness_pill("Team API Key", auth.team_api_key, tokens))
+                    .child(readiness_pill(
+                        "Individual API Key",
+                        auth.individual_api_key,
+                        tokens,
+                    ))
+                    .child(cupertino_pill(iris_effective, iris_color, tokens)),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .line_height(px(16.))
+                    .text_color(tokens.label_secondary)
+                    .child(note),
+            )
+    }
+
+    fn render_upload_command_card(
+        &self,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let allow_unsigned = matches!(
+            self.upload_ui.signature_mode,
+            UploadSignatureMode::AllowUnsigned
+        );
+        let account = self.setup_ui.host_probe.apple_status.account();
+        let command = build_upload_cli_snippet(
+            self.upload_ui.ipa_path.as_deref(),
+            self.upload_ui.auth_cli_mode,
+            self.upload_ui.wait_mode,
+            allow_unsigned,
+            account,
+        );
+        let copy_cmd = command.clone();
+        let copy_btn = cupertino_button(
+            "upload-cmd-copy",
+            CupertinoButtonLabel::Text("Copy"),
+            CupertinoButtonVariant::Bordered,
+            CupertinoButtonSize::Medium,
+            false,
+            tokens,
+        )
+        .on_click(cx.listener(move |_this, _, window, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(copy_cmd.clone()));
+            Self::push_status_toast(
+                window,
+                cx,
+                true,
+                "Upload Command",
+                String::from("Copied upload CLI command to clipboard."),
+            );
+        }))
+        .into_any_element();
+
+        cupertino_settings_group(tokens)
+            .child(cupertino_settings_row(
+                "Upload authentication",
+                "Choose authentication flags for the CLI command",
+                render_auth_cli_mode_bar(self.upload_ui.auth_cli_mode, tokens, cx)
+                    .into_any_element(),
+                true,
+                tokens,
+            ))
+            .child(cupertino_settings_row(
+                "Processing poll",
+                "Wait for App Store Connect build processing after commit",
+                render_wait_mode_bar(self.upload_ui.wait_mode, tokens, cx).into_any_element(),
+                true,
+                tokens,
+            ))
+            .child(div().px_4().py(px(12.)).child(command_drawer_well(
+                command,
+                self.typography.mono_family.clone(),
+                copy_btn,
+                tokens,
+            )))
+    }
+
+    fn render_sign_verify_section(
+        &self,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let busy = self.upload_ui.busy.is_some();
+        let has_target = self.upload_ui.verify_path.is_some();
+        let target_label = self.upload_ui.verify_path.as_deref().map_or_else(
+            || String::from("No .app or .ipa selected"),
+            display_filename,
+        );
+        let sign_cmd = build_sign_cli_snippet(self.upload_ui.verify_path.as_deref());
+        let sign_copy_btn = copy_clipboard_button(
+            "sign-cmd-copy",
+            "Copy",
+            "Signing Command",
+            "Copied distribution signing command to clipboard.",
+            sign_cmd.clone(),
+            tokens,
+            cx,
+        );
+        let actions = self.render_sign_verify_actions(busy, has_target, tokens, cx);
+
+        let mut card = cupertino_settings_group(tokens).child(cupertino_settings_row(
+            "App bundle or IPA",
+            &target_label,
+            actions.into_any_element(),
+            true,
+            tokens,
+        ));
+
+        if let Some(outcome) = self.upload_ui.verify_outcome.as_ref() {
+            card = card.child(self.render_verify_outcome(outcome, tokens, cx));
+        }
+
+        card = card.child(div().px_4().py(px(12.)).child(command_drawer_well(
+            sign_cmd,
+            self.typography.mono_family.clone(),
+            sign_copy_btn,
+            tokens,
+        )));
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(section_heading(
+                "Distribution Signing & Verification",
+                tokens,
+            ))
+            .child(card)
+    }
+
+    fn render_sign_verify_actions(
+        &self,
+        busy: bool,
+        has_target: bool,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let verifying = self.upload_ui.busy == Some(UploadSignBusy::Verify);
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .child(
+                cupertino_button(
+                    "sign-pick-target",
+                    CupertinoButtonLabel::Text("Choose…"),
+                    CupertinoButtonVariant::Bordered,
+                    CupertinoButtonSize::Medium,
+                    busy,
+                    tokens,
+                )
+                .when(!busy, |btn| {
+                    btn.on_click(cx.listener(|this, _, window, cx| {
+                        this.pick_sign_verify_target(window, cx);
+                    }))
+                }),
+            )
+            .child(
+                cupertino_button(
+                    "sign-run-verify",
+                    CupertinoButtonLabel::Text(if verifying { "Verifying…" } else { "Verify" }),
+                    CupertinoButtonVariant::Bordered,
+                    CupertinoButtonSize::Medium,
+                    busy || !has_target,
+                    tokens,
+                )
+                .when(!busy && has_target, |btn| {
+                    btn.on_click(cx.listener(|this, _, window, cx| {
+                        this.trigger_sign_verify(window, cx);
+                    }))
+                }),
+            )
+    }
+
+    fn render_verify_outcome(
+        &self,
+        outcome: &Result<SignVerifyPayload, String>,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        match outcome {
+            Err(err) => div()
+                .p_4()
+                .border_b_1()
+                .border_color(tokens.separator)
+                .child(cupertino_inline_error(
+                    err.clone(),
+                    self.icons.icon(AppIcon::Error, true),
+                    tokens,
+                )),
+            Ok(SignVerifyPayload::AppBundle(report)) => {
+                render_verified_app_block(report, tokens, cx)
+            }
+            Ok(SignVerifyPayload::IpaArchiveInspection(ipa)) => {
+                render_ipa_archive_inspection_block(ipa, tokens)
+            }
+        }
+    }
+}
+
+fn render_verified_app_block(
+    report: &AppSignVerifyReport,
+    tokens: &CupertinoTokens,
+    cx: &mut Context<'_, AppShellWindow>,
+) -> Div {
+    let (pill_text, pill_color) = if report.verified {
+        ("Signature Verified", tokens.ok)
+    } else {
+        ("Unverified", tokens.warn)
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .px_4()
+        .py(px(12.))
+        .bg(tokens.inset)
+        .border_b_1()
+        .border_color(tokens.separator)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(cupertino_pill(pill_text, pill_color, tokens))
+                .child(copy_clipboard_button(
+                    "sign-copy-cdhash",
+                    "Copy CDHash",
+                    "Signature Verification",
+                    "Copied CodeDirectory SHA-256 to clipboard.",
+                    report.code_directory_sha256.clone(),
+                    tokens,
+                    cx,
+                )),
+        )
+        .child(metadata_row(
+            "Bundle ID",
+            report.bundle_identifier.clone(),
+            true,
+            tokens,
+        ))
+        .child(metadata_row(
+            "Team & Executable",
+            format!("{} · {}", report.team_identifier, report.executable_name),
+            true,
+            tokens,
+        ))
+        .child(metadata_row(
+            "Sealed Resources",
+            format!(
+                "{} files · {} SuperBlob bytes",
+                report.sealed_resource_count, report.superblob_bytes
+            ),
+            true,
+            tokens,
+        ))
+        .child(metadata_row(
+            "CDHash",
+            short_digest_prefix(&report.code_directory_sha256),
+            false,
+            tokens,
+        ))
+}
+
+fn copy_clipboard_button(
+    id: &'static str,
+    label: &'static str,
+    toast_title: &'static str,
+    toast_message: &'static str,
+    value: String,
+    tokens: &CupertinoTokens,
+    cx: &mut Context<'_, AppShellWindow>,
+) -> AnyElement {
+    cupertino_button(
+        id,
+        CupertinoButtonLabel::Text(label),
+        CupertinoButtonVariant::Bordered,
+        CupertinoButtonSize::Medium,
+        false,
+        tokens,
+    )
+    .on_click(cx.listener(move |_this, _, window, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string(value.clone()));
+        AppShellWindow::push_status_toast(window, cx, true, toast_title, toast_message.into());
+    }))
+    .into_any_element()
+}
+
+fn render_upload_service_card(
+    offline_err: Option<&str>,
+    tokens: &CupertinoTokens,
+    cx: &mut Context<'_, AppShellWindow>,
+) -> Div {
+    let (title, detail) = match offline_err {
+        Some(err) => ("Background Service Unavailable", err.to_owned()),
+        None => (
+            "Connecting to Background Service…",
+            String::from("Waiting for the local service before running upload or signing checks."),
+        ),
+    };
+    cupertino_settings_group(tokens).child(
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .px_4()
+            .py(px(14.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(tokens.label)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(tokens.label_secondary)
+                            .child(detail),
+                    ),
+            )
+            .when(offline_err.is_some(), |this| {
+                this.child(
+                    cupertino_button(
+                        "upload-service-retry",
+                        CupertinoButtonLabel::Text("Reconnect"),
+                        CupertinoButtonVariant::Bordered,
+                        CupertinoButtonSize::Medium,
+                        false,
+                        tokens,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.trigger_daemon_connect(true, cx);
+                    })),
+                )
+            }),
+    )
+}
+
+fn render_ipa_picker_controls(
+    has_ipa: bool,
+    busy: bool,
+    tokens: &CupertinoTokens,
+    cx: &mut Context<'_, AppShellWindow>,
+) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_2()
+        .when(has_ipa, |this| {
+            this.child(
+                cupertino_button(
+                    "upload-clear-ipa",
+                    CupertinoButtonLabel::Text("Clear"),
+                    CupertinoButtonVariant::Borderless,
+                    CupertinoButtonSize::Medium,
+                    busy,
+                    tokens,
+                )
+                .when(!busy, |btn| {
+                    btn.on_click(cx.listener(|this, _, _, cx| {
+                        this.upload_ui.ipa_path = None;
+                        this.upload_ui.preflight_outcome = None;
+                        this.upload_ui.preflight_generation =
+                            this.upload_ui.preflight_generation.wrapping_add(1);
+                        cx.notify();
+                    }))
+                }),
+            )
+        })
+        .child(
+            cupertino_button(
+                "upload-pick-ipa",
+                CupertinoButtonLabel::Text("Choose .ipa…"),
+                CupertinoButtonVariant::Bordered,
+                CupertinoButtonSize::Medium,
+                busy,
+                tokens,
+            )
+            .when(!busy, |btn| {
+                btn.on_click(cx.listener(|this, _, window, cx| {
+                    this.pick_upload_ipa(window, cx);
+                }))
+            }),
+        )
+}
+
+fn render_signature_policy_bar(
+    current: UploadSignatureMode,
+    busy: bool,
+    tokens: &CupertinoTokens,
+    cx: &mut Context<'_, AppShellWindow>,
+) -> Div {
+    let mut bar = cupertino_segmented_bar(tokens);
+    for (id, label, mode) in [
+        (
+            "upload-sig-required",
+            "Require Signed",
+            UploadSignatureMode::RequireSigned,
+        ),
+        (
+            "upload-sig-unsigned",
+            "Allow Unsigned",
+            UploadSignatureMode::AllowUnsigned,
+        ),
+    ] {
+        let active = current == mode;
+        bar = bar.child(cupertino_segment_button(id, label, active, tokens).when(
+            !busy && !active,
+            |btn| {
+                btn.on_click(cx.listener(move |this, _, _, cx| {
+                    this.upload_ui.signature_mode = mode;
+                    this.upload_ui.preflight_outcome = None;
+                    this.upload_ui.preflight_generation =
+                        this.upload_ui.preflight_generation.wrapping_add(1);
+                    cx.notify();
+                }))
+            },
+        ));
+    }
+    bar
+}
+
+fn render_auth_cli_mode_bar(
+    current: UploadAuthCliMode,
+    tokens: &CupertinoTokens,
+    cx: &mut Context<'_, AppShellWindow>,
+) -> Div {
+    let mut bar = cupertino_segmented_bar(tokens);
+    for (id, label, mode) in [
+        (
+            "upload-auth-team",
+            "Team Key",
+            UploadAuthCliMode::TeamApiKey,
+        ),
+        (
+            "upload-auth-ind",
+            "Individual Key",
+            UploadAuthCliMode::IndividualApiKey,
+        ),
+        (
+            "upload-auth-iris",
+            "Apple Account",
+            UploadAuthCliMode::AppleAccountIris,
+        ),
+    ] {
+        let active = current == mode;
+        bar = bar.child(
+            cupertino_segment_button(id, label, active, tokens).when(!active, |btn| {
+                btn.on_click(cx.listener(move |this, _, _, cx| {
+                    this.upload_ui.auth_cli_mode = mode;
+                    cx.notify();
+                }))
+            }),
+        );
+    }
+    bar
+}
+
+fn render_wait_mode_bar(
+    current: UploadWaitMode,
+    tokens: &CupertinoTokens,
+    cx: &mut Context<'_, AppShellWindow>,
+) -> Div {
+    let mut bar = cupertino_segmented_bar(tokens);
+    for (id, label, mode) in [
+        ("upload-wait-no", "Submit", UploadWaitMode::SubmitOnly),
+        ("upload-wait-yes", "Wait", UploadWaitMode::WaitForProcessing),
+    ] {
+        let active = current == mode;
+        bar = bar.child(
+            cupertino_segment_button(id, label, active, tokens).when(!active, |btn| {
+                btn.on_click(cx.listener(move |this, _, _, cx| {
+                    this.upload_ui.wait_mode = mode;
+                    cx.notify();
+                }))
+            }),
+        );
+    }
+    bar
+}
+
+fn render_ipa_artifact_pills(ipa: &IpaInspectSummary, tokens: &CupertinoTokens) -> Div {
+    let sig_pill = if ipa.has_code_signature {
+        cupertino_pill("_CodeSignature Present", tokens.ok, tokens)
+    } else {
+        cupertino_pill("No Code Signature", tokens.warn, tokens)
+    };
+    let prof_pill = if ipa.has_mobileprovision {
+        cupertino_pill("Provisioning Profile Present", tokens.ok, tokens)
+    } else {
+        cupertino_pill("No Provisioning Profile", tokens.warn, tokens)
+    };
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .py(px(6.))
+        .border_b_1()
+        .border_color(tokens.separator)
+        .child(sig_pill)
+        .child(prof_pill)
+        .child(cupertino_pill(
+            format!("{} ZIP entries", ipa.entry_count),
+            tokens.label_secondary,
+            tokens,
+        ))
+}
+
+fn render_verified_app_placeholder_note() -> &'static str {
+    "IPA inspection checks archive metadata only; select an extracted .app bundle for cryptographic Mach-O and CMS verification."
+}
+
+fn render_ipa_archive_inspection_block(ipa: &IpaInspectSummary, tokens: &CupertinoTokens) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .px_4()
+        .py(px(12.))
+        .bg(tokens.inset)
+        .border_b_1()
+        .border_color(tokens.separator)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(cupertino_pill(
+                    "Archive Inspection Only",
+                    tokens.warn,
+                    tokens,
+                ))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(tokens.label)
+                        .child(ipa.bundle_id.clone()),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(11.5))
+                .line_height(px(16.))
+                .text_color(tokens.label_secondary)
+                .child(render_verified_app_placeholder_note()),
+        )
+        .child(render_ipa_artifact_pills(ipa, tokens))
+}
+
+fn readiness_pill(label: &str, readiness: CredentialReadiness, tokens: &CupertinoTokens) -> Div {
+    let (suffix, color): (&str, Hsla) = match readiness {
+        CredentialReadiness::Ready => ("Ready", tokens.ok),
+        CredentialReadiness::NotConfigured => ("Not Set", tokens.label_secondary),
+    };
+    cupertino_pill(format!("{label} · {suffix}"), color, tokens)
+}
+
+fn has_extension(path: &Path, allowed: &[&str]) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| allowed.iter().any(|item| ext.eq_ignore_ascii_case(item)))
+}
+
+fn display_filename(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// Quotes a shell token safely when it contains spaces or shell metacharacters.
+#[must_use]
+pub(crate) fn shell_quote_arg(raw: &str) -> String {
+    let safe_bare = !raw.is_empty()
+        && raw.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(byte, b'/' | b'.' | b'_' | b'-' | b':' | b'@' | b'+')
+        });
+    if safe_bare {
+        return raw.to_owned();
+    }
+    let escaped = raw.replace('\'', "'\\''");
+    format!("'{escaped}'")
+}
+
+/// Builds a secret-free `xtoolbox upload` command snippet matching `crates/xtoolbox/src/cmd_upload.rs`.
+#[must_use]
+pub(crate) fn build_upload_cli_snippet(
+    ipa_path: Option<&Path>,
+    auth_mode: UploadAuthCliMode,
+    wait_mode: UploadWaitMode,
+    allow_unsigned: bool,
+    signed_in_account: Option<&str>,
+) -> String {
+    let target = ipa_path.map_or_else(
+        || String::from("<App.ipa>"),
+        |path| shell_quote_arg(&path.display().to_string()),
+    );
+    let mut parts = vec![String::from("xtoolbox upload"), target];
+    match auth_mode {
+        UploadAuthCliMode::TeamApiKey => parts.push(String::from(
+            "--key-id <KEY_ID> --issuer-id <ISSUER_ID> --private-key <AuthKey.p8>",
+        )),
+        UploadAuthCliMode::IndividualApiKey => {
+            parts.push(String::from(
+                "--individual --key-id <KEY_ID> --private-key <AuthKey.p8>",
+            ));
+        }
+        UploadAuthCliMode::AppleAccountIris => {
+            let acct = signed_in_account
+                .map(str::trim)
+                .filter(|val| !val.is_empty())
+                .map_or_else(|| String::from("<APPLE_ACCOUNT>"), shell_quote_arg);
+            parts.push(format!("--mode iris --account {acct}"));
+        }
+    }
+    if allow_unsigned {
+        parts.push(String::from("--allow-unsigned"));
+    }
+    if wait_mode == UploadWaitMode::WaitForProcessing {
+        parts.push(String::from("--wait"));
+    }
+    parts.join(" ")
+}
+
+/// Builds a secret-free `xtoolbox sign` command snippet matching `crates/xtoolbox/src/cmd_stage4_4.rs`.
+#[must_use]
+pub(crate) fn build_sign_cli_snippet(selected_path: Option<&Path>) -> String {
+    let app_target = selected_path
+        .filter(|path| has_extension(path, &["app"]))
+        .map_or_else(
+            || String::from("<App.app>"),
+            |path| shell_quote_arg(&path.display().to_string()),
+        );
+    format!(
+        "xtoolbox sign --app {app_target} --profile <dist.mobileprovision> --cert <cert.pem> --key <key.pem> --output-ipa <App.ipa>"
+    )
+}
+
+/// Formats byte counts cleanly for `.ipa` archive display.
+#[must_use]
+pub(crate) fn format_artifact_bytes(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * KIB;
+    const GIB: u64 = 1024 * MIB;
+    for (unit, suffix) in [(GIB, "GiB"), (MIB, "MiB"), (KIB, "KiB")] {
+        if bytes >= unit {
+            let tenths = u128::from(bytes).saturating_mul(10) / u128::from(unit);
+            return format!("{}.{} {suffix}", tenths / 10, tenths % 10);
+        }
+    }
+    format!("{bytes} B")
+}
+
+/// Returns up to 16 UTF-8 characters of a hex digest followed by an ellipsis when truncated.
+#[must_use]
+pub(crate) fn short_digest_prefix(hex: &str) -> String {
+    let trimmed = hex.trim();
+    if trimmed.chars().count() <= DIGEST_PREFIX_CHARS {
+        trimmed.to_owned()
+    } else {
+        let prefix: String = trimmed.chars().take(DIGEST_PREFIX_CHARS).collect();
+        format!("{prefix}…")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_quote_arg_handles_simple_spaces_quotes_and_metacharacters() {
+        assert_eq!(shell_quote_arg("/tmp/MyApp.ipa"), "/tmp/MyApp.ipa");
+        assert_eq!(shell_quote_arg("/tmp/My App.ipa"), "'/tmp/My App.ipa'");
+        assert_eq!(shell_quote_arg("it's/app.ipa"), "'it'\\''s/app.ipa'");
+    }
+
+    #[test]
+    fn build_upload_cli_snippet_covers_auth_modes_wait_and_unsigned_without_secrets() {
+        let team = build_upload_cli_snippet(
+            Some(Path::new("/builds/My App.ipa")),
+            UploadAuthCliMode::TeamApiKey,
+            UploadWaitMode::WaitForProcessing,
+            true,
+            None,
+        );
+        assert!(team.starts_with("xtoolbox upload '/builds/My App.ipa'"));
+        assert!(team.contains("--issuer-id <ISSUER_ID>"));
+        assert!(team.contains("--allow-unsigned --wait"));
+
+        let ind = build_upload_cli_snippet(
+            None,
+            UploadAuthCliMode::IndividualApiKey,
+            UploadWaitMode::SubmitOnly,
+            false,
+            None,
+        );
+        assert!(ind.contains("--individual"));
+        assert!(!ind.contains("--issuer-id"));
+
+        let iris = build_upload_cli_snippet(
+            None,
+            UploadAuthCliMode::AppleAccountIris,
+            UploadWaitMode::SubmitOnly,
+            false,
+            Some("dev@example.com"),
+        );
+        assert!(iris.contains("--mode iris --account dev@example.com"));
+    }
+
+    #[test]
+    fn build_sign_cli_snippet_uses_selected_app_and_ignores_ipa_paths() {
+        assert!(
+            build_sign_cli_snippet(Some(Path::new("/tmp/My App.app")))
+                .starts_with("xtoolbox sign --app '/tmp/My App.app'")
+        );
+        assert!(
+            build_sign_cli_snippet(Some(Path::new("/tmp/Sample.ipa")))
+                .starts_with("xtoolbox sign --app <App.app>")
+        );
+    }
+
+    #[test]
+    fn format_artifact_bytes_and_short_digest_prefix_handle_edge_cases() {
+        assert_eq!(format_artifact_bytes(512), "512 B");
+        assert_eq!(format_artifact_bytes(2048), "2.0 KiB");
+        assert_eq!(format_artifact_bytes(5 * 1024 * 1024), "5.0 MiB");
+        assert_eq!(short_digest_prefix("abcd"), "abcd");
+        assert_eq!(
+            short_digest_prefix("0123456789abcdef0123456789"),
+            "0123456789abcdef…"
+        );
+    }
+}

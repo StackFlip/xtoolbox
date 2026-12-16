@@ -4,7 +4,6 @@
 use gpui_kit::{Div, FontWeight, div, prelude::*, px};
 
 use crate::daemon::DaemonConnectionState;
-use crate::setup_flow::should_show_resume_setup_banner;
 use crate::theme::cupertino::CupertinoTokens;
 use crate::theme::icons::AppIcon;
 use crate::ui::cupertino_controls::{
@@ -82,11 +81,6 @@ impl AppShellWindow {
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
-        let show_resume = section == NavSection::UploadSign
-            && should_show_resume_setup_banner(
-                self.daemon_snapshot(),
-                self.setup_ui.banner_dismissed,
-            );
         let (milestone, summary) = section_milestone_summary(section);
         let live_card = match &self.daemon_state {
             DaemonConnectionState::Connected(snap) => {
@@ -106,9 +100,6 @@ impl AppShellWindow {
             .flex()
             .flex_col()
             .gap_5()
-            .when(show_resume, |this| {
-                this.child(self.render_resume_setup_banner(tokens, cx))
-            })
             .child(
                 cupertino_card(section.label(), tokens)
                     .child(
@@ -210,8 +201,8 @@ const fn section_milestone_summary(section: NavSection) -> (&'static str, &'stat
             "Apple Account downloads, local Xcode import, and iOS runtime archives.",
         ),
         NavSection::UploadSign => (
-            "Coming Soon",
-            "App Store Connect uploads and local distribution signing arrive here.",
+            "Active",
+            "App Store Connect uploads and local distribution signing.",
         ),
         NavSection::ToolsMcp => (
             "Coming Soon",

@@ -41,6 +41,7 @@ use crate::ui::cupertino_toast::{
 };
 use crate::ui::nav::{NavGroup, NavSection};
 use crate::ui::simulators_view::{SimulatorsLoadState, SimulatorsUiState};
+use crate::ui::upload_sign_view::UploadSignUiState;
 use xtoolbox_core::manifest::Channel;
 use xtoolbox_core::setup::load_setup_state;
 
@@ -91,6 +92,7 @@ pub struct AppShellWindow {
     pub(super) root_mode: RootMode,
     pub(super) setup_ui: SetupUiState,
     pub(super) sim_ui: SimulatorsUiState,
+    pub(super) upload_ui: UploadSignUiState,
     pub(super) active_section: NavSection,
     pub(super) checking_updates: bool,
     pub(super) last_update_summary: Option<String>,
@@ -174,6 +176,7 @@ impl AppShellWindow {
             root_mode,
             setup_ui,
             sim_ui,
+            upload_ui: UploadSignUiState::default(),
             active_section: NavSection::Components,
             checking_updates: false,
             last_update_summary: None,
@@ -568,6 +571,7 @@ impl AppShellWindow {
     ) {
         self.daemon_state = DaemonConnectionState::Connecting;
         self.sim_ui.invalidate_for_daemon_reconnect();
+        self.upload_ui.invalidate_for_daemon_reconnect();
         let request_gen = self.daemon_connect_generation.wrapping_add(1);
         self.daemon_connect_generation = request_gen;
         let client = self.daemon_client.clone();
@@ -614,6 +618,7 @@ impl AppShellWindow {
             self.trigger_simulators_refresh(true, cx);
         } else {
             self.sim_ui.invalidate_for_daemon_reconnect();
+            self.upload_ui.invalidate_for_daemon_reconnect();
         }
         cx.notify();
     }
@@ -888,9 +893,10 @@ impl AppShellWindow {
             NavSection::Components => self.render_components_page(tokens, cx),
             NavSection::Simulators => self.render_simulators_page(tokens, cx),
             NavSection::AppleStore => self.render_apple_store_page(tokens, cx),
+            NavSection::UploadSign => self.render_upload_sign_page(tokens, cx),
             NavSection::Appearance => self.render_appearance_page(window, tokens, cx),
             NavSection::About => self.render_about_page(window, tokens, cx),
-            other => self.render_workspace_overview_page(other, tokens, cx),
+            other @ NavSection::ToolsMcp => self.render_workspace_overview_page(other, tokens, cx),
         };
 
         div()
