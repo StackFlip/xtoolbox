@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+use semver::Version;
 use serde::{Deserialize, Serialize};
 
 use crate::atomic::{read_bounded, write_atomic};
@@ -190,7 +191,12 @@ impl ToolboxConfig {
         if let Some(configured) = self.channel {
             return configured;
         }
-        if current_version.contains("nightly") {
+        // Local builds with the exact `dev` suffix follow stable by default.
+        let nightly = match Version::parse(current_version) {
+            Ok(version) => !version.pre.is_empty() && version.pre.as_str() != "dev",
+            Err(_) => current_version.contains("nightly") || current_version.contains("preview"),
+        };
+        if nightly {
             Channel::Nightly
         } else {
             Channel::Stable
@@ -249,17 +255,45 @@ mod tests {
     }
 
     #[test]
+    fn effective_channel_infers_prereleases_unless_configured() {
+        let mut config = ToolboxConfig::default();
+        for version in ["0.1.0-dev", "0.1.0", "0.1.0+nightly", "custom"] {
+            assert_eq!(
+                config.effective_channel(version),
+                Channel::Stable,
+                "{version}"
+            );
+        }
+        for version in [
+            "0.1.0-preview.1",
+            "0.2.0-nightly.1",
+            "0.1.0-rc.1",
+            "0.1.0-alpha.1",
+            "0.1.0-beta.2",
+            "0.1.0-dev.1",
+            "custom-nightly",
+            "custom-preview",
+        ] {
+            assert_eq!(
+                config.effective_channel(version),
+                Channel::Nightly,
+                "{version}"
+            );
+        }
+
+        config.channel = Some(Channel::Stable);
+        assert_eq!(config.effective_channel("0.1.0-preview.1"), Channel::Stable);
+        config.channel = Some(Channel::Nightly);
+        assert_eq!(config.effective_channel("1.0.0"), Channel::Nightly);
+    }
+
+    #[test]
     fn loads_defaults_when_missing_and_round_trips_pins() {
         let (_dir, paths) = test_paths();
         let mut config = ToolboxConfig::load(&paths).unwrap();
         assert_eq!(config, ToolboxConfig::default());
         assert!(!config.bare_shims);
         assert_eq!(config.keep_versions, DEFAULT_KEEP_VERSIONS);
-        assert_eq!(config.effective_channel("0.1.0-dev"), Channel::Stable);
-        assert_eq!(
-            config.effective_channel("0.2.0-nightly.1"),
-            Channel::Nightly
-        );
 
         config.channel = Some(Channel::Nightly);
         config.container_engine = Some(ContainerEngine::Docker);

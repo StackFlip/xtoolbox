@@ -34,8 +34,8 @@ use xtoolbox_core::atomic::{
 use xtoolbox_core::manifest::{
     AssetSpec, Channel, CompatRule, ComponentStatus, MANIFEST_BYTES_MAX, MANIFEST_SCHEMA_VERSION,
     MINISIG_BYTES_MAX, ManifestComponents, PRODUCTION_MINISIGN_PUBKEY, SignedManifest,
-    ToolboxReleaseEntry, is_allowed_download_url, is_valid_sha256_hex, verify_and_parse_manifest,
-    verify_manifest_signature,
+    ToolboxReleaseEntry, is_allowed_download_url, is_prerelease_version, is_valid_sha256_hex,
+    verify_and_parse_manifest, verify_manifest_signature,
 };
 use xtoolbox_core::zsync::{
     ZSYNC_CONTROL_BYTES_MAX, ZSYNC_DEFAULT_BLOCKSIZE, ZsyncBuildOptions, ZsyncControl,
@@ -1965,6 +1965,12 @@ fn collect_xtoolbox_assets(
 }
 
 fn enforce_manifest_policy(manifest: &SignedManifest) -> Result<(), ReleaseError> {
+    if manifest.channel == Channel::Stable && is_prerelease_version(&manifest.xtoolbox.version) {
+        return Err(ReleaseError::SpecInvalid(format!(
+            "stable channel manifest must not publish prerelease xtoolbox version '{}'",
+            manifest.xtoolbox.version
+        )));
+    }
     if let Some(xsim) = &manifest.components.xsim {
         validate_xsim_policy(xsim)?;
     }
@@ -4128,7 +4134,7 @@ cmp "$8" "$RELEASE_DIR/SHA256SUMS.minisig"
         assert!(matches!(err, ReleaseError::Crypto(_)), "{err}");
     }
 
-    fn setup_nightly_promote_fixture(dir: &Path) -> (KeygenReport, PathBuf) {
+    fn nightly_build_options(dir: &Path, version: &str) -> (KeygenReport, BuildManifestOptions) {
         let keys = run_keygen(&KeygenOptions {
             out_dir: dir.join("keys"),
             force: false,
@@ -4138,25 +4144,31 @@ cmp "$8" "$RELEASE_DIR/SHA256SUMS.minisig"
         fs::create_dir_all(&artifacts).unwrap();
         let bin = dir.path_helper_join(dir);
         let spec_path = dir.join("spec.json");
-        let spec = sample_spec_json("https://xtoolbox.dev/releases", &["linux-x86_64"]);
+        let mut spec = sample_spec_json("https://xtoolbox.dev/releases", &["linux-x86_64"]);
+        spec["version"] = serde_json::json!(version);
+        spec["min_version_to_apply"] = serde_json::json!("0.1.0-dev");
         fs::write(&spec_path, serde_json::to_vec_pretty(&spec).unwrap()).unwrap();
-        let nightly_dir = dir.join("nightly");
         run_package_tarball(&PackageTarballOptions {
             bin_path: bin,
             out_path: artifacts.join("xtoolbox-linux-x86_64.tar.gz"),
         })
         .unwrap();
-        run_build_manifest(&BuildManifestOptions {
+        let options = BuildManifestOptions {
             spec_path,
             channel: Channel::Nightly,
-            out_dir: nightly_dir.clone(),
+            out_dir: dir.join("nightly"),
             artifacts_dir: Some(artifacts),
             secret_key: SecretKeySource::File(keys.secret_key_path.clone()),
             allow_loopback_http: false,
             require_production_pubkey: false,
-        })
-        .unwrap();
-        (keys, nightly_dir)
+        };
+        (keys, options)
+    }
+
+    fn setup_nightly_promote_fixture(dir: &Path, version: &str) -> (KeygenReport, PathBuf) {
+        let (keys, options) = nightly_build_options(dir, version);
+        run_build_manifest(&options).unwrap();
+        (keys, options.out_dir)
     }
 
     trait TempPromoteBinHelper {
@@ -4172,9 +4184,50 @@ cmp "$8" "$RELEASE_DIR/SHA256SUMS.minisig"
     }
 
     #[test]
+    fn build_manifest_accepts_prerelease_only_on_nightly() {
+        let dir = TempDir::new().unwrap();
+        let (_, mut options) = nightly_build_options(dir.path(), "0.1.0-preview.1");
+        let report = run_build_manifest(&options).unwrap();
+        assert_eq!(report.version, "0.1.0-preview.1");
+        assert_eq!(report.channel, Channel::Nightly);
+
+        options.channel = Channel::Stable;
+        options.out_dir = dir.path().join("stable");
+        assert!(matches!(
+            run_build_manifest(&options),
+            Err(ReleaseError::SpecInvalid(message)) if message.contains("0.1.0-preview.1")
+        ));
+        assert!(!options.out_dir.join("manifest.json").exists());
+    }
+
+    #[test]
+    fn promote_rejects_verified_nightly_prerelease() {
+        let dir = TempDir::new().unwrap();
+        let (keys, nightly_dir) = setup_nightly_promote_fixture(dir.path(), "0.1.0-preview.1");
+        let options = PromoteReleaseOptions {
+            from_dir: nightly_dir,
+            out_dir: dir.path().join("stable"),
+            verify_pubkey: keys.public_key_base64,
+            secret_key: SecretKeySource::File(keys.secret_key_path),
+            published_at: Some(String::from("2026-12-09T12:00:00Z")),
+            require_production_pubkey: false,
+            verify: PromoteVerifyOptions {
+                allow_loopback_http: false,
+                verify_binary_format: true,
+                require_static_linux: true,
+            },
+        };
+        assert!(matches!(
+            run_promote_release(&options),
+            Err(ReleaseError::SpecInvalid(message)) if message.contains("0.1.0-preview.1")
+        ));
+        assert!(!options.out_dir.join("manifest.json").exists());
+    }
+
+    #[test]
     fn promotes_verified_nightly_to_stable_roundtrip() {
         let dir = TempDir::new().unwrap();
-        let (keys, nightly_dir) = setup_nightly_promote_fixture(dir.path());
+        let (keys, nightly_dir) = setup_nightly_promote_fixture(dir.path(), "1.2.3");
         let stable_dir = dir.path().join("stable");
         let strict = PromoteVerifyOptions {
             allow_loopback_http: false,
@@ -4205,7 +4258,7 @@ cmp "$8" "$RELEASE_DIR/SHA256SUMS.minisig"
     #[test]
     fn promote_rejects_same_dir_wrong_pubkey_and_tampered_nightly() {
         let dir = TempDir::new().unwrap();
-        let (keys, nightly_dir) = setup_nightly_promote_fixture(dir.path());
+        let (keys, nightly_dir) = setup_nightly_promote_fixture(dir.path(), "1.2.3");
         let other_keys = run_keygen(&KeygenOptions {
             out_dir: dir.path().join("other-keys"),
             force: false,

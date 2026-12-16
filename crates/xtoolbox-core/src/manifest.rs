@@ -83,6 +83,12 @@ impl Channel {
     }
 }
 
+/// Returns whether `version` is valid SemVer with a prerelease identifier, including `dev`.
+#[must_use]
+pub fn is_prerelease_version(version: &str) -> bool {
+    Version::parse(version).is_ok_and(|version| !version.pre.is_empty())
+}
+
 /// Versioned component managed by `xtoolbox`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -800,9 +806,18 @@ fn validate_manifest(
     }
     validate_version_str(&manifest.xtoolbox.version)?;
     validate_version_str(&manifest.xtoolbox.min_version_to_apply)?;
-    Version::parse(&manifest.xtoolbox.version).map_err(|err| CoreError::ManifestInvalid {
-        message: format!("xtoolbox.version is not valid SemVer: {err}"),
-    })?;
+    let xtoolbox_ver =
+        Version::parse(&manifest.xtoolbox.version).map_err(|err| CoreError::ManifestInvalid {
+            message: format!("xtoolbox.version is not valid SemVer: {err}"),
+        })?;
+    if manifest.channel == Channel::Stable && !xtoolbox_ver.pre.is_empty() {
+        return Err(CoreError::ManifestInvalid {
+            message: format!(
+                "stable channel manifest must not publish prerelease xtoolbox version '{}'",
+                manifest.xtoolbox.version
+            ),
+        });
+    }
     Version::parse(&manifest.xtoolbox.min_version_to_apply).map_err(|err| {
         CoreError::ManifestInvalid {
             message: format!("xtoolbox.min_version_to_apply is not valid SemVer: {err}"),
@@ -1187,6 +1202,43 @@ pub(crate) mod tests {
         assert_eq!(Channel::parse(" stable "), Some(Channel::Stable));
         assert_eq!(Channel::parse("beta"), None);
         assert_eq!(Channel::parse(""), None);
+    }
+
+    #[test]
+    fn prerelease_detection_requires_valid_semver() {
+        assert!(is_prerelease_version("0.1.0-dev"));
+        assert!(is_prerelease_version("1.0.0-rc.1+build.7"));
+        assert!(!is_prerelease_version("1.0.0+preview.1"));
+        assert!(!is_prerelease_version("custom-nightly"));
+    }
+
+    #[test]
+    fn stable_rejects_prerelease_toolbox_versions() -> TestResult {
+        let mut manifest: SignedManifest =
+            serde_json::from_slice(&sample_manifest_json("0.1.0-dev"))?;
+        for version in ["0.1.0-preview.1", "0.1.0-nightly.1", "0.1.0-dev"] {
+            manifest.xtoolbox.version = version.to_owned();
+            let expected = format!(
+                "stable channel manifest must not publish prerelease xtoolbox version '{version}'"
+            );
+            assert!(matches!(
+                validate_manifest(&manifest, false),
+                Err(CoreError::ManifestInvalid { message }) if message == expected
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prerelease_minimum_is_valid_on_stable_and_preview_is_valid_on_nightly() -> TestResult {
+        let mut manifest: SignedManifest =
+            serde_json::from_slice(&sample_manifest_json("0.1.0-dev"))?;
+        manifest.xtoolbox.version = "0.1.0".to_owned();
+        validate_manifest(&manifest, false)?;
+        manifest.channel = Channel::Nightly;
+        manifest.xtoolbox.version = "0.1.0-preview.1".to_owned();
+        validate_manifest(&manifest, false)?;
+        Ok(())
     }
 
     #[test]

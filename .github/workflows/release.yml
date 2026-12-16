@@ -90,6 +90,9 @@ jobs:
           ):
               sys.exit(f"invalid release version (expected single-line SemVer): {version!r}")
 
+          if channel == "stable" and "-" in version:
+              sys.exit(f"prerelease version '{version}' cannot be published on the 'stable' channel")
+
           if (
               not spec_path
               or any(ord(ch) < 0x20 or ch in ("\n", "\r") for ch in spec_path)

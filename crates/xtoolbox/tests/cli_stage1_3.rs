@@ -134,7 +134,7 @@ mod stage1_3_tests {
             "schema": 1,
             "channel": "stable",
             "published_at": "2026-12-03T00:00:00Z",
-            "xtoolbox": { "version": "0.1.0-dev", "min_version_to_apply": "0.1.0-dev", "assets": {} },
+            "xtoolbox": { "version": "0.1.0", "min_version_to_apply": "0.1.0-dev", "assets": {} },
             "components": {
                 "xtool": {
                     "version": "1.22.2",
