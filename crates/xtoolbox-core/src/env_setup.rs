@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::CoreError;
 use crate::apple_auth::{KeyringBackend, validate_keyring_account};
 use crate::atomic::{read_bounded, write_atomic};
-use crate::config::{CONFIG_BYTES_MAX, ToolboxConfig};
+use crate::config::{CONFIG_BYTES_MAX, ShimPolicy, ToolboxConfig};
 use crate::doctor::find_executable_in_os_path;
 use crate::manifest::ComponentId;
 use crate::paths::ToolboxPaths;
@@ -615,7 +615,7 @@ pub fn setup_env(
 
     let mut shims_synced = false;
     if options.refresh {
-        sync_store_shims(paths, config.bare_shims)?;
+        sync_store_shims(paths, config.shim_policy())?;
         shims_synced = true;
     }
 
@@ -648,7 +648,7 @@ pub fn set_bare_shims(paths: &ToolboxPaths, enabled: bool) -> Result<EnvShimOutc
     config.bare_shims = enabled;
     config.save(paths)?;
 
-    sync_store_shims(paths, enabled)?;
+    sync_store_shims(paths, config.shim_policy())?;
     let snippets = write_env_snippets(paths)?;
 
     Ok(EnvShimOutcome {
@@ -775,14 +775,14 @@ pub fn uninstall_with_hooks(
     })
 }
 
-fn sync_store_shims(paths: &ToolboxPaths, bare_shims: bool) -> Result<(), CoreError> {
+fn sync_store_shims(paths: &ToolboxPaths, policy: ShimPolicy) -> Result<(), CoreError> {
     #[cfg(unix)]
     {
-        ComponentStore::new(paths).sync_shims(bare_shims)?;
+        ComponentStore::new(paths).sync_shims_with_policy(policy)?;
     }
     #[cfg(not(unix))]
     {
-        let _ = (paths, bare_shims);
+        let _ = (paths, policy);
     }
     Ok(())
 }
@@ -1788,6 +1788,15 @@ mod tests {
         assert!(!paths.shim_path("xtool").exists());
         assert!(!paths.shim_path("swift").exists());
         assert!(!paths.shim_path("simctl").exists());
+
+        let mut cfg = ToolboxConfig::load(&paths).unwrap();
+        cfg.xdev_shim = false;
+        cfg.save(&paths).unwrap();
+        let bare_again = set_bare_shims(&paths, true).unwrap();
+        assert!(bare_again.bare_shims);
+        assert!(!paths.shim_path("xdev").exists());
+        assert!(paths.shim_path("xsim").is_symlink());
+        assert!(paths.shim_path("xtool").is_symlink());
     }
 
     #[test]

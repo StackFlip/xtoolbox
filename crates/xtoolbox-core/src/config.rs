@@ -29,6 +29,17 @@ pub const KEEP_VERSIONS_MAX: u32 = 16;
 /// Default base URL for published `StackFlip` channel manifests.
 pub const DEFAULT_MANIFEST_BASE_URL: &str = "https://xtoolbox.dev/manifests";
 
+/// Effective managed-shim link policy loaded from [`ToolboxConfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShimPolicy {
+    /// Whether the sibling `xdev` shim is managed in `DATA/bin`.
+    pub xdev: bool,
+    /// Whether the `xsim` simulator shim is managed in `DATA/bin`.
+    pub xsim: bool,
+    /// Whether optional bare shims (`xtool`, `swift`, `simctl`) are managed in `DATA/bin`.
+    pub bare: bool,
+}
+
 /// Parsed `CONFIG/config.toml` settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,6 +57,12 @@ pub struct ToolboxConfig {
     /// alongside `xtoolbox`, `xdev`, and `xsim` in `DATA/bin`. Defaults to `false` per ADR-001.
     #[serde(default)]
     pub bare_shims: bool,
+    /// Whether the sibling `xdev` shim is managed in `DATA/bin`. Defaults to `true`.
+    #[serde(default = "default_true")]
+    pub xdev_shim: bool,
+    /// Whether the `xsim` simulator shim is managed in `DATA/bin`. Defaults to `true`.
+    #[serde(default = "default_true")]
+    pub xsim_shim: bool,
     /// Per-component version pins set via `xtoolbox pin <component> <version>`.
     #[serde(default)]
     pub pins: BTreeMap<ComponentId, String>,
@@ -61,6 +78,10 @@ const fn default_keep_versions() -> u32 {
     DEFAULT_KEEP_VERSIONS
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 impl Default for ToolboxConfig {
     fn default() -> Self {
         Self {
@@ -68,6 +89,8 @@ impl Default for ToolboxConfig {
             manifest_url: None,
             keep_versions: DEFAULT_KEEP_VERSIONS,
             bare_shims: false,
+            xdev_shim: true,
+            xsim_shim: true,
             pins: BTreeMap::new(),
             container_engine: None,
             preferred_ios_runtime: None,
@@ -76,6 +99,15 @@ impl Default for ToolboxConfig {
 }
 
 impl ToolboxConfig {
+    /// Returns the combined [`ShimPolicy`] implied by this configuration.
+    #[must_use]
+    pub const fn shim_policy(&self) -> ShimPolicy {
+        ShimPolicy {
+            xdev: self.xdev_shim,
+            xsim: self.xsim_shim,
+            bare: self.bare_shims,
+        }
+    }
     /// Loads `CONFIG/config.toml`, returning defaults if the file does not exist yet.
     ///
     /// # Errors
@@ -245,6 +277,19 @@ mod tests {
         let mut mutable = reloaded;
         assert!(mutable.unpin(ComponentId::Xtool));
         assert!(!mutable.unpin(ComponentId::Xtool));
+
+        mutable.xdev_shim = false;
+        mutable.xsim_shim = true;
+        mutable.save(&paths).unwrap();
+        let reloaded_policy = ToolboxConfig::load(&paths).unwrap();
+        assert_eq!(
+            reloaded_policy.shim_policy(),
+            ShimPolicy {
+                xdev: false,
+                xsim: true,
+                bare: false,
+            }
+        );
     }
 
     #[test]

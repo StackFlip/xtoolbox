@@ -11,6 +11,7 @@ use crate::atomic::{
     ComponentLock, ensure_dir, read_bounded, remove_dir_best_effort, remove_file_best_effort,
     swap_symlink_atomic, write_atomic,
 };
+use crate::config::{ShimPolicy, ToolboxConfig};
 use crate::manifest::ComponentId;
 use crate::paths::ToolboxPaths;
 use crate::swift::SwiftProvider;
@@ -91,6 +92,57 @@ pub struct ComponentStoreReport {
 #[derive(Debug, Clone, Copy)]
 pub struct ComponentStore<'a> {
     paths: &'a ToolboxPaths,
+}
+
+/// Ensures `link` is either absent or already a symlink pointing to [`SHIM_RELATIVE_TARGET`].
+///
+/// Refuses to overwrite non-symlink user files or symlinks pointing elsewhere.
+///
+/// # Errors
+///
+/// Returns [`CoreError::ConfigInvalid`] if `link` is unmanaged, or [`CoreError::Io`] on stat errors.
+pub fn ensure_managed_shim_or_absent(link: &Path, name: &str) -> Result<(), CoreError> {
+    let target = Path::new(SHIM_RELATIVE_TARGET);
+    match fs::symlink_metadata(link) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(CoreError::io("stat shim path", link, &err)),
+        Ok(meta) => {
+            if !meta.file_type().is_symlink() {
+                return Err(CoreError::ConfigInvalid {
+                    message: format!(
+                        "refusing to modify non-symlink file at '{}' for '{name}' shim",
+                        link.display()
+                    ),
+                });
+            }
+            let current = fs::read_link(link)
+                .map_err(|err| CoreError::io("read shim symlink", link, &err))?;
+            if current != target {
+                return Err(CoreError::ConfigInvalid {
+                    message: format!(
+                        "refusing to replace external symlink '{}' (-> '{}')",
+                        link.display(),
+                        current.display()
+                    ),
+                });
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(unix)]
+fn sync_optional_shim(link: &Path, name: &str, enabled: bool) -> Result<(), CoreError> {
+    let target = Path::new(SHIM_RELATIVE_TARGET);
+    if enabled {
+        ensure_managed_shim_or_absent(link, name)?;
+        swap_symlink_atomic(link, target)
+    } else if fs::read_link(link).is_ok_and(|existing| existing == target) {
+        remove_file_best_effort(link);
+        Ok(())
+    } else {
+        Ok(())
+    }
 }
 
 impl<'a> ComponentStore<'a> {
@@ -350,7 +402,12 @@ impl<'a> ComponentStore<'a> {
             component,
             ComponentId::Xtoolbox | ComponentId::Xdev | ComponentId::Xsim
         ) {
-            self.sync_shims(bare_shims)?;
+            let config = ToolboxConfig::load(self.paths)?;
+            self.sync_shims_with_policy(ShimPolicy {
+                xdev: config.xdev_shim,
+                xsim: config.xsim_shim,
+                bare: bare_shims,
+            })?;
         }
 
         let pruned_versions = self.prune_old_versions(
@@ -399,34 +456,43 @@ impl<'a> ComponentStore<'a> {
         })
     }
 
-    /// Synchronizes `DATA/bin` symlinks according to `bare_shims` (ADR-001).
-    ///
-    /// Always creates `xtoolbox`, `xdev`, and `xsim` in `DATA/bin` pointing to
-    /// `../current/bin/xtoolbox`. When `bare_shims` is `true`, also creates
-    /// `xtool`, `swift`, and `simctl`; when `false`, removes any stale optional
-    /// symlinks pointing to `xtoolbox`.
+    /// Synchronizes `DATA/bin` symlinks according to `bare_shims` and default `xdev`/`xsim` enabled.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError::Io`] if symlink operations fail.
+    /// Returns [`CoreError::Io`] or [`CoreError::ConfigInvalid`] if symlink checks/ops fail.
     #[cfg(unix)]
     pub fn sync_shims(self, bare_shims: bool) -> Result<(), CoreError> {
+        self.sync_shims_with_policy(ShimPolicy {
+            xdev: true,
+            xsim: true,
+            bare: bare_shims,
+        })
+    }
+
+    /// Synchronizes `DATA/bin` symlinks according to `policy` while guarding unmanaged files.
+    ///
+    /// Always creates `xtoolbox` pointing to `../current/bin/xtoolbox`. Creates `xdev`, `xsim`,
+    /// and bare tool symlinks (`xtool`, `swift`, `simctl`) when enabled by `policy`, or removes
+    /// stale managed symlinks when disabled. Never overwrites non-symlink files or external links.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::ConfigInvalid`] if a target path holds a non-managed file/symlink,
+    /// or [`CoreError::Io`] if symlink operations fail.
+    #[cfg(unix)]
+    pub fn sync_shims_with_policy(self, policy: ShimPolicy) -> Result<(), CoreError> {
         let bin_dir = self.paths.bin_dir();
         ensure_dir(&bin_dir)?;
         let target = Path::new(SHIM_RELATIVE_TARGET);
-        for name in ["xtoolbox", "xdev", "xsim"] {
-            swap_symlink_atomic(&self.paths.shim_path(name), target)?;
-        }
+        let root_link = self.paths.shim_path("xtoolbox");
+        ensure_managed_shim_or_absent(&root_link, "xtoolbox")?;
+        swap_symlink_atomic(&root_link, target)?;
 
+        sync_optional_shim(&self.paths.shim_path("xdev"), "xdev", policy.xdev)?;
+        sync_optional_shim(&self.paths.shim_path("xsim"), "xsim", policy.xsim)?;
         for name in ["xtool", "swift", "simctl"] {
-            let link = self.paths.shim_path(name);
-            if bare_shims {
-                swap_symlink_atomic(&link, target)?;
-            } else if let Ok(existing) = fs::read_link(&link)
-                && existing == target
-            {
-                remove_file_best_effort(&link);
-            }
+            sync_optional_shim(&self.paths.shim_path(name), name, policy.bare)?;
         }
         Ok(())
     }
@@ -805,6 +871,38 @@ mod tests {
         assert!(!paths.shim_path("xtool").exists());
         assert!(!paths.shim_path("swift").exists());
         assert!(!paths.shim_path("simctl").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn activation_and_sync_preserve_shim_opt_outs_and_refuse_unmanaged_files() {
+        let (_dir, paths) = make_store();
+        let store = ComponentStore::new(&paths);
+        let mut cfg = ToolboxConfig {
+            xdev_shim: false,
+            xsim_shim: true,
+            ..ToolboxConfig::default()
+        };
+        cfg.save(&paths).unwrap();
+
+        let lock = store.acquire_lock(ComponentId::Xsim).unwrap();
+        stage_dummy(&paths, store, &lock, ComponentId::Xsim, "0.1.0-dev", 10);
+        store
+            .activate(&lock, ComponentId::Xsim, "0.1.0-dev", 2, false)
+            .unwrap();
+        assert!(paths.shim_path("xtoolbox").is_symlink());
+        assert!(!paths.shim_path("xdev").exists());
+        assert!(paths.shim_path("xsim").is_symlink());
+
+        // Refuses to overwrite a user-owned regular file or external symlink.
+        ensure_dir(&paths.bin_dir()).unwrap();
+        fs::write(paths.shim_path("xdev"), b"custom user script").unwrap();
+        cfg.xdev_shim = true;
+        assert!(store.sync_shims_with_policy(cfg.shim_policy()).is_err());
+        assert_eq!(
+            fs::read(paths.shim_path("xdev")).unwrap(),
+            b"custom user script"
+        );
     }
 
     #[test]
