@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import InstallCommand from './InstallCommand.vue'
+import HeroShowcase from './HeroShowcase.vue'
 import ProductLineup from './ProductLineup.vue'
 import HighlightsGrid from './HighlightsGrid.vue'
 import ScreenshotPlaceholder from './ScreenshotPlaceholder.vue'
@@ -51,21 +52,7 @@ import ScreenshotPlaceholder from './ScreenshotPlaceholder.vue'
       </div>
 
       <div class="xt-hero-stage">
-        <ScreenshotPlaceholder
-          slug="hero-linux-sim"
-          variant="hero"
-          accent="coral"
-          aspect="16/9"
-          :intrinsic-width="2400"
-          :intrinsic-height="1350"
-          :eager="true"
-          window-title="xtoolbox run · xsim iOS Simulator on Linux"
-          capture-spec="1200×675 @2x"
-          alt="Linux terminal running xtoolbox run alongside a live xsim iOS Simulator window"
-          caption-title="iOS Simulator on Linux"
-          caption="Boot, install, and launch iOS apps directly from your Linux terminal with Apple simctl parity."
-          capture-guide="Recommended capture (1200×675 logical @2x → 2400×1350 PNG, dark canvas, no OS chrome): Terminal on the left (~60%) showing uname -sm → Linux x86_64 and xtoolbox run --app ./build/MyApp.app, beside a live xsim window displaying a rich SwiftUI app. See site/screenshots/README.md."
-        />
+        <HeroShowcase />
       </div>
     </section>
 
