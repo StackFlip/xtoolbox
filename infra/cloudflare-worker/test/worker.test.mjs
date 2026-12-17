@@ -266,6 +266,14 @@ test("ADR-002 negative space: refuses .xip and .dmg paths without touching R2", 
     "/releases/0.1.0/iOS_26.5_Simulator_Runtime.DMG",
     "/releases/0.1.0/nested%2Exip",
     "/manifests/stable/Xcode.dmg",
+    "/manifests/stable/xtoolbox-app-macos-aarch64.dmg",
+    "/xtoolbox-app-macos-aarch64.dmg",
+    "/releases/0.1.0/xtoolbox-app-macos-x86_64.DMG",
+    "/releases/0.1.0/xtoolbox-app-linux-x86_64.dmg",
+    "/releases/0.1.0/xtoolbox-app-macos-universal.dmg",
+    "/releases/0.1.0/sub/xtoolbox-app-macos-aarch64.dmg",
+    "/releases/latest/iOS_26.5_Simulator_23F77.dmg",
+    "/releases/nightly/latest/runtime.dmg",
   ];
   for (const path of forbidden) {
     const res = await handleRequest(new Request(`https://xtoolbox.dev${path}`), env);
@@ -386,7 +394,7 @@ test("parseSingleByteRange handles suffix, open, clamping, multi-range, and empt
   assert.deepEqual(parseSingleByteRange("bytes=-0", 20), { kind: "unsatisfiable" });
 });
 
-test("serves all four build-desktop-release matrix archives and checksums as immutable", async () => {
+test("serves all four build-desktop-release matrix archives, installers, latest/, and checksums", async () => {
   const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
   const matrixOut = execFileSync(
     "sh",
@@ -394,40 +402,82 @@ test("serves all four build-desktop-release matrix archives and checksums as imm
     { cwd: repoRoot, encoding: "utf8" },
   );
   const artifacts = [...matrixOut.matchAll(/artifact=(\S+)/g)].map((m) => m[1]);
+  const installers = [...matrixOut.matchAll(/installer=(\S+)/g)].map((m) => m[1]);
   assert.equal(artifacts.length, 4);
+  assert.equal(installers.length, 4);
 
   const entries = {
-    "releases/0.1.0/xtoolbox-app-SHA256SUMS": { body: "0".repeat(64) + "\n" },
-    "releases/0.1.0/xtoolbox-app-SHA256SUMS.minisig": { body: "untrusted comment: sig\n" },
+    "releases/nightly/desktop-latest": { body: "0.1.0-preview.2\n" },
+    "releases/0.1.0-preview.2/xtoolbox-app-SHA256SUMS": { body: "0".repeat(64) + "\n" },
+    "releases/0.1.0-preview.2/xtoolbox-app-SHA256SUMS.minisig": {
+      body: "untrusted comment: sig\n",
+    },
   };
   for (const artifact of artifacts) {
-    entries[`releases/0.1.0/${artifact}`] = { body: "desktop-tarball" };
+    entries[`releases/0.1.0-preview.2/${artifact}`] = { body: "desktop-tarball" };
+  }
+  for (const installer of installers) {
+    entries[`releases/0.1.0-preview.2/${installer}`] = { body: `installer-${installer}` };
   }
   const env = makeEnv(createMockR2Bucket(entries));
 
   for (const artifact of artifacts) {
     const res = await handleRequest(
-      new Request(`https://xtoolbox.dev/releases/0.1.0/${artifact}`),
+      new Request(`https://xtoolbox.dev/releases/0.1.0-preview.2/${artifact}`),
       env,
     );
     assert.equal(res.status, 200, `expected 200 for ${artifact}`);
     assert.equal(res.headers.get("content-type"), "application/gzip");
     assert.match(res.headers.get("cache-control") ?? "", /immutable/);
   }
+  for (const installer of installers) {
+    const expectedType = installer.endsWith(".AppImage")
+      ? "application/vnd.appimage"
+      : "application/x-apple-diskimage";
+    for (const prefix of ["0.1.0-preview.2", "v0.1.0-preview.2"]) {
+      const res = await handleRequest(
+        new Request(`https://xtoolbox.dev/releases/${prefix}/${installer}`),
+        env,
+      );
+      assert.equal(res.status, 200, `expected 200 for ${prefix}/${installer}`);
+      assert.equal(res.headers.get("content-type"), expectedType);
+      assert.match(res.headers.get("cache-control") ?? "", /immutable/);
+    }
+    for (const latestPath of [`/releases/latest/${installer}`, `/releases/nightly/latest/${installer}`]) {
+      const latestRes = await handleRequest(new Request(`https://xtoolbox.dev${latestPath}`), env);
+      assert.equal(latestRes.status, 200, `expected 200 for ${latestPath}`);
+      assert.equal(latestRes.headers.get("content-type"), expectedType);
+      assert.equal(latestRes.headers.get("x-release-version"), "0.1.0-preview.2");
+      assert.equal(
+        latestRes.headers.get("cache-control"),
+        "public, max-age=60, must-revalidate, no-transform",
+      );
+      assert.equal(await latestRes.text(), `installer-${installer}`);
+    }
+  }
   const sumsRes = await handleRequest(
-    new Request("https://xtoolbox.dev/releases/0.1.0/xtoolbox-app-SHA256SUMS"),
+    new Request("https://xtoolbox.dev/releases/0.1.0-preview.2/xtoolbox-app-SHA256SUMS"),
     env,
   );
   assert.equal(sumsRes.status, 200);
   assert.equal(sumsRes.headers.get("content-type"), "text/plain; charset=utf-8");
 
   const sigRes = await handleRequest(
-    new Request("https://xtoolbox.dev/releases/0.1.0/xtoolbox-app-SHA256SUMS.minisig"),
+    new Request("https://xtoolbox.dev/releases/0.1.0-preview.2/xtoolbox-app-SHA256SUMS.minisig"),
     env,
   );
   assert.equal(sigRes.status, 200);
   assert.equal(sigRes.headers.get("content-type"), "text/plain; charset=utf-8");
   assert.match(sigRes.headers.get("cache-control") ?? "", /immutable/);
+
+  const badPtrEnv = makeEnv(
+    createMockR2Bucket({ "releases/nightly/desktop-latest": { body: "../evil\n" } }),
+  );
+  const badPtrRes = await handleRequest(
+    new Request("https://xtoolbox.dev/releases/latest/xtoolbox-app-linux-x86_64.AppImage"),
+    badPtrEnv,
+  );
+  assert.equal(badPtrRes.status, 500);
 });
 
 test("enforces 2 MiB PostHog proxy limit while streaming without Content-Length", async () => {

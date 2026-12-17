@@ -143,25 +143,54 @@ test("orders uploads strictly: immutable -> install.sh -> manifest -> latest -> 
   }
 });
 
-test("ADR-002 guardrail: refuses .xip, .dmg, and stray secret files before uploading", () => {
+test("ADR-002 guardrail: refuses .xip, non-canonical .dmg, and stray secret files before uploading", () => {
   const withDmg = makeTempReleaseDir({
     extraFiles: { "iOS_26.5_Simulator_Runtime.dmg": "apple-bytes" },
+  });
+  const cliWithDesktopDmg = makeTempReleaseDir({
+    extraFiles: { "xtoolbox-app-macos-aarch64.dmg": "not-allowed-in-cli-bundle" },
   });
   const withKey = makeTempReleaseDir({
     extraFiles: { "release.key": "secret" },
   });
+  const cleanDir = makeTempReleaseDir({ channel: "stable", version: "0.1.0" });
+  const desktopBadDir = fs.mkdtempSync(path.join(os.tmpdir(), "xtoolbox-desktop-adr002-"));
   try {
     assert.throws(
       () => buildPublishPlan({ dir: withDmg, channel: "stable" }),
       /ADR-002 violation/,
     );
     assert.throws(
+      () => buildPublishPlan({ dir: cliWithDesktopDmg, channel: "stable" }),
+      /ADR-002 violation/,
+    );
+    assert.throws(
       () => buildPublishPlan({ dir: withKey, channel: "stable" }),
       /Disallowed file 'release\.key'/,
     );
+    for (const badDesktopName of [
+      "iOS_26.5_Simulator_23F77.dmg",
+      "runtime.dmg",
+      "Xcode.xip",
+      "xtoolbox-app-macos-x86_64.DMG",
+      "xtoolbox-app-linux-x86_64.dmg",
+      "nested/xtoolbox-app-macos-aarch64.dmg",
+    ]) {
+      const target = path.join(desktopBadDir, badDesktopName);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, "forbidden");
+      assert.throws(
+        () => buildPublishPlan({ dir: cleanDir, desktopDir: desktopBadDir, channel: "stable" }),
+        /ADR-002 violation/,
+      );
+      fs.rmSync(target, { force: true });
+    }
   } finally {
     fs.rmSync(withDmg, { recursive: true, force: true });
+    fs.rmSync(cliWithDesktopDmg, { recursive: true, force: true });
     fs.rmSync(withKey, { recursive: true, force: true });
+    fs.rmSync(cleanDir, { recursive: true, force: true });
+    fs.rmSync(desktopBadDir, { recursive: true, force: true });
   }
 });
 
@@ -272,7 +301,7 @@ function makeTestMinisig(trustedComment, algPrefix = "ED") {
   return `untrusted comment: desktop\n${sig}\ntrusted comment: ${trustedComment}\n${globalSig}\n`;
 }
 
-test("plans all four build-desktop-release matrix archives and SHA256SUMS", () => {
+test("plans all four build-desktop-release matrix archives, installers, latest pointer, and SHA256SUMS", () => {
   const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
   const matrixOut = execFileSync(
     "sh",
@@ -280,7 +309,9 @@ test("plans all four build-desktop-release matrix archives and SHA256SUMS", () =
     { cwd: repoRoot, encoding: "utf8" },
   );
   const artifacts = [...matrixOut.matchAll(/artifact=(\S+)/g)].map((m) => m[1]);
+  const installers = [...matrixOut.matchAll(/installer=(\S+)/g)].map((m) => m[1]);
   assert.equal(artifacts.length, 4);
+  assert.equal(installers.length, 4);
 
   const dir = makeTempReleaseDir({ channel: "stable", version: "0.1.0" });
   const desktopDir = fs.mkdtempSync(path.join(os.tmpdir(), "xtoolbox-desktop-matrix-"));
@@ -289,6 +320,9 @@ test("plans all four build-desktop-release matrix archives and SHA256SUMS", () =
   try {
     for (const artifact of artifacts) {
       fs.writeFileSync(path.join(desktopDir, artifact), "desktop-tarball");
+    }
+    for (const installer of installers) {
+      fs.writeFileSync(path.join(desktopDir, installer), "desktop-installer");
     }
     fs.writeFileSync(
       path.join(desktopDir, "xtoolbox-app-SHA256SUMS"),
@@ -300,11 +334,21 @@ test("plans all four build-desktop-release matrix archives and SHA256SUMS", () =
     );
     const plan = buildPublishPlan({ dir, desktopDir, channel: "stable" });
     const keys = plan.uploads.map((u) => u.key);
-    for (const artifact of artifacts) {
+    for (const artifact of [...artifacts, ...installers]) {
       assert.ok(keys.includes(`releases/0.1.0/${artifact}`), `missing upload key for ${artifact}`);
     }
     assert.ok(keys.includes("releases/0.1.0/xtoolbox-app-SHA256SUMS"));
     assert.ok(keys.includes("releases/0.1.0/xtoolbox-app-SHA256SUMS.minisig"));
+    assert.ok(keys.includes("releases/stable/desktop-latest"));
+    assert.ok(plan.purgeUrls.includes("https://xtoolbox.dev/releases/stable/desktop-latest"));
+    assert.ok(
+      plan.purgeUrls.includes("https://xtoolbox.dev/releases/latest/xtoolbox-app-macos-aarch64.dmg"),
+    );
+    assert.ok(
+      plan.purgeUrls.includes(
+        "https://xtoolbox.dev/releases/latest/xtoolbox-app-linux-x86_64.AppImage",
+      ),
+    );
 
     fs.writeFileSync(
       path.join(desktopDir, "xtoolbox-app-SHA256SUMS.minisig"),
@@ -372,7 +416,7 @@ test("plans all four build-desktop-release matrix archives and SHA256SUMS", () =
 
     assert.throws(
       () => buildPublishPlan({ dir, desktopDir: emptyDesktopDir, channel: "stable" }),
-      /No desktop tarballs found/,
+      /No desktop tarballs or installers found/,
     );
     fs.writeFileSync(path.join(dupDesktopDir, artifacts[0]), "desktop-tarball");
     fs.writeFileSync(path.join(dupDesktopDir, "SHA256SUMS"), "0".repeat(64) + `  ${artifacts[0]}\n`);
@@ -430,7 +474,20 @@ test("GitHub release, promote, and CDN workflows enforce input switches, desktop
   assert.match(releaseYml, /xtoolbox-release sign-desktop/);
   assert.match(releaseYml, /--version "\$\{RELEASE_VERSION\}"/);
   assert.match(releaseYml, /xtoolbox-release verify-desktop/);
+  assert.match(releaseYml, /desktop-out\/xtoolbox-app-linux-x86_64\.AppImage/);
+  assert.match(releaseYml, /desktop-out\/xtoolbox-app-macos-aarch64\.dmg/);
+  assert.match(releaseYml, /appimagetool-1\.9\.1-/);
   assert.match(releaseYml, /desktop-out\/xtoolbox-app-SHA256SUMS\.minisig/);
+  assert.match(releaseYml, /desktop_artifact_name:\s*desktop-bundle-/);
+
+  const releaseFromArtifactsYml = fs.readFileSync(
+    path.join(repoRoot, ".github/workflows/release-from-artifacts.yml"),
+    "utf8",
+  );
+  assert.match(releaseFromArtifactsYml, /desktop-out\/xtoolbox-app-linux-x86_64\.AppImage/);
+  assert.match(releaseFromArtifactsYml, /desktop-out\/xtoolbox-app-macos-aarch64\.dmg/);
+  assert.match(publishCdn, /xtoolbox-app-linux-x86_64\.AppImage/);
+  assert.match(publishCdn, /xtoolbox-app-macos-aarch64\.dmg/);
   assert.match(releaseYml, /desktop_artifact_name:\s*desktop-bundle-/);
   assert.match(releaseYml, /R2_ACCESS_KEY_ID:/);
   assert.match(releaseYml, /R2_SECRET_ACCESS_KEY:/);
@@ -1146,5 +1203,77 @@ test("rejects stale release archives, undeclared zsync sidecars, and missing man
     );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("executes desktop .AppImage and canonical .dmg uploads with desktop-latest pointer and batched cache purge", async () => {
+  const dir = makeTempReleaseDir({ channel: "nightly", version: "0.1.0-preview.2" });
+  const desktopDir = fs.mkdtempSync(path.join(os.tmpdir(), "xtoolbox-desktop-exec-"));
+  try {
+    for (const name of [
+      "xtoolbox-app-linux-x86_64.tar.gz",
+      "xtoolbox-app-linux-aarch64.tar.gz",
+      "xtoolbox-app-macos-x86_64.tar.gz",
+      "xtoolbox-app-macos-aarch64.tar.gz",
+      "xtoolbox-app-linux-x86_64.AppImage",
+      "xtoolbox-app-linux-aarch64.AppImage",
+      "xtoolbox-app-macos-x86_64.dmg",
+      "xtoolbox-app-macos-aarch64.dmg",
+    ]) {
+      fs.writeFileSync(path.join(desktopDir, name), `bytes-${name}`);
+    }
+    fs.writeFileSync(
+      path.join(desktopDir, "xtoolbox-app-SHA256SUMS"),
+      "0".repeat(64) + "  xtoolbox-app-linux-x86_64.tar.gz\n",
+    );
+    fs.writeFileSync(
+      path.join(desktopDir, "xtoolbox-app-SHA256SUMS.minisig"),
+      makeTestMinisig("xtoolbox-app:0.1.0-preview.2"),
+    );
+
+    const plan = buildPublishPlan({ dir, desktopDir, channel: "nightly" });
+    const execCalls = [];
+    const purgeBatches = [];
+    const uploadedDesktopPtrs = [];
+    const report = await executePublishPlan(plan, {
+      env: {
+        CLOUDFLARE_API_TOKEN: "tok-redacted",
+        CLOUDFLARE_ACCOUNT_ID: "acct-123",
+        CLOUDFLARE_ZONE_ID: "zone-456",
+        R2_ACCESS_KEY_ID: "r2-key-id",
+        R2_SECRET_ACCESS_KEY: "r2-secret",
+        WRANGLER_BIN: "wrangler",
+      },
+      execFn(cmd, args) {
+        execCalls.push({ cmd, args });
+        const key = args[args.indexOf("put") + 1];
+        if (key === "xtoolbox-releases/releases/nightly/desktop-latest") {
+          uploadedDesktopPtrs.push(fs.readFileSync(args[args.indexOf("--file") + 1], "utf8"));
+        }
+        return { stdout: "", stderr: "" };
+      },
+      async fetchImpl(url, init) {
+        if (url.includes(".r2.cloudflarestorage.com/")) {
+          if (init.body) {
+            await new Response(init.body).arrayBuffer();
+          }
+          return new Response(null, { status: 200 });
+        }
+        purgeBatches.push(JSON.parse(init.body).files);
+        return new Response(JSON.stringify({ success: true }), { status: 200 });
+      },
+    });
+
+    assert.equal(report.ok, true);
+    assert.deepEqual(uploadedDesktopPtrs, ["0.1.0-preview.2\n"]);
+    assert.equal(purgeBatches.length, 1);
+    assert.ok(purgeBatches[0].length <= 30);
+    assert.ok(
+      purgeBatches[0].includes("https://xtoolbox.dev/releases/latest/xtoolbox-app-macos-aarch64.dmg"),
+    );
+    assert.ok(execCalls.some((c) => c.args.includes("xtoolbox-releases/releases/nightly/desktop-latest")));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(desktopDir, { recursive: true, force: true });
   }
 });

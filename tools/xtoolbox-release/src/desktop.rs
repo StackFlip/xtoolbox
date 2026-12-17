@@ -1,9 +1,11 @@
-//! Desktop archive signing and verification for `xtoolbox-app` releases (ADR-002).
+//! Desktop release packaging signing and verification for `xtoolbox-app` releases (ADR-002).
 //!
-//! Aggregates platform `xtoolbox-app-<os>-<arch>.tar.gz` archives produced by
-//! `scripts/build-desktop-release.sh`, writes a sorted `xtoolbox-app-SHA256SUMS`
-//! checksum file, signs `xtoolbox-app-SHA256SUMS.minisig`, and verifies the
-//! resulting bundle while refusing symlinks and Apple `.xip`/`.dmg` files.
+//! Aggregates platform `xtoolbox-app-<os>-<arch>.tar.gz` archives and canonical
+//! desktop installers (`xtoolbox-app-linux-<arch>.AppImage` and
+//! `xtoolbox-app-macos-<arch>.dmg`) produced by `scripts/build-desktop-release.sh`,
+//! writes a sorted `xtoolbox-app-SHA256SUMS` checksum file, signs
+//! `xtoolbox-app-SHA256SUMS.minisig`, and verifies the resulting bundle while
+//! refusing symlinks and non-canonical Apple `.xip`/`.dmg` artifacts.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -28,10 +30,27 @@ use crate::{
 /// Maximum compressed `.tar.gz` desktop release archive size accepted (512 MiB).
 pub const DESKTOP_TARBALL_BYTES_MAX: u64 = 512 * 1024 * 1024;
 
+/// Maximum desktop installer (`.AppImage` or canonical macOS `.dmg`) size accepted (512 MiB).
+pub const DESKTOP_INSTALLER_BYTES_MAX: u64 = 512 * 1024 * 1024;
+
 const DESKTOP_SUMS_FILENAME: &str = "xtoolbox-app-SHA256SUMS";
 const DESKTOP_SUMS_SIG_FILENAME: &str = "xtoolbox-app-SHA256SUMS.minisig";
 const DESKTOP_TRUSTED_COMMENT_PREFIX: &str = "xtoolbox-app:";
 const DESKTOP_DIR_ENTRIES_MAX: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DesktopArtifactKind {
+    Tarball,
+    AppImage,
+    Dmg,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DesktopArtifactSpec {
+    target: &'static str,
+    kind: DesktopArtifactKind,
+    max_bytes: u64,
+}
 
 /// Options for [`run_sign_desktop`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,17 +118,66 @@ pub struct VerifyDesktopReport {
     pub ok: bool,
 }
 
+fn classify_desktop_artifact(name: &str) -> Option<DesktopArtifactSpec> {
+    match name {
+        "xtoolbox-app-linux-x86_64.tar.gz" => Some(DesktopArtifactSpec {
+            target: "linux-x86_64",
+            kind: DesktopArtifactKind::Tarball,
+            max_bytes: DESKTOP_TARBALL_BYTES_MAX,
+        }),
+        "xtoolbox-app-linux-aarch64.tar.gz" => Some(DesktopArtifactSpec {
+            target: "linux-aarch64",
+            kind: DesktopArtifactKind::Tarball,
+            max_bytes: DESKTOP_TARBALL_BYTES_MAX,
+        }),
+        "xtoolbox-app-macos-x86_64.tar.gz" => Some(DesktopArtifactSpec {
+            target: "macos-x86_64",
+            kind: DesktopArtifactKind::Tarball,
+            max_bytes: DESKTOP_TARBALL_BYTES_MAX,
+        }),
+        "xtoolbox-app-macos-aarch64.tar.gz" => Some(DesktopArtifactSpec {
+            target: "macos-aarch64",
+            kind: DesktopArtifactKind::Tarball,
+            max_bytes: DESKTOP_TARBALL_BYTES_MAX,
+        }),
+        "xtoolbox-app-linux-x86_64.AppImage" => Some(DesktopArtifactSpec {
+            target: "linux-x86_64",
+            kind: DesktopArtifactKind::AppImage,
+            max_bytes: DESKTOP_INSTALLER_BYTES_MAX,
+        }),
+        "xtoolbox-app-linux-aarch64.AppImage" => Some(DesktopArtifactSpec {
+            target: "linux-aarch64",
+            kind: DesktopArtifactKind::AppImage,
+            max_bytes: DESKTOP_INSTALLER_BYTES_MAX,
+        }),
+        "xtoolbox-app-macos-x86_64.dmg" => Some(DesktopArtifactSpec {
+            target: "macos-x86_64",
+            kind: DesktopArtifactKind::Dmg,
+            max_bytes: DESKTOP_INSTALLER_BYTES_MAX,
+        }),
+        "xtoolbox-app-macos-aarch64.dmg" => Some(DesktopArtifactSpec {
+            target: "macos-aarch64",
+            kind: DesktopArtifactKind::Dmg,
+            max_bytes: DESKTOP_INSTALLER_BYTES_MAX,
+        }),
+        _ => None,
+    }
+}
+
 fn desktop_target_from_archive_filename(name: &str) -> Option<&'static str> {
-    let middle = name
-        .strip_prefix("xtoolbox-app-")?
-        .strip_suffix(".tar.gz")?;
-    RELEASE_TARGETS
-        .iter()
-        .copied()
-        .find(|target| *target == middle)
+    classify_desktop_artifact(name).map(|spec| spec.target)
 }
 
 fn is_forbidden_apple_artifact(name: &str) -> bool {
+    if matches!(
+        classify_desktop_artifact(name),
+        Some(DesktopArtifactSpec {
+            kind: DesktopArtifactKind::Dmg,
+            ..
+        })
+    ) {
+        return false;
+    }
     Path::new(name)
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("xip") || ext.eq_ignore_ascii_case("dmg"))
@@ -126,7 +194,7 @@ fn validate_desktop_version(version: &str) -> Result<(), ReleaseError> {
 }
 
 struct SignedDesktopBundle<'a> {
-    discovered: &'a BTreeMap<String, (&'static str, PathBuf)>,
+    discovered: &'a BTreeMap<String, (DesktopArtifactSpec, PathBuf)>,
     sums_bytes: &'a [u8],
     signature_text: &'a str,
     public_key_base64: &'a str,
@@ -168,17 +236,18 @@ fn stage_verify_and_commit_desktop(
     })
 }
 
-/// Aggregates `xtoolbox-app-<os>-<arch>.tar.gz` archives from `options.artifacts_dir`,
-/// writes `xtoolbox-app-SHA256SUMS` + version-bound `xtoolbox-app-SHA256SUMS.minisig` in
-/// a sibling staging directory, self-verifies the staged bundle, and commits it into an
-/// absent or empty `options.out_dir`.
+/// Aggregates `xtoolbox-app-<os>-<arch>.tar.gz` archives and canonical desktop
+/// installers (`xtoolbox-app-linux-<arch>.AppImage`, `xtoolbox-app-macos-<arch>.dmg`)
+/// from `options.artifacts_dir`, writes `xtoolbox-app-SHA256SUMS` + version-bound
+/// `xtoolbox-app-SHA256SUMS.minisig` in a sibling staging directory, self-verifies the
+/// staged bundle, and commits it into an absent or empty `options.out_dir`.
 ///
 /// # Errors
 ///
 /// Returns [`ReleaseError`] on invalid `SemVer`, unsafe symlinks, non-empty destination
-/// directory, Apple `.xip`/`.dmg` artifacts, unexpected files, missing targets, 0-byte
-/// or oversized archives, key loading or signing errors, self-verification failures, or
-/// commit/rollback I/O errors.
+/// directory, Apple `.xip` or non-canonical `.dmg` artifacts, unexpected files,
+/// missing targets, 0-byte or oversized artifacts, key loading or signing errors,
+/// self-verification failures, or commit/rollback I/O errors.
 pub fn run_sign_desktop(options: &SignDesktopOptions) -> Result<SignDesktopReport, ReleaseError> {
     validate_desktop_version(&options.version)?;
     refuse_symlink_if_present(&options.artifacts_dir, "desktop artifacts directory")?;
@@ -212,13 +281,14 @@ pub fn run_sign_desktop(options: &SignDesktopOptions) -> Result<SignDesktopRepor
 }
 
 /// Verifies a desktop release directory containing `xtoolbox-app-<os>-<arch>.tar.gz`
-/// archives, `xtoolbox-app-SHA256SUMS`, and version-bound `xtoolbox-app-SHA256SUMS.minisig`.
+/// archives (and optional canonical `.AppImage`/`.dmg` desktop installers),
+/// `xtoolbox-app-SHA256SUMS`, and version-bound `xtoolbox-app-SHA256SUMS.minisig`.
 ///
 /// # Errors
 ///
-/// Returns [`ReleaseError`] on invalid expected `SemVer`, symlinks, unexpected files,
-/// invalid or version-mismatched signatures, malformed checksums, missing targets,
-/// or archive digest mismatches.
+/// Returns [`ReleaseError`] on invalid expected `SemVer`, symlinks, Apple `.xip` or
+/// non-canonical `.dmg` files, unexpected files, invalid or version-mismatched
+/// signatures, malformed checksums, missing targets, or artifact digest mismatches.
 pub fn run_verify_desktop(
     options: &VerifyDesktopOptions,
 ) -> Result<VerifyDesktopReport, ReleaseError> {
@@ -253,7 +323,7 @@ pub fn run_verify_desktop(
 fn discover_desktop_archives(
     dir: &Path,
     require_all_targets: bool,
-) -> Result<BTreeMap<String, (&'static str, PathBuf)>, ReleaseError> {
+) -> Result<BTreeMap<String, (DesktopArtifactSpec, PathBuf)>, ReleaseError> {
     let entries =
         fs::read_dir(dir).map_err(|err| ReleaseError::io("list desktop artifacts", dir, &err))?;
     let mut found = BTreeMap::new();
@@ -265,17 +335,17 @@ fn discover_desktop_archives(
         }
         let entry = entry_res.map_err(|err| ReleaseError::io("read desktop entry", dir, &err))?;
         let (name, path) = validate_desktop_source_entry(dir, &entry)?;
-        let target = desktop_target_from_archive_filename(&name).ok_or_else(|| {
+        let spec = classify_desktop_artifact(&name).ok_or_else(|| {
             ReleaseError::SpecInvalid(format!(
                 "unexpected file '{name}' in desktop artifacts dir '{}'",
                 dir.display()
             ))
         })?;
-        found.insert(name, (target, path));
+        found.insert(name, (spec, path));
     }
     if found.is_empty() {
         return Err(ReleaseError::SpecInvalid(format!(
-            "no xtoolbox-app-<os>-<arch>.tar.gz archives found in '{}'",
+            "no xtoolbox-app desktop archives or installers found in '{}'",
             dir.display()
         )));
     }
@@ -320,15 +390,15 @@ fn validate_desktop_source_entry(
 }
 
 fn build_desktop_sums(
-    discovered: &BTreeMap<String, (&'static str, PathBuf)>,
+    discovered: &BTreeMap<String, (DesktopArtifactSpec, PathBuf)>,
 ) -> Result<String, ReleaseError> {
     let mut sums_text = String::new();
-    for (filename, (_target, path)) in discovered {
-        let (sha256, bytes) = hash_file_streaming(path, DESKTOP_TARBALL_BYTES_MAX)?;
+    for (filename, (spec, path)) in discovered {
+        let (sha256, bytes) = hash_file_streaming(path, spec.max_bytes)?;
         if bytes == 0 {
             return Err(ReleaseError::ArchiveInvalid {
                 path: path.clone(),
-                message: String::from("desktop tarball is empty"),
+                message: String::from("desktop artifact is empty"),
             });
         }
         sums_text.push_str(&sha256);
@@ -433,7 +503,9 @@ fn validate_desktop_out_dir(out_dir: &Path) -> Result<bool, ReleaseError> {
     }
 }
 
-fn desktop_bundle_filenames(discovered: &BTreeMap<String, (&'static str, PathBuf)>) -> Vec<String> {
+fn desktop_bundle_filenames(
+    discovered: &BTreeMap<String, (DesktopArtifactSpec, PathBuf)>,
+) -> Vec<String> {
     let mut names: Vec<String> = discovered.keys().cloned().collect();
     names.push(String::from(DESKTOP_SUMS_FILENAME));
     names.push(String::from(DESKTOP_SUMS_SIG_FILENAME));
@@ -512,7 +584,7 @@ fn commit_desktop_stage_dir(
 
 fn write_desktop_bundle(
     out_dir: &Path,
-    discovered: &BTreeMap<String, (&'static str, PathBuf)>,
+    discovered: &BTreeMap<String, (DesktopArtifactSpec, PathBuf)>,
     sums_bytes: &[u8],
     signature_text: &str,
 ) -> Result<(), ReleaseError> {
@@ -522,8 +594,8 @@ fn write_desktop_bundle(
     refuse_symlink_if_present(&sums_path, DESKTOP_SUMS_FILENAME)?;
     refuse_symlink_if_present(&sig_path, DESKTOP_SUMS_SIG_FILENAME)?;
 
-    for (filename, (_target, src_path)) in discovered {
-        copy_artifact_if_needed(src_path, &out_dir.join(filename), DESKTOP_TARBALL_BYTES_MAX)?;
+    for (filename, (spec, src_path)) in discovered {
+        copy_artifact_if_needed(src_path, &out_dir.join(filename), spec.max_bytes)?;
     }
     write_atomic(&sums_path, sums_bytes)?;
     write_atomic(&sig_path, signature_text.as_bytes())?;
@@ -640,6 +712,11 @@ fn parse_desktop_sha256sums(bytes: &[u8]) -> Result<BTreeMap<String, String>, Re
                 idx + 1
             )));
         }
+        if is_forbidden_apple_artifact(filename) {
+            return Err(ReleaseError::VerificationFailed(format!(
+                "ADR-002 violation: forbidden Apple artifact '{filename}' in {DESKTOP_SUMS_FILENAME}"
+            )));
+        }
         if desktop_target_from_archive_filename(filename).is_none() {
             return Err(ReleaseError::VerificationFailed(format!(
                 "unexpected filename '{filename}' in {DESKTOP_SUMS_FILENAME}"
@@ -682,19 +759,18 @@ fn verify_desktop_tarballs(
     dir: &Path,
     sums: &BTreeMap<String, String>,
 ) -> Result<Vec<String>, ReleaseError> {
-    let mut verified_targets = Vec::new();
+    let mut verified_targets = BTreeSet::new();
     for (filename, expected_sha) in sums {
-        let target = desktop_target_from_archive_filename(filename).ok_or_else(|| {
-            ReleaseError::VerificationFailed(format!("invalid desktop archive name '{filename}'"))
+        let spec = classify_desktop_artifact(filename).ok_or_else(|| {
+            ReleaseError::VerificationFailed(format!("invalid desktop artifact name '{filename}'"))
         })?;
-        let tarball_path = dir.join(filename);
-        refuse_symlink_if_present(&tarball_path, filename)?;
-        let (actual_sha, actual_bytes) =
-            hash_file_streaming(&tarball_path, DESKTOP_TARBALL_BYTES_MAX)?;
+        let artifact_path = dir.join(filename);
+        refuse_symlink_if_present(&artifact_path, filename)?;
+        let (actual_sha, actual_bytes) = hash_file_streaming(&artifact_path, spec.max_bytes)?;
         if actual_bytes == 0 {
             return Err(ReleaseError::ArchiveInvalid {
-                path: tarball_path,
-                message: String::from("desktop tarball is empty"),
+                path: artifact_path,
+                message: String::from("desktop artifact is empty"),
             });
         }
         if actual_sha != *expected_sha {
@@ -702,10 +778,9 @@ fn verify_desktop_tarballs(
                 "{DESKTOP_SUMS_FILENAME} mismatch for '{filename}': expected {expected_sha}, got {actual_sha}"
             )));
         }
-        verified_targets.push(target.to_owned());
+        verified_targets.insert(spec.target.to_owned());
     }
-    verified_targets.sort();
-    Ok(verified_targets)
+    Ok(verified_targets.into_iter().collect())
 }
 
 #[cfg(test)]
@@ -1161,5 +1236,215 @@ mod tests {
                     .contains("desktop-sign.tmp")
             });
         assert!(!stray_tmp);
+    }
+
+    fn write_dummy_desktop_installers(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        for name in [
+            "xtoolbox-app-linux-x86_64.AppImage",
+            "xtoolbox-app-linux-aarch64.AppImage",
+            "xtoolbox-app-macos-x86_64.dmg",
+            "xtoolbox-app-macos-aarch64.dmg",
+        ] {
+            fs::write(dir.join(name), format!("desktop-installer-{name}")).unwrap();
+        }
+    }
+
+    #[test]
+    fn sign_and_verify_desktop_tarballs_plus_canonical_installers_roundtrip() {
+        let dir = TempDir::new().unwrap();
+        let keys = run_keygen(&KeygenOptions {
+            out_dir: dir.path().join("keys"),
+            force: false,
+        })
+        .unwrap();
+        let staged = dir.path().join("staged");
+        let out = dir.path().join("out");
+        write_dummy_desktop_archives(&staged, &RELEASE_TARGETS);
+        write_dummy_desktop_installers(&staged);
+
+        let signed = run_sign_desktop(&SignDesktopOptions {
+            artifacts_dir: staged,
+            out_dir: out.clone(),
+            version: String::from("0.1.0-preview.2"),
+            secret_key: SecretKeySource::File(keys.secret_key_path),
+            require_production_pubkey: false,
+            require_all_targets: true,
+        })
+        .unwrap();
+        assert!(signed.ok);
+        assert_eq!(signed.targets.len(), 4);
+
+        let verified = run_verify_desktop(&VerifyDesktopOptions {
+            dir: out.clone(),
+            expected_version: String::from("0.1.0-preview.2"),
+            pubkey: keys.public_key_base64,
+            require_all_targets: true,
+        })
+        .unwrap();
+        assert!(verified.ok);
+        assert_eq!(verified.sha256sums_entries, 8);
+        assert_eq!(
+            verified.verified_targets,
+            vec![
+                "linux-aarch64",
+                "linux-x86_64",
+                "macos-aarch64",
+                "macos-x86_64"
+            ]
+        );
+        let sums = fs::read_to_string(out.join(DESKTOP_SUMS_FILENAME)).unwrap();
+        assert_eq!(sums.lines().count(), 8);
+        assert!(sums.contains("xtoolbox-app-linux-x86_64.AppImage"));
+        assert!(sums.contains("xtoolbox-app-macos-aarch64.dmg"));
+    }
+
+    #[test]
+    fn sign_and_verify_desktop_reject_tampered_or_empty_installers() {
+        let dir = TempDir::new().unwrap();
+        let keys = run_keygen(&KeygenOptions {
+            out_dir: dir.path().join("keys"),
+            force: false,
+        })
+        .unwrap();
+        let staged = dir.path().join("staged");
+        let out = dir.path().join("out");
+        write_dummy_desktop_archives(&staged, &RELEASE_TARGETS);
+        write_dummy_desktop_installers(&staged);
+        run_sign_desktop(&SignDesktopOptions {
+            artifacts_dir: staged.clone(),
+            out_dir: out.clone(),
+            version: String::from("0.1.0-preview.2"),
+            secret_key: SecretKeySource::File(keys.secret_key_path.clone()),
+            require_production_pubkey: false,
+            require_all_targets: true,
+        })
+        .unwrap();
+
+        fs::write(out.join("xtoolbox-app-macos-aarch64.dmg"), b"tampered-dmg").unwrap();
+        let tamper_err = run_verify_desktop(&VerifyDesktopOptions {
+            dir: out,
+            expected_version: String::from("0.1.0-preview.2"),
+            pubkey: keys.public_key_base64,
+            require_all_targets: true,
+        })
+        .unwrap_err();
+        assert!(matches!(
+            tamper_err,
+            ReleaseError::VerificationFailed(msg) if msg.contains("mismatch")
+        ));
+
+        fs::write(staged.join("xtoolbox-app-linux-x86_64.AppImage"), b"").unwrap();
+        let empty_err = run_sign_desktop(&SignDesktopOptions {
+            artifacts_dir: staged,
+            out_dir: dir.path().join("out-empty"),
+            version: String::from("0.1.0-preview.2"),
+            secret_key: SecretKeySource::File(keys.secret_key_path),
+            require_production_pubkey: false,
+            require_all_targets: true,
+        })
+        .unwrap_err();
+        assert!(matches!(empty_err, ReleaseError::ArchiveInvalid { .. }));
+    }
+
+    #[test]
+    fn sign_and_verify_desktop_reject_non_canonical_dmg_and_xip_files() {
+        let dir = TempDir::new().unwrap();
+        let keys = run_keygen(&KeygenOptions {
+            out_dir: dir.path().join("keys"),
+            force: false,
+        })
+        .unwrap();
+
+        let bad_apple_names = [
+            "iOS_26.5_Simulator_23F77.dmg",
+            "runtime.dmg",
+            "Xcode.xip",
+            "xtoolbox-app-macos-x86_64.DMG",
+            "xtoolbox-app-linux-x86_64.dmg",
+            "xtoolbox-app-macos-universal.dmg",
+        ];
+        for (idx, bad_name) in bad_apple_names.iter().enumerate() {
+            let staged = dir.path().join(format!("staged-{idx}"));
+            write_dummy_desktop_archives(&staged, &["linux-x86_64"]);
+            fs::write(staged.join(bad_name), b"forbidden").unwrap();
+            let sign_err = run_sign_desktop(&SignDesktopOptions {
+                artifacts_dir: staged,
+                out_dir: dir.path().join(format!("out-{idx}")),
+                version: String::from("0.1.0-preview.2"),
+                secret_key: SecretKeySource::File(keys.secret_key_path.clone()),
+                require_production_pubkey: false,
+                require_all_targets: false,
+            })
+            .unwrap_err();
+            assert!(
+                matches!(sign_err, ReleaseError::SpecInvalid(ref msg) if msg.contains("ADR-002")),
+                "expected ADR-002 SpecInvalid for {bad_name}, got {sign_err:?}"
+            );
+
+            let vdir = dir.path().join(format!("verify-{idx}"));
+            fs::create_dir_all(&vdir).unwrap();
+            fs::write(vdir.join(bad_name), b"forbidden").unwrap();
+            let verify_err = run_verify_desktop(&VerifyDesktopOptions {
+                dir: vdir,
+                expected_version: String::from("0.1.0-preview.2"),
+                pubkey: keys.public_key_base64.clone(),
+                require_all_targets: false,
+            })
+            .unwrap_err();
+            assert!(
+                matches!(verify_err, ReleaseError::VerificationFailed(ref msg) if msg.contains("ADR-002")),
+                "expected ADR-002 VerificationFailed for {bad_name}, got {verify_err:?}"
+            );
+        }
+
+        let staged_wrong_os = dir.path().join("staged-wrong-os");
+        write_dummy_desktop_archives(&staged_wrong_os, &["macos-x86_64"]);
+        fs::write(
+            staged_wrong_os.join("xtoolbox-app-macos-x86_64.AppImage"),
+            b"bad",
+        )
+        .unwrap();
+        let wrong_os_err = run_sign_desktop(&SignDesktopOptions {
+            artifacts_dir: staged_wrong_os,
+            out_dir: dir.path().join("out-wrong-os"),
+            version: String::from("0.1.0-preview.2"),
+            secret_key: SecretKeySource::File(keys.secret_key_path),
+            require_production_pubkey: false,
+            require_all_targets: false,
+        })
+        .unwrap_err();
+        assert!(matches!(wrong_os_err, ReleaseError::SpecInvalid(_)));
+    }
+
+    #[test]
+    fn verify_desktop_rejects_signed_sums_containing_non_canonical_dmg() {
+        let dir = TempDir::new().unwrap();
+        let keys = run_keygen(&KeygenOptions {
+            out_dir: dir.path().join("keys"),
+            force: false,
+        })
+        .unwrap();
+        let out = dir.path().join("bundle");
+        fs::create_dir_all(&out).unwrap();
+        let rogue_name = "iOS_26.5_Simulator_23F77.dmg";
+        let sums = format!("{}  {rogue_name}\n", "a".repeat(64));
+        let sk = load_unencrypted_secret_key(&SecretKeySource::File(keys.secret_key_path)).unwrap();
+        let (sig, _, _) =
+            sign_desktop_sums(&sk, sums.as_bytes(), "0.1.0-preview.2", false).unwrap();
+        fs::write(out.join(DESKTOP_SUMS_FILENAME), sums.as_bytes()).unwrap();
+        fs::write(out.join(DESKTOP_SUMS_SIG_FILENAME), sig.as_bytes()).unwrap();
+
+        let err = run_verify_desktop(&VerifyDesktopOptions {
+            dir: out,
+            expected_version: String::from("0.1.0-preview.2"),
+            pubkey: keys.public_key_base64,
+            require_all_targets: false,
+        })
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ReleaseError::VerificationFailed(msg) if msg.contains("ADR-002")
+        ));
     }
 }

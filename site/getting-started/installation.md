@@ -28,6 +28,34 @@ curl -fsSL https://xtoolbox.dev/install.sh | sh
 
 If `minisign` is on `PATH`, `install.sh` automatically verifies `SHA256SUMS.minisig` against StackFlip's embedded public key before downloading the release archive. Setting `XTOOLBOX_REQUIRE_SIGNATURE=1` fails closed whenever `minisign` is absent. You can combine variables freely (for example `XTOOLBOX_CHANNEL=nightly XTOOLBOX_REQUIRE_SIGNATURE=1 sh`). See [Security, Verification & Updates](/reference/security-and-updates#minisign-trust-model) for the full trust chain.
 
+## Desktop App (`xtoolbox-app`) {#desktop-app}
+
+Prefer a visual interface? Download the standalone GPUI desktop client alongside the `xtoolbox` CLI (`xtoolbox-app` automatically connects to `xtoolbox serve` over `0600 STATE/rpc.sock`). Each package bundles both `xtoolbox-app` and the isolated `xtoolbox-apple-auth` WebView helper.
+
+<DesktopDownloads />
+
+### Linux (`.AppImage` or `.tar.gz`)
+
+```sh
+chmod +x xtoolbox-app-linux-x86_64.AppImage
+./xtoolbox-app-linux-x86_64.AppImage
+```
+
+On minimal containers or hosts without `/dev/fuse`, pass `--appimage-extract-and-run` (or set `APPIMAGE_EXTRACT_AND_RUN=1`).
+
+### macOS (`.dmg` or `.tar.gz`)
+
+Open `xtoolbox-app-macos-aarch64.dmg` (Apple Silicon) or `xtoolbox-app-macos-x86_64.dmg` (Intel) and drag `xtoolbox.app` into `/Applications`.
+
+### Verify Desktop Checksums
+
+```sh
+minisign -Vm xtoolbox-app-SHA256SUMS -P RWRnWsxbtW+bAQOUz+x4G/QwZuaQHKS+QxKnklz8K40gr3lqXBZfYAaH
+sha256sum -c xtoolbox-app-SHA256SUMS --ignore-missing
+```
+
+Latest alias URLs are also available under `https://xtoolbox.dev/releases/latest/<filename>`.
+
 ## Platform Support
 
 | Platform | Target Triple | Notes |

@@ -21,6 +21,11 @@ import { fileURLToPath } from "node:url";
 const VALID_CHANNELS = new Set(["stable", "nightly"]);
 const VERSION_RE = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/;
 const APPLE_ARTIFACT_RE = /\.(xip|dmg)$/i;
+const CANONICAL_DESKTOP_DMGS = new Set([
+  "xtoolbox-app-macos-x86_64.dmg",
+  "xtoolbox-app-macos-aarch64.dmg",
+]);
+const PURGE_URLS_BATCH_MAX = 30;
 const BUCKET_RE = /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/;
 const ACCOUNT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9-]{0,62}$/;
 const INSTALL_SH_MAX_BYTES = 262_144;
@@ -154,6 +159,8 @@ function extractManifestReleaseFiles(manifest, version) {
 
 const ALLOWED_DESKTOP_FILES = [
   [/^xtoolbox-app-(linux|macos)-(x86_64|aarch64)\.tar\.gz$/, "application/gzip"],
+  [/^xtoolbox-app-linux-(x86_64|aarch64)\.AppImage$/, "application/vnd.appimage"],
+  [/^xtoolbox-app-macos-(x86_64|aarch64)\.dmg$/, "application/x-apple-diskimage"],
   [/^SHA256SUMS$/, "text/plain; charset=utf-8", "xtoolbox-app-SHA256SUMS"],
   [/^SHA256SUMS\.minisig$/, "text/plain; charset=utf-8", "xtoolbox-app-SHA256SUMS.minisig"],
   [/^xtoolbox-app-SHA256SUMS(\.minisig)?$/, "text/plain; charset=utf-8"],
@@ -186,7 +193,7 @@ function assertRealDirectory(dirPath, label) {
   }
 }
 
-function assertNoAppleArtifactsRecursive(rootDir) {
+function assertNoAppleArtifactsRecursive(rootDir, { allowCanonicalDesktopDmg = false } = {}) {
   const stack = [{ dir: rootDir, depth: 0 }];
   let visitedEntries = 0;
   while (stack.length > 0) {
@@ -203,9 +210,13 @@ function assertNoAppleArtifactsRecursive(rootDir) {
         }
         const full = path.join(current, entry.name);
         if (APPLE_ARTIFACT_RE.test(entry.name)) {
-          throw new Error(
-            `ADR-002 violation: refusing Apple artifact '${full}' in CDN publish directory`,
-          );
+          const isAllowedCanonicalDmg =
+            allowCanonicalDesktopDmg && depth === 0 && CANONICAL_DESKTOP_DMGS.has(entry.name);
+          if (!isAllowedCanonicalDmg) {
+            throw new Error(
+              `ADR-002 violation: refusing Apple artifact '${full}' in CDN publish directory`,
+            );
+          }
         }
         if (entry.isSymbolicLink()) {
           throw new Error(`Refusing symlink inside publish directory: '${full}'`);
@@ -546,14 +557,15 @@ export function buildPublishPlan({
     throw new Error(`No xtoolbox-<os>-<arch>.tar.gz archives found in '${resolvedDir}'`);
   }
 
+  const desktopRemoteNames = [];
   if (desktopDir) {
     const resolvedDesktopDir = path.resolve(desktopDir);
     assertRealDirectory(resolvedDesktopDir, "desktop bundle");
-    assertNoAppleArtifactsRecursive(resolvedDesktopDir);
+    assertNoAppleArtifactsRecursive(resolvedDesktopDir, { allowCanonicalDesktopDmg: true });
     const desktopEntries = fs
       .readdirSync(resolvedDesktopDir, { withFileTypes: true })
       .sort((a, b) => a.name.localeCompare(b.name));
-    let desktopTarballCount = 0;
+    let desktopArtifactCount = 0;
     const seenDesktopKeys = new Set();
     for (const entry of desktopEntries) {
       if (!entry.isFile()) {
@@ -569,8 +581,8 @@ export function buildPublishPlan({
         );
       }
       seenDesktopKeys.add(matched.remoteName);
-      if (/\.tar\.gz$/.test(entry.name)) {
-        desktopTarballCount += 1;
+      if (/\.(tar\.gz|AppImage|dmg)$/.test(entry.name)) {
+        desktopArtifactCount += 1;
       }
       const localPath = path.join(resolvedDesktopDir, entry.name);
       const stat = assertRegularFile(localPath, entry.name);
@@ -583,6 +595,7 @@ export function buildPublishPlan({
       if (matched.remoteName === "xtoolbox-app-SHA256SUMS.minisig") {
         assertDesktopSignatureVersion(localPath, stat.size, version);
       }
+      desktopRemoteNames.push(matched.remoteName);
       uploads.push({
         phase: "immutable",
         key,
@@ -593,8 +606,8 @@ export function buildPublishPlan({
         sha256: sha256File(localPath, MAX_IMMUTABLE_OBJECT_BYTES),
       });
     }
-    if (desktopTarballCount === 0) {
-      throw new Error(`No desktop tarballs found in '${resolvedDesktopDir}'`);
+    if (desktopArtifactCount === 0) {
+      throw new Error(`No desktop tarballs or installers found in '${resolvedDesktopDir}'`);
     }
     if (!seenDesktopKeys.has("xtoolbox-app-SHA256SUMS")) {
       throw new Error(
@@ -686,6 +699,25 @@ export function buildPublishPlan({
     `${normalizedSiteUrl}/manifests/${channel}/manifest.json.minisig`,
     `${normalizedSiteUrl}/releases/${channel}/latest`,
   );
+
+  if (desktopRemoteNames.length > 0) {
+    const desktopLatestBody = `${version}\n`;
+    uploads.push({
+      phase: "pointer",
+      key: `releases/${channel}/desktop-latest`,
+      inlineBody: desktopLatestBody,
+      contentType: "text/plain; charset=utf-8",
+      cacheControl: MANIFEST_CC,
+      bytes: Buffer.byteLength(desktopLatestBody, "utf8"),
+    });
+    purgeUrls.push(`${normalizedSiteUrl}/releases/${channel}/desktop-latest`);
+    for (const remoteName of desktopRemoteNames) {
+      purgeUrls.push(
+        `${normalizedSiteUrl}/releases/latest/${remoteName}`,
+        `${normalizedSiteUrl}/releases/${channel}/latest/${remoteName}`,
+      );
+    }
+  }
 
   return {
     bucket,
@@ -1143,7 +1175,7 @@ export async function executePublishPlan(
       }
       const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "xtoolbox-r2-pointer-"));
       try {
-        const tempFile = path.join(tempDir, "current.json");
+        const tempFile = path.join(tempDir, path.basename(item.key));
         fs.writeFileSync(tempFile, item.inlineBody, { encoding: "utf8", mode: 0o600 });
         uploadMutableFile(tempFile);
       } finally {
@@ -1157,33 +1189,36 @@ export async function executePublishPlan(
   const purgedUrls = [];
   if (!skipPurge && plan.purgeUrls.length > 0) {
     const purgeEndpoint = `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/purge_cache`;
-    const response = await fetchImpl(purgeEndpoint, {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${apiToken}`,
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({ files: plan.purgeUrls }),
-      signal: AbortSignal.timeout(PURGE_REQUEST_TIMEOUT_MS),
-    });
-    const { text, truncated } = await readBoundedResponseText(response, MAX_PURGE_RESPONSE_BYTES);
-    let parsed = null;
-    if (!truncated) {
-      try {
-        parsed = JSON.parse(text);
-      } catch {
-        parsed = null;
+    for (let offset = 0; offset < plan.purgeUrls.length; offset += PURGE_URLS_BATCH_MAX) {
+      const batch = plan.purgeUrls.slice(offset, offset + PURGE_URLS_BATCH_MAX);
+      const response = await fetchImpl(purgeEndpoint, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${apiToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ files: batch }),
+        signal: AbortSignal.timeout(PURGE_REQUEST_TIMEOUT_MS),
+      });
+      const { text, truncated } = await readBoundedResponseText(response, MAX_PURGE_RESPONSE_BYTES);
+      let parsed = null;
+      if (!truncated) {
+        try {
+          parsed = JSON.parse(text);
+        } catch {
+          parsed = null;
+        }
       }
+      if (truncated || !response.ok || parsed?.success !== true) {
+        const detail = truncated
+          ? `response exceeded ${MAX_PURGE_RESPONSE_BYTES}-byte safety bound: ${text.slice(0, 200)}`
+          : parsed?.errors
+            ? JSON.stringify(parsed.errors)
+            : text.slice(0, 200);
+        throw new Error(`Cloudflare cache purge failed (HTTP ${response.status}): ${detail}`);
+      }
+      purgedUrls.push(...batch);
     }
-    if (truncated || !response.ok || parsed?.success !== true) {
-      const detail = truncated
-        ? `response exceeded ${MAX_PURGE_RESPONSE_BYTES}-byte safety bound: ${text.slice(0, 200)}`
-        : parsed?.errors
-          ? JSON.stringify(parsed.errors)
-          : text.slice(0, 200);
-      throw new Error(`Cloudflare cache purge failed (HTTP ${response.status}): ${detail}`);
-    }
-    purgedUrls.push(...plan.purgeUrls);
   }
 
   return {

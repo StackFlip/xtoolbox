@@ -57,7 +57,7 @@ On `xtoolbox.dev`, the Cloudflare Worker in `infra/cloudflare-worker/` backed by
 | --- | --- | --- |
 | `xtoolbox.dev/install.sh` | Cloudflare Worker + R2 | POSIX bootstrap installer script (`text/plain`, 5-minute TTL). |
 | `xtoolbox.dev/releases/install.sh` | Cloudflare Worker + R2 | Same bootstrap installer path used by `actions/setup-xsim`. |
-| `xtoolbox.dev/releases/*` | Cloudflare Worker + R2 | `<channel>/latest` (60s TTL), `<ver>/SHA256SUMS`, `SHA256SUMS.minisig`, `xtoolbox-<os>-<arch>.tar.gz`, and `.zsync` sidecars (immutable, HTTP Range `206`, strong `ETag`, `If-Match`, `no-transform`). |
+| `xtoolbox.dev/releases/*` | Cloudflare Worker + R2 | `<channel>/latest` (60s TTL), `<ver>/SHA256SUMS`, `SHA256SUMS.minisig`, `xtoolbox-<os>-<arch>.tar.gz`, `.zsync` sidecars, `xtoolbox-app-SHA256SUMS*`, `xtoolbox-app-<os>-<arch>.tar.gz`, Linux `.AppImage`, canonical macOS `.dmg`, and `latest/<file>` aliases (`no-transform`). |
 | `xtoolbox.dev/manifests/*` | Cloudflare Worker + R2 | `<channel>/manifest.json` and `manifest.json.minisig` (60s TTL, purged on release). |
 | `xtoolbox.dev/e/*` | Cloudflare Worker → PostHog EU | Cookieless reverse proxy to `eu.i.posthog.com` and `eu-assets.i.posthog.com` (strips cookies). |
 | `xtoolbox.dev/*` (all other routes) | Cloudflare Pages (`site/.vitepress/dist`) | Static documentation, local search index, brand icons, and Open Graph assets. |
@@ -70,13 +70,13 @@ Set the public build environment variable `VITE_POSTHOG_KEY` (`phc_...` from the
 
 ## Publishing Release Artifacts to R2
 
-Release and promotion jobs publish through `infra/cloudflare-worker/scripts/publish-r2.mjs`, which enforces ADR-002 (hard-failing on any `.xip` or `.dmg` file) and uploads in strict order so clients never observe a 404 or mismatched signature:
+Release and promotion jobs publish through `infra/cloudflare-worker/scripts/publish-r2.mjs`, which enforces ADR-002 (hard-failing on any `.xip` or non-canonical `.dmg` file while allowing only the canonical `xtoolbox-app-macos-{x86_64,aarch64}.dmg` desktop installers) and uploads in strict order so clients never observe a 404 or mismatched signature:
 
-1. Immutable `releases/<version>/*` (`SHA256SUMS*`, tarballs, `.zsync` sidecars) and `manifests/<channel>/generations/<sha256>/manifest.json{.minisig}`
+1. Immutable `releases/<version>/*` (`SHA256SUMS*`, tarballs, `.zsync` sidecars, desktop `.AppImage`/`.dmg`/`.tar.gz`, `xtoolbox-app-SHA256SUMS*`) and `manifests/<channel>/generations/<sha256>/manifest.json{.minisig}`
 2. Optional `install.sh`
 3. Atomic `manifests/<channel>/current.json` generation switch (Worker serves `X-Manifest-Generation` and immutable `?generation=<sha256>` pinned pairs so clients never verify mixed generations)
-4. Mutable `releases/<channel>/latest` (last)
-5. Cloudflare zone cache purge for all updated mutable URLs
+4. Mutable `releases/<channel>/latest` and `releases/<channel>/desktop-latest` (last)
+5. Cloudflare zone cache purge for all updated mutable URLs (including `/releases/latest/*`)
 
 ## Local Development & Schema Sync
 

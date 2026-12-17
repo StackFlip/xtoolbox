@@ -231,15 +231,23 @@ jobs:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-22.04
             asset_key: linux-x86_64
+            installer_ext: AppImage
+            appimagetool_arch: x86_64
+            appimagetool_sha256: ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-22.04-arm
             asset_key: linux-aarch64
+            installer_ext: AppImage
+            appimagetool_arch: aarch64
+            appimagetool_sha256: f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158
           - target: x86_64-apple-darwin
             os: macos-15-intel
             asset_key: macos-x86_64
+            installer_ext: dmg
           - target: aarch64-apple-darwin
             os: macos-latest
             asset_key: macos-aarch64
+            installer_ext: dmg
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -251,9 +259,46 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            file \
             libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libvulkan-dev \
             libxcb1-dev libfontconfig1-dev libfreetype-dev pkg-config \
             libgtk-3-dev libsoup2.4-dev libwebkit2gtk-4.0-dev
+
+      - name: Cache pinned appimagetool (1.9.1)
+        if: runner.os == 'Linux'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/xtoolbox-ci/appimagetool
+          key: appimagetool-1.9.1-${{ matrix.appimagetool_arch }}
+
+      - name: Install and verify pinned appimagetool (1.9.1)
+        if: runner.os == 'Linux'
+        env:
+          APPIMAGETOOL_ARCH: ${{ matrix.appimagetool_arch }}
+          APPIMAGETOOL_SHA256: ${{ matrix.appimagetool_sha256 }}
+        run: |
+          set -eu
+          cache_dir="${HOME}/.cache/xtoolbox-ci/appimagetool"
+          mkdir -p "${cache_dir}"
+          tool_path="${cache_dir}/appimagetool-${APPIMAGETOOL_ARCH}.AppImage"
+          url="https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-${APPIMAGETOOL_ARCH}.AppImage"
+          if [ ! -f "${tool_path}" ]; then
+            curl -fsSL --retry 3 --max-time 120 -o "${tool_path}.tmp" "${url}"
+            mv -f "${tool_path}.tmp" "${tool_path}"
+          fi
+          actual_sha=$(sha256sum "${tool_path}" | awk '{print $1}')
+          if [ "${actual_sha}" != "${APPIMAGETOOL_SHA256}" ]; then
+            rm -f "${tool_path}"
+            echo "appimagetool SHA-256 mismatch: expected ${APPIMAGETOOL_SHA256}, got ${actual_sha}" >&2
+            exit 1
+          fi
+          chmod +x "${tool_path}"
+          echo "APPIMAGETOOL=${tool_path}" >> "${GITHUB_ENV}"
+
+      - name: Install macOS SVG icon converter
+        if: runner.os == 'macOS'
+        run: |
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install librsvg
 
       - name: Install Rust toolchain and target
         uses: dtolnay/rust-toolchain@master
@@ -261,9 +306,11 @@ jobs:
           toolchain: "1.100.1"
           targets: ${{ matrix.target }}
 
-      - name: Build and package desktop tarball
+      - name: Build and package desktop archive and installer
         env:
           TARGET: ${{ matrix.target }}
+          ASSET_KEY: ${{ matrix.asset_key }}
+          INSTALLER_EXT: ${{ matrix.installer_ext }}
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -eu
@@ -271,13 +318,21 @@ jobs:
             --target "$TARGET" \
             --out-dir dist-desktop \
             --expected-version "$RELEASE_VERSION"
+          test -f "dist-desktop/xtoolbox-app-${ASSET_KEY}.tar.gz"
+          test -f "dist-desktop/xtoolbox-app-${ASSET_KEY}.${INSTALLER_EXT}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist-desktop && sha256sum -c SHA256SUMS)
+          else
+            (cd dist-desktop && shasum -a 256 -c SHA256SUMS)
+          fi
 
-      - name: Upload separate desktop archive and checksum
+      - name: Upload separate desktop archive, installer, and checksum
         uses: actions/upload-artifact@v4
         with:
           name: desktop-tarball-${{ matrix.asset_key }}
           path: |
             dist-desktop/xtoolbox-app-${{ matrix.asset_key }}.tar.gz
+            dist-desktop/xtoolbox-app-${{ matrix.asset_key }}.${{ matrix.installer_ext }}
             dist-desktop/SHA256SUMS
           if-no-files-found: error
 
@@ -312,22 +367,36 @@ jobs:
           path: desktop-artifacts
           merge-multiple: false
 
-      - name: Verify per-target desktop checksums and stage archives
+      - name: Verify per-target desktop checksums and stage archives and installers
         run: |
           set -eu
           mkdir -p desktop-staged
-          count=0
+          tarball_count=0
+          installer_count=0
           for d in desktop-artifacts/desktop-tarball-*; do
             [ -d "$d" ] || continue
             (cd "$d" && sha256sum -c SHA256SUMS)
             for f in "$d"/xtoolbox-app-*.tar.gz; do
               [ -f "$f" ] || continue
               cp "$f" desktop-staged/
-              count=$((count + 1))
+              tarball_count=$((tarball_count + 1))
+            done
+            for f in \
+              "$d"/xtoolbox-app-linux-x86_64.AppImage \
+              "$d"/xtoolbox-app-linux-aarch64.AppImage \
+              "$d"/xtoolbox-app-macos-x86_64.dmg \
+              "$d"/xtoolbox-app-macos-aarch64.dmg; do
+              [ -f "$f" ] || continue
+              cp "$f" desktop-staged/
+              installer_count=$((installer_count + 1))
             done
           done
-          if [ "${count}" -ne 4 ]; then
-            echo "Expected 4 desktop archives, found ${count}" >&2
+          if [ "${tarball_count}" -ne 4 ]; then
+            echo "Expected 4 desktop archives, found ${tarball_count}" >&2
+            exit 1
+          fi
+          if [ "${installer_count}" -ne 4 ]; then
+            echo "Expected 4 desktop installers (.AppImage/.dmg), found ${installer_count}" >&2
             exit 1
           fi
 
@@ -400,9 +469,19 @@ jobs:
             --require-all-targets \
             --json
 
-          # ADR-002 guardrail: never bundle Apple .xip or .dmg artifacts in release assets.
-          if find release-out desktop-out -type f \( -iname '*.xip' -o -iname '*.dmg' \) | grep -q .; then
-            echo "Refusing release bundle containing Apple artifacts (.xip/.dmg)" >&2
+          # ADR-002 guardrail: never bundle Apple .xip or non-canonical .dmg artifacts in release assets.
+          if find release-out -type f \( -iname '*.xip' -o -iname '*.dmg' \) | grep -q .; then
+            echo "Refusing CLI release bundle containing Apple artifacts (.xip/.dmg)" >&2
+            exit 1
+          fi
+          bad_desktop_apple=$(find desktop-out \( -iname '*.xip' -o \( -iname '*.dmg' ! -path 'desktop-out/xtoolbox-app-macos-x86_64.dmg' ! -path 'desktop-out/xtoolbox-app-macos-aarch64.dmg' \) \) -print)
+          if [ -n "${bad_desktop_apple}" ]; then
+            echo "Refusing desktop release bundle containing Apple or non-canonical artifacts: ${bad_desktop_apple}" >&2
+            exit 1
+          fi
+          sums_entries=$(wc -l < desktop-out/xtoolbox-app-SHA256SUMS | tr -d '[:space:]')
+          if [ "${sums_entries}" -ne 8 ]; then
+            echo "Expected 8 entries in xtoolbox-app-SHA256SUMS (4 tarballs + 4 installers), got ${sums_entries}" >&2
             exit 1
           fi
 
@@ -466,9 +545,13 @@ jobs:
             release-out/manifest.json \
             release-out/manifest.json.minisig \
             desktop-out/xtoolbox-app-linux-x86_64.tar.gz \
+            desktop-out/xtoolbox-app-linux-x86_64.AppImage \
             desktop-out/xtoolbox-app-linux-aarch64.tar.gz \
+            desktop-out/xtoolbox-app-linux-aarch64.AppImage \
             desktop-out/xtoolbox-app-macos-x86_64.tar.gz \
+            desktop-out/xtoolbox-app-macos-x86_64.dmg \
             desktop-out/xtoolbox-app-macos-aarch64.tar.gz \
+            desktop-out/xtoolbox-app-macos-aarch64.dmg \
             desktop-out/xtoolbox-app-SHA256SUMS \
             desktop-out/xtoolbox-app-SHA256SUMS.minisig \
             "release-out/${CHANNEL}/latest" \

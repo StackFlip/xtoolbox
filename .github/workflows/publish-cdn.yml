@@ -162,6 +162,10 @@ jobs:
             --dir gh-release-raw
           for f in \
             gh-release-raw/xtoolbox-app-*.tar.gz \
+            gh-release-raw/xtoolbox-app-linux-x86_64.AppImage \
+            gh-release-raw/xtoolbox-app-linux-aarch64.AppImage \
+            gh-release-raw/xtoolbox-app-macos-x86_64.dmg \
+            gh-release-raw/xtoolbox-app-macos-aarch64.dmg \
             gh-release-raw/xtoolbox-app-SHA256SUMS \
             gh-release-raw/xtoolbox-app-SHA256SUMS.minisig; do
             [ -e "$f" ] || continue

@@ -112,7 +112,7 @@ xtoolbox hub --bind 127.0.0.1:7878 --token-env HUB_TOKEN
 
 ## GPUI Desktop Client (`xtoolbox-app`)
 
-`xtoolbox-app` (`apps/xtoolbox-app`) is a standalone GPUI application paired with `apps/xtoolbox-apple-auth` (WebKitGTK on Linux, Safari `WKWebView` on macOS) that talks to `xtoolbox serve` over `0600 STATE/rpc.sock` (packaged separately via `scripts/build-desktop-release.sh` so GUI dependencies stay completely out of the static CLI binary).
+`xtoolbox-app` (`apps/xtoolbox-app`) is a standalone GPUI application paired with `apps/xtoolbox-apple-auth` (WebKitGTK on Linux, Safari `WKWebView` on macOS) that talks to `xtoolbox serve` over `0600 STATE/rpc.sock` (packaged separately via `scripts/build-desktop-release.sh` as `.AppImage`, `.dmg`, and `.tar.gz` bundles so GUI dependencies stay completely out of the static CLI binary — see [Desktop App Installation](/getting-started/installation#desktop-app)).
 
 - Interactive launch can start `xtoolbox serve` automatically and guides setup across **Overview**, **Simulators**, **Xcode & Runtimes**, **Upload & Sign**, **Tools & MCP**, **Appearance**, and **About**, with inline confirmation for destructive actions.
 - Headless probing without opening a window:

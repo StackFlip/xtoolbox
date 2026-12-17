@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import InstallCommand from './InstallCommand.vue'
+import DesktopDownloads from './DesktopDownloads.vue'
 import HeroShowcase from './HeroShowcase.vue'
 import DoctorShowcase from './DoctorShowcase.vue'
 import ProductLineup from './ProductLineup.vue'
@@ -42,6 +43,8 @@ import ScreenshotPlaceholder from './ScreenshotPlaceholder.vue'
       </p>
 
       <InstallCommand />
+
+      <DesktopDownloads variant="compact" />
 
       <div class="xt-hero-actions">
         <a href="/getting-started/installation" class="xt-btn xt-btn-primary">

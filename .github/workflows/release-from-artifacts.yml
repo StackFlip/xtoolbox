@@ -223,22 +223,36 @@ jobs:
             cp "${zsync}" artifacts/
           done
 
-      - name: Verify per-target desktop checksums and stage archives
+      - name: Verify per-target desktop checksums and stage archives and installers
         run: |
           set -eu
           mkdir -p desktop-staged
-          count=0
+          tarball_count=0
+          installer_count=0
           for d in desktop-artifacts/desktop-tarball-*; do
             [ -d "$d" ] || continue
             (cd "$d" && sha256sum -c SHA256SUMS)
             for f in "$d"/xtoolbox-app-*.tar.gz; do
               [ -f "$f" ] || continue
               cp "$f" desktop-staged/
-              count=$((count + 1))
+              tarball_count=$((tarball_count + 1))
+            done
+            for f in \
+              "$d"/xtoolbox-app-linux-x86_64.AppImage \
+              "$d"/xtoolbox-app-linux-aarch64.AppImage \
+              "$d"/xtoolbox-app-macos-x86_64.dmg \
+              "$d"/xtoolbox-app-macos-aarch64.dmg; do
+              [ -f "$f" ] || continue
+              cp "$f" desktop-staged/
+              installer_count=$((installer_count + 1))
             done
           done
-          if [ "${count}" -ne 4 ]; then
-            echo "Expected 4 desktop archives, found ${count}" >&2
+          if [ "${tarball_count}" -ne 4 ]; then
+            echo "Expected 4 desktop archives, found ${tarball_count}" >&2
+            exit 1
+          fi
+          if [ "${installer_count}" -ne 4 ]; then
+            echo "Expected 4 desktop installers (.AppImage/.dmg), found ${installer_count}" >&2
             exit 1
           fi
 
@@ -318,9 +332,19 @@ jobs:
             --require-all-targets \
             --json
 
-          # ADR-002 guardrail: never bundle Apple .xip or .dmg artifacts in release assets.
-          if find release-out desktop-out -type f \( -iname '*.xip' -o -iname '*.dmg' \) | grep -q .; then
-            echo "Refusing release bundle containing Apple artifacts (.xip/.dmg)" >&2
+          # ADR-002 guardrail: never bundle Apple .xip or non-canonical .dmg artifacts in release assets.
+          if find release-out -type f \( -iname '*.xip' -o -iname '*.dmg' \) | grep -q .; then
+            echo "Refusing CLI release bundle containing Apple artifacts (.xip/.dmg)" >&2
+            exit 1
+          fi
+          bad_desktop_apple=$(find desktop-out \( -iname '*.xip' -o \( -iname '*.dmg' ! -path 'desktop-out/xtoolbox-app-macos-x86_64.dmg' ! -path 'desktop-out/xtoolbox-app-macos-aarch64.dmg' \) \) -print)
+          if [ -n "${bad_desktop_apple}" ]; then
+            echo "Refusing desktop release bundle containing Apple or non-canonical artifacts: ${bad_desktop_apple}" >&2
+            exit 1
+          fi
+          sums_entries=$(wc -l < desktop-out/xtoolbox-app-SHA256SUMS | tr -d '[:space:]')
+          if [ "${sums_entries}" -ne 8 ]; then
+            echo "Expected 8 entries in xtoolbox-app-SHA256SUMS (4 tarballs + 4 installers), got ${sums_entries}" >&2
             exit 1
           fi
 
@@ -386,9 +410,13 @@ jobs:
             release-out/manifest.json \
             release-out/manifest.json.minisig \
             desktop-out/xtoolbox-app-linux-x86_64.tar.gz \
+            desktop-out/xtoolbox-app-linux-x86_64.AppImage \
             desktop-out/xtoolbox-app-linux-aarch64.tar.gz \
+            desktop-out/xtoolbox-app-linux-aarch64.AppImage \
             desktop-out/xtoolbox-app-macos-x86_64.tar.gz \
+            desktop-out/xtoolbox-app-macos-x86_64.dmg \
             desktop-out/xtoolbox-app-macos-aarch64.tar.gz \
+            desktop-out/xtoolbox-app-macos-aarch64.dmg \
             desktop-out/xtoolbox-app-SHA256SUMS \
             desktop-out/xtoolbox-app-SHA256SUMS.minisig \
             "release-out/${CHANNEL}/latest" \

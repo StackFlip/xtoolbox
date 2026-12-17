@@ -3,23 +3,30 @@
 // EU PostHog analytics (/e/*) alongside Cloudflare Pages docs.
 //
 // Invariants enforced:
-// - ADR-002: Fail-closed 403 on any .xip or .dmg path before querying R2.
+// - ADR-002: Fail-closed 403 on any .xip or non-canonical .dmg path before querying R2
+//   (only canonical xtoolbox-app-macos-{x86_64,aarch64}.dmg installers under /releases/ are permitted).
 // - Strong quoted ETag, Accept-Ranges: bytes, exact 206 Partial Content with
 //   Content-Range, 412 on If-Match mismatch, 416 on unsatisfiable Range,
 //   and Cache-Control: no-transform (required by NativeRangeDownloader/.zsync).
-// - Mutable files (install.sh, manifests/*, releases/<channel>/latest) use
-//   short TTLs; immutable versioned release assets use 1-year immutable TTLs.
+// - Mutable files (install.sh, manifests/*, releases/<channel>/latest, releases/latest/*)
+//   use short TTLs; immutable versioned release assets use 1-year immutable TTLs.
 
 export const MAX_PATH_LEN = 256;
 export const MAX_PROXY_BODY_BYTES = 2 * 1024 * 1024;
 export const MAX_MANIFEST_POINTER_BYTES = 4_096;
+export const MAX_LATEST_POINTER_BYTES = 1_024;
 export const DEFAULT_POSTHOG_HOST = "eu.i.posthog.com";
 export const DEFAULT_POSTHOG_ASSETS_HOST = "eu-assets.i.posthog.com";
 
 const CHANNELS = new Set(["stable", "nightly"]);
 const GENERATION_HEX_RE = /^[0-9a-f]{64}$/;
 const VERSION_RE = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/;
+const SEMVER_V_PREFIX_RE = /^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 const APPLE_ARTIFACT_RE = /\.(xip|dmg)$/i;
+const CANONICAL_DESKTOP_DMGS = new Set([
+  "xtoolbox-app-macos-x86_64.dmg",
+  "xtoolbox-app-macos-aarch64.dmg",
+]);
 
 const RELEASE_FILE_CONTENT_TYPES = [
   [/^SHA256SUMS$/, "text/plain; charset=utf-8"],
@@ -27,6 +34,8 @@ const RELEASE_FILE_CONTENT_TYPES = [
   [/^xtoolbox-(linux|macos)-(x86_64|aarch64)\.tar\.gz$/, "application/gzip"],
   [/^xtoolbox-(linux|macos)-(x86_64|aarch64)\.tar\.gz\.zsync$/, "application/octet-stream"],
   [/^xtoolbox-app-(linux|macos)-(x86_64|aarch64)\.tar\.gz$/, "application/gzip"],
+  [/^xtoolbox-app-linux-(x86_64|aarch64)\.AppImage$/, "application/vnd.appimage"],
+  [/^xtoolbox-app-macos-(x86_64|aarch64)\.dmg$/, "application/x-apple-diskimage"],
   [/^xtoolbox-app-SHA256SUMS(\.minisig)?$/, "text/plain; charset=utf-8"],
   [/^xtool-[A-Za-z0-9._-]+\.AppImage\.zsync$/, "application/octet-stream"],
 ];
@@ -124,7 +133,15 @@ function decodeAndValidatePath(rawUrl, parsedPathname) {
       return { error: errorResponse(400, "path traversal forbidden") };
     }
     if (APPLE_ARTIFACT_RE.test(seg)) {
-      return { error: errorResponse(403, "apple artifacts are never hosted on xtoolbox.dev") };
+      const isCanonicalDesktopDmgPath =
+        CANONICAL_DESKTOP_DMGS.has(seg) &&
+        segments[0] === "releases" &&
+        i === segments.length - 1 &&
+        (segments.length === 3 ||
+          (segments.length === 4 && CHANNELS.has(segments[1]) && segments[2] === "latest"));
+      if (!isCanonicalDesktopDmgPath) {
+        return { error: errorResponse(403, "apple artifacts are never hosted on xtoolbox.dev") };
+      }
     }
   }
   return { pathname: decoded, segments };
@@ -202,9 +219,50 @@ export function resolveRoute(pathname, segments) {
         cacheControl: MANIFEST_CACHE_CONTROL,
       };
     }
+    if (segments.length === 3 && segments[1] === "latest") {
+      const filename = segments[2];
+      const contentType = releaseContentType(filename);
+      if (!contentType) {
+        return null;
+      }
+      return {
+        kind: "r2",
+        latestPointerCandidates: filename.startsWith("xtoolbox-app-")
+          ? [
+              "releases/stable/desktop-latest",
+              "releases/nightly/desktop-latest",
+              "releases/stable/latest",
+              "releases/nightly/latest",
+            ]
+          : ["releases/stable/latest", "releases/nightly/latest"],
+        latestFilename: filename,
+        contentType,
+        cacheControl: MANIFEST_CACHE_CONTROL,
+      };
+    }
+    if (segments.length === 4 && CHANNELS.has(segments[1]) && segments[2] === "latest") {
+      const [, channel, , filename] = segments;
+      const contentType = releaseContentType(filename);
+      if (!contentType) {
+        return null;
+      }
+      return {
+        kind: "r2",
+        latestPointerCandidates: filename.startsWith("xtoolbox-app-")
+          ? [`releases/${channel}/desktop-latest`, `releases/${channel}/latest`]
+          : [`releases/${channel}/latest`],
+        latestFilename: filename,
+        contentType,
+        cacheControl: MANIFEST_CACHE_CONTROL,
+      };
+    }
     if (segments.length === 3) {
-      const [, version, filename] = segments;
-      if (CHANNELS.has(version) || !VERSION_RE.test(version) || version.includes("..")) {
+      const [, rawVersion, filename] = segments;
+      if (CHANNELS.has(rawVersion) || rawVersion === "latest") {
+        return null;
+      }
+      const version = SEMVER_V_PREFIX_RE.test(rawVersion) ? rawVersion.slice(1) : rawVersion;
+      if (!VERSION_RE.test(version) || version.includes("..")) {
         return null;
       }
       const contentType = releaseContentType(filename);
@@ -449,6 +507,54 @@ async function resolveActiveManifestKey(bucket, route, url) {
   };
 }
 
+async function resolveLatestReleaseKey(bucket, route) {
+  for (const pointerKey of route.latestPointerCandidates) {
+    const pointerObj = await bucket.get(pointerKey);
+    if (!pointerObj) {
+      continue;
+    }
+    if (
+      (typeof pointerObj.size === "number" && pointerObj.size > MAX_LATEST_POINTER_BYTES) ||
+      !("body" in pointerObj) ||
+      pointerObj.body === null
+    ) {
+      await pointerObj.body?.cancel?.().catch(() => {});
+      return { error: errorResponse(500, "invalid latest version pointer") };
+    }
+    const read = await readBoundedStream(pointerObj.body, MAX_LATEST_POINTER_BYTES);
+    if (read.tooLarge) {
+      return { error: errorResponse(500, "invalid latest version pointer") };
+    }
+    const version = new TextDecoder().decode(read.buffer).trim();
+    if (
+      !version ||
+      CHANNELS.has(version) ||
+      version === "latest" ||
+      version.includes("..") ||
+      !VERSION_RE.test(version)
+    ) {
+      return { error: errorResponse(500, "invalid latest version pointer") };
+    }
+    return {
+      key: `releases/${version}/${route.latestFilename}`,
+      cacheControl: route.cacheControl,
+      generation: null,
+      releaseVersion: version,
+    };
+  }
+  return { error: errorResponse(404, "not found") };
+}
+
+async function resolveObjectKey(bucket, route, url) {
+  if (route.manifestChannel) {
+    return resolveActiveManifestKey(bucket, route, url);
+  }
+  if (route.latestPointerCandidates) {
+    return resolveLatestReleaseKey(bucket, route);
+  }
+  return { key: route.key, cacheControl: route.cacheControl, generation: null, releaseVersion: null };
+}
+
 async function handleR2Request(request, env, route, url) {
   if (request.method !== "GET" && request.method !== "HEAD") {
     return errorResponse(405, "method not allowed", { allow: "GET, HEAD" });
@@ -457,15 +563,19 @@ async function handleR2Request(request, env, route, url) {
   if (!bucket) {
     return errorResponse(500, "R2 bucket binding RELEASES_BUCKET is missing");
   }
-  const resolvedKey = await resolveActiveManifestKey(bucket, route, url);
+  const resolvedKey = await resolveObjectKey(bucket, route, url);
   if (resolvedKey.error) {
     return resolvedKey.error;
   }
   const objectKey = resolvedKey.key;
   const effectiveRoute = { ...route, cacheControl: resolvedKey.cacheControl };
-  const genExtra = resolvedKey.generation
-    ? { "x-manifest-generation": resolvedKey.generation }
-    : {};
+  const genExtra = {};
+  if (resolvedKey.generation) {
+    genExtra["x-manifest-generation"] = resolvedKey.generation;
+  }
+  if (resolvedKey.releaseVersion) {
+    genExtra["x-release-version"] = resolvedKey.releaseVersion;
+  }
 
   const rangeHeader = request.headers.get("range");
   const ifMatchHeader = request.headers.get("if-match");

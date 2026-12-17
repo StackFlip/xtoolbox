@@ -10,8 +10,8 @@
 mod desktop;
 
 pub use desktop::{
-    DESKTOP_TARBALL_BYTES_MAX, SignDesktopOptions, SignDesktopReport, VerifyDesktopOptions,
-    VerifyDesktopReport, run_sign_desktop, run_verify_desktop,
+    DESKTOP_INSTALLER_BYTES_MAX, DESKTOP_TARBALL_BYTES_MAX, SignDesktopOptions, SignDesktopReport,
+    VerifyDesktopOptions, VerifyDesktopReport, run_sign_desktop, run_verify_desktop,
 };
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -5625,6 +5625,18 @@ cmp "$8" "$RELEASE_DIR/SHA256SUMS.minisig"
             run_build_zsync(&BuildZsyncOptions {
                 in_path: apple_dmg,
                 out_path: dir.path().join("runtime.dmg.zsync"),
+                filename: None,
+                url: None,
+                blocksize: 512,
+            })
+            .is_err()
+        );
+        let canonical_desktop_dmg = dir.path().join("xtoolbox-app-macos-aarch64.dmg");
+        write_fake_binary(&canonical_desktop_dmg, b"dmg");
+        assert!(
+            run_build_zsync(&BuildZsyncOptions {
+                in_path: canonical_desktop_dmg,
+                out_path: dir.path().join("desktop.dmg.zsync"),
                 filename: None,
                 url: None,
                 blocksize: 512,

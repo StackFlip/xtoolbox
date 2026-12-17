@@ -3,6 +3,7 @@ import type { Theme } from 'vitepress'
 import Layout from './Layout.vue'
 import HomePage from './components/HomePage.vue'
 import InstallCommand from './components/InstallCommand.vue'
+import DesktopDownloads from './components/DesktopDownloads.vue'
 import ProductLineup from './components/ProductLineup.vue'
 import HighlightsGrid from './components/HighlightsGrid.vue'
 import ScreenshotPlaceholder from './components/ScreenshotPlaceholder.vue'
@@ -15,6 +16,7 @@ export default {
   enhanceApp({ app, router }) {
     app.component('HomePage', HomePage)
     app.component('InstallCommand', InstallCommand)
+    app.component('DesktopDownloads', DesktopDownloads)
     app.component('ProductLineup', ProductLineup)
     app.component('HighlightsGrid', HighlightsGrid)
     app.component('ScreenshotPlaceholder', ScreenshotPlaceholder)
