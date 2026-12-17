@@ -1,6 +1,6 @@
 //! Apple Developer download catalogs and Apple Artifact Store handoff (ADR-002).
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{Cursor, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -26,13 +26,13 @@ use crate::artifact_downloader::{
     PARALLEL_CONNECTIONS_DEFAULT, deduplicate_mirror_urls, is_allowed_apple_cdn_url,
     redact_url_for_diagnostics, select_host_artifact_downloader,
 };
-use crate::atomic::{ensure_dir, remove_dir_best_effort};
+use crate::atomic::{ComponentLock, ensure_dir, remove_dir_best_effort};
 use crate::manifest::{ComponentId, is_valid_sha256_hex};
 use crate::paths::ToolboxPaths;
 use crate::store::ComponentStore;
 use crate::swift::{
     IsolatedSwiftlyProvider, SWIFT_INSTALL_TIMEOUT_SECS, SwiftProvider as _, build_isolated_path,
-    run_command_bounded,
+    run_command_bounded_streaming, tail_snippet_bytes, write_subprocess_log,
 };
 
 /// Apple's public simulator download index.
@@ -1131,20 +1131,49 @@ pub(crate) struct CatalogDownloadLock(File);
 
 impl Drop for CatalogDownloadLock {
     fn drop(&mut self) {
+        drop(self.0.set_len(0));
         if self.0.unlock().is_err() {}
     }
 }
 
 pub(crate) fn lock_catalog_download(path: &Path) -> Result<CatalogDownloadLock, CoreError> {
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)
-        .map_err(|err| CoreError::io("open catalog download lock", path, &err))?;
-    lock.lock()
-        .map_err(|err| CoreError::io("lock catalog download", path, &err))?;
-    Ok(CatalogDownloadLock(lock))
+    lock_catalog_download_with_wait(path, true, None)
+}
+
+pub(crate) fn lock_catalog_download_with_wait(
+    path: &Path,
+    wait: bool,
+    stderr: Option<&mut dyn std::io::Write>,
+) -> Result<CatalogDownloadLock, CoreError> {
+    match crate::atomic::acquire_lock_file_with_notice(path, wait, stderr)? {
+        Ok(lock) => Ok(CatalogDownloadLock(lock)),
+        Err(holder) => Err(CoreError::DownloadFailed {
+            url: path.display().to_string(),
+            message: crate::atomic::format_lock_held_error(path, &holder),
+        }),
+    }
+}
+
+/// Checks whether a catalog download lock is currently uncontended (`--no-wait` preflight).
+///
+/// # Errors
+///
+/// Returns [`CoreError::DownloadFailed`] when another process holds the download lock,
+/// or [`CoreError::Io`] on filesystem failure.
+pub fn ensure_catalog_download_uncontended(
+    paths: &ToolboxPaths,
+    fingerprint: &str,
+) -> Result<(), CoreError> {
+    let locks_dir = paths.locks_dir().join("catalog");
+    ensure_dir(&locks_dir)?;
+    let _cleanup_guard =
+        lock_catalog_download_with_wait(&locks_dir.join(fingerprint), false, None)?;
+    let destination_dir = paths.downloads_dir().join(fingerprint);
+    if destination_dir.is_dir() {
+        let _dl_guard =
+            lock_catalog_download_with_wait(&destination_dir.join("download.lock"), false, None)?;
+    }
+    Ok(())
 }
 
 fn catalog_download_cookies(
@@ -1184,8 +1213,31 @@ pub fn install_xtool_sdk_from_store(
     paths: &ToolboxPaths,
     hash_or_prefix: Option<&str>,
 ) -> Result<SdkInstallOutcome, CoreError> {
+    let mut stderr = std::io::stderr();
+    install_xtool_sdk_from_store_with_options(paths, hash_or_prefix, true, true, &mut stderr)
+}
+
+/// Invokes the active xtool's SDK installer with explicit lock wait behavior, live `[xtool]`
+/// stderr streaming/heartbeat, and failure log saving under `STATE/logs/install-sdk-<ts>.log`.
+///
+/// # Errors
+///
+/// Returns an error when locked (`wait == false`), no matching archive or active xtool exists,
+/// the install fails, or its Apple Artifact Store reference cannot be recorded.
+pub fn install_xtool_sdk_from_store_with_options(
+    paths: &ToolboxPaths,
+    hash_or_prefix: Option<&str>,
+    wait: bool,
+    emit_live: bool,
+    stderr: &mut dyn std::io::Write,
+) -> Result<SdkInstallOutcome, CoreError> {
     let store = ComponentStore::new(paths);
-    let _lock = store.acquire_lock(ComponentId::Xtool)?;
+    let _lock = ComponentLock::acquire_with_wait(
+        paths,
+        ComponentId::Xtool,
+        wait,
+        emit_live.then_some(&mut *stderr),
+    )?;
     let provider = IsolatedSwiftlyProvider;
     let xtool = store
         .active_executable_path(ComponentId::Xtool, &provider)?
@@ -1197,16 +1249,21 @@ pub fn install_xtool_sdk_from_store(
         .unwrap_or_default();
     let record = select_stored_xcode(paths, hash_or_prefix)?;
     let blob_path = apple_store::blob_path_for(paths, &record.sha256);
-    let newly_reserved =
-        apple_store::reserve_reference_if_blob_exists(paths, &record.sha256, XTOOL_SDK_REFERENCE)?;
-    if let Err(error) = run_sdk_install(paths, &xtool, &blob_path, provider) {
-        if newly_reserved
-            && let Err(_err) =
-                apple_store::remove_reference(paths, &record.sha256, XTOOL_SDK_REFERENCE)
-        {}
+    let _ = apple_store::reconcile_pending_references(paths)?;
+    let pending_lease =
+        apple_store::acquire_pending_reference(paths, &record.sha256, XTOOL_SDK_REFERENCE)?;
+    if let Err(error) = run_sdk_install(
+        paths,
+        &xtool,
+        &blob_path,
+        provider,
+        emit_live.then_some(stderr),
+    ) {
+        drop(pending_lease);
         return Err(error);
     }
     apple_store::replace_exclusive_reference(paths, &record.sha256, XTOOL_SDK_REFERENCE)?;
+    drop(pending_lease);
     Ok(SdkInstallOutcome {
         blob_sha256: record.sha256,
         blob_path,
@@ -1232,7 +1289,17 @@ fn select_stored_xcode(
                 record.imported_at_unix,
             )
         })
-        .ok_or_else(|| sdk_error("no matching Xcode.xip in the Apple Artifact Store"))
+        .ok_or_else(|| {
+            let suffix = "download one with 'xtoolbox apple download --kind xcode' or import an archive with 'xtoolbox apple import <path/to/Xcode.xip>'";
+            match query {
+                Some(q) => sdk_error(format!(
+                    "no matching Xcode.xip ({q}) in the Apple Artifact Store; {suffix}"
+                )),
+                None => sdk_error(format!(
+                    "no matching Xcode.xip in the Apple Artifact Store; {suffix}"
+                )),
+            }
+        })
 }
 
 #[expect(
@@ -1244,6 +1311,7 @@ fn run_sdk_install(
     xtool: &Path,
     blob: &Path,
     provider: IsolatedSwiftlyProvider,
+    stderr_sink: Option<&mut dyn std::io::Write>,
 ) -> Result<(), CoreError> {
     let mut command = Command::new(xtool);
     command.args(["sdk", "install"]).arg(blob);
@@ -1259,11 +1327,18 @@ fn run_sdk_install(
     if !Path::new("/dev/fuse").exists() {
         command.env("APPIMAGE_EXTRACT_AND_RUN", "1");
     }
-    let output = run_command_bounded(&mut command, SWIFT_INSTALL_TIMEOUT_SECS)
-        .map_err(|err| sdk_error(err.to_string()))?;
+    let output = run_command_bounded_streaming(
+        &mut command,
+        SWIFT_INSTALL_TIMEOUT_SECS,
+        "xtool",
+        stderr_sink,
+    )
+    .map_err(|err| sdk_error(err.to_string()))?;
     if output.success {
         return Ok(());
     }
+    let log_note = write_subprocess_log(paths, "install-sdk", &output.stdout, &output.stderr)
+        .map_or_else(String::new, |p| format!(" (see log: {})", p.display()));
     let mut message = if output.timed_out {
         "xtool sdk install timed out".into()
     } else {
@@ -1277,24 +1352,12 @@ fn run_sdk_install(
         message.push_str(": ");
         message.push_str(&snippet);
     }
+    message.push_str(&log_note);
     Err(sdk_error(message))
 }
 
 fn sdk_stderr_snippet(stderr: &str) -> String {
-    let mut snippet = String::new();
-    for ch in stderr.trim().chars() {
-        let ch = if ch.is_control() || ch.is_whitespace() {
-            ' '
-        } else {
-            ch
-        };
-        if snippet.len() + ch.len_utf8() > SDK_STDERR_SNIPPET_BYTES_MAX {
-            break;
-        }
-        snippet.push(ch);
-    }
-    snippet.truncate(snippet.trim_end().len());
-    snippet
+    tail_snippet_bytes(stderr, SDK_STDERR_SNIPPET_BYTES_MAX)
 }
 
 fn sdk_error(message: impl Into<String>) -> CoreError {
@@ -1594,59 +1657,83 @@ mod tests {
         .unwrap()
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn sdk_install_keeps_reference_only_after_success() {
-        use std::fs;
-        use std::io::Write as _;
+    fn write_test_xip_and_xtool(
+        dir: &Path,
+        paths: &ToolboxPaths,
+        script: &str,
+    ) -> (String, PathBuf) {
         use std::os::unix::fs::PermissionsExt as _;
-        let temp = tempfile::TempDir::new().unwrap();
-        let paths = fixture_paths(temp.path());
-        let xip = temp.path().join("Xcode_16.2.xip");
-        let toc = b"<xar><toc><version>16.2</version></toc></xar>";
-        let mut encoder =
-            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-        encoder.write_all(toc).unwrap();
-        let compressed = encoder.finish().unwrap();
+        let xip = dir.join("Xcode_16.2.xip");
         let mut archive = b"xar!\0\x1c\0\x01".to_vec();
-        archive.extend_from_slice(&(compressed.len() as u64).to_be_bytes());
+        let toc = b"<xar><toc><version>16.2</version></toc></xar>";
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut enc, toc).unwrap();
+        let comp = enc.finish().unwrap();
+        archive.extend_from_slice(&(comp.len() as u64).to_be_bytes());
         archive.extend_from_slice(&(toc.len() as u64).to_be_bytes());
         archive.extend_from_slice(&1u32.to_be_bytes());
-        archive.extend(compressed);
-        fs::write(&xip, archive).unwrap();
-        let imported =
-            apple_store::import_artifact(&paths, &xip, &apple_store::ImportOptions::default())
-                .unwrap();
-        let hash = imported.record.sha256;
-        let dir = paths
+        archive.extend(comp);
+        std::fs::write(&xip, archive).unwrap();
+        let hash =
+            apple_store::import_artifact(paths, &xip, &apple_store::ImportOptions::default())
+                .unwrap()
+                .record
+                .sha256;
+        let xtool_dir = paths
             .component_version_dir(ComponentId::Xtool, "1.2.3")
             .unwrap();
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(
+        std::fs::create_dir_all(&xtool_dir).unwrap();
+        std::fs::write(
             paths.component_active_path(ComponentId::Xtool),
             r#"{"version":"1.2.3"}"#,
         )
         .unwrap();
-        let xtool = dir.join("xtool");
-        fs::write(
-            &xtool,
-            format!(
-                "#!/bin/sh\nprintf 'fixture detail\\n\\033{}' >&2\nexit 1\n",
-                "é".repeat(300)
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&xtool, fs::Permissions::from_mode(0o700)).unwrap();
-        let err = install_xtool_sdk_from_store(&paths, None).unwrap_err();
-        let CoreError::SdkInstallFailed { message } = err else {
-            panic!("unexpected SDK error: {err}");
-        };
-        assert!(message.contains("fixture detail"));
-        assert!(message.contains("Some(1)"));
-        assert!(!message.chars().any(char::is_control));
-        assert!(message.len() <= "xtool sdk install exited with status Some(1): ".len() + 256);
-        let records = apple_store::list_artifacts(&paths).unwrap();
-        assert_eq!(records[0].references, Vec::<String>::new());
+        let xtool = xtool_dir.join("xtool");
+        std::fs::write(&xtool, script).unwrap();
+        std::fs::set_permissions(&xtool, std::fs::Permissions::from_mode(0o700)).unwrap();
+        (hash, xtool)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sdk_install_keeps_reference_only_after_success() {
+        use std::fs;
+        let temp = tempfile::TempDir::new().unwrap();
+        let paths = fixture_paths(temp.path());
+        let fail_script = format!(
+            "#!/bin/sh\nprintf 'early-prefix-marker\\n{}\\n\\033[31mfixture detail {}\\033[0m\\n' >&2\nexit 1\n",
+            "middle-noise ".repeat(30),
+            "é".repeat(20)
+        );
+        let (hash, xtool) = write_test_xip_and_xtool(temp.path(), &paths, &fail_script);
+        let mut live_stderr = Vec::new();
+        let err =
+            install_xtool_sdk_from_store_with_options(&paths, None, true, true, &mut live_stderr)
+                .unwrap_err();
+        assert!(
+            err.to_string().contains("fixture detail")
+                && !err.to_string().contains("early-prefix-marker")
+        );
+        assert!(
+            err.to_string().contains("Some(1)") && !err.to_string().chars().any(char::is_control)
+        );
+        let live_text = String::from_utf8(live_stderr).unwrap();
+        assert!(live_text.contains("[xtool]") && live_text.contains("fixture detail"));
+        assert!(err.to_string().contains("install-sdk-"));
+        let logs: Vec<_> = fs::read_dir(paths.logs_dir())
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(logs.len(), 1);
+        assert!(
+            fs::read_to_string(logs[0].path())
+                .unwrap()
+                .contains("early-prefix-marker")
+        );
+        assert_eq!(
+            apple_store::list_artifacts(&paths).unwrap()[0].references,
+            Vec::<String>::new()
+        );
 
         fs::write(
             &xtool,
@@ -1659,6 +1746,31 @@ mod tests {
             apple_store::remove_artifact(&paths, &hash),
             Err(CoreError::ArtifactReferenced { .. })
         ));
+    }
+
+    #[test]
+    fn missing_xip_error_names_download_and_import_commands() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let paths = fixture_paths(temp.path());
+        let dir = paths
+            .component_version_dir(ComponentId::Xtool, "1.2.3")
+            .unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            paths.component_active_path(ComponentId::Xtool),
+            r#"{"version":"1.2.3"}"#,
+        )
+        .unwrap();
+        let xtool = dir.join("xtool");
+        std::fs::write(&xtool, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&xtool, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let err = install_xtool_sdk_from_store(&paths, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("xtoolbox apple download"));
+        assert!(err.contains("xtoolbox apple import"));
     }
 
     #[test]

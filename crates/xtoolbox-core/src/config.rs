@@ -73,6 +73,9 @@ pub struct ToolboxConfig {
     /// Persisted default iOS Simulator runtime preference (for example `"26.5"` or `"27.0"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_ios_runtime: Option<String>,
+    /// Default signed-in Apple Account email persisted by `xtoolbox apple login`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apple_account: Option<String>,
 }
 
 const fn default_keep_versions() -> u32 {
@@ -95,6 +98,7 @@ impl Default for ToolboxConfig {
             pins: BTreeMap::new(),
             container_engine: None,
             preferred_ios_runtime: None,
+            apple_account: None,
         }
     }
 }
@@ -182,7 +186,28 @@ impl ToolboxConfig {
                 });
             }
         }
+        if let Some(account) = &self.apple_account {
+            crate::apple_auth::validate_keyring_account(account).map_err(|err| {
+                CoreError::ConfigInvalid {
+                    message: format!("invalid apple_account: {err}"),
+                }
+            })?;
+        }
         Ok(())
+    }
+
+    /// Updates and atomically saves the persisted default `apple_account` in `CONFIG/config.toml`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError`] when loading, validating, or saving `CONFIG/config.toml` fails.
+    pub fn set_apple_account(paths: &ToolboxPaths, account: Option<&str>) -> Result<(), CoreError> {
+        let mut config = Self::load(paths)?;
+        config.apple_account = account
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        config.save(paths)
     }
 
     /// Returns the effective release channel, falling back to inferring from `current_version`.
@@ -353,5 +378,21 @@ mod tests {
             invalid_cfg.preferred_ios_runtime = None;
             assert!(invalid_cfg.validate().is_ok());
         }
+    }
+
+    #[test]
+    fn apple_account_persistence_validates_and_clears() {
+        let (_dir, paths) = test_paths();
+        ToolboxConfig::set_apple_account(&paths, Some("dev@example.com")).unwrap();
+        assert_eq!(
+            ToolboxConfig::load(&paths)
+                .unwrap()
+                .apple_account
+                .as_deref(),
+            Some("dev@example.com")
+        );
+        assert!(ToolboxConfig::set_apple_account(&paths, Some("bad account")).is_err());
+        ToolboxConfig::set_apple_account(&paths, None).unwrap();
+        assert_eq!(ToolboxConfig::load(&paths).unwrap().apple_account, None);
     }
 }

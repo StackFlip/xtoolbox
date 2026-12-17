@@ -726,7 +726,11 @@ mod stage4_cli_tests {
             true,
         );
         fs::create_dir_all(paths.bin_dir()).unwrap();
-        std::os::unix::fs::symlink(bin_path(), paths.bin_dir().join("simctl")).unwrap();
+        // Omit `bin/simctl` to verify XTOOLBOX_SIMCTL works regardless of bare_shims.
+        drop(fs::remove_file(paths.bin_dir().join("simctl")));
+        let xtoolbox_shim = paths.bin_dir().join("xtoolbox");
+        drop(fs::remove_file(&xtoolbox_shim));
+        std::os::unix::fs::symlink(bin_path(), &xtoolbox_shim).unwrap();
         (home, fake_home, sdk, paths)
     }
 
@@ -775,7 +779,7 @@ mod stage4_cli_tests {
         } else {
             assert!(stdout.contains(&format!(
                 "XTOOLBOX_SIMCTL={}",
-                paths.bin_dir().join("simctl").display()
+                paths.bin_dir().join("xtoolbox").display()
             )));
         }
         assert!(stdout.contains("\"tool\": \"xtool\""));

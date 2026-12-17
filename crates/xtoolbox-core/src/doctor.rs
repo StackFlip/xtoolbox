@@ -260,21 +260,31 @@ fn check_os_arch(ctx: &DoctorContext) -> DoctorCheck {
 }
 
 fn check_disk_space(ctx: &DoctorContext) -> DoctorCheck {
+    use crate::downloader::format_bytes_human;
+
     let data_dir = ctx.paths.data_dir();
     match available_disk_space_bytes(data_dir) {
         Ok(avail) if avail >= ctx.disk_space_floor_bytes => DoctorCheck {
             id: String::from("disk_space"),
             status: CheckStatus::Ok,
-            summary: format!("{avail} bytes available at {}", data_dir.display()),
-            detail: format!("meets safety floor of {} bytes", ctx.disk_space_floor_bytes),
+            summary: format!(
+                "{} available at {}",
+                format_bytes_human(avail),
+                data_dir.display()
+            ),
+            detail: format!(
+                "meets safety floor of {}",
+                format_bytes_human(ctx.disk_space_floor_bytes)
+            ),
         },
         Ok(avail) => DoctorCheck {
             id: String::from("disk_space"),
             status: CheckStatus::Fail,
             summary: format!(
-                "only {avail} bytes free at {} (floor {} bytes)",
+                "only {} free at {} (floor {})",
+                format_bytes_human(avail),
                 data_dir.display(),
-                ctx.disk_space_floor_bytes
+                format_bytes_human(ctx.disk_space_floor_bytes)
             ),
             detail: String::from("free space or set XTOOLBOX_DATA_DIR to a larger filesystem"),
         },
@@ -458,9 +468,15 @@ fn check_components(ctx: &DoctorContext) -> DoctorCheck {
             }
         }
     }
-    match store.active_version(ComponentId::Xdev) {
-        Ok(Some(ver)) => active_parts.push(format!("xdev={ver}")),
-        Ok(None) => {}
+    let xdev_installed = match store.active_version(ComponentId::Xdev) {
+        Ok(Some(ver)) => {
+            active_parts.push(format!("xdev={ver}"));
+            true
+        }
+        Ok(None) => {
+            active_parts.push(String::from("xdev=not installed"));
+            false
+        }
         Err(err) => {
             return DoctorCheck {
                 id: String::from("components"),
@@ -469,20 +485,31 @@ fn check_components(ctx: &DoctorContext) -> DoctorCheck {
                 detail: err.to_string(),
             };
         }
-    }
+    };
     if missing.is_empty() {
+        let detail = if xdev_installed {
+            String::from("all core components have active verified installations")
+        } else {
+            String::from("core tools active; install sibling helper with 'xtoolbox install xdev'")
+        };
         DoctorCheck {
             id: String::from("components"),
             status: CheckStatus::Ok,
             summary: format!("active components: {}", active_parts.join(", ")),
-            detail: String::from("all core components have active verified installations"),
+            detail,
         }
     } else {
         DoctorCheck {
             id: String::from("components"),
             status: CheckStatus::Warn,
-            summary: format!("missing active components: {}", missing.join(", ")),
-            detail: String::from("run 'xtoolbox setup' or 'xtoolbox install <component>'"),
+            summary: format!(
+                "missing active components: {} ({})",
+                missing.join(", "),
+                active_parts.join(", ")
+            ),
+            detail: String::from(
+                "run 'xtoolbox setup --install' or 'xtoolbox install <component>'",
+            ),
         }
     }
 }
@@ -611,34 +638,38 @@ fn check_container_engine(ctx: &DoctorContext) -> DoctorCheck {
     }
 }
 
-fn check_xsim_runtime(ctx: &DoctorContext) -> DoctorCheck {
-    if ctx.os == "macos" {
-        if let Some(snapshot) = &ctx.macos_host {
-            if let Some(xcode) = snapshot.active_xcode() {
-                return DoctorCheck {
-                    id: String::from("xsim_runtime"),
-                    status: CheckStatus::Ok,
-                    summary: format!("native xcrun simctl via Xcode {}", xcode.version),
-                    detail: format!(
-                        "xtoolbox simctl passes through to {} (iOS SDK {})",
-                        xcode.path.display(),
-                        xcode.bundled_ios_sdk
-                    ),
-                };
-            }
+fn check_xsim_runtime_macos(macos_host: Option<&MacHostSnapshot>) -> DoctorCheck {
+    if let Some(snapshot) = macos_host {
+        if let Some(xcode) = snapshot.active_xcode() {
             return DoctorCheck {
                 id: String::from("xsim_runtime"),
-                status: CheckStatus::Warn,
-                summary: String::from("native xcrun simctl requires an active Xcode.app"),
-                detail: xcode_remediation(snapshot),
+                status: CheckStatus::Ok,
+                summary: format!("native xcrun simctl via Xcode {}", xcode.version),
+                detail: format!(
+                    "xtoolbox simctl passes through to {} (iOS SDK {})",
+                    xcode.path.display(),
+                    xcode.bundled_ios_sdk
+                ),
             };
         }
         return DoctorCheck {
             id: String::from("xsim_runtime"),
-            status: CheckStatus::Ok,
-            summary: String::from("native xcrun simctl available on macOS"),
-            detail: String::from("xtoolbox simctl passes through to Apple xcrun simctl"),
+            status: CheckStatus::Warn,
+            summary: String::from("native xcrun simctl requires an active Xcode.app"),
+            detail: xcode_remediation(snapshot),
         };
+    }
+    DoctorCheck {
+        id: String::from("xsim_runtime"),
+        status: CheckStatus::Ok,
+        summary: String::from("native xcrun simctl available on macOS"),
+        detail: String::from("xtoolbox simctl passes through to Apple xcrun simctl"),
+    }
+}
+
+fn check_xsim_runtime(ctx: &DoctorContext) -> DoctorCheck {
+    if ctx.os == "macos" {
+        return check_xsim_runtime_macos(ctx.macos_host.as_ref());
     }
     let store = ComponentStore::new(&ctx.paths);
     let xsim_ver = match store.active_version(ComponentId::Xsim) {
@@ -654,11 +685,27 @@ fn check_xsim_runtime(ctx: &DoctorContext) -> DoctorCheck {
     };
     let runtimes = discover_ios_runtimes(&ctx.paths).unwrap_or_default();
     match (xsim_ver, runtimes.len()) {
+        (Some(ver), 0) => DoctorCheck {
+            id: String::from("xsim_runtime"),
+            status: CheckStatus::Warn,
+            summary: format!("xsim={ver}, prepared_runtimes=0 (no prepared iOS simulator runtime)"),
+            detail: String::from(
+                "download a runtime with 'xtoolbox apple download <ver> --kind simulator' and add it with 'xtoolbox simctl runtime add <dmg>'",
+            ),
+        },
         (Some(ver), rt_count) => DoctorCheck {
             id: String::from("xsim_runtime"),
             status: CheckStatus::Ok,
             summary: format!("xsim={ver}, prepared_runtimes={rt_count}"),
             detail: format!("XSIM_RUNTIMES_DIR={}", ctx.paths.runtimes_dir().display()),
+        },
+        (None, 0) => DoctorCheck {
+            id: String::from("xsim_runtime"),
+            status: CheckStatus::Warn,
+            summary: String::from("xsim not installed (prepared_runtimes=0)"),
+            detail: String::from(
+                "install with 'xtoolbox install xsim', then run 'xtoolbox apple download <ver> --kind simulator' and 'xtoolbox simctl runtime add <dmg>'",
+            ),
         },
         (None, rt_count) => DoctorCheck {
             id: String::from("xsim_runtime"),
@@ -1264,5 +1311,41 @@ mod tests {
         let inactive = check_xcode_installation(Some(snapshot));
         assert!(inactive.detail.contains("xtoolbox setup --dry-run"));
         assert!(inactive.detail.contains("xcode-select"));
+    }
+
+    #[test]
+    fn doctor_warns_when_xsim_has_zero_prepared_runtimes_and_reports_xdev_and_human_disk() {
+        let dir = TempDir::new().unwrap();
+        let mut ctx = make_isolated_ctx(&dir);
+        ctx.os = String::from("linux");
+        let xsim_active = ctx.paths.component_active_path(ComponentId::Xsim);
+        fs::create_dir_all(xsim_active.parent().unwrap()).unwrap();
+        fs::write(&xsim_active, r#"{"version":"0.1.0"}"#).unwrap();
+
+        let report = run_doctor(&ctx);
+        let disk = report.checks.iter().find(|c| c.id == "disk_space").unwrap();
+        assert!(
+            disk.summary.contains("GiB")
+                || disk.summary.contains("MiB")
+                || disk.summary.contains("KiB")
+                || disk.summary.contains(" B "),
+            "disk={}",
+            disk.summary
+        );
+        let comps = report.checks.iter().find(|c| c.id == "components").unwrap();
+        assert!(comps.summary.contains("xdev=not installed"));
+
+        let xsim_rt = report
+            .checks
+            .iter()
+            .find(|c| c.id == "xsim_runtime")
+            .unwrap();
+        assert_eq!(xsim_rt.status, CheckStatus::Warn);
+        assert!(
+            xsim_rt
+                .detail
+                .contains("xtoolbox apple download <ver> --kind simulator")
+        );
+        assert!(xsim_rt.detail.contains("xtoolbox simctl runtime add <dmg>"));
     }
 }

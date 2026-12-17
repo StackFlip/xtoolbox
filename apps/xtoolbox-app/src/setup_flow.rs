@@ -1,7 +1,7 @@
 //! Platform-aware Setup Assistant state machine, sequential installation queue,
 //! `.part` download progress polling, validated `pkexec` helpers, and host probe.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsStr;
 use std::fs;
 use std::path::Path;
@@ -243,10 +243,14 @@ pub enum CoreInstallItem {
     Xtool,
     /// Managed Swift toolchain (`swiftly` / pinned Swift).
     Swift,
+    /// Managed sibling `xdev` CLI.
+    Xdev,
+    /// Managed `xsim` containerized iOS Simulator manager (`Linux`).
+    Xsim,
 }
 
 impl CoreInstallItem {
-    /// Display label used in progress banners (`usbmuxd`, `OS Keyring`, `xtool`, `Swift`).
+    /// Display label used in progress banners (`usbmuxd`, `OS Keyring`, `xtool`, `Swift`, `xdev`, `xsim`).
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
@@ -254,6 +258,8 @@ impl CoreInstallItem {
             Self::Keyring => "OS Keyring",
             Self::Xtool => "xtool",
             Self::Swift => "Swift",
+            Self::Xdev => "xdev",
+            Self::Xsim => "xsim",
         }
     }
 
@@ -264,6 +270,8 @@ impl CoreInstallItem {
             Self::Usbmuxd | Self::Keyring => None,
             Self::Xtool => Some(ComponentId::Xtool),
             Self::Swift => Some(ComponentId::Swift),
+            Self::Xdev => Some(ComponentId::Xdev),
+            Self::Xsim => Some(ComponentId::Xsim),
         }
     }
 }
@@ -635,7 +643,7 @@ const SUBDIR_ENTRY_SCAN_MAX: usize = 16;
 const DOWNLOAD_DIR_NAME_MAX: usize = 128;
 
 /// Category of an interrupted Apple download staged in `CACHE/downloads`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ResumableDownloadKind {
     /// Resumable `Xcode.xip` transfer staged from `download.developer.apple.com`.
     XcodeXip,
@@ -664,11 +672,30 @@ pub enum PendingAppleDelete {
     },
 }
 
+/// Deterministic composite index key for staged resumable downloads under `CACHE/downloads`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ResumableDownloadKey {
+    /// Classified artifact type based on target extension.
+    pub kind: ResumableDownloadKind,
+    /// Inferred normalized artifact version (`"26.5"`, `"27.0"`, `"16.3"`), when present.
+    pub version: Option<String>,
+    /// Inferred target architecture (`"arm64"`, `"x86_64"`, `"universal"`), when present.
+    pub arch: Option<String>,
+    /// Bounded staging subdirectory name (`fingerprint`) under `CACHE/downloads`.
+    pub fingerprint: String,
+}
+
 /// Metadata parsed safely from `<CACHE>/downloads/<fingerprint>/*.chunks.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResumableAppleDownload {
     /// Bounded subdirectory name under `CACHE/downloads`.
     pub dir_name: String,
+    /// Staging subdirectory fingerprint under `CACHE/downloads` (identical to `dir_name`).
+    pub fingerprint: String,
+    /// Inferred artifact version from staged filename or source URL.
+    pub version: Option<String>,
+    /// Inferred normalized architecture (`"arm64"`, `"x86_64"`, `"universal"`), if known.
+    pub arch: Option<String>,
     /// Target filename without `.chunks.json` (for example `"Xcode_16.3.xip"`).
     pub filename: String,
     /// Classified artifact type based on target extension.
@@ -685,17 +712,93 @@ pub struct ResumableAppleDownload {
     pub part_allocated_bytes: u64,
 }
 
-/// Latest resumable partial Apple downloads detected in `CACHE/downloads`.
+impl ResumableAppleDownload {
+    /// Builds the composite [`ResumableDownloadKey`] for this staged partial transfer.
+    #[must_use]
+    pub fn index_key(&self) -> ResumableDownloadKey {
+        ResumableDownloadKey {
+            kind: self.kind,
+            version: self.version.clone(),
+            arch: self.arch.clone(),
+            fingerprint: self.fingerprint.clone(),
+        }
+    }
+}
+
+/// Staged resumable partial Apple downloads detected in `CACHE/downloads`, indexed by
+/// `(kind, version, arch, fingerprint)`.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ResumableAppleDownloads {
     /// Latest partial `Xcode.xip` download on disk, if any.
     pub xcode: Option<ResumableAppleDownload>,
-    /// Latest partial iOS Simulator Runtime `.dmg` download on disk, if any.
+    /// Latest partial iOS Simulator Runtime `.dmg` download on disk (summary fallback).
     pub simulator: Option<ResumableAppleDownload>,
+    /// All partial downloads indexed by `(artifact_kind, version, arch, fingerprint)`.
+    pub by_key: BTreeMap<ResumableDownloadKey, ResumableAppleDownload>,
+}
+
+impl ResumableAppleDownloads {
+    /// Inserts `item` into the keyed index and updates the summary slots cleanly.
+    pub fn insert(&mut self, item: ResumableAppleDownload) {
+        self.by_key.insert(item.index_key(), item.clone());
+        let slot = match item.kind {
+            ResumableDownloadKind::XcodeXip => &mut self.xcode,
+            ResumableDownloadKind::IosSimulatorDmg => &mut self.simulator,
+        };
+        if slot
+            .as_ref()
+            .is_none_or(|prev| item.completed_bytes > prev.completed_bytes)
+        {
+            *slot = Some(item);
+        }
+    }
+
+    /// Returns the matching partial `Xcode.xip` download, if present.
+    #[must_use]
+    pub fn xcode_partial(&self) -> Option<&ResumableAppleDownload> {
+        self.xcode.as_ref().or_else(|| {
+            self.by_key
+                .iter()
+                .filter(|(key, _)| key.kind == ResumableDownloadKind::XcodeXip)
+                .map(|(_, val)| val)
+                .max_by_key(|item| item.completed_bytes)
+        })
+    }
+
+    /// Returns ONLY a partial iOS Simulator Runtime matching `(selected_runtime, target_arch)`
+    /// across `(kind, version, arch, fingerprint)` so version/arch switches never match stale partials.
+    #[must_use]
+    pub fn simulator_partial(
+        &self,
+        selected_runtime: &str,
+        host_arch: &str,
+    ) -> Option<&ResumableAppleDownload> {
+        let target_arch = ios_download_arch_arg(selected_runtime, host_arch);
+        self.by_key
+            .iter()
+            .filter(|(key, _)| {
+                key.kind == ResumableDownloadKind::IosSimulatorDmg
+                    && key
+                        .version
+                        .as_deref()
+                        .is_some_and(|ver| runtime_version_matches(ver, selected_runtime))
+                    && key
+                        .arch
+                        .as_deref()
+                        .is_none_or(|arch| download_arch_matches(arch, target_arch))
+            })
+            .max_by_key(|(key, item)| {
+                let exact_arch = u8::from(key.arch.as_deref() == Some(target_arch));
+                (exact_arch, item.completed_bytes, key.fingerprint.as_str())
+            })
+            .map(|(_, item)| item)
+    }
 }
 
 #[derive(Deserialize)]
 struct ChunkStateFile {
+    #[serde(default)]
+    url: Option<String>,
     expected_bytes: u64,
     chunks: Vec<ChunkStateEntry>,
 }
@@ -730,16 +833,7 @@ pub fn scan_resumable_apple_downloads(paths: &ToolboxPaths) -> ResumableAppleDow
             continue;
         }
         for found in scan_resumable_subdir(&entry.path(), &dir_name) {
-            let slot = match found.kind {
-                ResumableDownloadKind::XcodeXip => &mut result.xcode,
-                ResumableDownloadKind::IosSimulatorDmg => &mut result.simulator,
-            };
-            if slot
-                .as_ref()
-                .is_none_or(|prev| found.completed_bytes > prev.completed_bytes)
-            {
-                *slot = Some(found);
-            }
+            result.insert(found);
         }
     }
     result
@@ -819,8 +913,12 @@ fn parse_resumable_chunk_file(dir_name: &str, state_path: &Path) -> Option<Resum
             completed_chunks = completed_chunks.saturating_add(1);
         }
     }
+    let (version, arch) = infer_download_version_and_arch(&filename, plan.url.as_deref());
     Some(ResumableAppleDownload {
         dir_name: dir_name.to_owned(),
+        fingerprint: dir_name.to_owned(),
+        version,
+        arch,
         filename,
         kind,
         completed_bytes: completed_bytes.min(plan.expected_bytes),
@@ -829,6 +927,99 @@ fn parse_resumable_chunk_file(dir_name: &str, state_path: &Path) -> Option<Resum
         total_chunks: plan.chunks.len(),
         part_allocated_bytes: part_meta.len(),
     })
+}
+
+fn infer_download_version_and_arch(
+    filename: &str,
+    url: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let url_tail = url
+        .and_then(|u| u.split('?').next())
+        .and_then(|u| u.rsplit('/').next());
+    let (mut version, mut arch) = extract_tokens_version_and_arch(filename);
+    if let Some(tail) = url_tail {
+        let (u_ver, u_arch) = extract_tokens_version_and_arch(tail);
+        if version.is_none() {
+            version = u_ver;
+        }
+        if arch.is_none() {
+            arch = u_arch;
+        }
+    }
+    (version, arch)
+}
+
+fn extract_tokens_version_and_arch(raw_name: &str) -> (Option<String>, Option<String>) {
+    let stem = raw_name
+        .strip_suffix(".dmg")
+        .or_else(|| raw_name.strip_suffix(".xip"))
+        .or_else(|| raw_name.strip_suffix(".DMG"))
+        .or_else(|| raw_name.strip_suffix(".XIP"))
+        .unwrap_or(raw_name);
+    let lower = stem.to_ascii_lowercase();
+    let arch = if lower.contains("x86_64") || lower.contains("x86-64") || lower.contains("amd64") {
+        Some(String::from("x86_64"))
+    } else if lower.contains("arm64")
+        || lower.contains("aarch64")
+        || lower.contains("apple_silicon")
+        || lower.contains("apple-silicon")
+    {
+        Some(String::from("arm64"))
+    } else if lower.contains("universal") {
+        Some(String::from("universal"))
+    } else {
+        None
+    };
+
+    let mut version = None;
+    let tokens: Vec<&str> = stem
+        .split(['_', '-', ' '])
+        .filter(|t| !t.is_empty())
+        .collect();
+    for (idx, token) in tokens.iter().enumerate() {
+        let clean = token.strip_prefix('v').unwrap_or(token);
+        if is_dotted_numeric_version(clean) {
+            version = Some(clean.to_owned());
+            break;
+        }
+        let lower_tok = token.to_ascii_lowercase();
+        if matches!(lower_tok.as_str(), "ios" | "xcode")
+            && let Some(next) = tokens.get(idx.saturating_add(1))
+            && next.bytes().all(|b| b.is_ascii_digit())
+        {
+            version = Some((*next).to_owned());
+            break;
+        }
+    }
+    (version, arch)
+}
+
+fn is_dotted_numeric_version(token: &str) -> bool {
+    let mut parts = token.split('.');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let Some(second) = parts.next() else {
+        return false;
+    };
+    !first.is_empty()
+        && !second.is_empty()
+        && first.bytes().all(|b| b.is_ascii_digit())
+        && second.bytes().all(|b| b.is_ascii_digit())
+        && parts.all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn normalize_download_arch(raw: &str) -> &str {
+    match raw {
+        "aarch64" => "arm64",
+        other => other,
+    }
+}
+
+fn download_arch_matches(partial_arch: &str, target_arch: &str) -> bool {
+    let left = normalize_download_arch(partial_arch);
+    let right = normalize_download_arch(target_arch);
+    left == "universal" || left == right
 }
 
 /// Deletes a single validated staging subdirectory under `CACHE/downloads`.
@@ -1075,19 +1266,27 @@ impl SetupUiState {
         }
     }
 
+    /// Returns the staged simulator partial matching the currently selected runtime version
+    /// and target architecture, if any.
+    #[must_use]
+    pub fn selected_simulator_partial(&self) -> Option<&ResumableAppleDownload> {
+        self.resumable_downloads
+            .simulator_partial(&self.selected_ios_runtime, &self.host_probe.host_arch)
+    }
+
     /// Apply the same per-transfer budget to row actions and automatic downloads.
     #[must_use]
-    pub const fn download_has_space(&self, kind: ActiveAppleDownloadKind) -> bool {
+    pub fn download_has_space(&self, kind: ActiveAppleDownloadKind) -> bool {
         let (required, floor, partial) = match kind {
             ActiveAppleDownloadKind::Xcode => (
                 XCODE_DOWNLOAD_REQUIRED_BYTES,
                 DEFAULT_DISK_SPACE_FLOOR_BYTES,
-                self.resumable_downloads.xcode.as_ref(),
+                self.resumable_downloads.xcode_partial(),
             ),
             ActiveAppleDownloadKind::IosRuntime => (
                 IOS_RUNTIME_DOWNLOAD_REQUIRED_BYTES,
                 IOS_RUNTIME_DOWNLOAD_REQUIRED_BYTES,
-                self.resumable_downloads.simulator.as_ref(),
+                self.selected_simulator_partial(),
             ),
         };
         apple_download_has_enough_space(self.host_probe.disk_space, required, floor, partial)
@@ -1095,7 +1294,7 @@ impl SetupUiState {
 
     /// A standalone Apple Account login must never start a download.
     #[must_use]
-    pub const fn should_download_xcode(&self, intent: AppleSignInIntent) -> bool {
+    pub fn should_download_xcode(&self, intent: AppleSignInIntent) -> bool {
         matches!(intent, AppleSignInIntent::SignInAndDownloadXcode)
             && self.download_has_space(ActiveAppleDownloadKind::Xcode)
     }
@@ -1451,7 +1650,7 @@ pub fn is_simulator_runtime_ready(
 }
 
 /// Computes the ordered list of missing core items: Linux host packages (`usbmuxd`,
-/// `OS Keyring`) first, followed by managed toolchains (`xtool` -> `Swift`).
+/// `OS Keyring`) first, followed by managed toolchains (`xtool` -> `Swift` -> `xdev` -> `xsim`).
 #[must_use]
 pub fn missing_core_install_items(
     snapshot: Option<&DaemonShellSnapshot>,
@@ -1472,6 +1671,12 @@ pub fn missing_core_install_items(
     }
     if !is_component_installed(snapshot, "swift") {
         items.push(CoreInstallItem::Swift);
+    }
+    if !is_component_installed(snapshot, "xdev") {
+        items.push(CoreInstallItem::Xdev);
+    }
+    if !probe.is_macos && !is_component_installed(snapshot, "xsim") {
+        items.push(CoreInstallItem::Xsim);
     }
     items
 }
@@ -1602,7 +1807,9 @@ pub fn is_build_tools_ready(
     probe: &SetupHostProbe,
 ) -> bool {
     snapshot.is_some()
-        && missing_core_install_items(snapshot, probe).is_empty()
+        && is_component_installed(snapshot, "xtool")
+        && is_component_installed(snapshot, "swift")
+        && !core_setup_needs_privileged_packages(snapshot, probe)
         && !has_doctor_failure(snapshot, probe)
 }
 
@@ -1903,8 +2110,6 @@ pub fn display_ios_runtime_short(runtime_version: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use tempfile::TempDir;
     use xtoolbox_core::atomic::ensure_dir;
     use xtoolbox_core::paths::EnvSnapshot;
@@ -2169,8 +2374,20 @@ mod tests {
                 CoreInstallItem::Keyring,
                 CoreInstallItem::Xtool,
                 CoreInstallItem::Swift,
+                CoreInstallItem::Xdev,
+                CoreInstallItem::Xsim,
             ]
         );
+        probe.is_macos = true;
+        assert_eq!(
+            missing_core_install_items(None, &probe),
+            vec![
+                CoreInstallItem::Xtool,
+                CoreInstallItem::Swift,
+                CoreInstallItem::Xdev,
+            ]
+        );
+        probe.is_macos = false;
         probe.keyring_ready = true;
         assert!(!all_completions_installed(&probe));
         for shell in CompletionShell::ALL {
@@ -2429,6 +2646,79 @@ mod tests {
         assert!(after.simulator.is_some());
     }
 
+    #[test]
+    fn resumable_downloads_indexed_by_version_arch_and_fingerprint_isolate_switching() {
+        let (_dir, paths) = temp_paths();
+        let fp_26_5 = "fp_ios_26_5_x86_64";
+        let fp_27_0 = "fp_ios_27_0_arm64";
+        for (fp, name, expected_bytes, completed_bytes) in [
+            (
+                fp_26_5,
+                "iOS_26.5_x86_64.dmg",
+                10 * GIB_BYTES,
+                8 * GIB_BYTES,
+            ),
+            (fp_27_0, "iOS_27.0_arm64.dmg", 12 * GIB_BYTES, GIB_BYTES),
+        ] {
+            let dir = paths.downloads_dir().join(fp);
+            fs::create_dir_all(&dir).unwrap();
+            let part = dir.join(name);
+            fs::write(&part, vec![0_u8; 64]).unwrap();
+            fs::write(
+                dir.join(format!("{name}.chunks.json")),
+                serde_json::json!({
+                    "url": format!("https://updates.cdn-apple.com/example/{name}"),
+                    "expected_bytes": expected_bytes,
+                    "chunks": [{ "start": 0, "end_inclusive": completed_bytes - 1, "completed": true }]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+
+        let mut state = SetupUiState::from_paths(&paths);
+        state.host_probe.host_arch = String::from("x86_64");
+        state.selected_ios_runtime = String::from("26.5");
+        // Set disk free space just enough for remaining 27.0? Wait: give 26.5 partial huge allocated
+        // vs 27.0 partial small allocated to confirm zero cross-crediting!
+        state
+            .resumable_downloads
+            .by_key
+            .values_mut()
+            .for_each(|entry| {
+                if entry.fingerprint == fp_26_5 {
+                    entry.part_allocated_bytes = 8 * GIB_BYTES;
+                }
+            });
+        state.host_probe.disk_space = Some(DiskSpaceStats {
+            available_bytes: 5 * GIB_BYTES + IOS_RUNTIME_DOWNLOAD_REQUIRED_BYTES,
+            total_bytes: 100 * GIB_BYTES,
+        });
+
+        let selected_26_5 = state
+            .selected_simulator_partial()
+            .expect("26.5 x86_64 partial should match");
+        assert_eq!(selected_26_5.fingerprint, fp_26_5);
+        assert!(state.download_has_space(ActiveAppleDownloadKind::IosRuntime));
+
+        // Switch while paused to 27.0 (requires arm64): must show ONLY 27.0 and NOT credit 26.5 bytes.
+        state.selected_ios_runtime = String::from("27.0");
+        let selected_27_0 = state
+            .selected_simulator_partial()
+            .expect("27.0 arm64 partial should match");
+        assert_eq!(selected_27_0.fingerprint, fp_27_0);
+        assert!(!state.download_has_space(ActiveAppleDownloadKind::IosRuntime));
+
+        // Unstarted runtime version (26.4) must show NO partial and require full 20 GiB headroom.
+        state.selected_ios_runtime = String::from("26.4");
+        assert!(state.selected_simulator_partial().is_none());
+        state.host_probe.disk_space = Some(DiskSpaceStats {
+            available_bytes: IOS_RUNTIME_DOWNLOAD_REQUIRED_BYTES - 1,
+            total_bytes: 100 * GIB_BYTES,
+        });
+        assert!(!state.download_has_space(ActiveAppleDownloadKind::IosRuntime));
+    }
+
     fn snapshot_with(
         artifacts: Vec<xtoolbox_core::apple_store::AppleArtifactRecord>,
         checks: Vec<xtoolbox_core::doctor::DoctorCheck>,
@@ -2546,6 +2836,22 @@ mod tests {
                 active: Some(String::from("6.1.0")),
                 previous: None,
                 installed: vec![String::from("6.1.0")],
+                pinned: None,
+                rollback_available: false,
+            },
+            ComponentEntrySummary {
+                component: String::from("xdev"),
+                active: Some(String::from("0.1.0")),
+                previous: None,
+                installed: vec![String::from("0.1.0")],
+                pinned: None,
+                rollback_available: false,
+            },
+            ComponentEntrySummary {
+                component: String::from("xsim"),
+                active: Some(String::from("0.1.0")),
+                previous: None,
+                installed: vec![String::from("0.1.0")],
                 pinned: None,
                 rollback_available: false,
             },

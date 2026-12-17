@@ -4,11 +4,13 @@
 //! `CACHE/downloads/<component>-<version>.part`, enforcing exact byte caps and
 //! verifying SHA-256 digests against the minisign-verified manifest.
 
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
@@ -40,6 +42,66 @@ pub(crate) const EINTR_RETRIES_MAX: usize = 64;
 
 const MANIFEST_GENERATION_HEADER: &str = "x-manifest-generation";
 const MANIFEST_GENERATION_RETRIES_MAX: u32 = 2;
+const DOWNLOAD_PROGRESS_EMIT_INTERVAL_MS: u64 = 150;
+const DOWNLOAD_PROGRESS_EMIT_BYTES: u64 = 512 * 1024;
+const HASH_PROGRESS_EMIT_BYTES: u64 = 1024 * 1024;
+
+/// Formats a byte count into human-readable binary units (`B`, `KiB`, `MiB`, `GiB`)
+/// using deterministic integer arithmetic.
+#[must_use]
+pub fn format_bytes_human(bytes: u64) -> String {
+    const KIB: u128 = 1024;
+    const MIB: u128 = 1024 * 1024;
+    const GIB: u128 = 1024 * 1024 * 1024;
+
+    let value = u128::from(bytes);
+    if value >= GIB {
+        let hundredths = value.saturating_mul(100).saturating_add(GIB / 2) / GIB;
+        format!("{}.{:02} GiB", hundredths / 100, hundredths % 100)
+    } else if value >= MIB {
+        let tenths = value.saturating_mul(10).saturating_add(MIB / 2) / MIB;
+        format!("{}.{} MiB", tenths / 10, tenths % 10)
+    } else if value >= KIB {
+        let tenths = value.saturating_mul(10).saturating_add(KIB / 2) / KIB;
+        format!("{}.{} KiB", tenths / 10, tenths % 10)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Formats a transfer throughput rate into human-readable decimal units (`MB/s`, `KB/s`, `B/s`).
+#[must_use]
+pub fn format_speed_human(bytes_per_sec: u64) -> String {
+    const KB: u128 = 1_000;
+    const MB: u128 = 1_000_000;
+
+    let rate = u128::from(bytes_per_sec);
+    if rate >= MB {
+        let tenths = rate.saturating_mul(10).saturating_add(MB / 2) / MB;
+        format!("{}.{} MB/s", tenths / 10, tenths % 10)
+    } else if rate >= KB {
+        let whole = rate.saturating_add(KB / 2) / KB;
+        format!("{whole} KB/s")
+    } else {
+        format!("{bytes_per_sec} B/s")
+    }
+}
+
+/// Formats remaining transfer time cleanly (`Xh Ym`, `Ym Zs`, `Zs`).
+#[must_use]
+pub fn format_eta_secs(secs: u64) -> String {
+    if secs >= 3_600 {
+        let hours = secs / 3_600;
+        let mins = (secs % 3_600) / 60;
+        format!("{hours}h {mins:02}m")
+    } else if secs >= 60 {
+        let mins = secs / 60;
+        let rem = secs % 60;
+        format!("{mins}m {rem:02}s")
+    } else {
+        format!("{secs}s")
+    }
+}
 
 /// Retry a single I/O operation. A successful short transfer resets the budget.
 pub(crate) fn retry_interrupted<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
@@ -91,6 +153,15 @@ impl Default for DownloadConfig {
     }
 }
 
+#[derive(Clone)]
+struct ProgressHook(Arc<dyn Fn(u64, u64) + Send + Sync>);
+
+impl fmt::Debug for ProgressHook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ProgressHook(..)")
+    }
+}
+
 /// Blocking pure-Rust HTTP client for manifests and resumable Range downloads.
 #[derive(Debug, Clone)]
 pub struct DownloadClient {
@@ -98,6 +169,7 @@ pub struct DownloadClient {
     stream_agent: ureq::Agent,
     config: DownloadConfig,
     manifest_channel: Option<Channel>,
+    progress: Option<ProgressHook>,
 }
 
 fn build_http_agent(config: &DownloadConfig, streaming: bool) -> ureq::Agent {
@@ -139,7 +211,18 @@ impl DownloadClient {
             stream_agent,
             config,
             manifest_channel: None,
+            progress: None,
         }
+    }
+
+    /// Attaches a cumulative byte progress callback `(bytes_downloaded, total_bytes)`.
+    #[must_use]
+    pub fn with_progress<F>(mut self, callback: F) -> Self
+    where
+        F: Fn(u64, u64) + Send + Sync + 'static,
+    {
+        self.progress = Some(ProgressHook(Arc::new(callback)));
+        self
     }
 
     /// Binds both network and offline Manifest verification to the requested Channel.
@@ -340,6 +423,28 @@ impl DownloadClient {
         version: &str,
         asset: &AssetSpec,
     ) -> Result<PathBuf, CoreError> {
+        self.download_asset_resumable_with_progress(paths, component, version, asset, |_, _| {})
+    }
+
+    /// Downloads an asset to `CACHE/downloads/<component>-<version>.part` with
+    /// HTTP Range resume, streaming byte-cap enforcement, SHA-256 verification,
+    /// and incremental `(bytes_downloaded, total_bytes)` callbacks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::DownloadFailed`], [`CoreError::ChecksumMismatch`],
+    /// [`CoreError::ByteCountMismatch`], [`CoreError::InvalidVersion`], or [`CoreError::Io`].
+    pub fn download_asset_resumable_with_progress<F>(
+        &self,
+        paths: &ToolboxPaths,
+        component: ComponentId,
+        version: &str,
+        asset: &AssetSpec,
+        mut on_progress: F,
+    ) -> Result<PathBuf, CoreError>
+    where
+        F: FnMut(u64, u64),
+    {
         validate_version_str(version)?;
         ensure_allowed_url(&asset.url, self.config.allow_loopback_http)?;
         let downloads_dir = paths.downloads_dir();
@@ -352,12 +457,20 @@ impl DownloadClient {
             && meta.len() == asset.bytes
             && verify_file_digest(&part_path, asset).is_ok()
         {
+            self.emit_progress(asset.bytes, asset.bytes, &mut on_progress);
             return Ok(part_path);
         }
 
         let mut last_err: Option<CoreError> = None;
         for attempt in 1..=self.config.retries_max {
-            match self.download_once(&part_path, asset) {
+            let progress_hook = self.progress.as_ref();
+            let mut dispatch = |done: u64, total: u64| {
+                if let Some(hook) = progress_hook {
+                    (hook.0)(done, total);
+                }
+                on_progress(done, total);
+            };
+            match self.download_once_with_progress(&part_path, asset, &mut dispatch) {
                 Ok(()) => match verify_file_digest(&part_path, asset) {
                     Ok(()) => return Ok(part_path),
                     Err(err) => {
@@ -386,10 +499,18 @@ impl DownloadClient {
         }))
     }
 
-    fn download_once(
+    fn emit_progress(&self, done: u64, total: u64, on_progress: &mut dyn FnMut(u64, u64)) {
+        if let Some(hook) = &self.progress {
+            (hook.0)(done, total);
+        }
+        on_progress(done, total);
+    }
+
+    fn download_once_with_progress(
         &self,
         part_path: &Path,
         asset: &AssetSpec,
+        on_progress: &mut dyn FnMut(u64, u64),
     ) -> Result<(), DownloadAttemptError> {
         let mut existing_bytes = fs::metadata(part_path).map_or(0, |meta| meta.len());
         if existing_bytes > asset.bytes {
@@ -412,7 +533,7 @@ impl DownloadClient {
                 reset_part: false,
             })?;
 
-        handle_download_response(response, part_path, existing_bytes, asset)
+        handle_download_response(response, part_path, existing_bytes, asset, on_progress)
     }
 }
 
@@ -496,6 +617,7 @@ fn handle_download_response(
     part_path: &Path,
     existing_bytes: u64,
     asset: &AssetSpec,
+    on_progress: &mut dyn FnMut(u64, u64),
 ) -> Result<(), DownloadAttemptError> {
     let status = response.status().as_u16();
     let content_range = response
@@ -511,6 +633,7 @@ fn handle_download_response(
             0,
             asset.bytes,
             &asset.url,
+            on_progress,
         ),
         206 if existing_bytes > 0
             && content_range_matches(content_range.as_deref(), existing_bytes) =>
@@ -521,6 +644,7 @@ fn handle_download_response(
                 existing_bytes,
                 asset.bytes,
                 &asset.url,
+                on_progress,
             )
         }
         206 | 416 => Err(DownloadAttemptError::Retryable {
@@ -561,11 +685,33 @@ enum DownloadAttemptError {
 ///
 /// Panics only if an internal SHA-256 hex length invariant is violated.
 pub fn sha256_file_streaming(path: &Path) -> Result<(String, u64), CoreError> {
+    sha256_file_streaming_with_progress(path, |_, _| {})
+}
+
+/// Computes lowercase hex SHA-256 and exact byte length by streaming through a 64 KiB buffer,
+/// reporting throttled `(bytes_hashed, total_bytes)` progress.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Io`] on open, stat, or read failure.
+///
+/// # Panics
+///
+/// Panics only if an internal SHA-256 hex length invariant is violated.
+pub fn sha256_file_streaming_with_progress<F>(
+    path: &Path,
+    mut on_progress: F,
+) -> Result<(String, u64), CoreError>
+where
+    F: FnMut(u64, u64),
+{
     let mut file =
         File::open(path).map_err(|err| CoreError::io("open file for sha256", path, &err))?;
+    let expected_total = file.metadata().map_or(0, |meta| meta.len());
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; DOWNLOAD_BUFFER_BYTES];
     let mut total_bytes: u64 = 0;
+    let mut last_reported: u64 = 0;
 
     loop {
         let read_count = retry_interrupted(|| file.read(&mut buffer))
@@ -576,6 +722,13 @@ pub fn sha256_file_streaming(path: &Path) -> Result<(String, u64), CoreError> {
         let slice = buffer.get(..read_count).unwrap_or(&[]);
         hasher.update(slice);
         total_bytes = total_bytes.saturating_add(read_count as u64);
+        if total_bytes.saturating_sub(last_reported) >= HASH_PROGRESS_EMIT_BYTES {
+            last_reported = total_bytes;
+            on_progress(total_bytes, expected_total.max(total_bytes));
+        }
+    }
+    if total_bytes > 0 && last_reported != total_bytes {
+        on_progress(total_bytes, expected_total.max(total_bytes));
     }
 
     let digest = encode_lower_hex(&hasher.finalize());
@@ -606,6 +759,7 @@ fn stream_to_part<R: Read>(
     start_offset: u64,
     expected_total_bytes: u64,
     url: &str,
+    on_progress: &mut dyn FnMut(u64, u64),
 ) -> Result<(), DownloadAttemptError> {
     let mut file = OpenOptions::new()
         .write(true)
@@ -624,6 +778,10 @@ fn stream_to_part<R: Read>(
 
     let mut buffer = vec![0u8; DOWNLOAD_BUFFER_BYTES];
     let mut total = start_offset;
+    let mut last_reported = start_offset;
+    let mut last_emit = Instant::now();
+    let emit_window = Duration::from_millis(DOWNLOAD_PROGRESS_EMIT_INTERVAL_MS);
+    on_progress(total, expected_total_bytes);
     loop {
         let count = retry_interrupted(|| reader.read(&mut buffer)).map_err(|err| {
             if let Err(_err) = file.sync_all() {}
@@ -649,6 +807,17 @@ fn stream_to_part<R: Read>(
         write_all_bounded(&mut file, slice).map_err(|err| {
             DownloadAttemptError::Fatal(CoreError::io("write part file", part_path, &err))
         })?;
+        if total >= expected_total_bytes
+            || total.saturating_sub(last_reported) >= DOWNLOAD_PROGRESS_EMIT_BYTES
+            || last_emit.elapsed() >= emit_window
+        {
+            last_reported = total;
+            last_emit = Instant::now();
+            on_progress(total, expected_total_bytes);
+        }
+    }
+    if last_reported != total {
+        on_progress(total, expected_total_bytes);
     }
     file.sync_all().map_err(|err| {
         DownloadAttemptError::Fatal(CoreError::io("sync part file", part_path, &err))
@@ -923,9 +1092,7 @@ impl Read for InterruptedReader<'_> {
 mod tests {
     use std::io::{BufRead, BufReader, Cursor};
     use std::net::TcpListener;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Instant;
 
     use super::*;
     use crate::manifest::load_cached_manifest;
@@ -990,7 +1157,7 @@ mod tests {
         let path = dir.path().join("asset.part");
         fs::write(&path, b"ab").unwrap();
         let reader = InterruptedReader::new(b"cd", EINTR_RETRIES_MAX);
-        assert!(stream_to_part(&path, reader, 2, 4, "test").is_ok());
+        assert!(stream_to_part(&path, reader, 2, 4, "test", &mut |_, _| {}).is_ok());
         assert_eq!(fs::read(path).unwrap(), b"abcd");
     }
 
@@ -999,7 +1166,14 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("asset.part");
         let mut reader = InterruptedReader::new(b"cd", EINTR_RETRIES_MAX + 1);
-        let result = stream_to_part(&path, b"ab".chain(&mut reader), 0, 4, "test");
+        let result = stream_to_part(
+            &path,
+            b"ab".chain(&mut reader),
+            0,
+            4,
+            "test",
+            &mut |_, _| {},
+        );
         assert!(matches!(
             result,
             Err(DownloadAttemptError::Retryable {

@@ -5,7 +5,8 @@
 //! step state atomically after every step.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
@@ -15,19 +16,24 @@ use crate::apple_compat::{
     ProvisionArtifactAction, bundled_compat_matrix, effective_matrix, resolve_macos_plan,
 };
 use crate::apple_store::{AppleArtifactKind, list_artifacts};
-use crate::atomic::{read_bounded, write_atomic};
+use crate::atomic::{ensure_dir, read_bounded, write_atomic};
+use crate::completions::install_all_completions;
 use crate::config::ToolboxConfig;
 use crate::doctor::{DoctorContext, run_doctor, usbmuxd_available};
-use crate::installer::check_xtool_sdk_status;
+use crate::downloader::{DownloadClient, DownloadConfig};
+use crate::env_setup::{EnvSetupOptions, ShellKind, setup_env};
+use crate::installer::{InstallOptions, check_xtool_sdk_status, install_from_manifest};
 use crate::macos_host::MacHostSnapshot;
-use crate::manifest::{ComponentId, PRODUCTION_MINISIGN_PUBKEY, load_cached_manifest};
+use crate::manifest::{
+    Channel, ComponentId, PRODUCTION_MINISIGN_PUBKEY, SignedManifest, load_cached_manifest,
+};
 use crate::paths::ToolboxPaths;
 use crate::store::ComponentStore;
-use crate::swift::IsolatedSwiftlyProvider;
+use crate::swift::{IsolatedSwiftlyProvider, run_command_bounded_streaming};
 use crate::xsim::{
-    ContainerEngine, EngineSelection, detect_host_distro, install_plan_for_distro,
-    normalize_ios_runtime_preference, probe_host_engines, recommended_ios_runtime_for_arch,
-    resolve_engine, usbmuxd_install_argv_for_distro,
+    ContainerEngine, EngineSelection, apply_xsim_command_env, detect_host_distro,
+    install_plan_for_distro, normalize_ios_runtime_preference, probe_host_engines,
+    recommended_ios_runtime_for_arch, resolve_engine, usbmuxd_install_argv_for_distro,
 };
 use crate::{CoreError, unix_timestamp_secs};
 
@@ -186,6 +192,18 @@ pub enum SetupEvent {
     },
 }
 
+/// Controls whether [`run_setup`] installs missing tools and pre-pulls `xsim`'s OCI image.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SetupInstallMode {
+    /// Only verify existing components without downloading or pulling OCI images.
+    #[default]
+    VerifyOnly,
+    /// Install missing `xtool`, `swift`, `xdev`, `xsim` and run `xsim setup --pull`.
+    InstallAndPull,
+    /// Install missing `xtool`, `swift`, `xdev`, `xsim` without running `xsim setup --pull`.
+    InstallOnly,
+}
+
 /// Options controlling [`run_setup`].
 #[derive(Debug, Clone, Default)]
 pub struct SetupOptions {
@@ -193,10 +211,22 @@ pub struct SetupOptions {
     pub redo: Option<SetupStep>,
     /// Marks this run as handed off from `install.sh` (`--from-installer`).
     pub from_installer: bool,
+    /// Whether `setup` should install missing components (`--install`) and pull `xsim` OCI image.
+    pub install_mode: SetupInstallMode,
+    /// Optional manifest channel override when installing components during `setup --install`.
+    pub channel: Option<Channel>,
+    /// Optional signed manifest URL override (useful in offline/loopback tests).
+    pub manifest_url: Option<String>,
+    /// Optional minisign public key override when verifying `manifest_url`.
+    pub manifest_pubkey: Option<String>,
+    /// Allow plain loopback `http://127.0.0.1` URLs during `setup --install` tests.
+    pub allow_loopback_http: bool,
     /// Optional explicit container engine preference (`podman` or `docker`) to persist in `CONFIG/config.toml`.
     pub engine: Option<ContainerEngine>,
     /// Optional explicit default iOS Simulator runtime preference (`"26.5"` or `"27.x"`) to persist in `CONFIG/config.toml`.
     pub ios_runtime: Option<String>,
+    /// Optional user home directory for shell rc and completion installation (keeps tests isolated).
+    pub user_home: Option<PathBuf>,
     /// Optional injectable [`DoctorContext`] for offline deterministic tests.
     pub doctor_context: Option<DoctorContext>,
     /// Optional injectable [`KeyringProbeEnv`] for offline keyring availability checks.
@@ -705,7 +735,7 @@ fn execute_step(
         SetupStep::Doctor => Ok(run_doctor_step(paths, options)),
         SetupStep::Components => Ok(run_components_step(paths, options)),
         SetupStep::ContainerEngine => run_container_engine_step(paths, options),
-        SetupStep::Shell => run_shell_step(paths),
+        SetupStep::Shell => run_shell_step(paths, options),
         SetupStep::Apple => run_apple_step(paths, options),
         SetupStep::AppleLogin => Ok(run_apple_login_step(paths, options)),
         SetupStep::Verify => Ok(run_verify_step(paths, state)),
@@ -811,61 +841,229 @@ fn run_doctor_step(paths: &ToolboxPaths, options: &SetupOptions) -> (StepStatus,
 
 fn run_components_step(paths: &ToolboxPaths, options: &SetupOptions) -> (StepStatus, String) {
     let pubkey = options
-        .doctor_context
-        .as_ref()
-        .map_or(PRODUCTION_MINISIGN_PUBKEY, |ctx| {
-            ctx.manifest_pubkey.as_str()
-        });
-    let allow_loopback = options
-        .doctor_context
-        .as_ref()
-        .is_some_and(|ctx| ctx.allow_loopback_http);
+        .manifest_pubkey
+        .as_deref()
+        .or_else(|| {
+            options
+                .doctor_context
+                .as_ref()
+                .map(|ctx| ctx.manifest_pubkey.as_str())
+        })
+        .unwrap_or(PRODUCTION_MINISIGN_PUBKEY);
+    let allow_loopback = options.allow_loopback_http
+        || options
+            .doctor_context
+            .as_ref()
+            .is_some_and(|ctx| ctx.allow_loopback_http);
 
-    match load_cached_manifest(paths, pubkey, allow_loopback) {
-        Ok(None) => {}
-        Ok(Some(manifest)) => match manifest.cached_channel_warning(paths) {
-            Ok(None) => {}
-            Ok(Some(detail)) => return (StepStatus::ActionRequired, detail),
-            Err(err) => return (StepStatus::Failed, err.to_string()),
-        },
-        Err(err) => {
-            return (
-                StepStatus::Failed,
-                format!("cached manifest verification failed: {err}"),
-            );
-        }
+    if let Some(early) = verify_cached_channel_match(paths, pubkey, allow_loopback) {
+        return early;
     }
 
+    if options.install_mode != SetupInstallMode::VerifyOnly
+        && let Err(msg) =
+            install_missing_components_during_setup(paths, options, pubkey, allow_loopback)
+    {
+        return (StepStatus::Failed, msg);
+    }
+
+    summarize_components_after_setup(paths, options)
+}
+
+fn verify_cached_channel_match(
+    paths: &ToolboxPaths,
+    pubkey: &str,
+    allow_loopback: bool,
+) -> Option<(StepStatus, String)> {
+    match load_cached_manifest(paths, pubkey, allow_loopback) {
+        Ok(None) => None,
+        Ok(Some(manifest)) => match manifest.cached_channel_warning(paths) {
+            Ok(None) => None,
+            Ok(Some(detail)) => Some((StepStatus::ActionRequired, detail)),
+            Err(err) => Some((StepStatus::Failed, err.to_string())),
+        },
+        Err(err) => Some((
+            StepStatus::Failed,
+            format!("cached manifest verification failed: {err}"),
+        )),
+    }
+}
+
+fn summarize_components_after_setup(
+    paths: &ToolboxPaths,
+    options: &SetupOptions,
+) -> (StepStatus, String) {
     let store = ComponentStore::new(paths);
-    let (xtool_ver, swift_ver) = match (
+    let (xtool_ver, swift_ver, xdev_ver, xsim_ver) = match (
         check_active_tool(store, ComponentId::Xtool),
         check_active_tool(store, ComponentId::Swift),
+        check_active_tool(store, ComponentId::Xdev),
+        check_active_tool(store, ComponentId::Xsim),
     ) {
-        (Ok(x), Ok(s)) => (x, s),
-        (Err(msg), _) | (_, Err(msg)) => return (StepStatus::Failed, msg),
+        (Ok(xt), Ok(sw), Ok(xd), Ok(xs)) => (xt, sw, xd, xs),
+        (Err(msg), _, _, _) | (_, Err(msg), _, _) | (_, _, Err(msg), _) | (_, _, _, Err(msg)) => {
+            return (StepStatus::Failed, msg);
+        }
     };
-    match (xtool_ver, swift_ver) {
-        (Some(x_ver), Some(s_ver)) => (
-            StepStatus::Completed,
-            format!("active tools ready (xtool {x_ver}, swift {s_ver})"),
-        ),
-        (x_opt, s_opt) => {
-            let mut missing = Vec::new();
-            if x_opt.is_none() {
-                missing.push("xtool");
-            }
-            if s_opt.is_none() {
-                missing.push("swift");
-            }
-            (
-                StepStatus::ActionRequired,
-                format!(
-                    "install missing component(s) ({}) via 'xtoolbox install <component>'",
-                    missing.join(", ")
-                ),
-            )
+
+    if xtool_ver.is_none() || swift_ver.is_none() {
+        let mut missing = Vec::new();
+        if xtool_ver.is_none() {
+            missing.push("xtool");
+        }
+        if swift_ver.is_none() {
+            missing.push("swift");
+        }
+        return (
+            StepStatus::ActionRequired,
+            format!(
+                "install missing component(s) ({}) via 'xtoolbox setup --install' or 'xtoolbox install <component>'",
+                missing.join(", ")
+            ),
+        );
+    }
+
+    let mut ready_parts = vec![
+        format!("xtool {}", xtool_ver.as_deref().unwrap_or("")),
+        format!("swift {}", swift_ver.as_deref().unwrap_or("")),
+    ];
+    if let Some(ver) = &xdev_ver {
+        ready_parts.push(format!("xdev {ver}"));
+    }
+    if let Some(ver) = &xsim_ver {
+        ready_parts.push(format!("xsim {ver}"));
+    }
+
+    if options.install_mode == SetupInstallMode::InstallAndPull
+        && let Ok(Some(xsim_bin)) =
+            store.active_executable_path(ComponentId::Xsim, &IsolatedSwiftlyProvider)
+        && let Err(pull_msg) = run_xsim_setup_pull(paths, &xsim_bin)
+    {
+        return (StepStatus::ActionRequired, pull_msg);
+    }
+    if options.install_mode == SetupInstallMode::InstallAndPull
+        && (xdev_ver.is_none() || xsim_ver.is_none())
+    {
+        return (
+            StepStatus::ActionRequired,
+            format!(
+                "active tools ready ({}); install remaining tools with 'xtoolbox setup --install'",
+                ready_parts.join(", ")
+            ),
+        );
+    }
+    (
+        StepStatus::Completed,
+        format!("active tools ready ({})", ready_parts.join(", ")),
+    )
+}
+
+fn install_missing_components_during_setup(
+    paths: &ToolboxPaths,
+    options: &SetupOptions,
+    pubkey: &str,
+    allow_loopback: bool,
+) -> Result<(), String> {
+    let config = ToolboxConfig::load(paths).map_err(|err| err.to_string())?;
+    let store = ComponentStore::new(paths);
+    let targets = [
+        ComponentId::Xtool,
+        ComponentId::Swift,
+        ComponentId::Xdev,
+        ComponentId::Xsim,
+    ];
+    let mut missing = Vec::new();
+    for id in targets {
+        match check_active_tool(store, id) {
+            Ok(Some(_)) => {}
+            Ok(None) => missing.push(id),
+            Err(msg) => return Err(msg),
         }
     }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let manifest = resolve_setup_manifest(paths, &config, options, pubkey, allow_loopback)?;
+    let client = DownloadClient::new(DownloadConfig {
+        allow_loopback_http: allow_loopback,
+        ..DownloadConfig::default()
+    })
+    .with_manifest_channel(manifest.channel);
+    let install_opts = InstallOptions {
+        allow_preview: true,
+        verify_smoke: true,
+        ..InstallOptions::default()
+    };
+    for component in missing {
+        install_from_manifest(
+            paths,
+            &config,
+            &client,
+            &manifest,
+            component,
+            None,
+            &install_opts,
+        )
+        .map_err(|err| format!("failed installing {}: {err}", component.as_str()))?;
+    }
+    Ok(())
+}
+
+fn resolve_setup_manifest(
+    paths: &ToolboxPaths,
+    config: &ToolboxConfig,
+    options: &SetupOptions,
+    pubkey: &str,
+    allow_loopback: bool,
+) -> Result<SignedManifest, String> {
+    let channel = options
+        .channel
+        .unwrap_or_else(|| config.effective_channel(crate::TOOLBOX_VERSION));
+    let url = options
+        .manifest_url
+        .clone()
+        .unwrap_or_else(|| config.manifest_url_for(channel));
+    let client = DownloadClient::new(DownloadConfig {
+        allow_loopback_http: allow_loopback,
+        ..DownloadConfig::default()
+    })
+    .with_manifest_channel(channel);
+    client
+        .fetch_and_verify_manifest(paths, &url, pubkey)
+        .map_err(|err| format!("failed fetching signed manifest: {err}"))
+}
+
+fn run_xsim_setup_pull(paths: &ToolboxPaths, xsim_bin: &Path) -> Result<(), String> {
+    const XSIM_PULL_TIMEOUT_SECS: u64 = 1_800;
+    let mut command = Command::new(xsim_bin);
+    command.args(["setup", "--pull"]);
+    let engine = ToolboxConfig::load(paths)
+        .ok()
+        .and_then(|cfg| cfg.container_engine);
+    apply_xsim_command_env(&mut command, paths, engine);
+    let mut stderr = std::io::stderr();
+    let out = run_command_bounded_streaming(
+        &mut command,
+        XSIM_PULL_TIMEOUT_SECS,
+        "xsim",
+        Some(&mut stderr),
+    )
+    .map_err(|err| format!("failed launching 'xsim setup --pull': {err}"))?;
+    if out.timed_out {
+        return Err(String::from(
+            "'xsim setup --pull' timed out; retry with 'xtoolbox xsim setup --pull'",
+        ));
+    }
+    if !out.success {
+        let tail = crate::swift::tail_snippet_bytes(&out.stderr, 240);
+        let detail = if tail.is_empty() {
+            String::from("run 'xtoolbox xsim setup --pull' after starting your container engine")
+        } else {
+            format!("{tail} (retry with 'xtoolbox xsim setup --pull')")
+        };
+        return Err(format!("xsim setup --pull failed: {detail}"));
+    }
+    Ok(())
 }
 
 fn check_active_tool(
@@ -910,22 +1108,217 @@ fn is_executable_file(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
 }
 
-fn run_shell_step(paths: &ToolboxPaths) -> Result<(StepStatus, String), CoreError> {
-    let outcome = crate::env_setup::setup_env(
+const COMPLETIONS_FENCE_START: &str = "# >>> xtoolbox completions >>>";
+const COMPLETIONS_FENCE_END: &str = "# <<< xtoolbox completions <<<";
+
+fn run_shell_step(
+    paths: &ToolboxPaths,
+    options: &SetupOptions,
+) -> Result<(StepStatus, String), CoreError> {
+    let outcome = setup_env(
         paths,
-        &crate::env_setup::EnvSetupOptions {
+        &EnvSetupOptions {
             refresh: true,
-            ..crate::env_setup::EnvSetupOptions::default()
+            ..EnvSetupOptions::default()
         },
     )?;
-    Ok((
-        StepStatus::Completed,
+    let user_home = options.user_home.as_deref().or_else(|| {
+        options
+            .doctor_context
+            .as_ref()
+            .and_then(|ctx| ctx.user_home.as_deref())
+    });
+    let mut wired = Vec::new();
+    if let Some(home) = user_home {
+        drop(install_all_completions(paths, Some(home), false)?);
+        wired = wire_shell_profiles_and_completions(paths, home)?;
+    }
+    let detail = if wired.is_empty() {
         format!(
             "wrote {} and {}",
             outcome.snippets.posix_env.display(),
             outcome.snippets.fish_env.display()
-        ),
+        )
+    } else {
+        format!(
+            "wrote {} and {}; wired PATH + completions in {}",
+            outcome.snippets.posix_env.display(),
+            outcome.snippets.fish_env.display(),
+            wired.join(", ")
+        )
+    };
+    Ok((StepStatus::Completed, detail))
+}
+
+#[derive(Clone, Copy)]
+enum RcShellTarget {
+    Bash,
+    Zsh,
+    Fish,
+}
+
+impl RcShellTarget {
+    const fn env_shell(self) -> ShellKind {
+        match self {
+            Self::Bash | Self::Zsh => ShellKind::Posix,
+            Self::Fish => ShellKind::Fish,
+        }
+    }
+}
+
+fn wire_shell_profiles_and_completions(
+    paths: &ToolboxPaths,
+    home: &Path,
+) -> Result<Vec<String>, CoreError> {
+    let comp_dir = paths.config_dir().join("completions");
+    let targets = [
+        (home.join(".bashrc"), RcShellTarget::Bash),
+        (home.join(".zshrc"), RcShellTarget::Zsh),
+        (home.join(".config/fish/config.fish"), RcShellTarget::Fish),
+    ];
+    let mut updated = Vec::new();
+    for (rc_path, shell) in targets {
+        if let Ok(meta) = std::fs::symlink_metadata(&rc_path)
+            && meta.file_type().is_symlink()
+        {
+            continue;
+        }
+        if let Some(parent) = rc_path.parent() {
+            ensure_dir(parent)?;
+        }
+        drop(setup_env(
+            paths,
+            &EnvSetupOptions {
+                refresh: false,
+                profile_path: Some(rc_path.clone()),
+                shell: Some(shell.env_shell()),
+            },
+        )?);
+        let block = render_completions_rc_block(&comp_dir, home, shell)?;
+        upsert_completions_rc_file(&rc_path, &block)?;
+        updated.push(rc_path.display().to_string());
+    }
+    Ok(updated)
+}
+
+fn shell_single_quote_posix(path: &Path) -> Result<String, CoreError> {
+    let text = path.to_str().ok_or_else(|| CoreError::ConfigInvalid {
+        message: String::from("completions directory path must be valid UTF-8"),
+    })?;
+    if text.chars().any(char::is_control) {
+        return Err(CoreError::ConfigInvalid {
+            message: String::from("completions directory path contains control characters"),
+        });
+    }
+    Ok(format!("'{}'", text.replace('\'', "'\\''")))
+}
+
+fn shell_single_quote_fish(path: &Path) -> Result<String, CoreError> {
+    let text = path.to_str().ok_or_else(|| CoreError::ConfigInvalid {
+        message: String::from("completions directory path must be valid UTF-8"),
+    })?;
+    if text.chars().any(char::is_control) {
+        return Err(CoreError::ConfigInvalid {
+            message: String::from("completions directory path contains control characters"),
+        });
+    }
+    let escaped = text.replace('\\', "\\\\").replace('\'', "\\'");
+    Ok(format!("'{escaped}'"))
+}
+
+fn render_completions_rc_block(
+    comp_dir: &Path,
+    home: &Path,
+    shell: RcShellTarget,
+) -> Result<String, CoreError> {
+    let body = match shell {
+        RcShellTarget::Bash => {
+            let quoted_file = shell_single_quote_posix(&comp_dir.join("xtoolbox"))?;
+            format!("case \"$-\" in\n    *i*) [ -r {quoted_file} ] && . {quoted_file} ;;\nesac")
+        }
+        RcShellTarget::Zsh => {
+            let quoted_dir = shell_single_quote_posix(comp_dir)?;
+            let quoted_site =
+                shell_single_quote_posix(&home.join(".local/share/zsh/site-functions"))?;
+            format!(
+                "for _xtoolbox_comp_dir in {quoted_dir} {quoted_site}; do\n    if [ -d \"$_xtoolbox_comp_dir\" ]; then\n        case \":${{FPATH:-}}:\" in\n            *:\"$_xtoolbox_comp_dir\":*) ;;\n            *) fpath=(\"$_xtoolbox_comp_dir\" $fpath) ;;\n        esac\n    fi\ndone\nunset _xtoolbox_comp_dir\nif [[ -o interactive ]]; then\n    autoload -Uz compinit && compinit -i\n    autoload -Uz _xtoolbox && compdef _xtoolbox xtoolbox 2>/dev/null || true\nfi"
+            )
+        }
+        RcShellTarget::Fish => {
+            let quoted_dir = shell_single_quote_fish(comp_dir)?;
+            let quoted_file = shell_single_quote_fish(&comp_dir.join("xtoolbox.fish"))?;
+            format!(
+                "if not contains {quoted_dir} $fish_complete_path\n    set -gp fish_complete_path {quoted_dir}\nend\nif status is-interactive\n    test -r {quoted_file}; and source {quoted_file}\nend"
+            )
+        }
+    };
+    Ok(format!(
+        "{COMPLETIONS_FENCE_START}\n{body}\n{COMPLETIONS_FENCE_END}\n"
     ))
+}
+
+fn upsert_completions_rc_file(path: &Path, block: &str) -> Result<(), CoreError> {
+    let existing = if path.exists() {
+        let bytes = read_bounded(path, 256 * 1024)?;
+        String::from_utf8(bytes).map_err(|err| CoreError::ConfigInvalid {
+            message: format!(
+                "shell profile '{}' is not valid UTF-8: {err}",
+                path.display()
+            ),
+        })?
+    } else {
+        String::new()
+    };
+    let next = upsert_fenced_completions_str(&existing, block)?;
+    if next != existing || !path.exists() {
+        write_atomic(path, next.as_bytes())?;
+    }
+    Ok(())
+}
+
+fn upsert_fenced_completions_str(existing: &str, block: &str) -> Result<String, CoreError> {
+    let lines: Vec<&str> = existing.lines().collect();
+    let starts: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| (l.trim_end() == COMPLETIONS_FENCE_START).then_some(i))
+        .collect();
+    let ends: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| (l.trim_end() == COMPLETIONS_FENCE_END).then_some(i))
+        .collect();
+    if starts.is_empty() && ends.is_empty() {
+        let mut out = existing.to_owned();
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(block);
+        return Ok(out);
+    }
+    let (Some(&start_idx), Some(&end_idx)) = (starts.first(), ends.first()) else {
+        return Err(CoreError::ConfigInvalid {
+            message: String::from("malformed xtoolbox completions fence in shell rc"),
+        });
+    };
+    if starts.len() != 1 || ends.len() != 1 || end_idx < start_idx {
+        return Err(CoreError::ConfigInvalid {
+            message: String::from("invalid xtoolbox completions fence markers in shell rc"),
+        });
+    }
+    let before = lines.get(..start_idx).unwrap_or(&[]).join("\n");
+    let after = lines.get(end_idx + 1..).unwrap_or(&[]).join("\n");
+    let mut out = String::new();
+    if !before.is_empty() {
+        out.push_str(&before);
+        out.push('\n');
+    }
+    out.push_str(block);
+    if !after.is_empty() {
+        out.push_str(&after);
+        out.push('\n');
+    }
+    Ok(out)
 }
 
 fn run_apple_step(
@@ -1111,7 +1504,6 @@ mod tests {
 
     use super::*;
     use crate::apple_store::{ImportOptions, import_artifact};
-    use crate::atomic::ensure_dir;
     use crate::paths::EnvSnapshot;
     use crate::store::InstallSentinel;
     use crate::swift::SwiftProvider as _;
@@ -1150,6 +1542,7 @@ mod tests {
             doctor_context: Some(doctor_ctx),
             keyring_probe_env: Some(keyring_env),
             effective_uid: Some(1_000),
+            ..SetupOptions::default()
         };
         (paths, options)
     }
@@ -1161,10 +1554,11 @@ mod tests {
             .component_staging_dir(component, version, 1, 1)
             .unwrap();
         ensure_dir(&staging).unwrap();
-        let bin_path = if component == ComponentId::Swift {
-            staging.join("bin/swiftly")
-        } else {
-            staging.join("xtool.AppImage")
+        let bin_path = match component {
+            ComponentId::Swift => staging.join("bin/swiftly"),
+            ComponentId::Xdev => staging.join("bin/xdev"),
+            ComponentId::Xsim => staging.join("bin/xsim"),
+            ComponentId::Xtool | ComponentId::Xtoolbox => staging.join("xtool.AppImage"),
         };
         write_atomic(&bin_path, b"#!/bin/sh\nexit 0\n").unwrap();
         set_exec(&bin_path);
@@ -1222,7 +1616,7 @@ mod tests {
         stage_active_component(&paths, ComponentId::Xtool, "1.22.2");
         stage_active_component(&paths, ComponentId::Swift, "6.4.0");
         let mut config = ToolboxConfig {
-            channel: Some(crate::manifest::Channel::Stable),
+            channel: Some(Channel::Stable),
             ..ToolboxConfig::default()
         };
         config.save(&paths)?;
@@ -1232,7 +1626,7 @@ mod tests {
             initial.state.steps.get(&step).map(|record| record.status),
             Some(StepStatus::Completed)
         );
-        config.channel = Some(crate::manifest::Channel::Nightly);
+        config.channel = Some(Channel::Nightly);
         config.save(&paths)?;
         let resumed = run_setup(&paths, &options, |_| {})?;
         let record = resumed.state.steps.get(&step).ok_or("missing step")?;
@@ -1631,7 +2025,7 @@ mod tests {
         let (xcodes, runtimes, clt_only) = if with_installed_xcode {
             (
                 vec![InstalledXcodeSummary {
-                    path: std::path::PathBuf::from("/Applications/Xcode-26.6.app"),
+                    path: PathBuf::from("/Applications/Xcode-26.6.app"),
                     version: String::from("26.6"),
                     build: String::from("17F113"),
                     min_macos: String::from("26.2"),
@@ -1790,5 +2184,68 @@ mod tests {
         assert!(dry.ok);
         assert!(dry.dry_run);
         assert!(!paths.data_dir().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_shell_step_wires_bashrc_zshrc_and_fish_with_path_and_completions() {
+        let dir = TempDir::new().unwrap();
+        let (paths, mut options) = make_isolated_setup_options(&dir);
+        let fake_home = dir.path().join("userhome");
+        fs::create_dir_all(&fake_home).unwrap();
+        options.user_home = Some(fake_home.clone());
+
+        let (status, _) = run_shell_step(&paths, &options).unwrap();
+        assert_eq!(status, StepStatus::Completed);
+
+        let bashrc = fs::read_to_string(fake_home.join(".bashrc")).unwrap();
+        assert!(bashrc.contains("# >>> xtoolbox env >>>"));
+        assert!(bashrc.contains("# >>> xtoolbox completions >>>"));
+        assert!(bashrc.contains("completions/xtoolbox"));
+
+        let zshrc = fs::read_to_string(fake_home.join(".zshrc")).unwrap();
+        assert!(zshrc.contains("# >>> xtoolbox env >>>"));
+        assert!(zshrc.contains("fpath=(") && zshrc.contains("autoload -Uz compinit"));
+
+        let fish_rc = fs::read_to_string(fake_home.join(".config/fish/config.fish")).unwrap();
+        assert!(fish_rc.contains("# >>> xtoolbox env >>>"));
+        assert!(fish_rc.contains("fish_complete_path") && fish_rc.contains("xtoolbox.fish"));
+
+        // Running again must remain idempotent without duplicating fences.
+        let _ = run_shell_step(&paths, &options).unwrap();
+        let zshrc_twice = fs::read_to_string(fake_home.join(".zshrc")).unwrap();
+        assert_eq!(zshrc_twice.matches(COMPLETIONS_FENCE_START).count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_install_and_pull_invokes_xsim_setup_pull_via_cli() {
+        let dir = TempDir::new().unwrap();
+        let (paths, mut options) = make_isolated_setup_options(&dir);
+        stage_active_component(&paths, ComponentId::Xtool, "1.22.2");
+        stage_active_component(&paths, ComponentId::Swift, "6.4.0");
+        stage_active_component(&paths, ComponentId::Xdev, "0.1.0");
+        stage_active_component(&paths, ComponentId::Xsim, "0.1.0");
+        let xsim_bin = ComponentStore::new(&paths)
+            .active_executable_path(ComponentId::Xsim, &IsolatedSwiftlyProvider)
+            .unwrap()
+            .unwrap();
+        let pull_log = dir.path().join("xsim-pull.log");
+        write_atomic(
+            &xsim_bin,
+            format!(
+                "#!/bin/sh\nprintf '%s|%s\\n' \"$*\" \"$XSIM_RUNTIMES_DIR\" > '{}'\necho 'pulling pinned runtime image'\n",
+                pull_log.display()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        set_exec(&xsim_bin);
+        options.install_mode = SetupInstallMode::InstallAndPull;
+        let (status, detail) = run_components_step(&paths, &options);
+        assert_eq!(status, StepStatus::Completed, "{detail}");
+        let log = fs::read_to_string(&pull_log).unwrap();
+        assert!(log.contains("setup --pull"));
+        assert!(log.contains(&paths.runtimes_dir().display().to_string()));
     }
 }

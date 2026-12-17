@@ -152,6 +152,8 @@ fn run_toolbox(
 
     let exit = match subcommand {
         "status" => commands::cmd_status(tail, paths, ctx.cwd.as_deref(), stdout, stderr),
+        "disk" => commands::cmd_disk(tail, paths, stdout, stderr),
+        "gc" => commands::cmd_gc(tail, paths, stdout, stderr),
         "which" => commands::cmd_which(tail, paths, ctx.cwd.as_deref(), stdout, stderr),
         "pin" => commands::cmd_pin(tail, paths, stdout, stderr),
         "unpin" => commands::cmd_unpin(tail, paths, stdout, stderr),
@@ -200,7 +202,7 @@ fn run_toolbox(
 fn should_emit_update_notice(subcommand: &str, tail: &[String]) -> bool {
     if matches!(
         subcommand,
-        "uninstall" | "implode" | "serve" | "rpc" | "mcp" | "hub"
+        "uninstall" | "implode" | "serve" | "rpc" | "mcp" | "hub" | "gc" | "disk"
     ) {
         return false;
     }
@@ -301,7 +303,9 @@ fn help_text() -> String {
          \x20   xdev [ARGS...]          Managed sibling xdev CLI with exported toolbox paths\n\
          \n\
          MANAGEMENT COMMANDS:\n\
-         \x20   status [--json]                     Show active versions, pins, channel, and paths\n\
+         \x20   status [--disk] [--json]            Show active versions, pins, channel, and paths\n\
+         \x20   disk [--json]                       Show human-readable disk usage by store category\n\
+         \x20   gc [--dry-run] [-y|--yes] [--no-wait] [--json]  Clean abandoned partials and stale caches\n\
          \x20   which <tool> [--json]               Print the active executable path for a tool\n\
          \x20   install <component> [ver] [--json]  Download, verify, and activate a component\n\
          \x20   update [component...] [--check]     Check or apply signed manifest updates\n\
@@ -312,7 +316,7 @@ fn help_text() -> String {
          \x20   completions <bash|zsh|fish|nushell|install> [--json]  Print or install shell completions\n\
          \x20   uninstall [-y|--yes] [--profile <path>...] [--purge-images] [--keep-keyring] [--json]  Remove xtoolbox cleanly (alias: implode)\n\
          \x20   doctor [--json]                     Run host, component, OCI engine, and runtime checks\n\
-         \x20   setup [--engine podman|docker] [--ios-runtime <ver>] [--xcode <ver>] [--dry-run] [--allow-unverified] [--redo <step>] [--json]  Run or preview onboarding\n\
+         \x20   setup [--install] [--no-pull] [--engine podman|docker] [--ios-runtime <ver>] [--xcode <ver>] [--dry-run] [--allow-unverified] [--redo <step>] [--json]  Run or preview onboarding\n\
          \x20   apple <command> [--help]            Sign in, browse, download, or manage Apple Artifacts\n\
          \x20   run --app <path.app> [--device <sel>] [--terminate-existing] [--screenshot <path>] [--open-url <url>] [--json]  Boot, install & launch .app\n\
          \x20   serve [--socket <path>] [--max-requests <N>] [--json]       Run local JSON RPC socket\n\

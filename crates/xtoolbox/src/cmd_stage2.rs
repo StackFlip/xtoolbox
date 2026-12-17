@@ -6,6 +6,7 @@
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
@@ -17,16 +18,23 @@ use xtoolbox_core::apple_auth::{
 use xtoolbox_core::apple_catalog::{
     ArchFilter, CatalogDownloadMethod, CatalogDownloadOutcome, CatalogEntry,
     DEFAULT_APPLE_DOWNLOADS_URL, DEFAULT_SIMULATOR_INDEX_URL, download_and_import_catalog_entry,
-    fetch_simulator_catalog, fetch_xcode_catalog_with_session, install_xtool_sdk_from_store,
-    normalize_catalog_platform, select_catalog_entry_for_arch,
+    fetch_simulator_catalog, fetch_xcode_catalog_with_session,
+    install_xtool_sdk_from_store_with_options, normalize_catalog_platform,
+    select_catalog_entry_for_arch,
 };
 use xtoolbox_core::apple_store::{
-    AppleArtifactRecord, ImportOptions, ImportOutcome, available_disk_space_bytes,
-    import_artifact_with_confirm, list_artifacts, remove_artifact,
+    AppleArtifactKind, AppleArtifactRecord, CleanupMode, ImportOptions, ImportOutcome,
+    ImportProgressPhase, PrunePartialsReport, available_disk_space_bytes,
+    import_artifact_with_wait_progress, list_artifacts, prune_apple_partials,
+    remove_artifact_with_wait,
 };
-use xtoolbox_core::artifact_downloader::{DownloadEvent, PARALLEL_CONNECTIONS_MAX};
+use xtoolbox_core::artifact_downloader::{
+    DownloadEvent, PARALLEL_CONNECTIONS_MAX, redact_url_for_diagnostics,
+};
 use xtoolbox_core::config::ToolboxConfig;
 use xtoolbox_core::doctor::{CheckStatus, DoctorContext, DoctorReport, run_doctor};
+use xtoolbox_core::downloader::{format_bytes_human, format_eta_secs, format_speed_human};
+use xtoolbox_core::manifest::ComponentId;
 use xtoolbox_core::mobile_asset::{
     DEFAULT_PALLAS_ASSETS_URL, MOBILE_ASSET_DISK_FLOOR_BYTES, MobileAssetDownloadOptions,
     PallasQuery, download_and_import_mobile_asset_with_probe,
@@ -35,9 +43,10 @@ use xtoolbox_core::mobile_asset::{
 };
 use xtoolbox_core::paths::ToolboxPaths;
 use xtoolbox_core::setup::{
-    SetupDryRunOptions, SetupDryRunReport, SetupEvent, SetupOptions, SetupReport, SetupStep,
-    plan_setup_dry_run, reject_if_macos_live_setup, reject_if_root, run_setup,
+    SetupDryRunOptions, SetupDryRunReport, SetupEvent, SetupInstallMode, SetupOptions, SetupReport,
+    SetupStep, plan_setup_dry_run, reject_if_macos_live_setup, reject_if_root, run_setup,
 };
+use xtoolbox_core::store::ComponentStore;
 use xtoolbox_core::{PRODUCT_NAME, validate_version_str};
 
 use xtoolbox_core::swift::{BoundedProcessOutput, run_command_bounded};
@@ -49,12 +58,20 @@ use xtoolbox_core::xsim::{
 use crate::dispatch::EXIT_UNAVAILABLE;
 use crate::{write_line, write_raw};
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum LockWaitPolicy {
+    #[default]
+    Wait,
+    NoWait,
+}
+
 #[derive(Debug, Default)]
 struct AppleImportFlags {
     path: Option<PathBuf>,
     copy: bool,
     yes: bool,
     json: bool,
+    wait: LockWaitPolicy,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -62,6 +79,13 @@ enum SetupRunMode {
     #[default]
     Execute,
     DryRun,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum LoopbackPolicy {
+    #[default]
+    HttpsOnly,
+    AllowLoopback,
 }
 
 #[derive(Debug, Default)]
@@ -72,6 +96,10 @@ struct SetupFlags {
     ios_runtime: Option<String>,
     raw_ios_runtime: Option<String>,
     xcode: Option<String>,
+    install_mode: SetupInstallMode,
+    manifest_url: Option<String>,
+    manifest_pubkey: Option<String>,
+    loopback: LoopbackPolicy,
     from_installer: bool,
     allow_unverified: bool,
     json: bool,
@@ -100,6 +128,7 @@ pub fn cmd_apple(
         "import" => cmd_apple_import(tail, paths, stdout, stderr),
         "list" => cmd_apple_list(tail, paths, stdout, stderr),
         "remove" => cmd_apple_remove(tail, paths, stdout, stderr),
+        "prune" => cmd_apple_prune(tail, paths, stdout, stderr),
         "stage-runtime" => cmd_apple_stage_runtime(tail, paths, stdout, stderr),
         "sdk-mode" => crate::cmd_stage4_2::cmd_apple_sdk_mode(tail, paths, stdout, stderr),
         "login" | "logout" | "status" | "catalog" | "download" | "install-sdk" => {
@@ -115,15 +144,16 @@ pub fn cmd_apple(
 
 const APPLE_HELP: &str = "\
 usage: xtoolbox apple <command> [options]
-  import <path> [--copy] [--yes]
+  import <path> [--copy] [--yes] [--no-wait]
   list
-  remove <hash>
+  remove <hash> [--no-wait]
+  prune --partials [--dry-run] [-y|--yes] [--no-wait]
   login [--account <email>] [--password-stdin] [--code-stdin] [--ephemeral]
-  logout --account <email>
+  logout [--account <email>]
   status [--account <email>]
   catalog [--kind simulator|xip|all] [--arch universal|arm64|x86_64|all] [--platform ios|ipados|tvos|watchos|visionos|all] [--account <email>]
-  download <version-or-id|latest> [--kind simulator|xip] [--arch universal|arm64|x86_64|all] [--platform ios|ipados|tvos|watchos|visionos] [--account <email>] [--connections <N>]
-  install-sdk [<hash-prefix>]
+  download <version-or-id|latest> [--kind simulator|xip] [--arch universal|arm64|x86_64|all] [--platform ios|ipados|tvos|watchos|visionos] [--account <email>] [--connections <N>] [--no-wait]
+  install-sdk [<hash-prefix>] [--no-wait]
   stage-runtime <hash> <version>
   sdk-mode [<full|no-xcode>] [--sysroot <dir>]
 
@@ -164,6 +194,7 @@ struct AppleOnlineFlags {
     connections: Option<u32>,
     login: AppleLoginFlags,
     json: bool,
+    no_wait: bool,
 }
 
 #[derive(Debug, Default)]
@@ -203,6 +234,7 @@ fn parse_apple_online_flags(command: &str, args: &[String]) -> Result<AppleOnlin
     while let Some(arg) = args.next() {
         match arg {
             "--json" => flags.json = true,
+            "--no-wait" if matches!(command, "download" | "install-sdk") => flags.no_wait = true,
             "--account" if command != "install-sdk" => {
                 flags.account = Some(flag_value(arg, args.next())?.into());
             }
@@ -323,21 +355,25 @@ fn run_apple_online(
     stderr: &mut dyn Write,
 ) -> ExitCode {
     let result = match command {
-        "login" => apple_login(flags, keyring, endpoints, stderr).map(|summary| {
+        "login" => apple_login(flags, keyring, endpoints, stderr).and_then(|summary| {
+            if summary.persisted_in_keyring {
+                ToolboxConfig::set_apple_account(paths, Some(&summary.account_name))
+                    .map_err(|err| err.to_string())?;
+            }
             let mode = if summary.persisted_in_keyring {
                 "stored in OS keyring"
             } else {
                 "ephemeral"
             };
-            emit_apple_result(
+            Ok(emit_apple_result(
                 &summary,
                 flags.json,
                 stdout,
                 stderr,
                 &format!("Signed in as {} ({mode})", summary.account_name),
-            )
+            ))
         }),
-        "logout" => apple_logout(flags, keyring).map(|summary| {
+        "logout" => apple_logout(flags, paths, keyring).map(|summary| {
             emit_apple_result(
                 &summary,
                 flags.json,
@@ -346,7 +382,7 @@ fn run_apple_online(
                 "Apple Account session cleared",
             )
         }),
-        "status" => apple_status(flags, keyring).map(|status| {
+        "status" => apple_status(flags, paths, keyring).map(|status| {
             let session = if status.has_session {
                 "stored session present"
             } else {
@@ -355,12 +391,11 @@ fn run_apple_online(
             let message = format!("{} ({session})", status.keyring.reason);
             emit_apple_result(&status, flags.json, stdout, stderr, &message)
         }),
-        "catalog" => load_apple_catalog(flags, keyring, endpoints, CatalogKind::All, stderr).map(
-            |(entries, _)| {
+        "catalog" => load_apple_catalog(flags, paths, keyring, endpoints, CatalogKind::All, stderr)
+            .map(|(entries, _)| {
                 let filtered = filter_catalog_entries_for_listing(entries, flags);
                 emit_catalog(filtered, flags.json, stdout, stderr)
-            },
-        ),
+            }),
         "download" => apple_download(flags, keyring, endpoints, paths, stderr).map(|outcome| {
             if flags.json {
                 emit_json(&outcome, stdout, stderr)
@@ -368,17 +403,23 @@ fn run_apple_online(
                 emit_apple_import(&outcome.import, false, stdout, stderr)
             }
         }),
-        "install-sdk" => install_xtool_sdk_from_store(paths, flags.query.as_deref())
-            .map_err(|err| err.to_string())
-            .map(|outcome| {
-                emit_apple_result(
-                    &outcome,
-                    flags.json,
-                    stdout,
-                    stderr,
-                    &outcome.output_summary,
-                )
-            }),
+        "install-sdk" => install_xtool_sdk_from_store_with_options(
+            paths,
+            flags.query.as_deref(),
+            !flags.no_wait,
+            !flags.json,
+            stderr,
+        )
+        .map_err(|err| err.to_string())
+        .map(|outcome| {
+            emit_apple_result(
+                &outcome,
+                flags.json,
+                stdout,
+                stderr,
+                &outcome.output_summary,
+            )
+        }),
         _ => return fail_msg(stderr, "unknown Apple Account command"),
     };
     result.unwrap_or_else(|err| fail_msg(stderr, &err))
@@ -608,17 +649,27 @@ fn stty(args: &[&str]) -> Option<BoundedProcessOutput> {
         .filter(|output| output.success)
 }
 
+fn resolve_apple_account(explicit: Option<&String>, paths: &ToolboxPaths) -> Option<String> {
+    explicit.cloned().or_else(|| {
+        ToolboxConfig::load(paths)
+            .ok()
+            .and_then(|cfg| cfg.apple_account)
+    })
+}
+
 fn apple_logout(
     flags: &AppleOnlineFlags,
+    paths: &ToolboxPaths,
     keyring: &OsKeyring,
 ) -> Result<AuthSessionSummary, String> {
-    let account = flags
-        .account
+    let resolved = resolve_apple_account(flags.account.as_ref(), paths);
+    let account = resolved
         .as_deref()
-        .ok_or("apple logout requires --account")?;
+        .ok_or("apple logout requires --account (or a prior 'xtoolbox apple login')")?;
     keyring
         .clear_session(account)
         .map_err(|err| err.to_string())?;
+    ToolboxConfig::set_apple_account(paths, None).map_err(|err| err.to_string())?;
     Ok(AuthSessionSummary {
         account_name: account.into(),
         state: IdmsaAuthStateKind::Unauthenticated,
@@ -629,21 +680,23 @@ fn apple_logout(
 
 fn apple_status(
     flags: &AppleOnlineFlags,
+    paths: &ToolboxPaths,
     keyring: &OsKeyring,
 ) -> Result<AppleStatusOutput, String> {
     let availability = keyring.availability();
+    let account = resolve_apple_account(flags.account.as_ref(), paths);
     let mut cookies = None;
     if availability.available
-        && let Some(account) = &flags.account
+        && let Some(account_name) = &account
     {
         cookies = keyring
-            .load_session(account)
+            .load_session(account_name)
             .map_err(|err| err.to_string())?
             .map(|cookies| cookies.presence());
     }
     Ok(AppleStatusOutput {
         keyring: availability,
-        account: flags.account.clone(),
+        account,
         has_session: cookies.is_some(),
         cookies,
     })
@@ -651,16 +704,18 @@ fn apple_status(
 
 fn load_apple_catalog(
     flags: &AppleOnlineFlags,
+    paths: &ToolboxPaths,
     keyring: &OsKeyring,
     endpoints: &AppleEndpoints<'_>,
     default_kind: CatalogKind,
     stderr: &mut dyn Write,
 ) -> Result<(Vec<CatalogEntry>, Option<AppleSessionCookies>), String> {
-    load_apple_catalog_with_session(flags, keyring, endpoints, default_kind, None, stderr)
+    load_apple_catalog_with_session(flags, paths, keyring, endpoints, default_kind, None, stderr)
 }
 
 fn load_apple_catalog_with_session(
     flags: &AppleOnlineFlags,
+    paths: &ToolboxPaths,
     keyring: &OsKeyring,
     endpoints: &AppleEndpoints<'_>,
     default_kind: CatalogKind,
@@ -668,10 +723,11 @@ fn load_apple_catalog_with_session(
     stderr: &mut dyn Write,
 ) -> Result<(Vec<CatalogEntry>, Option<AppleSessionCookies>), String> {
     let kind = flags.kind.unwrap_or(default_kind);
+    let account = resolve_apple_account(flags.account.as_ref(), paths);
     let mut cookies = if let Some(in_memory) = initial_session {
         (kind != CatalogKind::Simulator).then_some(in_memory)
     } else if kind != CatalogKind::Simulator
-        && let Some(account) = &flags.account
+        && let Some(account) = &account
     {
         if kind == CatalogKind::Xip || keyring.availability().available {
             keyring
@@ -750,6 +806,7 @@ fn apple_download_with_session(
         .ok_or("apple download requires a version, ID, or latest")?;
     let (entries, mut session) = load_apple_catalog_with_session(
         flags,
+        paths,
         keyring,
         endpoints,
         CatalogKind::Simulator,
@@ -788,21 +845,25 @@ fn apple_download_with_session(
     }
     if session.is_none()
         && entry.requires_auth
-        && let Some(account) = &flags.account
+        && let Some(account) = resolve_apple_account(flags.account.as_ref(), paths)
     {
         session = keyring
-            .load_session(account)
+            .load_session(&account)
             .map_err(|err| err.to_string())?;
     }
+    let mut ui = DownloadProgressUi::new(&entry.filename, flags.json, io::stderr().is_terminal());
     download_and_import_catalog_entry(
         paths,
         entry,
         session.as_ref(),
         flags.connections,
         endpoints.allow_loopback_http,
-        &mut |event| log_download_event(event, &entry.filename, flags.json, stderr),
+        &mut |event| ui.on_download_event(event, stderr),
     )
-    .map_err(|err| err.to_string())
+    .map_err(|err| {
+        ui.finish_tty(stderr);
+        err.to_string()
+    })
 }
 
 fn download_mobile_asset_entry(
@@ -829,6 +890,7 @@ fn download_mobile_asset_entry(
     } else {
         entry.filename.clone()
     };
+    let mut ui = DownloadProgressUi::new(&label, flags.json, io::stderr().is_terminal());
     download_and_import_mobile_asset_with_probe(
         paths,
         entry,
@@ -836,9 +898,12 @@ fn download_mobile_asset_entry(
         &opts,
         probe,
         enforce_inner,
-        &mut |event| log_download_event(event, &label, flags.json, stderr),
+        &mut |event| ui.on_download_event(event, stderr),
     )
-    .map_err(|err| err.to_string())
+    .map_err(|err| {
+        ui.finish_tty(stderr);
+        err.to_string()
+    })
 }
 
 fn download_mobile_asset_direct_pallas(
@@ -875,32 +940,394 @@ fn download_mobile_asset_direct_pallas(
             .mobile_asset_available_bytes_override
             .map_or_else(|| available_disk_space_bytes(path), Ok)
     };
+    let mut ui =
+        DownloadProgressUi::new(&resolved.filename, flags.json, io::stderr().is_terminal());
     download_and_import_resolved_asset_with_probe(
         paths,
         resolved,
         &opts,
         probe,
         enforce_inner,
-        &mut |event| log_download_event(event, &resolved.filename, flags.json, stderr),
+        &mut |event| ui.on_download_event(event, stderr),
     )
-    .map_err(|err| err.to_string())
+    .map_err(|err| {
+        ui.finish_tty(stderr);
+        err.to_string()
+    })
 }
 
-fn log_download_event(event: &DownloadEvent, filename: &str, json: bool, stderr: &mut dyn Write) {
-    if !json
-        && let DownloadEvent::DownloadStarted {
-            expected_bytes,
-            connections,
-            ..
-        } = event
-    {
-        write_line(
-            stderr,
-            format_args!(
-                "Downloading {filename} ({expected_bytes} bytes, {connections} connections)"
-            ),
-        );
+struct DownloadProgressUi<'a> {
+    filename: &'a str,
+    json: bool,
+    tty: bool,
+    started_at: Instant,
+    last_emit: Option<Instant>,
+    last_milestone_pct: u64,
+    last_import_phase: Option<ImportProgressPhase>,
+    total_bytes: u64,
+    spinner_idx: usize,
+    inline_active: bool,
+}
+
+impl<'a> DownloadProgressUi<'a> {
+    fn new(filename: &'a str, json: bool, tty: bool) -> Self {
+        Self {
+            filename,
+            json,
+            tty,
+            started_at: Instant::now(),
+            last_emit: None,
+            last_milestone_pct: 0,
+            last_import_phase: None,
+            total_bytes: 0,
+            spinner_idx: 0,
+            inline_active: false,
+        }
     }
+
+    fn finish_tty(&mut self, stderr: &mut dyn Write) {
+        if self.inline_active {
+            write_line(stderr, format_args!(""));
+            drop(stderr.flush());
+            self.inline_active = false;
+        }
+    }
+
+    fn emit_json_event<T: Serialize>(payload: &T, stderr: &mut dyn Write) {
+        if let Ok(line) = serde_json::to_string(payload) {
+            write_line(stderr, format_args!("{line}"));
+            drop(stderr.flush());
+        }
+    }
+
+    fn on_download_event(&mut self, event: &DownloadEvent, stderr: &mut dyn Write) {
+        match event {
+            DownloadEvent::MirrorProbeStarted { candidate_count } => {
+                self.emit_probe_started(*candidate_count, stderr);
+            }
+            DownloadEvent::MirrorSelected { url, latency_ms } => {
+                self.emit_mirror_selected(url, *latency_ms, stderr);
+            }
+            DownloadEvent::DownloadStarted {
+                expected_bytes,
+                connections,
+                ..
+            } => self.emit_download_started(*expected_bytes, *connections, stderr),
+            DownloadEvent::Progress {
+                bytes_downloaded,
+                total_bytes,
+            } => self.emit_transfer_progress(*bytes_downloaded, *total_bytes, stderr),
+            DownloadEvent::VerifyingSha256 { .. } => self.emit_verifying(stderr),
+            DownloadEvent::Completed { bytes, .. } => self.emit_completed(*bytes, stderr),
+        }
+    }
+
+    fn emit_probe_started(&mut self, candidate_count: usize, stderr: &mut dyn Write) {
+        self.finish_tty(stderr);
+        if self.json {
+            Self::emit_json_event(
+                &serde_json::json!({
+                    "event": "mirror_probe_started",
+                    "filename": self.filename,
+                    "candidate_count": candidate_count,
+                }),
+                stderr,
+            );
+        } else {
+            write_line(
+                stderr,
+                format_args!(
+                    "Probing {candidate_count} Apple CDN mirror(s) for {}...",
+                    self.filename
+                ),
+            );
+        }
+    }
+
+    fn emit_mirror_selected(&self, url: &str, latency_ms: u64, stderr: &mut dyn Write) {
+        let clean_url = redact_url_for_diagnostics(url);
+        if self.json {
+            Self::emit_json_event(
+                &serde_json::json!({
+                    "event": "mirror_selected",
+                    "filename": self.filename,
+                    "url": clean_url,
+                    "latency_ms": latency_ms,
+                }),
+                stderr,
+            );
+        } else {
+            write_line(
+                stderr,
+                format_args!("Selected mirror {clean_url} ({latency_ms} ms)"),
+            );
+        }
+    }
+
+    fn emit_download_started(
+        &mut self,
+        expected_bytes: u64,
+        connections: u32,
+        stderr: &mut dyn Write,
+    ) {
+        self.started_at = Instant::now();
+        self.last_emit = None;
+        self.last_milestone_pct = 0;
+        self.total_bytes = expected_bytes;
+        if self.json {
+            Self::emit_json_event(
+                &serde_json::json!({
+                    "event": "download_started",
+                    "filename": self.filename,
+                    "expected_bytes": expected_bytes,
+                    "connections": connections,
+                }),
+                stderr,
+            );
+        } else {
+            write_line(
+                stderr,
+                format_args!(
+                    "Downloading {} ({}, {connections} connections)",
+                    self.filename,
+                    format_bytes_human(expected_bytes)
+                ),
+            );
+        }
+    }
+
+    fn emit_verifying(&mut self, stderr: &mut dyn Write) {
+        self.finish_tty(stderr);
+        if self.json {
+            Self::emit_json_event(
+                &serde_json::json!({ "event": "verifying_sha256", "filename": self.filename }),
+                stderr,
+            );
+        } else {
+            write_line(
+                stderr,
+                format_args!("Verifying SHA-256 checksum for {}...", self.filename),
+            );
+        }
+    }
+
+    fn emit_completed(&mut self, bytes: u64, stderr: &mut dyn Write) {
+        self.finish_tty(stderr);
+        if self.json {
+            Self::emit_json_event(
+                &serde_json::json!({ "event": "completed", "filename": self.filename, "bytes": bytes }),
+                stderr,
+            );
+        } else {
+            write_line(
+                stderr,
+                format_args!("Verified {} ({})", self.filename, format_bytes_human(bytes)),
+            );
+        }
+    }
+
+    fn emit_transfer_progress(&mut self, done: u64, total: u64, stderr: &mut dyn Write) {
+        let effective_total = total.max(self.total_bytes).max(done);
+        let pct = done
+            .saturating_mul(100)
+            .checked_div(effective_total)
+            .unwrap_or(0)
+            .min(100);
+        let milestone = pct / 25;
+        let min_gap = Duration::from_millis(if self.json { 250 } else { 150 });
+        let elapsed_ok = self.last_emit.is_none_or(|t| t.elapsed() >= min_gap);
+        let should_emit = if self.json || self.tty {
+            done >= effective_total || elapsed_ok
+        } else {
+            done >= effective_total
+                || milestone > self.last_milestone_pct
+                || self.last_emit.is_none()
+        };
+        if !should_emit {
+            return;
+        }
+        self.last_emit = Some(Instant::now());
+        self.last_milestone_pct = self.last_milestone_pct.max(milestone);
+        let elapsed_ms = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let speed = done
+            .saturating_mul(1_000)
+            .checked_div(elapsed_ms.max(1))
+            .unwrap_or(0);
+        let eta = effective_total
+            .saturating_sub(done)
+            .checked_div(speed.max(1))
+            .unwrap_or(0);
+        if self.json {
+            Self::emit_json_event(
+                &serde_json::json!({
+                    "event": "progress",
+                    "filename": self.filename,
+                    "bytes_downloaded": done,
+                    "total_bytes": effective_total,
+                    "percent": pct,
+                    "bytes_per_sec": speed,
+                    "eta_secs": eta,
+                }),
+                stderr,
+            );
+            return;
+        }
+        self.render_progress_line(pct, done, effective_total, speed, eta, stderr);
+    }
+
+    fn render_progress_line(
+        &mut self,
+        pct: u64,
+        done: u64,
+        effective_total: u64,
+        speed: u64,
+        eta: u64,
+        stderr: &mut dyn Write,
+    ) {
+        if self.tty {
+            let bar = render_ascii_bar(pct);
+            write_raw(
+                stderr,
+                format_args!(
+                    "\r\x1b[2K[{bar}] {pct:>3}%  {} / {}  {}  ETA {}",
+                    format_bytes_human(done),
+                    format_bytes_human(effective_total),
+                    format_speed_human(speed),
+                    format_eta_secs(eta)
+                ),
+            );
+            drop(stderr.flush());
+            self.inline_active = true;
+        } else {
+            write_line(
+                stderr,
+                format_args!(
+                    "Downloading {}: {pct}% ({} / {}, {}, ETA {})",
+                    self.filename,
+                    format_bytes_human(done),
+                    format_bytes_human(effective_total),
+                    format_speed_human(speed),
+                    format_eta_secs(eta)
+                ),
+            );
+            drop(stderr.flush());
+        }
+    }
+
+    fn on_import_progress(
+        &mut self,
+        phase: ImportProgressPhase,
+        done: u64,
+        total: u64,
+        stderr: &mut dyn Write,
+    ) {
+        if self.json {
+            return;
+        }
+        let phase_changed = self.last_import_phase != Some(phase);
+        if phase_changed {
+            self.finish_tty(stderr);
+            self.started_at = Instant::now();
+            self.last_emit = None;
+            self.last_milestone_pct = 0;
+            self.last_import_phase = Some(phase);
+        }
+        let effective_total = total.max(done);
+        let pct = done
+            .saturating_mul(100)
+            .checked_div(effective_total)
+            .unwrap_or(0)
+            .min(100);
+        let milestone = pct / 25;
+        let should_emit = if self.tty {
+            phase_changed
+                || done >= effective_total
+                || self
+                    .last_emit
+                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(150))
+        } else {
+            phase_changed
+                || (effective_total > 0 && done >= effective_total)
+                || milestone > self.last_milestone_pct
+        };
+        if !should_emit {
+            return;
+        }
+        self.last_emit = Some(Instant::now());
+        self.last_milestone_pct = self.last_milestone_pct.max(milestone);
+        self.render_import_line(phase, pct, done, effective_total, stderr);
+    }
+
+    fn render_import_line(
+        &mut self,
+        phase: ImportProgressPhase,
+        pct: u64,
+        done: u64,
+        effective_total: u64,
+        stderr: &mut dyn Write,
+    ) {
+        const SPINNER: [char; 4] = ['|', '/', '-', '\\'];
+        let elapsed_ms = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let speed = done
+            .saturating_mul(1_000)
+            .checked_div(elapsed_ms.max(1))
+            .unwrap_or(0);
+        let label = match phase {
+            ImportProgressPhase::Hashing => "Verifying SHA-256",
+            ImportProgressPhase::Copying => "Copying",
+            ImportProgressPhase::VerifyingStagedBlob => "Verifying staged blob",
+        };
+        let spin = SPINNER
+            .get(self.spinner_idx % SPINNER.len())
+            .copied()
+            .unwrap_or('|');
+        self.spinner_idx = self.spinner_idx.saturating_add(1);
+        if self.tty {
+            let bar = render_ascii_bar(pct);
+            write_raw(
+                stderr,
+                format_args!(
+                    "\r\x1b[2K{spin} {label} {} [{bar}] {pct:>3}%  {} / {}  {}",
+                    self.filename,
+                    format_bytes_human(done),
+                    format_bytes_human(effective_total),
+                    format_speed_human(speed)
+                ),
+            );
+            drop(stderr.flush());
+            self.inline_active = true;
+        } else {
+            write_line(
+                stderr,
+                format_args!(
+                    "{label} {}: {pct}% ({} / {}, {})",
+                    self.filename,
+                    format_bytes_human(done),
+                    format_bytes_human(effective_total),
+                    format_speed_human(speed)
+                ),
+            );
+            drop(stderr.flush());
+        }
+    }
+}
+
+fn render_ascii_bar(pct: u64) -> String {
+    const WIDTH: usize = 20;
+    let filled = usize::try_from(pct.min(100).saturating_mul(WIDTH as u64) / 100)
+        .unwrap_or(WIDTH)
+        .min(WIDTH);
+    let mut bar = String::with_capacity(WIDTH);
+    for idx in 0..WIDTH {
+        bar.push(if idx < filled { '#' } else { '-' });
+    }
+    bar
+}
+
+#[cfg(test)]
+fn log_download_event(event: &DownloadEvent, filename: &str, json: bool, stderr: &mut dyn Write) {
+    let mut ui = DownloadProgressUi::new(filename, json, false);
+    ui.on_download_event(event, stderr);
 }
 
 fn emit_catalog(
@@ -927,7 +1354,7 @@ fn emit_catalog(
     }
     for entry in entries {
         let delivery = match entry.download_method {
-            CatalogDownloadMethod::DirectUrl => format!("{} bytes", entry.bytes),
+            CatalogDownloadMethod::DirectUrl => format_bytes_human(entry.bytes),
             CatalogDownloadMethod::MobileAsset => String::from("MobileAsset"),
         };
         let archs = if entry.architectures.is_empty() {
@@ -959,7 +1386,7 @@ fn cmd_apple_import(
     let Some(source_path) = flags.path.as_deref() else {
         return fail_msg(
             stderr,
-            "usage: xtoolbox apple import <path> [--copy] [--yes] [--json]",
+            "usage: xtoolbox apple import <path> [--copy] [--yes] [--no-wait] [--json]",
         );
     };
 
@@ -968,12 +1395,40 @@ fn cmd_apple_import(
         yes: flags.yes,
         ..ImportOptions::default()
     };
-    let outcome = import_artifact_with_confirm(paths, source_path, &options, |src| {
-        if flags.json {
-            return false;
-        }
-        prompt_source_delete(src, stderr)
-    });
+    let label = source_path.file_name().map_or_else(
+        || String::from("artifact"),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let tty = io::stderr().is_terminal();
+    let import_ui = std::cell::RefCell::new((
+        DownloadProgressUi::new(&label, flags.json, tty),
+        &mut *stderr,
+    ));
+    let outcome = import_artifact_with_wait_progress(
+        paths,
+        source_path,
+        &options,
+        flags.wait == LockWaitPolicy::Wait,
+        |src| {
+            if flags.json {
+                return false;
+            }
+            let mut guard = import_ui.borrow_mut();
+            let (ui, err_writer) = &mut *guard;
+            ui.finish_tty(*err_writer);
+            prompt_source_delete(src, *err_writer)
+        },
+        |phase, done, total| {
+            let mut guard = import_ui.borrow_mut();
+            let (ui, err_writer) = &mut *guard;
+            ui.on_import_progress(phase, done, total, *err_writer);
+        },
+    );
+    {
+        let mut guard = import_ui.borrow_mut();
+        let (ui, err_writer) = &mut *guard;
+        ui.finish_tty(*err_writer);
+    }
     match outcome {
         Ok(result) => emit_apple_import(&result, flags.json, stdout, stderr),
         Err(err) => fail_msg(stderr, &err.to_string()),
@@ -1002,12 +1457,39 @@ fn cmd_apple_remove(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> ExitCode {
-    let (hash_or_prefix, json) = match parse_single_positional(args, "apple remove <hash> [--json]")
-    {
-        Ok(parsed) => parsed,
-        Err(msg) => return fail_msg(stderr, &msg),
+    let mut json = false;
+    let mut no_wait = false;
+    let mut hash: Option<String> = None;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            "--no-wait" => no_wait = true,
+            other if other.starts_with('-') => {
+                return fail_msg(
+                    stderr,
+                    &format!(
+                        "unknown option '{other}'; usage: {PRODUCT_NAME} apple remove <hash> [--no-wait] [--json]"
+                    ),
+                );
+            }
+            other if hash.is_none() => hash = Some(other.to_owned()),
+            extra => {
+                return fail_msg(
+                    stderr,
+                    &format!(
+                        "unexpected extra argument '{extra}'; usage: {PRODUCT_NAME} apple remove <hash> [--no-wait] [--json]"
+                    ),
+                );
+            }
+        }
+    }
+    let Some(hash_or_prefix) = hash else {
+        return fail_msg(
+            stderr,
+            &format!("usage: {PRODUCT_NAME} apple remove <hash> [--no-wait] [--json]"),
+        );
     };
-    match remove_artifact(paths, &hash_or_prefix) {
+    match remove_artifact_with_wait(paths, &hash_or_prefix, !no_wait) {
         Ok(removed) => {
             if json {
                 return emit_json(&removed, stdout, stderr);
@@ -1052,6 +1534,12 @@ fn cmd_apple_stage_runtime(
                     staged.runtime_version,
                     staged.runtime_dir.display(),
                     staged.reference_id,
+                ),
+            );
+            write_line(
+                stdout,
+                format_args!(
+                    "Note: '{PRODUCT_NAME} simctl runtime add <path-to-dmg>' is the primary interface for preparing and registering simulator runtimes."
                 ),
             );
             ExitCode::SUCCESS
@@ -1143,11 +1631,26 @@ pub fn cmd_setup(
         ios_runtime =
             prompt_ios_runtime_choice(std::env::consts::ARCH, &mut io::stdin().lock(), stderr);
     }
+    let mut install_mode = flags.install_mode;
+    if !flags.json
+        && install_mode == SetupInstallMode::VerifyOnly
+        && io::stdin().is_terminal()
+        && missing_recommended_setup_tools(paths)
+        && prompt_install_setup_tools(&mut io::stdin().lock(), stderr)
+    {
+        install_mode = SetupInstallMode::InstallAndPull;
+    }
+    let user_home = DoctorContext::from_process(paths.clone()).user_home;
     let options = SetupOptions {
         redo: flags.redo,
         from_installer: flags.from_installer,
+        install_mode,
+        manifest_url: flags.manifest_url,
+        manifest_pubkey: flags.manifest_pubkey,
+        allow_loopback_http: flags.loopback == LoopbackPolicy::AllowLoopback,
         engine: flags.engine,
         ios_runtime,
+        user_home,
         ..SetupOptions::default()
     };
 
@@ -1205,6 +1708,7 @@ fn parse_apple_import_args(args: &[String]) -> Result<AppleImportFlags, String> 
             "--copy" => flags.copy = true,
             "--yes" | "-y" => flags.yes = true,
             "--json" => flags.json = true,
+            "--no-wait" => flags.wait = LockWaitPolicy::NoWait,
             other if other.starts_with('-') => {
                 return Err(format!("unknown option '{other}' for apple import"));
             }
@@ -1328,6 +1832,29 @@ fn parse_setup_args(args: &[String]) -> Result<SetupFlags, String> {
             "--from-installer" => flags.from_installer = true,
             "--dry-run" => flags.mode = SetupRunMode::DryRun,
             "--allow-unverified" => flags.allow_unverified = true,
+            "--install" => {
+                if flags.install_mode == SetupInstallMode::VerifyOnly {
+                    flags.install_mode = SetupInstallMode::InstallAndPull;
+                }
+            }
+            "--no-pull" => {
+                flags.install_mode = SetupInstallMode::InstallOnly;
+            }
+            "--allow-loopback-http" => flags.loopback = LoopbackPolicy::AllowLoopback,
+            "--manifest-url" => {
+                idx = idx.saturating_add(1);
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| String::from("--manifest-url requires a URL"))?;
+                flags.manifest_url = Some(val.clone());
+            }
+            "--manifest-pubkey" => {
+                idx = idx.saturating_add(1);
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| String::from("--manifest-pubkey requires a base64 key"))?;
+                flags.manifest_pubkey = Some(val.clone());
+            }
             "--engine" => {
                 idx = idx.saturating_add(1);
                 let val = args
@@ -1369,6 +1896,38 @@ fn parse_setup_args(args: &[String]) -> Result<SetupFlags, String> {
     Ok(flags)
 }
 
+fn missing_recommended_setup_tools(paths: &ToolboxPaths) -> bool {
+    let store = ComponentStore::new(paths);
+    [
+        ComponentId::Xtool,
+        ComponentId::Swift,
+        ComponentId::Xdev,
+        ComponentId::Xsim,
+    ]
+    .into_iter()
+    .any(|id| !matches!(store.active_version(id), Ok(Some(_))))
+}
+
+fn prompt_install_setup_tools(input: &mut dyn BufRead, stderr: &mut dyn Write) -> bool {
+    write_raw(
+        stderr,
+        format_args!(
+            "[setup] Install/update xtool, swift, xdev, xsim and pull xsim runtime image? [Y/n]: "
+        ),
+    );
+    drop(stderr.flush());
+    let mut line = Vec::new();
+    if input
+        .take(RUNTIME_CHOICE_BYTES_MAX + 1)
+        .read_until(b'\n', &mut line)
+        .is_err()
+    {
+        return false;
+    }
+    let trimmed = String::from_utf8_lossy(&line).trim().to_ascii_lowercase();
+    trimmed.is_empty() || matches!(trimmed.as_str(), "y" | "yes")
+}
+
 fn parse_json_only_flag(args: &[String], cmd: &str) -> Result<bool, String> {
     let mut json = false;
     for arg in args {
@@ -1379,30 +1938,6 @@ fn parse_json_only_flag(args: &[String], cmd: &str) -> Result<bool, String> {
         }
     }
     Ok(json)
-}
-
-fn parse_single_positional(args: &[String], usage: &str) -> Result<(String, bool), String> {
-    let mut json = false;
-    let mut value: Option<String> = None;
-    for arg in args {
-        if arg == "--json" {
-            json = true;
-        } else if arg.starts_with('-') {
-            return Err(format!(
-                "unknown option '{arg}'; usage: {PRODUCT_NAME} {usage}"
-            ));
-        } else if value.is_none() {
-            value = Some(arg.clone());
-        } else {
-            return Err(format!(
-                "unexpected extra argument '{arg}'; usage: {PRODUCT_NAME} {usage}"
-            ));
-        }
-    }
-    let Some(pos) = value else {
-        return Err(format!("usage: {PRODUCT_NAME} {usage}"));
-    };
-    Ok((pos, json))
 }
 
 fn prompt_source_delete(source_path: &Path, stderr: &mut dyn Write) -> bool {
@@ -1443,12 +1978,24 @@ fn emit_apple_import(
     write_line(
         stdout,
         format_args!(
-            "Imported {} ({}, version {ver}, {} bytes) -> {prefix}",
+            "Imported {} ({}, version {ver}, {}) -> {prefix}",
             outcome.record.original_filename,
             outcome.record.kind.as_str(),
-            outcome.record.bytes
+            format_bytes_human(outcome.record.bytes),
         ),
     );
+    let next_step = match outcome.record.kind {
+        AppleArtifactKind::XcodeXip => {
+            format!("{PRODUCT_NAME} apple install-sdk {prefix}")
+        }
+        AppleArtifactKind::SimulatorRuntimeDmg => {
+            format!(
+                "{PRODUCT_NAME} simctl runtime add {}",
+                outcome.blob_path.display()
+            )
+        }
+    };
+    write_line(stdout, format_args!("Next step: {next_step}"));
     if outcome.source_deletion_pending {
         write_line(
             stderr,
@@ -1485,9 +2032,9 @@ fn emit_apple_list(
         write_line(
             stdout,
             format_args!(
-                "{prefix}  {:<21}  {ver:<10}  {:>12} B  refs={}  {}",
+                "{prefix}  {:<21}  {ver:<10}  {:>10}  refs={}  {}",
                 rec.kind.as_str(),
-                rec.bytes,
+                format_bytes_human(rec.bytes),
                 rec.references.len(),
                 rec.original_filename
             ),
@@ -1525,6 +2072,11 @@ fn emit_doctor(
             stdout,
             format_args!("  [{tag:<4}] {:<22} {}", check.id, check.summary),
         );
+        if matches!(check.status, CheckStatus::Warn | CheckStatus::Fail)
+            && !check.detail.trim().is_empty()
+        {
+            write_line(stdout, format_args!("  -> {}", check.detail.trim()));
+        }
     }
     status
 }
@@ -1663,6 +2215,103 @@ fn emit_json<T: Serialize>(value: &T, stdout: &mut dyn Write, stderr: &mut dyn W
 fn fail_msg(stderr: &mut dyn Write, message: &str) -> ExitCode {
     write_line(stderr, format_args!("{PRODUCT_NAME}: {message}"));
     ExitCode::from(EXIT_UNAVAILABLE)
+}
+
+fn cmd_apple_prune(
+    args: &[String],
+    paths: &ToolboxPaths,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    use crate::commands::{CleanupScope, confirm_cleanup_action, parse_cleanup_options};
+
+    let Some(opts) = (match parse_cleanup_options(args, CleanupScope::ApplePrune) {
+        Ok(parsed) => parsed,
+        Err(msg) => return fail_msg(stderr, &msg),
+    }) else {
+        write_line(
+            stdout,
+            format_args!(
+                "usage: {PRODUCT_NAME} apple prune --partials [--dry-run] [-y|--yes] [--no-wait] [--json]"
+            ),
+        );
+        return ExitCode::SUCCESS;
+    };
+    let preview = match prune_apple_partials(paths, CleanupMode::DryRun) {
+        Ok(report) => report,
+        Err(err) => return fail_msg(stderr, &err.to_string()),
+    };
+    if opts.mode == CleanupMode::DryRun {
+        return emit_apple_prune_report(&preview, opts.json, stdout, stderr);
+    }
+    if preview.removed_count > 0 {
+        match confirm_cleanup_action(
+            "apple prune",
+            preview.removed_count,
+            &preview.reclaimed_human,
+            opts.confirm,
+            opts.json,
+            stderr,
+        ) {
+            Ok(true) => {}
+            Ok(false) => {
+                write_line(
+                    stderr,
+                    format_args!("{PRODUCT_NAME}: apple prune aborted; no partial files deleted."),
+                );
+                return ExitCode::SUCCESS;
+            }
+            Err(msg) => return fail_msg(stderr, &msg),
+        }
+    }
+    match prune_apple_partials(paths, CleanupMode::Apply) {
+        Ok(report) => emit_apple_prune_report(&report, opts.json, stdout, stderr),
+        Err(err) => fail_msg(stderr, &err.to_string()),
+    }
+}
+
+fn emit_apple_prune_report(
+    report: &PrunePartialsReport,
+    json: bool,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    if json {
+        return emit_json(report, stdout, stderr);
+    }
+    let verb = if report.dry_run {
+        "Would prune"
+    } else {
+        "Pruned"
+    };
+    write_line(
+        stdout,
+        format_args!(
+            "{verb} {} partial transfer(s) ({}).",
+            report.removed_count, report.reclaimed_human
+        ),
+    );
+    for entry in &report.entries {
+        write_line(
+            stdout,
+            format_args!(
+                "  {:>10}  {} ({})",
+                entry.human,
+                entry.path.display(),
+                entry.reason
+            ),
+        );
+    }
+    if report.skipped_active_count > 0 {
+        write_line(
+            stderr,
+            format_args!(
+                "{PRODUCT_NAME}: skipped {} active locked download(s)",
+                report.skipped_active_count
+            ),
+        );
+    }
+    ExitCode::SUCCESS
 }
 
 #[cfg(test)]
@@ -1843,17 +2492,14 @@ esac
 
     fn accept_fixture_stream(
         listener: &std::net::TcpListener,
-        deadline: std::time::Instant,
+        deadline: Instant,
     ) -> std::net::TcpStream {
         loop {
             match listener.accept() {
                 Ok((stream, _)) => return stream,
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "fixture request timed out"
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    assert!(Instant::now() < deadline, "fixture request timed out");
+                    std::thread::sleep(Duration::from_millis(5));
                 }
                 Err(err) => panic!("{err}"),
             }
@@ -1886,7 +2532,6 @@ esac
         mut respond: impl FnMut(&str, &[u8]) -> (String, Vec<u8>) + Send + 'static,
     ) -> (String, std::thread::JoinHandle<()>) {
         use std::net::TcpListener;
-        use std::time::{Duration, Instant};
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -1925,14 +2570,9 @@ esac
         })
     }
 
-    #[test]
-    fn cli_apple_catalog_and_download_commits_a_digestless_runtime() {
-        use sha2::{Digest as _, Sha256};
-        let dir = TempDir::new().unwrap();
-        let dmg = synthetic_dmg("18.2", b"test-dmg");
-        let sha = format!("{:x}", Sha256::digest(&dmg));
+    fn spawn_digestless_runtime_server(dmg: Vec<u8>) -> (String, std::thread::JoinHandle<()>) {
         let bytes = dmg.len();
-        let (url, server) = fixture_server(8, move |headers, _| {
+        fixture_server(8, move |headers, _| {
             let body = if headers.starts_with("GET /index ") {
                 let host = headers
                     .lines()
@@ -1941,13 +2581,16 @@ esac
                             .or_else(|| line.strip_prefix("host: "))
                     })
                     .unwrap();
-                format!("<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>downloadables</key><array><dict>\
+                format!(
+                    "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>downloadables</key><array><dict>\
                     <key>name</key><string>iOS 18.2 Simulator Runtime</string><key>platform</key><string>com.apple.platform.iphoneos</string>\
                     <key>identifier</key><string>ios-18.2</string><key>source</key><string>http://{host}/runtime.dmg?ticket=mock-private</string>\
                     <key>fileSize</key><integer>{bytes}</integer><key>version</key><string>18.2</string></dict>\
                     <dict><key>name</key><string>iOS 19.0 Simulator Runtime</string><key>platform</key><string>iOS</string>\
                     <key>identifier</key><string>ios-19.0</string><key>downloadMethod</key><string>mobileAsset</string>\
-                    <key>version</key><string>19.0</string></dict></array></dict></plist>").into_bytes()
+                    <key>version</key><string>19.0</string></dict></array></dict></plist>"
+                )
+                .into_bytes()
             } else {
                 assert!(headers.contains("/runtime.dmg?ticket=mock-private "));
                 dmg.clone()
@@ -1961,7 +2604,16 @@ esac
                     body
                 },
             )
-        });
+        })
+    }
+
+    #[test]
+    fn cli_apple_catalog_and_download_commits_a_digestless_runtime() {
+        use sha2::{Digest as _, Sha256};
+        let dir = TempDir::new().unwrap();
+        let dmg = synthetic_dmg("18.2", b"test-dmg");
+        let sha = format!("{:x}", Sha256::digest(&dmg));
+        let (url, server) = spawn_digestless_runtime_server(dmg);
         let paths = fixture_paths(&dir);
         let keyring = keyring_for_fixture(&dir, None);
         let index = format!("{url}/index");
@@ -1986,7 +2638,15 @@ esac
         let account_args = strings(&["--account", "dev@example.test"]);
         let flags = parse_apple_online_flags("catalog", &account_args).unwrap();
         let mut stderr = Vec::new();
-        load_apple_catalog(&flags, &keyring, &endpoints, CatalogKind::All, &mut stderr).unwrap();
+        load_apple_catalog(
+            &flags,
+            &paths,
+            &keyring,
+            &endpoints,
+            CatalogKind::All,
+            &mut stderr,
+        )
+        .unwrap();
         assert!(String::from_utf8_lossy(&stderr).contains("Skipping Xcode"));
         stderr.clear();
         let flags = parse_apple_online_flags("download", &strings(&["latest"])).unwrap();
@@ -2458,5 +3118,89 @@ esac
         assert!(!rendered_err.contains("mock-private"));
         let json = serde_json::to_string(&outcome).unwrap();
         assert!(!json.contains("mock-private"));
+    }
+
+    #[test]
+    fn download_progress_ui_renders_tty_bar_and_nontty_milestones() {
+        let mut tty_err = Vec::new();
+        let mut tty_ui = DownloadProgressUi::new("Xcode_16.3.xip", false, true);
+        tty_ui.on_download_event(
+            &DownloadEvent::MirrorProbeStarted { candidate_count: 2 },
+            &mut tty_err,
+        );
+        tty_ui.on_download_event(
+            &DownloadEvent::MirrorSelected {
+                url: String::from("https://updates.cdn-apple.com/Xcode_16.3.xip?token=secret"),
+                latency_ms: 12,
+            },
+            &mut tty_err,
+        );
+        tty_ui.on_download_event(
+            &DownloadEvent::DownloadStarted {
+                url: String::from("https://updates.cdn-apple.com/Xcode_16.3.xip"),
+                expected_bytes: 2 * 1024 * 1024,
+                connections: 4,
+            },
+            &mut tty_err,
+        );
+        tty_ui.on_download_event(
+            &DownloadEvent::Progress {
+                bytes_downloaded: 1024 * 1024,
+                total_bytes: 2 * 1024 * 1024,
+            },
+            &mut tty_err,
+        );
+        tty_ui.on_download_event(
+            &DownloadEvent::VerifyingSha256 {
+                path: PathBuf::from("Xcode_16.3.xip"),
+            },
+            &mut tty_err,
+        );
+        tty_ui.on_download_event(
+            &DownloadEvent::Completed {
+                path: PathBuf::from("Xcode_16.3.xip"),
+                sha256: String::from("deadbeef"),
+                bytes: 2 * 1024 * 1024,
+            },
+            &mut tty_err,
+        );
+        let tty_str = String::from_utf8(tty_err).unwrap();
+        assert!(tty_str.contains("Probing 2") && !tty_str.contains("token=secret"));
+        assert!(tty_str.contains("2.0 MiB") && tty_str.contains("\r\x1b[2K[##########"));
+        assert!(
+            tty_str.contains("Verifying SHA-256") && tty_str.contains("Verified Xcode_16.3.xip")
+        );
+    }
+
+    #[test]
+    fn download_progress_ui_emits_ndjson_on_stderr() {
+        let mut json_err = Vec::new();
+        let mut json_ui = DownloadProgressUi::new("iOS_26.5.dmg", true, false);
+        json_ui.on_download_event(
+            &DownloadEvent::Progress {
+                bytes_downloaded: 1024,
+                total_bytes: 2048,
+            },
+            &mut json_err,
+        );
+        log_download_event(
+            &DownloadEvent::Completed {
+                path: PathBuf::from("iOS_26.5.dmg"),
+                sha256: String::from("abc"),
+                bytes: 2048,
+            },
+            "iOS_26.5.dmg",
+            true,
+            &mut json_err,
+        );
+        let lines: Vec<serde_json::Value> = String::from_utf8(json_err)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["event"], "progress");
+        assert_eq!(lines[0]["percent"], 50);
+        assert_eq!(lines[1]["event"], "completed");
     }
 }

@@ -524,7 +524,8 @@ struct PreparedManifestStub {
     runtime_build: String,
 }
 
-/// Discovers prepared iOS runtimes under `DATA/runtimes/` and `DATA/runtimes/ios/`.
+/// Discovers prepared iOS runtimes under `DATA/runtimes/` (flat `<dir>`) and nested
+/// `DATA/runtimes/<platform>/<ver>` (for example `DATA/runtimes/ios/<ver>`).
 ///
 /// # Errors
 ///
@@ -535,9 +536,13 @@ pub fn discover_ios_runtimes(paths: &ToolboxPaths) -> Result<Vec<PreparedRuntime
     let mut found = Vec::new();
     let mut seen_paths = BTreeSet::new();
 
-    for scan_root in [runtimes_root.clone(), runtimes_root.join("ios")] {
-        scan_runtimes_dir(&scan_root, &prefixes_root, &mut seen_paths, &mut found)?;
-    }
+    scan_runtimes_dir(
+        &runtimes_root,
+        &prefixes_root,
+        &mut seen_paths,
+        &mut found,
+        true,
+    )?;
 
     found.sort_by(|left, right| {
         left.version
@@ -552,6 +557,7 @@ fn scan_runtimes_dir(
     prefixes_root: &Path,
     seen_paths: &mut BTreeSet<PathBuf>,
     out: &mut Vec<PreparedRuntimeInfo>,
+    recurse_subdirs: bool,
 ) -> Result<(), CoreError> {
     if !dir.is_dir() {
         return Ok(());
@@ -565,11 +571,20 @@ fn scan_runtimes_dir(
             continue;
         };
         let path = entry.path();
-        if !path.is_dir() || !seen_paths.insert(path.clone()) {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
             continue;
         }
         let manifest_path = path.join("prepared-manifest.json");
         if !manifest_path.is_file() {
+            if recurse_subdirs {
+                scan_runtimes_dir(&path, prefixes_root, seen_paths, out, false)?;
+            }
+            continue;
+        }
+        if !seen_paths.insert(path.clone()) {
             continue;
         }
         let Ok(raw) = read_bounded(&manifest_path, MANIFEST_BYTES_MAX) else {
@@ -1357,5 +1372,33 @@ mod tests {
                 "expected error for '{invalid}'"
             );
         }
+    }
+
+    #[test]
+    fn discover_ios_runtimes_scans_both_flat_and_nested_platform_layouts() {
+        let dir = TempDir::new().unwrap();
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(dir.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        let flat = paths.runtimes_dir().join("ios-26.4");
+        let nested_ios = paths.runtimes_dir().join("ios/26.5");
+        let nested_other = paths.runtimes_dir().join("iOS/27.0");
+        for (dir_path, ver) in [
+            (&flat, "26.4"),
+            (&nested_ios, "26.5"),
+            (&nested_other, "27.0"),
+        ] {
+            fs::create_dir_all(dir_path).unwrap();
+            fs::write(
+                dir_path.join("prepared-manifest.json"),
+                format!(r#"{{"runtime_version":"{ver}"}}"#),
+            )
+            .unwrap();
+        }
+        let found = discover_ios_runtimes(&paths).unwrap();
+        let versions: Vec<&str> = found.iter().map(|r| r.version.as_str()).collect();
+        assert_eq!(versions, vec!["26.4", "26.5", "27.0"]);
     }
 }

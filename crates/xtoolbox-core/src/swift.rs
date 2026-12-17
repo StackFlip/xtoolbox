@@ -16,9 +16,9 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::atomic::{ensure_dir, remove_file_best_effort};
+use crate::atomic::{ensure_dir, remove_file_best_effort, write_atomic};
 use crate::paths::ToolboxPaths;
-use crate::{CoreError, validate_version_str};
+use crate::{CoreError, unix_timestamp_secs, validate_version_str};
 
 /// Environment variable isolating `swiftly`'s home directory inside `xtoolbox`.
 pub const ENV_SWIFTLY_HOME_DIR: &str = "SWIFTLY_HOME_DIR";
@@ -49,6 +49,10 @@ const SUBPROCESS_POLL_INTERVAL_MS: u64 = 20;
 const STREAM_DRAIN_JOIN_TIMEOUT_SECS: u64 = 2;
 const SPAWN_ETXTBSY_RETRIES_MAX: usize = 5;
 const COPY_BUFFER_BYTES: usize = 65_536;
+/// Default interval in seconds between elapsed heartbeat lines for silent long-running children.
+pub const DEFAULT_HEARTBEAT_SECS: u64 = 15;
+const SANITIZED_LINE_CHARS_MAX: usize = 512;
+const FAILURE_TAIL_BYTES_MAX: usize = 512;
 
 static SWIFT_COPY_NONCE: AtomicU64 = AtomicU64::new(0);
 
@@ -81,6 +85,49 @@ pub fn run_command_bounded(
     command: &mut Command,
     timeout_secs: u64,
 ) -> Result<BoundedProcessOutput, CoreError> {
+    run_command_bounded_streaming_with_heartbeat(command, timeout_secs, "", None, None)
+}
+
+/// Runs `command` with live sanitized `stderr` line streaming and periodic elapsed heartbeat notices.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Io`] if spawning or waiting on the process fails.
+///
+/// # Panics
+///
+/// Panics if `timeout_secs == 0`.
+pub fn run_command_bounded_streaming(
+    command: &mut Command,
+    timeout_secs: u64,
+    log_prefix: &str,
+    stderr_sink: Option<&mut dyn Write>,
+) -> Result<BoundedProcessOutput, CoreError> {
+    run_command_bounded_streaming_with_heartbeat(
+        command,
+        timeout_secs,
+        log_prefix,
+        Some(Duration::from_secs(DEFAULT_HEARTBEAT_SECS)),
+        stderr_sink,
+    )
+}
+
+/// Parameterized variant of [`run_command_bounded_streaming`] supporting an explicit heartbeat interval.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Io`] if spawning or waiting on the process fails.
+///
+/// # Panics
+///
+/// Panics if `timeout_secs == 0`.
+pub fn run_command_bounded_streaming_with_heartbeat(
+    command: &mut Command,
+    timeout_secs: u64,
+    log_prefix: &str,
+    heartbeat_interval: Option<Duration>,
+    stderr_sink: Option<&mut dyn Write>,
+) -> Result<BoundedProcessOutput, CoreError> {
     assert!(timeout_secs >= 1);
     let program = command.get_program().to_string_lossy().into_owned();
     command
@@ -89,11 +136,27 @@ pub fn run_command_bounded(
         .stderr(Stdio::piped());
 
     let mut child = spawn_with_etxtbsy_retry(command, &program)?;
+    let (line_tx, line_rx) = mpsc::sync_channel::<String>(256);
+    let line_tx_opt = stderr_sink.as_ref().map(|_| line_tx);
 
-    let stdout_pipe = child.stdout.take().map(spawn_stream_drainer);
-    let stderr_pipe = child.stderr.take().map(spawn_stream_drainer);
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .map(|pipe| spawn_stream_drainer(pipe, None));
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .map(|pipe| spawn_stream_drainer(pipe, line_tx_opt));
 
-    let (final_status, timed_out) = wait_child_bounded(&mut child, &program, timeout_secs)?;
+    let (final_status, timed_out) = wait_child_bounded(
+        &mut child,
+        &program,
+        timeout_secs,
+        log_prefix,
+        heartbeat_interval,
+        &line_rx,
+        stderr_sink,
+    )?;
 
     let drain_wait = Duration::from_secs(STREAM_DRAIN_JOIN_TIMEOUT_SECS);
     let stdout_bytes = collect_drained_stream(stdout_pipe, drain_wait);
@@ -238,13 +301,30 @@ impl IsolatedSwiftlyProvider {
         paths: &ToolboxPaths,
         version: &str,
     ) -> Result<PathBuf, CoreError> {
+        let mut stderr = std::io::stderr();
+        self.install_swift_toolchain_with_stderr(paths, version, Some(&mut stderr))
+    }
+
+    /// Installs `version` using isolated `swiftly`, streaming sanitized `[swiftly]` stderr
+    /// and elapsed heartbeats to `stderr_sink` when provided.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidVersion`], [`CoreError::SwiftProvisionFailed`], or [`CoreError::Io`].
+    pub fn install_swift_toolchain_with_stderr(
+        self,
+        paths: &ToolboxPaths,
+        version: &str,
+        stderr_sink: Option<&mut dyn Write>,
+    ) -> Result<PathBuf, CoreError> {
         validate_version_str(version)?;
         ensure_swiftly_present(paths)?;
 
-        self.run_swiftly(
+        self.run_swiftly_with_stderr(
             paths,
             &["install", version, "--assume-yes"],
             SWIFT_INSTALL_TIMEOUT_SECS,
+            stderr_sink,
         )?;
         Ok(self.swift_binary_path(paths))
     }
@@ -274,15 +354,25 @@ impl IsolatedSwiftlyProvider {
         Ok(())
     }
 
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "subprocess seam: inherits host PATH while prepending isolated swiftly bin dir"
-    )]
     fn run_swiftly(
         self,
         paths: &ToolboxPaths,
         args: &[&str],
         timeout_secs: u64,
+    ) -> Result<BoundedProcessOutput, CoreError> {
+        self.run_swiftly_with_stderr(paths, args, timeout_secs, None)
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "subprocess seam: inherits host PATH while prepending isolated swiftly bin dir"
+    )]
+    fn run_swiftly_with_stderr(
+        self,
+        paths: &ToolboxPaths,
+        args: &[&str],
+        timeout_secs: u64,
+        stderr_sink: Option<&mut dyn Write>,
     ) -> Result<BoundedProcessOutput, CoreError> {
         let swiftly_bin = Self::swiftly_binary_path(paths);
         let swiftly_home = paths.swiftly_home_dir();
@@ -302,20 +392,23 @@ impl IsolatedSwiftlyProvider {
             command.env(key, value);
         }
 
-        let result = run_command_bounded(&mut command, timeout_secs)?;
-        if result.timed_out {
-            return Err(CoreError::SwiftProvisionFailed {
-                message: format!(
-                    "'swiftly {}' timed out after {timeout_secs}s",
-                    args.join(" ")
-                ),
-            });
-        }
-        if !result.success {
+        let result =
+            run_command_bounded_streaming(&mut command, timeout_secs, "swiftly", stderr_sink)?;
+        if result.timed_out || !result.success {
+            let log_note = write_subprocess_log(paths, "swiftly", &result.stdout, &result.stderr)
+                .map_or_else(String::new, |p| format!(" (see log: {})", p.display()));
+            if result.timed_out {
+                return Err(CoreError::SwiftProvisionFailed {
+                    message: format!(
+                        "'swiftly {}' timed out after {timeout_secs}s{log_note}",
+                        args.join(" ")
+                    ),
+                });
+            }
             let detail = summarize_failure_output(&result);
             return Err(CoreError::SwiftProvisionFailed {
                 message: format!(
-                    "'swiftly {}' failed (code {:?}): {detail}",
+                    "'swiftly {}' failed (code {:?}): {detail}{log_note}",
                     args.join(" "),
                     result.exit_code
                 ),
@@ -527,12 +620,15 @@ fn spawn_with_etxtbsy_retry(command: &mut Command, program: &str) -> Result<Chil
 
 type StreamDrainerHandle = (Arc<Mutex<Vec<u8>>>, mpsc::Receiver<()>);
 
-fn spawn_stream_drainer<R: Read + Send + 'static>(pipe: R) -> StreamDrainerHandle {
+fn spawn_stream_drainer<R: Read + Send + 'static>(
+    pipe: R,
+    line_tx: Option<mpsc::SyncSender<String>>,
+) -> StreamDrainerHandle {
     let buf = Arc::new(Mutex::new(Vec::new()));
     let buf_bg = Arc::clone(&buf);
     let (tx, rx) = mpsc::sync_channel(1);
     thread::spawn(move || {
-        drain_stream_bounded(pipe, SUBPROCESS_OUTPUT_BYTES_MAX, &buf_bg);
+        drain_stream_bounded(pipe, SUBPROCESS_OUTPUT_BYTES_MAX, &buf_bg, line_tx.as_ref());
         if let Err(_err) = tx.send(()) {}
     });
     (buf, rx)
@@ -547,8 +643,14 @@ fn collect_drained_stream(handle: Option<StreamDrainerHandle>, wait: Duration) -
         .map_or_else(|_| Vec::new(), |guard| guard.clone())
 }
 
-fn drain_stream_bounded<R: Read>(mut reader: R, limit_bytes: usize, captured: &Mutex<Vec<u8>>) {
+fn drain_stream_bounded<R: Read>(
+    mut reader: R,
+    limit_bytes: usize,
+    captured: &Mutex<Vec<u8>>,
+    line_tx: Option<&mpsc::SyncSender<String>>,
+) {
     let mut buf = [0u8; 4096];
+    let mut pending_line = Vec::new();
     loop {
         let read_count = match reader.read(&mut buf) {
             Ok(0) => break,
@@ -556,17 +658,70 @@ fn drain_stream_bounded<R: Read>(mut reader: R, limit_bytes: usize, captured: &M
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         };
-        let Ok(mut guard) = captured.lock() else {
-            continue;
-        };
-        let remaining = limit_bytes.saturating_sub(guard.len());
-        let take = read_count.min(remaining);
-        if take > 0
-            && let Some(slice) = buf.get(..take)
-        {
-            guard.extend_from_slice(slice);
+        if let Some(slice) = buf.get(..read_count) {
+            append_tail_bounded(captured, limit_bytes, slice);
+            if let Some(tx) = line_tx {
+                push_live_lines(&mut pending_line, slice, tx);
+            }
         }
     }
+    if let Some(tx) = line_tx
+        && !pending_line.is_empty()
+    {
+        flush_sanitized_line(&mut pending_line, tx);
+    }
+}
+
+fn append_tail_bounded(captured: &Mutex<Vec<u8>>, limit_bytes: usize, slice: &[u8]) {
+    let Ok(mut guard) = captured.lock() else {
+        return;
+    };
+    if limit_bytes == 0 {
+        return;
+    }
+    if slice.len() >= limit_bytes {
+        let start = slice.len().saturating_sub(limit_bytes);
+        if let Some(tail) = slice.get(start..) {
+            guard.clear();
+            guard.extend_from_slice(tail);
+        }
+        return;
+    }
+    let excess = guard
+        .len()
+        .saturating_add(slice.len())
+        .saturating_sub(limit_bytes);
+    if excess > 0 {
+        let mut drop_to = excess.min(guard.len());
+        while drop_to < guard.len()
+            && (guard.get(drop_to).copied().unwrap_or(0) & 0b1100_0000) == 0b1000_0000
+        {
+            drop_to = drop_to.saturating_add(1);
+        }
+        drop(guard.drain(..drop_to));
+    }
+    guard.extend_from_slice(slice);
+}
+
+fn push_live_lines(pending: &mut Vec<u8>, chunk: &[u8], tx: &mpsc::SyncSender<String>) {
+    for &byte in chunk {
+        if matches!(byte, b'\n' | b'\r') {
+            flush_sanitized_line(pending, tx);
+        } else if pending.len() < 4096 {
+            pending.push(byte);
+        }
+    }
+}
+
+fn flush_sanitized_line(pending: &mut Vec<u8>, tx: &mpsc::SyncSender<String>) {
+    if pending.is_empty() {
+        return;
+    }
+    let raw = String::from_utf8_lossy(pending);
+    if let Some(clean) = sanitize_subprocess_line(&raw) {
+        drop(tx.try_send(clean));
+    }
+    pending.clear();
 }
 
 fn terminate_child_best_effort(child: &mut Child) {
@@ -578,19 +733,49 @@ fn wait_child_bounded(
     child: &mut Child,
     program: &str,
     timeout_secs: u64,
+    log_prefix: &str,
+    heartbeat_interval: Option<Duration>,
+    line_rx: &mpsc::Receiver<String>,
+    mut stderr_sink: Option<&mut dyn Write>,
 ) -> Result<(Option<ExitStatus>, bool), CoreError> {
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(timeout_secs);
     let max_polls = timeout_secs
         .saturating_mul(1_000)
         .div_ceil(SUBPROCESS_POLL_INTERVAL_MS)
         .saturating_add(4);
+    let mut last_activity = started;
 
     for _ in 0..max_polls {
+        if let Some(sink) = stderr_sink.as_deref_mut()
+            && drain_live_lines(line_rx, log_prefix, sink)
+        {
+            last_activity = Instant::now();
+        }
         match child.try_wait() {
-            Ok(Some(status)) => return Ok((Some(status), false)),
+            Ok(Some(status)) => {
+                if let Some(sink) = stderr_sink {
+                    let _ = drain_live_lines(line_rx, log_prefix, sink);
+                }
+                return Ok((Some(status), false));
+            }
             Ok(None) => {
                 if Instant::now() >= deadline {
                     break;
+                }
+                if let (Some(sink), Some(interval)) =
+                    (stderr_sink.as_deref_mut(), heartbeat_interval)
+                    && last_activity.elapsed() >= interval
+                {
+                    let elapsed = format_elapsed_compact(started.elapsed().as_secs());
+                    let label = if log_prefix.is_empty() {
+                        program
+                    } else {
+                        log_prefix
+                    };
+                    drop(writeln!(sink, "[{label}] still running ({elapsed})..."));
+                    drop(sink.flush());
+                    last_activity = Instant::now();
                 }
                 thread::sleep(Duration::from_millis(SUBPROCESS_POLL_INTERVAL_MS));
             }
@@ -602,7 +787,36 @@ fn wait_child_bounded(
     }
 
     terminate_child_best_effort(child);
+    if let Some(sink) = stderr_sink {
+        let _ = drain_live_lines(line_rx, log_prefix, sink);
+    }
     Ok((None, true))
+}
+
+fn drain_live_lines(rx: &mpsc::Receiver<String>, log_prefix: &str, sink: &mut dyn Write) -> bool {
+    let mut saw_any = false;
+    while let Ok(line) = rx.try_recv() {
+        saw_any = true;
+        if log_prefix.is_empty() {
+            drop(writeln!(sink, "{line}"));
+        } else {
+            drop(writeln!(sink, "[{log_prefix}] {line}"));
+        }
+    }
+    if saw_any {
+        drop(sink.flush());
+    }
+    saw_any
+}
+
+fn format_elapsed_compact(secs: u64) -> String {
+    if secs >= 3_600 {
+        format!("{}h {:02}m", secs / 3_600, (secs % 3_600) / 60)
+    } else if secs >= 60 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
+    }
 }
 
 fn copy_executable_atomic(source: &Path, dest: &Path) -> Result<(), CoreError> {
@@ -691,16 +905,151 @@ fn set_executable_mode(path: &Path) -> Result<(), CoreError> {
     Ok(())
 }
 
+fn skip_ansi_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    match chars.peek().copied() {
+        Some('[') => {
+            let _ = chars.next();
+            for next in chars.by_ref() {
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+        }
+        Some(']') => {
+            let _ = chars.next();
+            for next in chars.by_ref() {
+                if next == '\x07' || next == '\x1b' {
+                    break;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Strips ANSI CSI/OSC escapes and control characters, dropping any lines with credential markers.
+#[must_use]
+pub fn sanitize_subprocess_line(raw: &str) -> Option<String> {
+    let mut cleaned = String::with_capacity(raw.len().min(SANITIZED_LINE_CHARS_MAX));
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            skip_ansi_escape(&mut chars);
+            continue;
+        }
+        if ch.is_control() || ch.is_whitespace() {
+            if !cleaned.ends_with(' ') && !cleaned.is_empty() {
+                cleaned.push(' ');
+            }
+        } else {
+            cleaned.push(ch);
+        }
+        if cleaned.chars().count() >= SANITIZED_LINE_CHARS_MAX {
+            break;
+        }
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for secret_marker in [
+        "password",
+        "myacinfo",
+        "itctx",
+        "adcdownloadauth",
+        "begin private key",
+        "authorization",
+        "bearer ",
+    ] {
+        if lower.contains(secret_marker) {
+            return None;
+        }
+    }
+    Some(trimmed.to_owned())
+}
+
+/// Returns the sanitized **tail** of `raw` bounded to `max_bytes` on a UTF-8 boundary.
+#[must_use]
+pub fn tail_snippet_bytes(raw: &str, max_bytes: usize) -> String {
+    let mut lines = Vec::new();
+    for line in raw.lines() {
+        if let Some(clean) = sanitize_subprocess_line(line) {
+            lines.push(clean);
+        }
+    }
+    let joined = lines.join(" | ");
+    if joined.len() <= max_bytes {
+        return joined;
+    }
+    let mut start = joined.len().saturating_sub(max_bytes);
+    while start < joined.len() && !joined.is_char_boundary(start) {
+        start = start.saturating_add(1);
+    }
+    let slice = joined
+        .get(start..)
+        .unwrap_or("")
+        .trim_start_matches([' ', '|']);
+    slice.to_owned()
+}
+
+/// Writes sanitized captured stdout/stderr to `STATE/logs/<prefix>-<ts>.log`.
+#[must_use]
+pub fn write_subprocess_log(
+    paths: &ToolboxPaths,
+    prefix: &str,
+    stdout: &str,
+    stderr: &str,
+) -> Option<PathBuf> {
+    let logs_dir = paths.logs_dir();
+    ensure_dir(&logs_dir).ok()?;
+    let ts = unix_timestamp_secs();
+    let mut log_path = logs_dir.join(format!("{prefix}-{ts}.log"));
+    if log_path.exists() {
+        let seq = SWIFT_COPY_NONCE.fetch_add(1, Ordering::Relaxed);
+        log_path = logs_dir.join(format!("{prefix}-{ts}-{seq}.log"));
+    }
+    let mut body = String::new();
+    if !stdout.trim().is_empty() {
+        body.push_str("=== stdout ===\n");
+        for line in stdout.lines() {
+            if let Some(clean) = sanitize_subprocess_line(line) {
+                body.push_str(&clean);
+                body.push('\n');
+            }
+        }
+    }
+    if !stderr.trim().is_empty() {
+        if !body.is_empty() {
+            body.push('\n');
+        }
+        body.push_str("=== stderr ===\n");
+        for line in stderr.lines() {
+            if let Some(clean) = sanitize_subprocess_line(line) {
+                body.push_str(&clean);
+                body.push('\n');
+            }
+        }
+    }
+    if body.is_empty() {
+        body.push_str("(no diagnostic output)\n");
+    }
+    write_atomic(&log_path, body.as_bytes()).ok()?;
+    Some(log_path)
+}
+
 fn summarize_failure_output(output: &BoundedProcessOutput) -> String {
     let raw = if output.stderr.trim().is_empty() {
-        output.stdout.trim()
+        &output.stdout
     } else {
-        output.stderr.trim()
+        &output.stderr
     };
-    if raw.is_empty() {
-        return String::from("no diagnostic output");
+    let tail = tail_snippet_bytes(raw, FAILURE_TAIL_BYTES_MAX);
+    if tail.is_empty() {
+        String::from("no diagnostic output")
+    } else {
+        tail
     }
-    raw.chars().take(240).collect()
 }
 
 #[cfg(test)]
@@ -984,5 +1333,52 @@ exit 1
         ));
         let log_other = fs::read_to_string(paths.swiftly_home_dir().join("calls.log")).unwrap();
         assert_eq!(log_other.lines().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn streaming_subprocess_emits_prefix_heartbeat_keeps_tail_and_writes_log() {
+        let dir = TempDir::new().unwrap();
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(dir.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "printf 'early line\\n' >&2; printf 'password=secret\\n' >&2; sleep 0.08; printf '\\033[31mfinal tail detail\\033[0m\\n' >&2",
+        ]);
+        let mut streamed = Vec::new();
+        let out = run_command_bounded_streaming_with_heartbeat(
+            &mut cmd,
+            3,
+            "swiftly",
+            Some(Duration::from_millis(30)),
+            Some(&mut streamed),
+        )
+        .unwrap();
+        assert!(out.success);
+        let text = String::from_utf8(streamed).unwrap();
+        assert!(text.contains("[swiftly] early line"));
+        assert!(text.contains("[swiftly] still running ("));
+        assert!(text.contains("[swiftly] final tail detail"));
+        assert!(!text.contains("password=secret"));
+
+        let noise = format!(
+            "early-head-marker\n{}\n\x1b[31mfinal error detail {}\x1b[0m",
+            "middle-line\n".repeat(25),
+            "é".repeat(10)
+        );
+        let snippet = tail_snippet_bytes(&noise, 80);
+        assert!(snippet.contains("final error detail"));
+        assert!(!snippet.contains("early-head-marker"));
+        assert!(snippet.len() <= 80);
+        assert!(!snippet.chars().any(char::is_control));
+
+        let log_path = write_subprocess_log(&paths, "install-sdk", "out line", &noise).unwrap();
+        assert!(log_path.starts_with(paths.logs_dir()));
+        let saved = fs::read_to_string(&log_path).unwrap();
+        assert!(saved.contains("final error detail"));
     }
 }

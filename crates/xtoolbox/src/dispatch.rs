@@ -169,9 +169,16 @@ fn apply_xdev_sibling_env(command: &mut Command, paths: &ToolboxPaths, cwd: Opti
         resolve_tool_executable(paths, cwd, ComponentId::Xsim),
         Ok(Some(_))
     ) {
-        let simctl_shim = paths.bin_dir().join("simctl");
-        if simctl_shim.exists() {
-            command.env("XTOOLBOX_SIMCTL", simctl_shim);
+        let xtoolbox_shim = paths.bin_dir().join("xtoolbox");
+        if xtoolbox_shim.exists() {
+            command.env("XTOOLBOX_SIMCTL", xtoolbox_shim);
+        } else if let Ok(current_exe) = env::current_exe() {
+            command.env("XTOOLBOX_SIMCTL", current_exe);
+        } else {
+            let simctl_shim = paths.bin_dir().join("simctl");
+            if simctl_shim.exists() {
+                command.env("XTOOLBOX_SIMCTL", simctl_shim);
+            }
         }
     }
     if env::var_os("XTOOLBOX_DARWIN_SDK").is_none()

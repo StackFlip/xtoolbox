@@ -403,6 +403,8 @@ impl AppShellWindow {
             Ok(normalized) => {
                 self.setup_ui.selected_ios_runtime.clone_from(&normalized);
                 self.setup_ui.host_probe.configured_runtime = Some(normalized);
+                self.setup_ui.resumable_downloads =
+                    scan_resumable_apple_downloads(&self.launch.paths);
             }
             Err(err) => {
                 Self::push_status_toast(window, cx, false, "iOS Runtime", err.to_string());
@@ -512,6 +514,8 @@ impl AppShellWindow {
                 match item {
                     CoreInstallItem::Xtool => self.invalidate_update_state(Some("xtool")),
                     CoreInstallItem::Swift => self.invalidate_update_state(Some("swift")),
+                    CoreInstallItem::Xdev => self.invalidate_update_state(Some("xdev")),
+                    CoreInstallItem::Xsim => self.invalidate_update_state(Some("xsim")),
                     CoreInstallItem::Usbmuxd | CoreInstallItem::Keyring => {}
                 }
                 self.trigger_daemon_connect(false, cx);
@@ -1026,10 +1030,8 @@ impl AppShellWindow {
             return;
         }
         let partial = match kind {
-            ActiveAppleDownloadKind::Xcode => self.setup_ui.resumable_downloads.xcode.as_ref(),
-            ActiveAppleDownloadKind::IosRuntime => {
-                self.setup_ui.resumable_downloads.simulator.as_ref()
-            }
+            ActiveAppleDownloadKind::Xcode => self.setup_ui.resumable_downloads.xcode_partial(),
+            ActiveAppleDownloadKind::IosRuntime => self.setup_ui.selected_simulator_partial(),
         };
         let Some(partial) = partial else {
             return;
@@ -1483,7 +1485,10 @@ impl AppShellWindow {
         let primary_label = match pane {
             SetupPane::Ready if reentry => "Return to About",
             SetupPane::Ready => "Open Overview",
-            SetupPane::CoreComponents if !is_build_tools_ready(snap, &self.setup_ui.host_probe) => {
+            SetupPane::CoreComponents
+                if !is_build_tools_ready(snap, &self.setup_ui.host_probe)
+                    || !missing_core_install_items(snap, &self.setup_ui.host_probe).is_empty() =>
+            {
                 "Continue Without Installing"
             }
             _ => "Continue",
@@ -2559,7 +2564,7 @@ impl AppShellWindow {
         } else {
             xcode_readiness_state(self.daemon_snapshot(), self.setup_ui.host_probe.is_macos)
         };
-        let partial = self.setup_ui.resumable_downloads.xcode.as_ref();
+        let partial = self.setup_ui.resumable_downloads.xcode_partial();
         let phase = DownloadRowPhase::from_slot(
             self.setup_ui.active_apple_download,
             ActiveAppleDownloadKind::Xcode,
@@ -2864,7 +2869,7 @@ impl AppShellWindow {
         let busy = self.is_apple_action_locked();
         let is_macos = self.setup_ui.host_probe.is_macos;
         let drawer_open = self.setup_ui.is_command_open(CMD_SIMULATOR);
-        let partial = self.setup_ui.resumable_downloads.simulator.as_ref();
+        let partial = self.setup_ui.selected_simulator_partial();
         let phase = DownloadRowPhase::from_slot(
             self.setup_ui.active_apple_download,
             ActiveAppleDownloadKind::IosRuntime,
@@ -3405,7 +3410,10 @@ fn execute_core_item_install(
         let argv = match item {
             CoreInstallItem::Usbmuxd => pkexec_usbmuxd_argv(distro),
             CoreInstallItem::Keyring => pkexec_keyring_argv(distro),
-            CoreInstallItem::Xtool | CoreInstallItem::Swift => Vec::new(),
+            CoreInstallItem::Xtool
+            | CoreInstallItem::Swift
+            | CoreInstallItem::Xdev
+            | CoreInstallItem::Xsim => Vec::new(),
         };
         run_validated_pkexec_argv_streaming(&argv, on_line).map_err(|err| err.to_string())
     }
@@ -3798,66 +3806,103 @@ fn xcode_readiness_presentation(
     }
 }
 
-/// Builds the ordered Core Components checklist (`usbmuxd` on Linux only).
+fn versioned_core_item(
+    snap: Option<&DaemonShellSnapshot>,
+    item: CoreInstallItem,
+    name: &'static str,
+    label: &str,
+    pending: &str,
+) -> CoreChecklistItem {
+    let component_key = item.component_id().map_or_else(
+        || item.label(),
+        xtoolbox_core::manifest::ComponentId::as_str,
+    );
+    let (detail, ready) = component_active_version(snap, component_key).map_or_else(
+        || (format!("{label} · {pending}"), false),
+        |version| (format!("{label} · v{version}"), true),
+    );
+    CoreChecklistItem {
+        item,
+        name,
+        detail,
+        ready,
+    }
+}
+
+fn linux_usbmuxd_checklist_item(
+    snap: Option<&DaemonShellSnapshot>,
+    probe: &SetupHostProbe,
+) -> CoreChecklistItem {
+    let ready = is_usbmuxd_ready(snap, probe);
+    let state = if ready {
+        "Active"
+    } else if pkexec_usbmuxd_argv(probe.distro).is_empty() {
+        "install with your package manager"
+    } else {
+        "needed to pair iPhone and iPad over USB"
+    };
+    CoreChecklistItem {
+        item: CoreInstallItem::Usbmuxd,
+        name: "usbmuxd",
+        detail: format!("USB device daemon · {state}"),
+        ready,
+    }
+}
+
+fn linux_keyring_checklist_item(probe: &SetupHostProbe) -> CoreChecklistItem {
+    let keyring_state = if probe.keyring_ready {
+        "Active"
+    } else if pkexec_keyring_argv(probe.distro).is_empty() {
+        "install libsecret with your package manager"
+    } else {
+        "stores Apple Account sessions securely"
+    };
+    CoreChecklistItem {
+        item: CoreInstallItem::Keyring,
+        name: "OS Keyring",
+        detail: format!("secret-tool · {keyring_state}"),
+        ready: probe.keyring_ready,
+    }
+}
+
+/// Builds the ordered Core Components checklist (`usbmuxd`, `OS Keyring`, `xsim` on Linux only).
 fn core_checklist_items(
     snap: Option<&DaemonShellSnapshot>,
     probe: &SetupHostProbe,
 ) -> Vec<CoreChecklistItem> {
-    let versioned = |component: &str, label: &str, pending: &str| {
-        component_active_version(snap, component).map_or_else(
-            || (format!("{label} · {pending}"), false),
-            |version| (format!("{label} · v{version}"), true),
-        )
-    };
-    let (xtool_detail, xtool_ready) = versioned("xtool", "xtool CLI", "builds and signs iOS apps");
-    let (swift_detail, swift_ready) = versioned(
-        "swift",
-        "Swift Toolchain",
-        "managed compiler for iOS builds",
-    );
     let mut items = vec![
-        CoreChecklistItem {
-            item: CoreInstallItem::Xtool,
-            name: "xtool",
-            detail: xtool_detail,
-            ready: xtool_ready,
-        },
-        CoreChecklistItem {
-            item: CoreInstallItem::Swift,
-            name: "Swift",
-            detail: swift_detail,
-            ready: swift_ready,
-        },
+        versioned_core_item(
+            snap,
+            CoreInstallItem::Xtool,
+            "xtool",
+            "xtool CLI",
+            "builds and signs iOS apps",
+        ),
+        versioned_core_item(
+            snap,
+            CoreInstallItem::Swift,
+            "Swift",
+            "Swift Toolchain",
+            "managed compiler for iOS builds",
+        ),
+        versioned_core_item(
+            snap,
+            CoreInstallItem::Xdev,
+            "xdev",
+            "xdev CLI",
+            "unified project build and deploy CLI",
+        ),
     ];
     if !probe.is_macos {
-        let ready = is_usbmuxd_ready(snap, probe);
-        let state = if ready {
-            "Active"
-        } else if pkexec_usbmuxd_argv(probe.distro).is_empty() {
-            "install with your package manager"
-        } else {
-            "needed to pair iPhone and iPad over USB"
-        };
-        items.push(CoreChecklistItem {
-            item: CoreInstallItem::Usbmuxd,
-            name: "usbmuxd",
-            detail: format!("USB device daemon · {state}"),
-            ready,
-        });
-
-        let keyring_state = if probe.keyring_ready {
-            "Active"
-        } else if pkexec_keyring_argv(probe.distro).is_empty() {
-            "install libsecret with your package manager"
-        } else {
-            "stores Apple Account sessions securely"
-        };
-        items.push(CoreChecklistItem {
-            item: CoreInstallItem::Keyring,
-            name: "OS Keyring",
-            detail: format!("secret-tool · {keyring_state}"),
-            ready: probe.keyring_ready,
-        });
+        items.push(versioned_core_item(
+            snap,
+            CoreInstallItem::Xsim,
+            "xsim",
+            "xsim Runtime",
+            "containerized iOS Simulator manager",
+        ));
+        items.push(linux_usbmuxd_checklist_item(snap, probe));
+        items.push(linux_keyring_checklist_item(probe));
     }
     items
 }
@@ -3873,6 +3918,10 @@ fn core_cli_commands(snap: Option<&DaemonShellSnapshot>, probe: &SetupHostProbe)
     }
     commands.push(String::from("xtoolbox install xtool"));
     commands.push(String::from("xtoolbox install swift"));
+    commands.push(String::from("xtoolbox install xdev"));
+    if !probe.is_macos {
+        commands.push(String::from("xtoolbox install xsim"));
+    }
     commands
 }
 
@@ -3987,6 +4036,9 @@ mod tests {
         use crate::setup_flow::ResumableDownloadKind;
         let mut partial = ResumableAppleDownload {
             dir_name: String::from("download"),
+            fingerprint: String::from("download"),
+            version: Some(String::from("26.5")),
+            arch: Some(String::from("arm64")),
             filename: String::from("iOS_26.5_arm64.dmg"),
             kind: ResumableDownloadKind::IosSimulatorDmg,
             completed_bytes: 1,
@@ -4109,5 +4161,37 @@ mod tests {
         assert!(ready_core_detail(false, true, false).contains("iOS Build Tools"));
         assert!(ready_core_detail(false, false, true).contains("USB or keyring"));
         assert!(ready_core_detail(false, false, false).contains("Overview"));
+    }
+
+    #[test]
+    fn core_checklist_and_cli_commands_include_xdev_and_linux_xsim() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let paths =
+            xtoolbox_core::paths::ToolboxPaths::resolve(&xtoolbox_core::paths::EnvSnapshot {
+                xtoolbox_home: Some(dir.path().to_path_buf()),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut probe = SetupHostProbe::fast_local(&paths);
+        probe.is_macos = false;
+        let linux_items = core_checklist_items(None, &probe);
+        assert!(
+            linux_items
+                .iter()
+                .any(|it| it.item == CoreInstallItem::Xdev)
+        );
+        assert!(
+            linux_items
+                .iter()
+                .any(|it| it.item == CoreInstallItem::Xsim)
+        );
+        let linux_cmds = core_cli_commands(None, &probe);
+        assert!(linux_cmds.iter().any(|c| c == "xtoolbox install xdev"));
+        assert!(linux_cmds.iter().any(|c| c == "xtoolbox install xsim"));
+
+        probe.is_macos = true;
+        let mac_items = core_checklist_items(None, &probe);
+        assert!(mac_items.iter().any(|it| it.item == CoreInstallItem::Xdev));
+        assert!(!mac_items.iter().any(|it| it.item == CoreInstallItem::Xsim));
     }
 }

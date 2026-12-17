@@ -1,14 +1,22 @@
 //! Stage 1 management CLI commands (`status`, `which`, `pin`, `unpin`,
 //! `rollback`, `install`, `update`), each supporting `--json` output.
 
-use std::io::Write;
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use serde::Serialize;
 
+use xtoolbox_core::apple_store::{
+    CleanupMode, DiskUsageReport, GarbageCollectReport, disk_usage_report, run_garbage_collect,
+};
+use xtoolbox_core::atomic::{ComponentLock, format_lock_held_error, read_lock_holder};
 use xtoolbox_core::config::ToolboxConfig;
-use xtoolbox_core::downloader::{DownloadClient, DownloadConfig};
+use xtoolbox_core::downloader::{
+    DownloadClient, DownloadConfig, format_bytes_human, format_eta_secs, format_speed_human,
+};
 use xtoolbox_core::installer::{
     InstallOptions, InstallOutcome, UpdateCheckEntry, collect_compat_warnings,
     install_from_manifest, plan_updates, rollback_component,
@@ -49,6 +57,13 @@ enum ManifestSource {
     Offline,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum LockWaitPolicy {
+    #[default]
+    Wait,
+    NoWait,
+}
+
 #[derive(Debug, Default)]
 struct ManifestFlags {
     channel: Option<Channel>,
@@ -60,6 +75,7 @@ struct ManifestFlags {
     allow_loopback_http: bool,
     allow_preview: bool,
     verify_smoke: bool,
+    wait: LockWaitPolicy,
 }
 
 #[derive(Debug, Serialize)]
@@ -74,6 +90,8 @@ struct StatusOutput {
     paths: StatusPaths,
     components: Vec<ComponentStatusLine>,
     compat_warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disk: Option<DiskUsageReport>,
 }
 
 #[derive(Debug, Serialize)]
@@ -119,7 +137,7 @@ struct UpdateCheckOutput {
     entries: Vec<UpdateCheckEntry>,
 }
 
-/// Executes `xtoolbox status [--json]`.
+/// Executes `xtoolbox status [--disk] [--json]`.
 pub fn cmd_status(
     args: &[String],
     paths: &ToolboxPaths,
@@ -127,12 +145,86 @@ pub fn cmd_status(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> ExitCode {
-    let json = match parse_json_only_flag(args, "status") {
+    let (json, include_disk) = match parse_status_args(args) {
+        Ok(parsed) => parsed,
+        Err(msg) => return fail_msg(stderr, &msg),
+    };
+    match build_status(paths, cwd, include_disk) {
+        Ok(report) => emit_status(&report, json, stdout, stderr),
+        Err(err) => fail_err(stderr, &err),
+    }
+}
+
+/// Executes `xtoolbox disk [--json]`.
+pub fn cmd_disk(
+    args: &[String],
+    paths: &ToolboxPaths,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let json = match parse_json_only_flag(args, "disk") {
         Ok(flag) => flag,
         Err(msg) => return fail_msg(stderr, &msg),
     };
-    match build_status(paths, cwd) {
-        Ok(report) => emit_status(&report, json, stdout, stderr),
+    match disk_usage_report(paths) {
+        Ok(report) => {
+            if json {
+                emit_json(&report, stdout, stderr)
+            } else {
+                emit_disk_usage_section(&report, stdout);
+                ExitCode::SUCCESS
+            }
+        }
+        Err(err) => fail_err(stderr, &err),
+    }
+}
+
+/// Executes `xtoolbox gc [--dry-run] [-y|--yes] [--no-wait] [--json]`.
+pub fn cmd_gc(
+    args: &[String],
+    paths: &ToolboxPaths,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let Some(opts) = (match parse_cleanup_options(args, CleanupScope::Gc) {
+        Ok(parsed) => parsed,
+        Err(msg) => return fail_msg(stderr, &msg),
+    }) else {
+        write_line(
+            stdout,
+            format_args!("usage: {PRODUCT_NAME} gc [--dry-run] [-y|--yes] [--no-wait] [--json]"),
+        );
+        return ExitCode::SUCCESS;
+    };
+    let preview = match run_garbage_collect(paths, CleanupMode::DryRun, opts.wait, Some(stderr)) {
+        Ok(report) => report,
+        Err(err) => return fail_err(stderr, &err),
+    };
+    if opts.mode == CleanupMode::DryRun {
+        return emit_gc_report(&preview, opts.json, stdout, stderr);
+    }
+    if preview.removed_count > 0 {
+        match confirm_cleanup_action(
+            "gc",
+            preview.removed_count,
+            &preview.reclaimed_human,
+            opts.confirm,
+            opts.json,
+            stderr,
+        ) {
+            Ok(true) => {}
+            Ok(false) => {
+                write_line(
+                    stderr,
+                    format_args!("{PRODUCT_NAME}: gc aborted; no files deleted."),
+                );
+                return ExitCode::SUCCESS;
+            }
+            Err(msg) => return fail_msg(stderr, &msg),
+        }
+    }
+    match run_garbage_collect(paths, CleanupMode::Apply, opts.wait, Some(stderr)) {
+        Ok(report) => emit_gc_report(&report, opts.json, stdout, stderr),
         Err(err) => fail_err(stderr, &err),
     }
 }
@@ -275,7 +367,7 @@ pub fn cmd_install(
     };
     let requested_version = positionals.get(1).map(String::as_str);
 
-    match run_install_op(paths, component, requested_version, &flags) {
+    match run_install_op(paths, component, requested_version, &flags, stderr) {
         Ok(outcome) => emit_install(&outcome, flags.output == OutputFormat::Json, stdout, stderr),
         Err(err) => fail_err(stderr, &err),
     }
@@ -306,7 +398,11 @@ pub fn cmd_update(
     }
 }
 
-fn build_status(paths: &ToolboxPaths, cwd: Option<&Path>) -> Result<StatusOutput, CoreError> {
+fn build_status(
+    paths: &ToolboxPaths,
+    cwd: Option<&Path>,
+    include_disk: bool,
+) -> Result<StatusOutput, CoreError> {
     let config = ToolboxConfig::load(paths)?;
     let store = ComponentStore::new(paths);
     let swift_provider = IsolatedSwiftlyProvider;
@@ -336,6 +432,11 @@ fn build_status(paths: &ToolboxPaths, cwd: Option<&Path>) -> Result<StatusOutput
         }
         _ => Vec::new(),
     };
+    let disk = if include_disk {
+        Some(disk_usage_report(paths)?)
+    } else {
+        None
+    };
 
     Ok(StatusOutput {
         version: TOOLBOX_VERSION,
@@ -352,6 +453,7 @@ fn build_status(paths: &ToolboxPaths, cwd: Option<&Path>) -> Result<StatusOutput
         },
         components,
         compat_warnings,
+        disk,
     })
 }
 
@@ -436,16 +538,156 @@ fn run_rollback_op(
     rollback_component(paths, &config, component)
 }
 
+struct ComponentProgressState {
+    component: ComponentId,
+    started_at: Instant,
+    last_emit: Option<Instant>,
+    last_milestone_pct: u64,
+    tty: bool,
+    inline_active: bool,
+}
+
+impl ComponentProgressState {
+    fn new(component: ComponentId, tty: bool) -> Self {
+        Self {
+            component,
+            started_at: Instant::now(),
+            last_emit: None,
+            last_milestone_pct: 0,
+            tty,
+            inline_active: false,
+        }
+    }
+
+    fn update(&mut self, done: u64, total: u64, sink: &mut dyn Write) {
+        if total == 0 {
+            return;
+        }
+        let pct = done
+            .saturating_mul(100)
+            .checked_div(total)
+            .unwrap_or(0)
+            .min(100);
+        let milestone = pct / 25;
+        let should_emit = if self.tty {
+            done >= total
+                || self.last_emit.is_none()
+                || self
+                    .last_emit
+                    .is_some_and(|t| t.elapsed() >= std::time::Duration::from_millis(150))
+        } else {
+            done >= total || milestone > self.last_milestone_pct || self.last_emit.is_none()
+        };
+        if !should_emit {
+            return;
+        }
+        self.last_emit = Some(Instant::now());
+        self.last_milestone_pct = self.last_milestone_pct.max(milestone);
+        let elapsed_ms = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let speed = done
+            .saturating_mul(1_000)
+            .checked_div(elapsed_ms.max(1))
+            .unwrap_or(0);
+        let eta = total
+            .saturating_sub(done)
+            .checked_div(speed.max(1))
+            .unwrap_or(0);
+        let name = self.component.as_str();
+        if self.tty {
+            drop(write!(
+                sink,
+                "\r\x1b[2K[{name}] {pct:>3}%  {} / {}  {}  ETA {}",
+                format_bytes_human(done),
+                format_bytes_human(total),
+                format_speed_human(speed),
+                format_eta_secs(eta)
+            ));
+            drop(sink.flush());
+            self.inline_active = true;
+        } else {
+            drop(writeln!(
+                sink,
+                "[{name}] Downloading: {pct}% ({} / {}, {}, ETA {})",
+                format_bytes_human(done),
+                format_bytes_human(total),
+                format_speed_human(speed),
+                format_eta_secs(eta)
+            ));
+            drop(sink.flush());
+        }
+    }
+
+    fn finish_line(&mut self, sink: &mut dyn Write) {
+        if self.inline_active {
+            drop(writeln!(sink));
+            drop(sink.flush());
+            self.inline_active = false;
+        }
+    }
+}
+
+fn check_component_lock_no_wait(
+    paths: &ToolboxPaths,
+    component: ComponentId,
+) -> Result<(), CoreError> {
+    if let Err(CoreError::LockContended { path, .. }) = ComponentLock::try_acquire(paths, component)
+    {
+        let holder = read_lock_holder(&path);
+        return Err(CoreError::ConfigInvalid {
+            message: format_lock_held_error(&path, &holder),
+        });
+    }
+    Ok(())
+}
+
+fn attach_component_progress(
+    client: DownloadClient,
+    component: ComponentId,
+    json: bool,
+) -> (DownloadClient, Option<Arc<Mutex<ComponentProgressState>>>) {
+    if json {
+        return (client, None);
+    }
+    let state = Arc::new(Mutex::new(ComponentProgressState::new(
+        component,
+        io::stderr().is_terminal(),
+    )));
+    let hook_state = Arc::clone(&state);
+    let wired = client.with_progress(move |done, total| {
+        if let Ok(mut guard) = hook_state.lock() {
+            let mut err = io::stderr();
+            guard.update(done, total, &mut err);
+        }
+    });
+    (wired, Some(state))
+}
+
 fn run_install_op(
     paths: &ToolboxPaths,
     component: ComponentId,
     requested_version: Option<&str>,
     flags: &ManifestFlags,
+    stderr: &mut dyn Write,
 ) -> Result<InstallOutcome, CoreError> {
     let config = ToolboxConfig::load(paths)?;
+    if flags.wait == LockWaitPolicy::NoWait {
+        check_component_lock_no_wait(paths, component)?;
+    }
     let (client, manifest) = resolve_manifest(paths, &config, flags)?;
     let options = build_install_options(flags);
-    install_from_manifest(
+    let json = flags.output == OutputFormat::Json;
+    if !json {
+        write_line(
+            stderr,
+            format_args!(
+                "[{}] Checking and installing {}...",
+                component.as_str(),
+                component.as_str()
+            ),
+        );
+    }
+    let (client, tracker) = attach_component_progress(client, component, json);
+    let outcome = install_from_manifest(
         paths,
         &config,
         &client,
@@ -453,7 +695,81 @@ fn run_install_op(
         component,
         requested_version,
         &options,
-    )
+    );
+    if let Some(state) = tracker
+        && let Ok(mut guard) = state.lock()
+    {
+        guard.finish_line(stderr);
+    }
+    if let Ok(ref installed) = outcome
+        && !json
+    {
+        write_line(
+            stderr,
+            format_args!(
+                "[{}] Ready: {} {}",
+                component.as_str(),
+                component.as_str(),
+                installed.version
+            ),
+        );
+    }
+    outcome
+}
+
+fn apply_single_update_entry(
+    paths: &ToolboxPaths,
+    config: &ToolboxConfig,
+    client: &DownloadClient,
+    manifest: &SignedManifest,
+    entry: &UpdateCheckEntry,
+    flags: &ManifestFlags,
+    stderr: &mut dyn Write,
+) -> Result<InstallOutcome, CoreError> {
+    if flags.wait == LockWaitPolicy::NoWait {
+        check_component_lock_no_wait(paths, entry.component)?;
+    }
+    let json = flags.output == OutputFormat::Json;
+    if !json {
+        write_line(
+            stderr,
+            format_args!(
+                "[{}] Updating {} -> {}...",
+                entry.component.as_str(),
+                entry.component.as_str(),
+                entry.manifest_version
+            ),
+        );
+    }
+    let (comp_client, tracker) = attach_component_progress(client.clone(), entry.component, json);
+    let options = build_install_options(flags);
+    let outcome = install_from_manifest(
+        paths,
+        config,
+        &comp_client,
+        manifest,
+        entry.component,
+        None,
+        &options,
+    );
+    if let Some(state) = tracker
+        && let Ok(mut guard) = state.lock()
+    {
+        guard.finish_line(stderr);
+    }
+    let outcome = outcome?;
+    if !json {
+        write_line(
+            stderr,
+            format_args!(
+                "[{}] Updated {} {}",
+                entry.component.as_str(),
+                entry.component.as_str(),
+                outcome.version
+            ),
+        );
+    }
+    Ok(outcome)
 }
 
 fn run_update_op(
@@ -495,16 +811,9 @@ fn run_update_op(
         if !entry.update_available {
             continue;
         }
-        let outcome = install_from_manifest(
-            paths,
-            &config,
-            &client,
-            &manifest,
-            entry.component,
-            None,
-            &options,
-        )?;
-        applied.push(outcome);
+        applied.push(apply_single_update_entry(
+            paths, &config, &client, &manifest, entry, flags, stderr,
+        )?);
     }
 
     let summary = UpdateApplyOutput {
@@ -645,6 +954,7 @@ fn parse_manifest_command_args(
             "--preview" => flags.allow_preview = true,
             "--allow-loopback-http" => flags.allow_loopback_http = true,
             "--no-smoke" => flags.verify_smoke = false,
+            "--no-wait" => flags.wait = LockWaitPolicy::NoWait,
             "--offline" => flags.source = ManifestSource::Offline,
             "--background" => background = true,
             "-y" | "--yes" => {}
@@ -693,6 +1003,101 @@ fn parse_manifest_command_args(
     }
 
     Ok((flags, positionals))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CleanupScope {
+    Gc,
+    ApplePrune,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConfirmPolicy {
+    PromptIfTty,
+    Yes,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CleanupOptions {
+    pub mode: CleanupMode,
+    pub confirm: ConfirmPolicy,
+    pub json: bool,
+    pub wait: bool,
+}
+
+pub(crate) fn parse_cleanup_options(
+    args: &[String],
+    scope: CleanupScope,
+) -> Result<Option<CleanupOptions>, String> {
+    let mut mode = CleanupMode::Apply;
+    let mut confirm = ConfirmPolicy::PromptIfTty;
+    let mut json = false;
+    let mut wait = true;
+    for arg in args {
+        match arg.as_str() {
+            "--dry-run" => mode = CleanupMode::DryRun,
+            "-y" | "--yes" => confirm = ConfirmPolicy::Yes,
+            "--no-wait" => wait = false,
+            "--json" => json = true,
+            "--partials" if scope == CleanupScope::ApplePrune => {}
+            "-h" | "--help" | "help" => return Ok(None),
+            other => {
+                let name = match scope {
+                    CleanupScope::Gc => "gc",
+                    CleanupScope::ApplePrune => "apple prune",
+                };
+                return Err(format!("unknown argument '{other}' for {name}"));
+            }
+        }
+    }
+    Ok(Some(CleanupOptions {
+        mode,
+        confirm,
+        json,
+        wait,
+    }))
+}
+
+pub(crate) fn confirm_cleanup_action(
+    command: &str,
+    item_count: usize,
+    reclaim_human: &str,
+    confirm: ConfirmPolicy,
+    json: bool,
+    stderr: &mut dyn Write,
+) -> Result<bool, String> {
+    if confirm == ConfirmPolicy::Yes {
+        return Ok(true);
+    }
+    let stdin = io::stdin();
+    if json || !stdin.is_terminal() {
+        return Err(format!(
+            "{command}: would delete {item_count} item(s) ({reclaim_human}); pass -y/--yes to confirm or --dry-run to preview"
+        ));
+    }
+    drop(write!(
+        stderr,
+        "{PRODUCT_NAME}: {command} will reclaim {reclaim_human} across {item_count} item(s); proceed? [y/N]: "
+    ));
+    drop(stderr.flush());
+    let mut answer = String::new();
+    let mut handle = stdin.lock().take(64);
+    drop(handle.read_line(&mut answer));
+    let clean = answer.trim().to_ascii_lowercase();
+    Ok(matches!(clean.as_str(), "y" | "yes"))
+}
+
+fn parse_status_args(args: &[String]) -> Result<(bool, bool), String> {
+    let mut json = false;
+    let mut disk = false;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            "--disk" => disk = true,
+            other => return Err(format!("unknown argument '{other}' for status")),
+        }
+    }
+    Ok((json, disk))
 }
 
 fn parse_json_only_flag(args: &[String], cmd: &str) -> Result<bool, String> {
@@ -780,8 +1185,123 @@ fn emit_status(
             ),
         );
     }
+    if let Some(disk) = &report.disk {
+        emit_disk_usage_section(disk, stdout);
+    }
     for warning in &report.compat_warnings {
         write_line(stderr, format_args!("{PRODUCT_NAME}: warning: {warning}"));
+    }
+    ExitCode::SUCCESS
+}
+
+fn emit_disk_usage_section(disk: &DiskUsageReport, stdout: &mut dyn Write) {
+    write_line(
+        stdout,
+        format_args!(
+            "disk usage: {} total ({} free of {} available)",
+            disk.total_used_human, disk.fs_available_human, disk.fs_total_human
+        ),
+    );
+    write_line(
+        stdout,
+        format_args!(
+            "  apple store:   {:>10}  ({} referenced: {}, {} unreferenced: {})",
+            disk.apple_store.total_human,
+            disk.apple_store.referenced_count,
+            disk.apple_store.referenced_human,
+            disk.apple_store.unreferenced_count,
+            disk.apple_store.unreferenced_human,
+        ),
+    );
+    write_line(
+        stdout,
+        format_args!("  components:    {:>10}", disk.components_total_human),
+    );
+    for comp in &disk.components {
+        let active = comp.active_version.as_deref().unwrap_or("none");
+        write_line(
+            stdout,
+            format_args!(
+                "    {:<10}   {:>10}  (active={active}, versions={})",
+                comp.component.as_str(),
+                comp.human,
+                comp.version_count,
+            ),
+        );
+    }
+    write_line(
+        stdout,
+        format_args!(
+            "  downloads:     {:>10}  ({} partial transfer(s), {})",
+            disk.downloads.total_human, disk.downloads.partial_count, disk.downloads.partial_human,
+        ),
+    );
+    write_line(
+        stdout,
+        format_args!(
+            "  xsim:          {:>10}  (runtimes={}, state={}, prepared={})",
+            disk.xsim.total_human,
+            disk.xsim.runtimes_human,
+            disk.xsim.state_human,
+            disk.xsim.prepared_runtime_count,
+        ),
+    );
+    write_line(
+        stdout,
+        format_args!("  logs & cache:  {:>10}", disk.logs_and_caches_human),
+    );
+}
+
+fn emit_gc_report(
+    report: &GarbageCollectReport,
+    json: bool,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    if json {
+        return emit_json(report, stdout, stderr);
+    }
+    let verb = if report.dry_run {
+        "Would reclaim"
+    } else {
+        "Reclaimed"
+    };
+    write_line(
+        stdout,
+        format_args!(
+            "{verb} {} across {} item(s) (reconciled {} stale pending ref(s)).",
+            report.reclaimed_human, report.removed_count, report.reconciled_pending_refs
+        ),
+    );
+    for entry in &report.entries {
+        write_line(
+            stdout,
+            format_args!(
+                "  [{}] {:>10}  {} ({})",
+                entry.category,
+                entry.human,
+                entry.path.display(),
+                entry.reason
+            ),
+        );
+    }
+    if report.skipped_active_count > 0 {
+        write_line(
+            stderr,
+            format_args!(
+                "{PRODUCT_NAME}: skipped {} active locked item(s)",
+                report.skipped_active_count
+            ),
+        );
+    }
+    if report.unreferenced_apple_count > 0 {
+        write_line(
+            stderr,
+            format_args!(
+                "{PRODUCT_NAME}: preserved {} unreferenced Apple Store archive(s) ({}); remove explicitly with 'xtoolbox apple remove <hash>'",
+                report.unreferenced_apple_count, report.unreferenced_apple_human
+            ),
+        );
     }
     ExitCode::SUCCESS
 }

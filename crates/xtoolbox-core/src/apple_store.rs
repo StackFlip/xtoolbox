@@ -5,7 +5,7 @@
 //! verify SHA-256 and `sync_all` before removing any source file and require
 //! explicit confirmation (or `--yes`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -16,10 +16,18 @@ use flate2::read::ZlibDecoder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::atomic::{ensure_dir, read_bounded, remove_file_best_effort, write_atomic};
-use crate::downloader::{DOWNLOAD_BUFFER_BYTES, sha256_file_streaming};
-use crate::manifest::is_valid_sha256_hex;
+use crate::atomic::{
+    ComponentLock, acquire_lock_file_with_notice, ensure_dir, format_lock_held_error, read_bounded,
+    read_lock_holder, remove_file_best_effort, write_atomic,
+};
+use crate::downloader::{
+    DOWNLOAD_BUFFER_BYTES, format_bytes_human, sha256_file_streaming,
+    sha256_file_streaming_with_progress,
+};
+use crate::manifest::{ComponentId, is_valid_sha256_hex};
 use crate::paths::ToolboxPaths;
+use crate::store::ComponentStore;
+use crate::xsim::discover_ios_runtimes;
 use crate::{CoreError, unix_timestamp_secs};
 
 /// Exclusive advisory file lock guarding mutations to `DATA/apple/index.json` and `blobs/`.
@@ -31,30 +39,45 @@ pub struct AppleStoreLock {
 
 impl Drop for AppleStoreLock {
     fn drop(&mut self) {
+        drop(self.file.set_len(0));
         if self.file.unlock().is_err() {}
     }
 }
 
 impl AppleStoreLock {
-    /// Acquires `STATE/locks/apple-store.lock`, blocking until released by any peer holder.
+    /// Acquires `STATE/locks/apple-store.lock`, emitting a diagnostic notice on `stderr`
+    /// if contended before blocking until released by any peer holder.
     ///
     /// # Errors
     ///
     /// Returns [`CoreError::Io`] if the lock file cannot be opened or locked.
     pub fn acquire(paths: &ToolboxPaths) -> Result<Self, CoreError> {
-        let locks_dir = paths.locks_dir();
-        ensure_dir(&locks_dir)?;
-        let path = locks_dir.join("apple-store.lock");
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .map_err(|err| CoreError::io("open apple store lock", &path, &err))?;
-        file.lock()
-            .map_err(|err| CoreError::io("acquire apple store lock", &path, &err))?;
-        Ok(Self { file, path })
+        Self::acquire_with_wait(paths, true, None)
+    }
+
+    /// Acquires `STATE/locks/apple-store.lock` with explicit blocking behavior and optional
+    /// contention writer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Io`] when `wait == false` and the lock is already held or on OS errors.
+    pub fn acquire_with_wait(
+        paths: &ToolboxPaths,
+        wait: bool,
+        stderr: Option<&mut dyn Write>,
+    ) -> Result<Self, CoreError> {
+        let path = paths.locks_dir().join("apple-store.lock");
+        match acquire_lock_file_with_notice(&path, wait, stderr)? {
+            Ok(file) => Ok(Self { file, path }),
+            Err(holder) => {
+                let message = format_lock_held_error(&path, &holder);
+                Err(CoreError::Io {
+                    operation: "acquire apple store lock",
+                    path,
+                    message,
+                })
+            }
+        }
     }
 
     /// Returns the underlying lock file path.
@@ -210,6 +233,17 @@ impl Default for ImportOptions {
             force_cross_fs: false,
         }
     }
+}
+
+/// Lifecycle phase emitted by [`import_artifact_with_progress`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportProgressPhase {
+    /// Streaming initial SHA-256 verification of the source archive.
+    Hashing,
+    /// Copying bytes into staging during `--copy` or cross-filesystem `EXDEV` import.
+    Copying,
+    /// Verifying the staged copy's SHA-256 digest before atomic commit.
+    VerifyingStagedBlob,
 }
 
 /// Summary returned after importing or committing an Apple Artifact.
@@ -382,6 +416,28 @@ pub fn ensure_disk_space(
 ///
 /// Panics only if an internal SHA-256 hex length invariant is violated.
 pub fn inspect_artifact(path: &Path) -> Result<DetectedArtifact, CoreError> {
+    inspect_artifact_with_progress(path, |_, _| {})
+}
+
+/// Validates an XIP or DMG archive header/trailer and streams its SHA-256 digest with
+/// throttled `(bytes_hashed, total_bytes)` progress callbacks.
+///
+/// # Errors
+///
+/// Returns [`CoreError::ArtifactInvalid`] for non-files, empty files, unknown
+/// magic bytes, truncated headers, or invalid bounded TOC/plist structures, and
+/// [`CoreError::Io`] on filesystem read failures.
+///
+/// # Panics
+///
+/// Panics only if an internal SHA-256 hex length invariant is violated.
+pub fn inspect_artifact_with_progress<F>(
+    path: &Path,
+    mut on_progress: F,
+) -> Result<DetectedArtifact, CoreError>
+where
+    F: FnMut(u64, u64),
+{
     let mut file = File::open(path).map_err(|err| CoreError::io("open artifact", path, &err))?;
     let meta = file
         .metadata()
@@ -403,7 +459,8 @@ pub fn inspect_artifact(path: &Path) -> Result<DetectedArtifact, CoreError> {
     let (kind, meta_version) = detect_kind_and_version(&mut file, path, file_len)?;
     drop(file);
 
-    let (sha256, streamed_bytes) = sha256_file_streaming(path)?;
+    on_progress(0, file_len);
+    let (sha256, streamed_bytes) = sha256_file_streaming_with_progress(path, on_progress)?;
     if streamed_bytes != file_len {
         return Err(CoreError::ArtifactInvalid {
             path: path.to_path_buf(),
@@ -814,11 +871,65 @@ pub fn import_artifact_with_confirm<F>(
 where
     F: FnMut(&Path) -> bool,
 {
-    let _lock = AppleStoreLock::acquire(paths)?;
+    import_artifact_with_progress(paths, source_path, options, confirm_delete, |_, _, _| {})
+}
+
+/// Imports an Apple Artifact with an interactive source-deletion hook and phased byte progress
+/// callbacks `(phase, bytes_done, total_bytes)`.
+///
+/// # Errors
+///
+/// Returns [`CoreError::ArtifactInvalid`], [`CoreError::InsufficientDiskSpace`],
+/// [`CoreError::ChecksumMismatch`], [`CoreError::ByteCountMismatch`], [`CoreError::Json`],
+/// or [`CoreError::Io`].
+pub fn import_artifact_with_progress<C, P>(
+    paths: &ToolboxPaths,
+    source_path: &Path,
+    options: &ImportOptions,
+    confirm_delete: C,
+    on_progress: P,
+) -> Result<ImportOutcome, CoreError>
+where
+    C: FnMut(&Path) -> bool,
+    P: FnMut(ImportProgressPhase, u64, u64),
+{
+    import_artifact_with_wait_progress(
+        paths,
+        source_path,
+        options,
+        true,
+        confirm_delete,
+        on_progress,
+    )
+}
+
+/// Imports an Apple Artifact with explicit lock wait policy, interactive deletion confirmation,
+/// and phased byte progress callbacks.
+///
+/// # Errors
+///
+/// Returns [`CoreError::ArtifactInvalid`], [`CoreError::InsufficientDiskSpace`],
+/// [`CoreError::ChecksumMismatch`], [`CoreError::ByteCountMismatch`], [`CoreError::Json`],
+/// or [`CoreError::Io`].
+pub fn import_artifact_with_wait_progress<C, P>(
+    paths: &ToolboxPaths,
+    source_path: &Path,
+    options: &ImportOptions,
+    wait: bool,
+    confirm_delete: C,
+    mut on_progress: P,
+) -> Result<ImportOutcome, CoreError>
+where
+    C: FnMut(&Path) -> bool,
+    P: FnMut(ImportProgressPhase, u64, u64),
+{
+    let _lock = AppleStoreLock::acquire_with_wait(paths, wait, None)?;
     let blobs_dir = paths.apple_blobs_dir();
     ensure_dir(&blobs_dir)?;
     let (source_id, is_symlink) = capture_source_identity(source_path)?;
-    let detected = inspect_artifact(source_path)?;
+    let detected = inspect_artifact_with_progress(source_path, |done, total| {
+        on_progress(ImportProgressPhase::Hashing, done, total);
+    })?;
     if detected.bytes != source_id.bytes {
         return Err(CoreError::ByteCountMismatch {
             expected: source_id.bytes,
@@ -841,9 +952,12 @@ where
         &blob_path,
         &blobs_dir,
         &detected,
-        source_id,
-        is_symlink,
-        options,
+        PlacementSpec {
+            source_id,
+            is_symlink,
+            options,
+        },
+        &mut on_progress,
     )?;
 
     let record = match upsert_index_record(paths, &mut index, &detected, &filename) {
@@ -941,15 +1055,24 @@ struct PlacementResult {
     cross_fs_copied: bool,
 }
 
+#[derive(Clone, Copy)]
+struct PlacementSpec<'a> {
+    source_id: SourceIdentity,
+    is_symlink: bool,
+    options: &'a ImportOptions,
+}
+
 fn place_blob_for_import(
     source_path: &Path,
     blob_path: &Path,
     blobs_dir: &Path,
     detected: &DetectedArtifact,
-    source_id: SourceIdentity,
-    is_symlink: bool,
-    options: &ImportOptions,
+    spec: PlacementSpec<'_>,
+    on_progress: &mut dyn FnMut(ImportProgressPhase, u64, u64),
 ) -> Result<PlacementResult, CoreError> {
+    let source_id = spec.source_id;
+    let is_symlink = spec.is_symlink;
+    let options = spec.options;
     if options.copy || is_symlink {
         ensure_disk_space(blobs_dir, detected.bytes, options.disk_space_floor_bytes)?;
         stream_copy_verify_and_commit(
@@ -958,6 +1081,7 @@ fn place_blob_for_import(
             blobs_dir,
             detected,
             Some(source_id),
+            on_progress,
         )?;
         return Ok(PlacementResult {
             mode: ImportMode::Copy,
@@ -989,7 +1113,14 @@ fn place_blob_for_import(
         }
     }
     ensure_disk_space(blobs_dir, detected.bytes, options.disk_space_floor_bytes)?;
-    stream_copy_verify_and_commit(source_path, blob_path, blobs_dir, detected, Some(source_id))?;
+    stream_copy_verify_and_commit(
+        source_path,
+        blob_path,
+        blobs_dir,
+        detected,
+        Some(source_id),
+        on_progress,
+    )?;
     Ok(PlacementResult {
         mode: ImportMode::CrossFsCopy,
         cross_fs_copied: true,
@@ -1167,6 +1298,7 @@ fn stream_copy_verify_and_commit(
     blobs_dir: &Path,
     detected: &DetectedArtifact,
     expected_source: Option<SourceIdentity>,
+    on_progress: &mut dyn FnMut(ImportProgressPhase, u64, u64),
 ) -> Result<(), CoreError> {
     let nonce = PART_NONCE.fetch_add(1, Ordering::Relaxed);
     let part_path = blobs_dir.join(format!(
@@ -1174,11 +1306,17 @@ fn stream_copy_verify_and_commit(
         detected.sha256,
         std::process::id()
     ));
-    if let Err(err) = stream_copy_and_hash(source_path, &part_path, detected, expected_source) {
+    if let Err(err) = stream_copy_and_hash(
+        source_path,
+        &part_path,
+        detected,
+        expected_source,
+        on_progress,
+    ) {
         remove_file_best_effort(&part_path);
         return Err(err);
     }
-    if let Err(err) = verify_staged_blob(&part_path, detected) {
+    if let Err(err) = verify_staged_blob(&part_path, detected, on_progress) {
         remove_file_best_effort(&part_path);
         return Err(err);
     }
@@ -1195,6 +1333,7 @@ fn stream_copy_and_hash(
     part_path: &Path,
     detected: &DetectedArtifact,
     expected_source: Option<SourceIdentity>,
+    on_progress: &mut dyn FnMut(ImportProgressPhase, u64, u64),
 ) -> Result<(), CoreError> {
     let mut reader = File::open(source_path)
         .map_err(|err| CoreError::io("open artifact for copy", source_path, &err))?;
@@ -1218,6 +1357,8 @@ fn stream_copy_and_hash(
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; DOWNLOAD_BUFFER_BYTES];
     let mut total_bytes: u64 = 0;
+    let mut last_reported: u64 = 0;
+    on_progress(ImportProgressPhase::Copying, 0, detected.bytes);
 
     loop {
         let read_count = reader
@@ -1238,6 +1379,13 @@ fn stream_copy_and_hash(
         writer
             .write_all(slice)
             .map_err(|err| CoreError::io("write staging blob", part_path, &err))?;
+        if total_bytes.saturating_sub(last_reported) >= 1_048_576 {
+            last_reported = total_bytes;
+            on_progress(ImportProgressPhase::Copying, total_bytes, detected.bytes);
+        }
+    }
+    if total_bytes > 0 && last_reported != total_bytes {
+        on_progress(ImportProgressPhase::Copying, total_bytes, detected.bytes);
     }
     writer
         .sync_all()
@@ -1258,8 +1406,16 @@ fn stream_copy_and_hash(
     Ok(())
 }
 
-fn verify_staged_blob(part_path: &Path, detected: &DetectedArtifact) -> Result<(), CoreError> {
-    let (actual_sha, actual_bytes) = sha256_file_streaming(part_path)?;
+fn verify_staged_blob(
+    part_path: &Path,
+    detected: &DetectedArtifact,
+    on_progress: &mut dyn FnMut(ImportProgressPhase, u64, u64),
+) -> Result<(), CoreError> {
+    on_progress(ImportProgressPhase::VerifyingStagedBlob, 0, detected.bytes);
+    let (actual_sha, actual_bytes) =
+        sha256_file_streaming_with_progress(part_path, |done, total| {
+            on_progress(ImportProgressPhase::VerifyingStagedBlob, done, total);
+        })?;
     if actual_bytes != detected.bytes {
         return Err(CoreError::ByteCountMismatch {
             expected: detected.bytes,
@@ -1347,7 +1503,14 @@ fn move_or_copy_part(
         }
         Err(err) if is_exdev_error(&err) => {
             ensure_disk_space(blobs_dir, detected.bytes, disk_space_floor_bytes)?;
-            stream_copy_verify_and_commit(staged_part_path, blob_path, blobs_dir, detected, None)?;
+            stream_copy_verify_and_commit(
+                staged_part_path,
+                blob_path,
+                blobs_dir,
+                detected,
+                None,
+                &mut |_, _, _| {},
+            )?;
             remove_file_best_effort(staged_part_path);
             Ok(ImportMode::CrossFsCopy)
         }
@@ -1563,6 +1726,251 @@ pub fn remove_reference(
     Ok(updated)
 }
 
+const PENDING_REFS_SCAN_MAX: usize = 256;
+const PENDING_META_BYTES_MAX: u64 = 1024;
+
+/// Active OS-flock-backed lease for an in-flight Apple SDK reference (e.g. `xtool-sdk`).
+///
+/// Unlike committed entries in `DATA/apple/index.json`, a pending lease is automatically
+/// invalidated if the owning process exits or is killed with Ctrl-C (`SIGINT`), and stale
+/// markers are reconciled safely under [`AppleStoreLock`] without disturbing confirmed SDKs.
+#[derive(Debug)]
+pub struct PendingReferenceLease {
+    file: File,
+    path: PathBuf,
+    sha256: String,
+    tag: String,
+}
+
+impl Drop for PendingReferenceLease {
+    fn drop(&mut self) {
+        drop(fs::remove_file(&self.path));
+        drop(self.file.set_len(0));
+        if self.file.unlock().is_err() {}
+    }
+}
+
+impl PendingReferenceLease {
+    /// Returns the leased artifact SHA-256 hex digest.
+    #[must_use]
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
+    /// Returns the pending reference tag (for example `"xtool-sdk"`).
+    #[must_use]
+    pub fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    /// Returns the underlying pending lease lock file path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+fn pending_refs_dir(paths: &ToolboxPaths) -> PathBuf {
+    paths.locks_dir().join("apple-pending")
+}
+
+fn validate_pending_tag(paths: &ToolboxPaths, tag: &str) -> Result<String, CoreError> {
+    let clean = tag.trim();
+    if clean.is_empty()
+        || clean.len() > 64
+        || !clean
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return Err(CoreError::ArtifactInvalid {
+            path: paths.apple_index_path(),
+            message: String::from("pending artifact reference tag contains invalid characters"),
+        });
+    }
+    Ok(clean.to_owned())
+}
+
+fn pending_ref_path(paths: &ToolboxPaths, sha256: &str, tag: &str) -> Result<PathBuf, CoreError> {
+    let lower = sha256.trim().to_ascii_lowercase();
+    if !is_valid_sha256_hex(&lower) {
+        return Err(CoreError::ArtifactNotFound {
+            query: sha256.to_owned(),
+        });
+    }
+    let clean_tag = validate_pending_tag(paths, tag)?;
+    Ok(pending_refs_dir(paths).join(format!("{lower}-{clean_tag}.lock")))
+}
+
+fn parse_pending_filename(name: &str) -> Option<(String, String)> {
+    let stem = name.strip_suffix(".lock")?;
+    let (sha, tag) = stem.split_once('-')?;
+    if !is_valid_sha256_hex(sha) || tag.is_empty() {
+        return None;
+    }
+    Some((sha.to_ascii_lowercase(), tag.to_owned()))
+}
+
+fn read_pending_meta_file(path: &Path) -> Option<(String, String)> {
+    use std::io::Read as _;
+
+    let file = File::open(path).ok()?;
+    let mut raw = Vec::new();
+    file.take(PENDING_META_BYTES_MAX)
+        .read_to_end(&mut raw)
+        .ok()?;
+    let text = String::from_utf8_lossy(&raw);
+    let mut sha = None;
+    let mut tag = None;
+    for line in text.lines() {
+        if let Some(val) = line.strip_prefix("sha256=") {
+            sha = Some(val.trim().to_ascii_lowercase());
+        } else if let Some(val) = line.strip_prefix("tag=") {
+            tag = Some(val.trim().to_owned());
+        }
+    }
+    match (sha, tag) {
+        (Some(s), Some(t)) if is_valid_sha256_hex(&s) && !t.is_empty() => Some((s, t)),
+        _ => None,
+    }
+}
+
+fn reconcile_and_collect_pending_locked(
+    paths: &ToolboxPaths,
+) -> Result<(BTreeMap<String, Vec<String>>, usize), CoreError> {
+    use std::fs::TryLockError;
+
+    let mut active: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut cleaned = 0usize;
+    let dir = pending_refs_dir(paths);
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok((active, 0)),
+        Err(err) => return Err(CoreError::io("scan pending apple references", &dir, &err)),
+    };
+    for entry in entries.take(PENDING_REFS_SCAN_MAX).flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let parsed = parse_pending_filename(&name).or_else(|| read_pending_meta_file(&path));
+        let Ok(file) = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+        else {
+            continue;
+        };
+        match file.try_lock() {
+            Err(TryLockError::WouldBlock) => {
+                if let Some((sha, tag)) = parsed {
+                    active
+                        .entry(sha)
+                        .or_default()
+                        .push(format!("pending:{tag}"));
+                }
+            }
+            Ok(()) => {
+                drop(file.set_len(0));
+                if fs::remove_file(&path).is_ok() {
+                    cleaned = cleaned.saturating_add(1);
+                }
+                drop(file.unlock());
+            }
+            Err(_) => {}
+        }
+    }
+    Ok((active, cleaned))
+}
+
+/// Acquires an OS-flock-backed pending reference lease for `sha256` without writing an
+/// unrevocable entry into `DATA/apple/index.json`.
+///
+/// # Errors
+///
+/// Returns an error if the store lock cannot be acquired, the blob/record is missing, or
+/// another active process already holds the same pending reference lease.
+pub fn acquire_pending_reference(
+    paths: &ToolboxPaths,
+    sha256: &str,
+    tag: &str,
+) -> Result<PendingReferenceLease, CoreError> {
+    let _store_lock = AppleStoreLock::acquire(paths)?;
+    let _ = reconcile_and_collect_pending_locked(paths)?;
+    let mut index = load_index(paths)?;
+    let clean_sha = sha256.trim().to_ascii_lowercase();
+    let _record = reference_record_with_blob(paths, &mut index, &clean_sha)?;
+    let clean_tag = validate_pending_tag(paths, tag)?;
+    let path = pending_ref_path(paths, &clean_sha, &clean_tag)?;
+    if let Some(parent) = path.parent() {
+        ensure_dir(parent)?;
+    }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|err| CoreError::io("open pending reference lease", &path, &err))?;
+    match file.try_lock() {
+        Ok(()) => {
+            use std::io::Seek as _;
+            let payload = format!(
+                "pid={}\nsha256={clean_sha}\ntag={clean_tag}\n",
+                std::process::id()
+            );
+            drop(file.seek(SeekFrom::Start(0)));
+            drop(file.set_len(0));
+            drop(file.write_all(payload.as_bytes()));
+            drop(file.flush());
+            Ok(PendingReferenceLease {
+                file,
+                path,
+                sha256: clean_sha,
+                tag: clean_tag,
+            })
+        }
+        Err(fs::TryLockError::WouldBlock) => Err(CoreError::ArtifactReferenced {
+            sha256: clean_sha,
+            references: vec![format!("pending:{clean_tag}")],
+        }),
+        Err(fs::TryLockError::Error(err)) => {
+            Err(CoreError::io("lock pending reference lease", &path, &err))
+        }
+    }
+}
+
+/// Reconciles abandoned pending SDK reference leases under [`AppleStoreLock`], returning how
+/// many stale leases were cleared without removing any confirmed active references.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Io`] on lock or directory read failures.
+pub fn reconcile_pending_references(paths: &ToolboxPaths) -> Result<usize, CoreError> {
+    let _lock = AppleStoreLock::acquire(paths)?;
+    let (_, cleaned) = reconcile_and_collect_pending_locked(paths)?;
+    Ok(cleaned)
+}
+
+/// Lists active live pending references keyed by artifact SHA-256 hex digest.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Io`] on lock or directory read failures.
+pub fn active_pending_references(
+    paths: &ToolboxPaths,
+) -> Result<BTreeMap<String, Vec<String>>, CoreError> {
+    let _lock = AppleStoreLock::acquire(paths)?;
+    let (active, _) = reconcile_and_collect_pending_locked(paths)?;
+    Ok(active)
+}
+
 /// Removes an unreferenced Apple Artifact blob and updates `DATA/apple/index.json`.
 ///
 /// # Errors
@@ -1574,7 +1982,22 @@ pub fn remove_artifact(
     paths: &ToolboxPaths,
     hash_or_prefix: &str,
 ) -> Result<AppleArtifactRecord, CoreError> {
-    let _lock = AppleStoreLock::acquire(paths)?;
+    remove_artifact_with_wait(paths, hash_or_prefix, true)
+}
+
+/// Removes an unreferenced Apple Artifact blob with explicit store-lock blocking behavior.
+///
+/// # Errors
+///
+/// Refuses deletion with [`CoreError::ArtifactReferenced`] if any committed or live pending
+/// reference exists, or returns lock/lookup/IO errors.
+pub fn remove_artifact_with_wait(
+    paths: &ToolboxPaths,
+    hash_or_prefix: &str,
+    wait: bool,
+) -> Result<AppleArtifactRecord, CoreError> {
+    let _lock = AppleStoreLock::acquire_with_wait(paths, wait, None)?;
+    let (active_pending, _) = reconcile_and_collect_pending_locked(paths)?;
     let full_hash = resolve_artifact_hash(paths, hash_or_prefix)?;
     let mut index = load_index(paths)?;
     let Some(record) = index.artifacts.get(&full_hash).cloned() else {
@@ -1586,6 +2009,12 @@ pub fn remove_artifact(
         return Err(CoreError::ArtifactReferenced {
             sha256: full_hash,
             references: record.references,
+        });
+    }
+    if let Some(pending) = active_pending.get(&full_hash) {
+        return Err(CoreError::ArtifactReferenced {
+            sha256: full_hash,
+            references: pending.clone(),
         });
     }
 
@@ -1630,6 +2059,892 @@ fn encode_lower_hex(bytes: &[u8]) -> String {
         }
     }
     out
+}
+
+const FS_WALK_MAX_ENTRIES: usize = 65_536;
+const MANAGED_COMPONENTS: [ComponentId; 5] = [
+    ComponentId::Xtoolbox,
+    ComponentId::Xtool,
+    ComponentId::Swift,
+    ComponentId::Xsim,
+    ComponentId::Xdev,
+];
+
+/// Controls whether partial pruning or garbage collection previews changes or modifies disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleanupMode {
+    /// Scan and report eligible cleanups without creating or deleting any files.
+    DryRun,
+    /// Execute eligible deletions on disk while respecting advisory locks.
+    Apply,
+}
+
+/// Disk usage details for a single managed component under `DATA/tools` or `DATA/versions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComponentDiskUsage {
+    /// Component identifier (`xtoolbox`, `xtool`, `swift`, `xsim`, `xdev`).
+    pub component: ComponentId,
+    /// Total non-symlink bytes stored for this component.
+    pub bytes: u64,
+    /// Human-readable size formatted with [`format_bytes_human`].
+    pub human: String,
+    /// Active installed version pointer, if set.
+    pub active_version: Option<String>,
+    /// Count of committed version directories on disk.
+    pub version_count: usize,
+}
+
+/// Disk usage summary for `DATA/apple` content-addressed archives.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppleStoreDiskUsage {
+    /// Total bytes occupied under `DATA/apple`.
+    pub total_bytes: u64,
+    /// Human-readable total size under `DATA/apple`.
+    pub total_human: String,
+    /// Cumulative bytes of referenced archives (`references` non-empty).
+    pub referenced_bytes: u64,
+    /// Human-readable size of referenced archives.
+    pub referenced_human: String,
+    /// Count of referenced archives.
+    pub referenced_count: usize,
+    /// Cumulative bytes of unreferenced archives (`references` empty).
+    pub unreferenced_bytes: u64,
+    /// Human-readable size of unreferenced archives.
+    pub unreferenced_human: String,
+    /// Count of unreferenced archives.
+    pub unreferenced_count: usize,
+}
+
+/// Disk usage summary for `CACHE/downloads` staged and partial transfers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadsDiskUsage {
+    /// Total bytes under `CACHE/downloads`.
+    pub total_bytes: u64,
+    /// Human-readable size under `CACHE/downloads`.
+    pub total_human: String,
+    /// Bytes attributed to interrupted/partial transfers (`.part`, `.chunks.json`, staging dirs).
+    pub partial_bytes: u64,
+    /// Human-readable size of interrupted/partial transfers.
+    pub partial_human: String,
+    /// Count of partial staging items found under `CACHE/downloads`.
+    pub partial_count: usize,
+}
+
+/// Disk usage summary for `xsim` runtimes (`DATA/runtimes`) and state (`STATE/xsim`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct XsimDiskUsage {
+    /// Bytes used by prepared runtimes in `DATA/runtimes`.
+    pub runtimes_bytes: u64,
+    /// Human-readable size of `DATA/runtimes`.
+    pub runtimes_human: String,
+    /// Bytes used by `xsim` runtime state under `STATE/xsim`.
+    pub state_bytes: u64,
+    /// Human-readable size of `STATE/xsim`.
+    pub state_human: String,
+    /// Combined `runtimes_bytes + state_bytes`.
+    pub total_bytes: u64,
+    /// Human-readable combined `xsim` usage.
+    pub total_human: String,
+    /// Count of valid prepared iOS simulator runtimes discovered.
+    pub prepared_runtime_count: usize,
+}
+
+/// Full read-only disk usage breakdown across `XTOOLBOX_HOME`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskUsageReport {
+    /// Content-addressed Apple Artifact Store usage (`DATA/apple`).
+    pub apple_store: AppleStoreDiskUsage,
+    /// Sum of managed component sizes (`DATA/tools`, `DATA/versions`, `DATA/bin`).
+    pub components_total_bytes: u64,
+    /// Human-readable total size of managed components.
+    pub components_total_human: String,
+    /// Per-component storage breakdown.
+    pub components: Vec<ComponentDiskUsage>,
+    /// Resumable download staging usage (`CACHE/downloads`).
+    pub downloads: DownloadsDiskUsage,
+    /// Simulator runtimes and `xsim` state usage.
+    pub xsim: XsimDiskUsage,
+    /// Remaining logs and manifest caches (`STATE/logs`, `CACHE` outside downloads).
+    pub logs_and_caches_bytes: u64,
+    /// Human-readable size of remaining logs and caches.
+    pub logs_and_caches_human: String,
+    /// Sum of tracked `xtoolbox` storage categories in bytes.
+    pub total_used_bytes: u64,
+    /// Human-readable total `xtoolbox` disk consumption.
+    pub total_used_human: String,
+    /// Filesystem free bytes available at `DATA` (or nearest existing ancestor).
+    pub fs_available_bytes: u64,
+    /// Human-readable free space on the backing filesystem.
+    pub fs_available_human: String,
+    /// Total capacity of the backing filesystem in bytes.
+    pub fs_total_bytes: u64,
+    /// Human-readable capacity of the backing filesystem.
+    pub fs_total_human: String,
+}
+
+/// Single file or staging directory matched for cleanup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrunedEntry {
+    /// Filesystem path of the cleaned or previewed item.
+    pub path: PathBuf,
+    /// Category label (`partial_download`, `component_staging`, `apple_temp`, `cache_temp`).
+    pub category: String,
+    /// Bytes on disk attributed to this item.
+    pub bytes: u64,
+    /// Human-readable byte size.
+    pub human: String,
+    /// Human explanation for why cleanup targeted this entry.
+    pub reason: String,
+}
+
+/// Result of `xtoolbox apple prune --partials` (`--dry-run` or applied).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrunePartialsReport {
+    /// `true` when run in preview mode without deleting files.
+    pub dry_run: bool,
+    /// Count of partial staging directories/files deleted (or eligible under dry-run).
+    pub removed_count: usize,
+    /// Total reclaimed (or reclaimable) bytes.
+    pub reclaimed_bytes: u64,
+    /// Human-readable reclaimed (or reclaimable) bytes.
+    pub reclaimed_human: String,
+    /// Count of active transfers skipped because another process held a download lock.
+    pub skipped_active_count: usize,
+    /// Detailed entries targeted by this run.
+    pub entries: Vec<PrunedEntry>,
+}
+
+/// Result of `xtoolbox gc` (`--dry-run` or applied).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GarbageCollectReport {
+    /// `true` when run in preview mode without deleting files.
+    pub dry_run: bool,
+    /// Total count of cleaned (or eligible under dry-run) artifacts/caches/partials.
+    pub removed_count: usize,
+    /// Total reclaimed (or reclaimable) bytes.
+    pub reclaimed_bytes: u64,
+    /// Human-readable reclaimed (or reclaimable) bytes.
+    pub reclaimed_human: String,
+    /// Count of stale unlocked pending SDK leases reconciled.
+    pub reconciled_pending_refs: usize,
+    /// Count of active operations skipped because an exclusive advisory lock was held.
+    pub skipped_active_count: usize,
+    /// Count of indexed unreferenced Apple Store archives preserved on disk.
+    pub unreferenced_apple_count: usize,
+    /// Cumulative bytes of preserved unreferenced Apple Store archives.
+    pub unreferenced_apple_bytes: u64,
+    /// Human-readable size of preserved unreferenced Apple Store archives.
+    pub unreferenced_apple_human: String,
+    /// Detailed cleanup entries targeted by this run.
+    pub entries: Vec<PrunedEntry>,
+}
+
+/// Computes a bounded read-only [`DiskUsageReport`] across `paths`.
+///
+/// # Errors
+///
+/// Returns [`CoreError`] if an existing store index is corrupt or `statvfs` fails on the backing filesystem.
+pub fn disk_usage_report(paths: &ToolboxPaths) -> Result<DiskUsageReport, CoreError> {
+    let apple_store = measure_apple_store_usage(paths)?;
+    let (components, components_total_bytes) = measure_components_usage(paths);
+    let downloads = measure_downloads_usage(paths);
+    let xsim = measure_xsim_usage(paths);
+    let logs_bytes = dir_size_no_symlinks(&paths.logs_dir());
+    let cache_total = dir_size_no_symlinks(paths.cache_dir());
+    let cache_other = cache_total.saturating_sub(downloads.total_bytes);
+    let logs_and_caches_bytes = logs_bytes.saturating_add(cache_other);
+    let total_used_bytes = apple_store
+        .total_bytes
+        .saturating_add(components_total_bytes)
+        .saturating_add(downloads.total_bytes)
+        .saturating_add(xsim.total_bytes)
+        .saturating_add(logs_and_caches_bytes);
+    let fs_stats = disk_space_stats_bytes(paths.data_dir())?;
+    Ok(DiskUsageReport {
+        apple_store,
+        components_total_bytes,
+        components_total_human: format_bytes_human(components_total_bytes),
+        components,
+        downloads,
+        xsim,
+        logs_and_caches_bytes,
+        logs_and_caches_human: format_bytes_human(logs_and_caches_bytes),
+        total_used_bytes,
+        total_used_human: format_bytes_human(total_used_bytes),
+        fs_available_bytes: fs_stats.available_bytes,
+        fs_available_human: format_bytes_human(fs_stats.available_bytes),
+        fs_total_bytes: fs_stats.total_bytes,
+        fs_total_human: format_bytes_human(fs_stats.total_bytes),
+    })
+}
+
+/// Safely scans or removes uncontended partial transfers under `CACHE/downloads`.
+///
+/// Active transfers holding `STATE/locks/catalog/<fp>` or `<dir>/download.lock` are skipped.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Io`] on unexpected filesystem deletion errors.
+pub fn prune_apple_partials(
+    paths: &ToolboxPaths,
+    mode: CleanupMode,
+) -> Result<PrunePartialsReport, CoreError> {
+    let mut entries = Vec::new();
+    let mut skipped_active_count = 0usize;
+    let mut reclaimed_bytes = 0u64;
+    collect_and_prune_downloads(
+        paths,
+        mode,
+        &mut entries,
+        &mut reclaimed_bytes,
+        &mut skipped_active_count,
+    )?;
+    Ok(PrunePartialsReport {
+        dry_run: mode == CleanupMode::DryRun,
+        removed_count: entries.len(),
+        reclaimed_bytes,
+        reclaimed_human: format_bytes_human(reclaimed_bytes),
+        skipped_active_count,
+        entries,
+    })
+}
+
+/// Safely reconciles abandoned pending refs and removes uncontended `.part` transfers and stale
+/// staging/cache artifacts without deleting active versions, pins, or indexed Apple archives.
+///
+/// # Errors
+///
+/// Returns [`CoreError`] when `--no-wait` encounters a held store lock (`wait == false`), an index
+/// is unreadable, or a filesystem deletion fails.
+pub fn run_garbage_collect(
+    paths: &ToolboxPaths,
+    mode: CleanupMode,
+    wait: bool,
+    stderr: Option<&mut dyn Write>,
+) -> Result<GarbageCollectReport, CoreError> {
+    let apple_usage = measure_apple_store_usage(paths)?;
+    let _store_guard = acquire_optional_store_guard(paths, mode, wait, stderr)?;
+    let mut entries = Vec::new();
+    let mut reclaimed_bytes = 0u64;
+    let mut skipped_active_count = 0usize;
+
+    let reconciled_pending_refs = reconcile_pending_for_gc(paths, mode)?;
+    collect_and_prune_downloads(
+        paths,
+        mode,
+        &mut entries,
+        &mut reclaimed_bytes,
+        &mut skipped_active_count,
+    )?;
+    collect_and_prune_apple_temps(paths, mode, &mut entries, &mut reclaimed_bytes)?;
+    collect_and_prune_component_staging(
+        paths,
+        mode,
+        &mut entries,
+        &mut reclaimed_bytes,
+        &mut skipped_active_count,
+    )?;
+    collect_and_prune_cache_temps(paths, mode, &mut entries, &mut reclaimed_bytes)?;
+
+    Ok(GarbageCollectReport {
+        dry_run: mode == CleanupMode::DryRun,
+        removed_count: entries.len(),
+        reclaimed_bytes,
+        reclaimed_human: format_bytes_human(reclaimed_bytes),
+        reconciled_pending_refs,
+        skipped_active_count,
+        unreferenced_apple_count: apple_usage.unreferenced_count,
+        unreferenced_apple_bytes: apple_usage.unreferenced_bytes,
+        unreferenced_apple_human: apple_usage.unreferenced_human,
+        entries,
+    })
+}
+
+fn dir_size_no_symlinks(root: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut seen_entries = 0usize;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(meta) = fs::symlink_metadata(&current) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_file() {
+            total = total.saturating_add(meta.len());
+            continue;
+        }
+        if !meta.is_dir() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if seen_entries >= FS_WALK_MAX_ENTRIES {
+                return total;
+            }
+            seen_entries = seen_entries.saturating_add(1);
+            stack.push(entry.path());
+        }
+    }
+    total
+}
+
+fn load_index_optional(paths: &ToolboxPaths) -> Result<AppleArtifactIndex, CoreError> {
+    if !paths.apple_index_path().exists() {
+        return Ok(AppleArtifactIndex::default());
+    }
+    load_index(paths)
+}
+
+fn measure_apple_store_usage(paths: &ToolboxPaths) -> Result<AppleStoreDiskUsage, CoreError> {
+    let index = load_index_optional(paths)?;
+    let total_bytes = dir_size_no_symlinks(&paths.apple_store_dir());
+    let mut referenced_bytes = 0u64;
+    let mut referenced_count = 0usize;
+    let mut unreferenced_bytes = 0u64;
+    let mut unreferenced_count = 0usize;
+    for rec in index.artifacts.values() {
+        if rec.references.is_empty() {
+            unreferenced_bytes = unreferenced_bytes.saturating_add(rec.bytes);
+            unreferenced_count = unreferenced_count.saturating_add(1);
+        } else {
+            referenced_bytes = referenced_bytes.saturating_add(rec.bytes);
+            referenced_count = referenced_count.saturating_add(1);
+        }
+    }
+    Ok(AppleStoreDiskUsage {
+        total_bytes,
+        total_human: format_bytes_human(total_bytes),
+        referenced_bytes,
+        referenced_human: format_bytes_human(referenced_bytes),
+        referenced_count,
+        unreferenced_bytes,
+        unreferenced_human: format_bytes_human(unreferenced_bytes),
+        unreferenced_count,
+    })
+}
+
+fn measure_components_usage(paths: &ToolboxPaths) -> (Vec<ComponentDiskUsage>, u64) {
+    let store = ComponentStore::new(paths);
+    let mut entries = Vec::with_capacity(MANAGED_COMPONENTS.len());
+    let mut total = dir_size_no_symlinks(&paths.bin_dir());
+    for component in MANAGED_COMPONENTS {
+        let dir = paths.component_dir(component);
+        let bytes = dir_size_no_symlinks(&dir);
+        total = total.saturating_add(bytes);
+        let active_version = store.active_version(component).ok().flatten();
+        let version_count = count_component_version_dirs(&dir);
+        entries.push(ComponentDiskUsage {
+            component,
+            bytes,
+            human: format_bytes_human(bytes),
+            active_version,
+            version_count,
+        });
+    }
+    (entries, total)
+}
+
+fn count_component_version_dirs(dir: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .take(256)
+        .flatten()
+        .filter(|entry| {
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                return false;
+            };
+            if name.starts_with('.') || matches!(name.as_str(), "home" | "bin") {
+                return false;
+            }
+            entry
+                .path()
+                .symlink_metadata()
+                .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+        })
+        .count()
+}
+
+fn measure_downloads_usage(paths: &ToolboxPaths) -> DownloadsDiskUsage {
+    let dir = paths.downloads_dir();
+    let total_bytes = dir_size_no_symlinks(&dir);
+    let mut partial_bytes = 0u64;
+    let mut partial_count = 0usize;
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.take(512).flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() || is_stray_download_file(&entry.file_name()) {
+                partial_count = partial_count.saturating_add(1);
+                partial_bytes = partial_bytes.saturating_add(dir_size_no_symlinks(&path));
+            }
+        }
+    }
+    DownloadsDiskUsage {
+        total_bytes,
+        total_human: format_bytes_human(total_bytes),
+        partial_bytes,
+        partial_human: format_bytes_human(partial_bytes),
+        partial_count,
+    }
+}
+
+fn measure_xsim_usage(paths: &ToolboxPaths) -> XsimDiskUsage {
+    let runtimes_bytes = dir_size_no_symlinks(&paths.runtimes_dir());
+    let state_bytes = dir_size_no_symlinks(&paths.state_dir().join("xsim"));
+    let total_bytes = runtimes_bytes.saturating_add(state_bytes);
+    let prepared_runtime_count = discover_ios_runtimes(paths).map_or(0, |rts| rts.len());
+    XsimDiskUsage {
+        runtimes_bytes,
+        runtimes_human: format_bytes_human(runtimes_bytes),
+        state_bytes,
+        state_human: format_bytes_human(state_bytes),
+        total_bytes,
+        total_human: format_bytes_human(total_bytes),
+        prepared_runtime_count,
+    }
+}
+
+fn is_stray_download_file(name: &std::ffi::OsStr) -> bool {
+    let Some(text) = name.to_str() else {
+        return false;
+    };
+    let is_part = Path::new(text)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("part"));
+    is_part || text.ends_with(".chunks.json") || text.starts_with(".tmp")
+}
+
+enum LockProbe {
+    Unlocked(Option<File>),
+    Contended,
+}
+
+fn try_lock_existing_nonblocking(lock_path: &Path) -> Result<LockProbe, CoreError> {
+    let Ok(meta) = fs::symlink_metadata(lock_path) else {
+        return Ok(LockProbe::Unlocked(None));
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Ok(LockProbe::Unlocked(None));
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .map_err(|err| CoreError::io("open download lock", lock_path, &err))?;
+    match file.try_lock() {
+        Ok(()) => Ok(LockProbe::Unlocked(Some(file))),
+        Err(fs::TryLockError::WouldBlock) => Ok(LockProbe::Contended),
+        Err(fs::TryLockError::Error(err)) => {
+            Err(CoreError::io("try_lock download lock", lock_path, &err))
+        }
+    }
+}
+
+fn try_lock_create_nonblocking(lock_path: &Path) -> Result<Option<File>, CoreError> {
+    if let Some(parent) = lock_path.parent() {
+        ensure_dir(parent)?;
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)
+        .map_err(|err| CoreError::io("open lock file", lock_path, &err))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(err)) => {
+            Err(CoreError::io("try_lock lock file", lock_path, &err))
+        }
+    }
+}
+
+fn acquire_optional_store_guard(
+    paths: &ToolboxPaths,
+    mode: CleanupMode,
+    wait: bool,
+    stderr: Option<&mut dyn Write>,
+) -> Result<Option<AppleStoreLock>, CoreError> {
+    if mode == CleanupMode::Apply {
+        return Ok(Some(AppleStoreLock::acquire_with_wait(
+            paths, wait, stderr,
+        )?));
+    }
+    let lock_path = paths.locks_dir().join("apple-store.lock");
+    if matches!(
+        try_lock_existing_nonblocking(&lock_path)?,
+        LockProbe::Contended
+    ) && !wait
+    {
+        let holder = read_lock_holder(&lock_path);
+        return Err(CoreError::Io {
+            operation: "acquire apple store lock",
+            message: format_lock_held_error(&lock_path, &holder),
+            path: lock_path,
+        });
+    }
+    Ok(None)
+}
+
+fn reconcile_pending_for_gc(paths: &ToolboxPaths, mode: CleanupMode) -> Result<usize, CoreError> {
+    if mode == CleanupMode::Apply {
+        let (_, cleaned) = reconcile_and_collect_pending_locked(paths)?;
+        return Ok(cleaned);
+    }
+    let dir = pending_refs_dir(paths);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Ok(0);
+    };
+    let mut stale = 0usize;
+    for entry in entries.take(512).flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("lock") {
+            continue;
+        }
+        if let LockProbe::Unlocked(Some(file)) = try_lock_existing_nonblocking(&path)? {
+            drop(file.unlock());
+            stale = stale.saturating_add(1);
+        }
+    }
+    Ok(stale)
+}
+
+fn collect_and_prune_downloads(
+    paths: &ToolboxPaths,
+    mode: CleanupMode,
+    entries: &mut Vec<PrunedEntry>,
+    reclaimed_bytes: &mut u64,
+    skipped_active: &mut usize,
+) -> Result<(), CoreError> {
+    let dir = paths.downloads_dir();
+    let Ok(read_dir) = fs::read_dir(&dir) else {
+        return Ok(());
+    };
+    for item in read_dir.take(512).flatten() {
+        let path = item.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            prune_download_subdir(
+                paths,
+                &item.file_name(),
+                &path,
+                mode,
+                entries,
+                reclaimed_bytes,
+                skipped_active,
+            )?;
+        } else if meta.is_file() && is_stray_download_file(&item.file_name()) {
+            record_and_remove_file(
+                &path,
+                meta.len(),
+                "partial_download",
+                "stray partial transfer file",
+                mode,
+                entries,
+                reclaimed_bytes,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn prune_download_subdir(
+    paths: &ToolboxPaths,
+    dir_os: &std::ffi::OsStr,
+    subdir: &Path,
+    mode: CleanupMode,
+    entries: &mut Vec<PrunedEntry>,
+    reclaimed_bytes: &mut u64,
+    skipped_active: &mut usize,
+) -> Result<(), CoreError> {
+    let Some(dir_name) = dir_os.to_str() else {
+        return Ok(());
+    };
+    let catalog_lock_path = paths.locks_dir().join("catalog").join(dir_name);
+    let inner_lock_path = subdir.join("download.lock");
+    let _outer = match mode {
+        CleanupMode::DryRun => match try_lock_existing_nonblocking(&catalog_lock_path)? {
+            LockProbe::Unlocked(file) => file,
+            LockProbe::Contended => {
+                *skipped_active = skipped_active.saturating_add(1);
+                return Ok(());
+            }
+        },
+        CleanupMode::Apply => {
+            if let Some(file) = try_lock_create_nonblocking(&catalog_lock_path)? {
+                Some(file)
+            } else {
+                *skipped_active = skipped_active.saturating_add(1);
+                return Ok(());
+            }
+        }
+    };
+    let inner = match try_lock_existing_nonblocking(&inner_lock_path)? {
+        LockProbe::Unlocked(file) => file,
+        LockProbe::Contended => {
+            *skipped_active = skipped_active.saturating_add(1);
+            return Ok(());
+        }
+    };
+    drop(inner);
+    let bytes = dir_size_no_symlinks(subdir);
+    record_and_remove_dir(
+        subdir,
+        bytes,
+        "partial_download",
+        "abandoned partial download staging directory",
+        mode,
+        entries,
+        reclaimed_bytes,
+    )
+}
+
+fn collect_and_prune_apple_temps(
+    paths: &ToolboxPaths,
+    mode: CleanupMode,
+    entries: &mut Vec<PrunedEntry>,
+    reclaimed_bytes: &mut u64,
+) -> Result<(), CoreError> {
+    let blobs_dir = paths.apple_blobs_dir();
+    let index = load_index_optional(paths)?;
+    let indexed: BTreeSet<&str> = index.artifacts.keys().map(String::as_str).collect();
+    if let Ok(read_dir) = fs::read_dir(&blobs_dir) {
+        for item in read_dir.take(1024).flatten() {
+            let path = item.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            let Some(name) = item.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name.starts_with(".tmp") || !indexed.contains(name.as_str()) {
+                let reason = if name.starts_with(".tmp") {
+                    "abandoned temporary Apple Store file"
+                } else {
+                    "unindexed orphan blob not present in Apple Store index"
+                };
+                record_and_remove_file(
+                    &path,
+                    meta.len(),
+                    "apple_temp",
+                    reason,
+                    mode,
+                    entries,
+                    reclaimed_bytes,
+                )?;
+            }
+        }
+    }
+    collect_top_tmp_files(
+        &paths.apple_store_dir(),
+        "apple_temp",
+        mode,
+        entries,
+        reclaimed_bytes,
+    )
+}
+
+fn collect_and_prune_component_staging(
+    paths: &ToolboxPaths,
+    mode: CleanupMode,
+    entries: &mut Vec<PrunedEntry>,
+    reclaimed_bytes: &mut u64,
+    skipped_active: &mut usize,
+) -> Result<(), CoreError> {
+    for component in MANAGED_COMPONENTS {
+        let dir = paths.component_dir(component);
+        if !dir.is_dir() {
+            continue;
+        }
+        let lock_guard = match mode {
+            CleanupMode::DryRun => {
+                let path = paths
+                    .locks_dir()
+                    .join(format!("{}.lock", component.as_str()));
+                if matches!(try_lock_existing_nonblocking(&path)?, LockProbe::Contended) {
+                    *skipped_active = skipped_active.saturating_add(1);
+                    continue;
+                }
+                None
+            }
+            CleanupMode::Apply => match ComponentLock::try_acquire(paths, component) {
+                Ok(guard) => Some(guard),
+                Err(CoreError::LockContended { .. }) => {
+                    *skipped_active = skipped_active.saturating_add(1);
+                    continue;
+                }
+                Err(err) => return Err(err),
+            },
+        };
+        prune_component_dir_staging(&dir, mode, entries, reclaimed_bytes)?;
+        drop(lock_guard);
+    }
+    Ok(())
+}
+
+fn prune_component_dir_staging(
+    dir: &Path,
+    mode: CleanupMode,
+    entries: &mut Vec<PrunedEntry>,
+    reclaimed_bytes: &mut u64,
+) -> Result<(), CoreError> {
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for item in read_dir.take(512).flatten() {
+        let path = item.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let Some(name) = item.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if meta.is_dir() && (name.starts_with(".staging-") || name.starts_with(".trash-")) {
+            let bytes = dir_size_no_symlinks(&path);
+            record_and_remove_dir(
+                &path,
+                bytes,
+                "component_staging",
+                "abandoned component staging directory",
+                mode,
+                entries,
+                reclaimed_bytes,
+            )?;
+        } else if meta.is_file() && name.starts_with(".tmp") {
+            record_and_remove_file(
+                &path,
+                meta.len(),
+                "component_staging",
+                "abandoned temporary component file",
+                mode,
+                entries,
+                reclaimed_bytes,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn collect_and_prune_cache_temps(
+    paths: &ToolboxPaths,
+    mode: CleanupMode,
+    entries: &mut Vec<PrunedEntry>,
+    reclaimed_bytes: &mut u64,
+) -> Result<(), CoreError> {
+    collect_top_tmp_files(
+        paths.cache_dir(),
+        "cache_temp",
+        mode,
+        entries,
+        reclaimed_bytes,
+    )
+}
+
+fn collect_top_tmp_files(
+    dir: &Path,
+    category: &str,
+    mode: CleanupMode,
+    entries: &mut Vec<PrunedEntry>,
+    reclaimed_bytes: &mut u64,
+) -> Result<(), CoreError> {
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for item in read_dir.take(512).flatten() {
+        let path = item.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        if item
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(".tmp"))
+        {
+            record_and_remove_file(
+                &path,
+                meta.len(),
+                category,
+                "abandoned temporary file",
+                mode,
+                entries,
+                reclaimed_bytes,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn record_and_remove_file(
+    path: &Path,
+    bytes: u64,
+    category: &str,
+    reason: &str,
+    mode: CleanupMode,
+    entries: &mut Vec<PrunedEntry>,
+    reclaimed_bytes: &mut u64,
+) -> Result<(), CoreError> {
+    if mode == CleanupMode::Apply {
+        fs::remove_file(path).map_err(|err| CoreError::io("remove stale file", path, &err))?;
+    }
+    *reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
+    entries.push(PrunedEntry {
+        path: path.to_path_buf(),
+        category: category.to_owned(),
+        bytes,
+        human: format_bytes_human(bytes),
+        reason: reason.to_owned(),
+    });
+    Ok(())
+}
+
+fn record_and_remove_dir(
+    path: &Path,
+    bytes: u64,
+    category: &str,
+    reason: &str,
+    mode: CleanupMode,
+    entries: &mut Vec<PrunedEntry>,
+    reclaimed_bytes: &mut u64,
+) -> Result<(), CoreError> {
+    if mode == CleanupMode::Apply {
+        fs::remove_dir_all(path)
+            .map_err(|err| CoreError::io("remove stale directory", path, &err))?;
+    }
+    *reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
+    entries.push(PrunedEntry {
+        path: path.to_path_buf(),
+        category: category.to_owned(),
+        bytes,
+        human: format_bytes_human(bytes),
+        reason: reason.to_owned(),
+    });
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2006,5 +3321,145 @@ mod tests {
         assert!(stats.total_bytes >= stats.available_bytes);
         assert!(avail > 0);
         assert!(stats.total_bytes >= avail);
+    }
+
+    #[test]
+    fn apple_store_lock_emits_pid_notice_on_contention_and_no_wait_fails() {
+        let (_dir, paths) = make_paths();
+        let lock = AppleStoreLock::acquire(&paths).unwrap();
+
+        let busy = AppleStoreLock::acquire_with_wait(&paths, false, None).unwrap_err();
+        assert!(busy.to_string().contains(&std::process::id().to_string()));
+
+        let lock_path = lock.path().to_path_buf();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            drop(lock);
+        });
+
+        let mut stderr = Vec::new();
+        let reacquired =
+            AppleStoreLock::acquire_with_wait(&paths, true, Some(&mut stderr)).unwrap();
+        handle.join().unwrap();
+        let notice = String::from_utf8(stderr).unwrap();
+        assert!(notice.contains("waiting for lock"));
+        assert!(notice.contains(&lock_path.display().to_string()));
+        assert!(notice.contains(&format!("(held by PID {})...", std::process::id())));
+        drop(reacquired);
+    }
+
+    #[test]
+    fn pending_sdk_reference_blocks_while_live_and_reconciles_after_crash_without_dropping_confirmed()
+     {
+        let (dir, paths) = make_paths();
+        let confirmed_src = dir.path().join("Xcode_16.2.xip");
+        let pending_src = dir.path().join("Xcode_16.3.xip");
+        fs::write(&confirmed_src, build_synthetic_xip("16.2", b"confirmed")).unwrap();
+        fs::write(&pending_src, build_synthetic_xip("16.3", b"pending")).unwrap();
+
+        let opts = ImportOptions {
+            copy: true,
+            disk_space_floor_bytes: 1_024,
+            ..ImportOptions::default()
+        };
+        let confirmed = import_artifact(&paths, &confirmed_src, &opts).unwrap();
+        let interrupted = import_artifact(&paths, &pending_src, &opts).unwrap();
+        add_reference(&paths, &confirmed.record.sha256, "xtool-sdk-16.2").unwrap();
+
+        // Live pending lease blocks concurrent deletion.
+        let lease =
+            acquire_pending_reference(&paths, &interrupted.record.sha256, "xtool-sdk").unwrap();
+        let active = active_pending_references(&paths).unwrap();
+        assert_eq!(
+            active.get(&interrupted.record.sha256),
+            Some(&vec![String::from("pending:xtool-sdk")])
+        );
+        assert!(matches!(
+            remove_artifact(&paths, &interrupted.record.sha256),
+            Err(CoreError::ArtifactReferenced { .. })
+        ));
+        let lease_path = lease.path().to_path_buf();
+        drop(lease);
+        assert!(!lease_path.exists());
+
+        // Simulate an interrupted Ctrl-C / SIGKILL that left an unlocked stale marker on disk.
+        let stale_path =
+            pending_refs_dir(&paths).join(format!("{}-xtool-sdk.lock", interrupted.record.sha256));
+        ensure_dir(&pending_refs_dir(&paths)).unwrap();
+        fs::write(
+            &stale_path,
+            format!(
+                "pid=999999\nsha256={}\ntag=xtool-sdk\n",
+                interrupted.record.sha256
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(reconcile_pending_references(&paths).unwrap(), 1);
+        assert!(!stale_path.exists());
+        // Interrupted XIP can be removed safely, while confirmed active SDK stays protected.
+        let removed = remove_artifact(&paths, &interrupted.record.sha256).unwrap();
+        assert_eq!(removed.sha256, interrupted.record.sha256);
+        assert!(matches!(
+            remove_artifact(&paths, &confirmed.record.sha256),
+            Err(CoreError::ArtifactReferenced { .. })
+        ));
+    }
+
+    #[test]
+    fn disk_report_prune_partials_and_gc_preserve_active_and_locked_state() {
+        let (dir, paths) = make_paths();
+        let locked_fp = "aaaa1111bbbb2222";
+        let abandoned_fp = "cccc3333dddd4444";
+        let locked_dir = paths.downloads_dir().join(locked_fp);
+        let abandoned_dir = paths.downloads_dir().join(abandoned_fp);
+        ensure_dir(&locked_dir).unwrap();
+        ensure_dir(&abandoned_dir).unwrap();
+        fs::write(locked_dir.join("Xcode.xip.part"), vec![1u8; 4_096]).unwrap();
+        fs::write(abandoned_dir.join("Runtime.dmg.part"), vec![2u8; 8_192]).unwrap();
+
+        let catalog_lock = paths.locks_dir().join("catalog").join(locked_fp);
+        ensure_dir(catalog_lock.parent().unwrap()).unwrap();
+        let _active_guard = try_lock_create_nonblocking(&catalog_lock).unwrap().unwrap();
+
+        // Seed an indexed artifact and a stale staging directory in xtool component storage.
+        let src_dmg = dir.path().join("iOS_26.5.dmg");
+        fs::write(&src_dmg, build_synthetic_dmg("26.5", b"disk-dmg")).unwrap();
+        let imported = import_artifact(
+            &paths,
+            &src_dmg,
+            &ImportOptions {
+                copy: true,
+                disk_space_floor_bytes: 1_024,
+                ..ImportOptions::default()
+            },
+        )
+        .unwrap();
+        let staging = paths
+            .component_staging_dir(ComponentId::Xtool, "1.0.0", 99, 1)
+            .unwrap();
+        ensure_dir(&staging).unwrap();
+        fs::write(staging.join("partial-bin"), vec![3u8; 2_048]).unwrap();
+
+        let usage = disk_usage_report(&paths).unwrap();
+        assert_eq!(usage.downloads.partial_count, 2);
+        assert!(usage.apple_store.unreferenced_bytes >= imported.record.bytes);
+
+        let dry = prune_apple_partials(&paths, CleanupMode::DryRun).unwrap();
+        assert!(dry.dry_run);
+        assert_eq!(dry.removed_count, 1);
+        assert_eq!(dry.skipped_active_count, 1);
+        assert!(abandoned_dir.exists() && locked_dir.exists());
+
+        let pruned = prune_apple_partials(&paths, CleanupMode::Apply).unwrap();
+        assert_eq!(pruned.removed_count, 1);
+        assert_eq!(pruned.skipped_active_count, 1);
+        assert!(!abandoned_dir.exists());
+        assert!(locked_dir.exists());
+
+        let gc = run_garbage_collect(&paths, CleanupMode::Apply, true, None).unwrap();
+        assert_eq!(gc.skipped_active_count, 1);
+        assert!(!staging.exists());
+        assert!(blob_path_for(&paths, &imported.record.sha256).is_file());
     }
 }

@@ -461,4 +461,230 @@ test "$1" = sdk && test "$2" = install && test -f "$3" && test -n "$SWIFTLY_HOME
                 .contains("xtool-sdk")
         );
     }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn cli_doctor_human_prints_indented_details_and_xdev_and_runtime_warn() {
+        let dir = TempDir::new().unwrap();
+        let tb_home = dir.path().join("tb");
+        let fake_home = dir.path().join("home");
+        fs::create_dir_all(&fake_home).unwrap();
+
+        let out = run_cli_isolated(&tb_home, &fake_home, &["doctor"]);
+        assert!(out.status.success());
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(stdout.contains("xdev=not installed"));
+        assert!(stdout.contains("GiB") || stdout.contains("MiB"));
+        assert!(stdout.contains("[WARN] xsim_runtime"));
+        assert!(stdout.contains("\n  -> "));
+        assert!(stdout.contains("xtoolbox simctl runtime add <dmg>"));
+
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(tb_home.clone()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        let nested_rt = paths.runtimes_dir().join("ios/26.5");
+        fs::create_dir_all(&nested_rt).unwrap();
+        fs::write(
+            nested_rt.join("prepared-manifest.json"),
+            r#"{"runtime_version":"26.5","runtime_build":"23F77"}"#,
+        )
+        .unwrap();
+        let nested_out = run_cli_isolated(&tb_home, &fake_home, &["doctor"]);
+        let nested_stdout = String::from_utf8(nested_out.stdout).unwrap();
+        assert!(nested_stdout.contains("prepared_runtimes=1"));
+    }
+
+    #[test]
+    fn cli_apple_import_prints_next_step_and_install_sdk_failure_guides_user() {
+        use xtoolbox_core::manifest::ComponentId;
+
+        let dir = TempDir::new().unwrap();
+        let tb_home = dir.path().join("tb");
+        let fake_home = dir.path().join("home");
+        fs::create_dir_all(&fake_home).unwrap();
+
+        let xip = dir.path().join("Xcode_16.2.xip");
+        let dmg = dir.path().join("iOS_26.5_Simulator_Runtime.dmg");
+        fs::write(&xip, synthetic_xip("16.2", b"xip-progress")).unwrap();
+        fs::write(&dmg, synthetic_dmg("26.5", b"dmg-progress")).unwrap();
+
+        let xip_out = run_cli_isolated(
+            &tb_home,
+            &fake_home,
+            &["apple", "import", xip.to_str().unwrap(), "--copy"],
+        );
+        assert!(xip_out.status.success());
+        let xip_stdout = String::from_utf8(xip_out.stdout).unwrap();
+        assert!(xip_stdout.contains("xtoolbox apple install-sdk "));
+
+        let dmg_out = run_cli_isolated(
+            &tb_home,
+            &fake_home,
+            &["apple", "import", dmg.to_str().unwrap(), "--copy"],
+        );
+        assert!(dmg_out.status.success());
+        let dmg_stdout = String::from_utf8(dmg_out.stdout).unwrap();
+        assert!(dmg_stdout.contains("xtoolbox simctl runtime add "));
+
+        let miss_tb = dir.path().join("empty_tb");
+        let miss_paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(miss_tb.clone()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        let ver_dir = miss_paths
+            .component_version_dir(ComponentId::Xtool, "1.2.3")
+            .unwrap();
+        fs::create_dir_all(&ver_dir).unwrap();
+        fs::write(
+            miss_paths.component_active_path(ComponentId::Xtool),
+            r#"{"version":"1.2.3"}"#,
+        )
+        .unwrap();
+        mock_executable(&ver_dir.join("xtool"), "#!/bin/sh\nexit 0\n");
+
+        let missing = run_cli_isolated(&miss_tb, &fake_home, &["apple", "install-sdk"]);
+        assert!(!missing.status.success());
+        let stderr = String::from_utf8(missing.stderr).unwrap();
+        assert!(stderr.contains("xtoolbox apple download --kind xcode"));
+        assert!(stderr.contains("xtoolbox apple import"));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn cli_setup_wires_shell_rc_files_and_apple_account_config_fallback() {
+        use xtoolbox_core::config::ToolboxConfig;
+
+        let dir = TempDir::new().unwrap();
+        let tb_home = dir.path().join("tb");
+        let fake_home = dir.path().join("home");
+        fs::create_dir_all(&fake_home).unwrap();
+
+        let setup_out = run_cli_isolated(&tb_home, &fake_home, &["setup", "--from-installer"]);
+        assert!(
+            setup_out.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&setup_out.stderr)
+        );
+        let bashrc = fs::read_to_string(fake_home.join(".bashrc")).unwrap();
+        let zshrc = fs::read_to_string(fake_home.join(".zshrc")).unwrap();
+        let fishrc = fs::read_to_string(fake_home.join(".config/fish/config.fish")).unwrap();
+        assert!(
+            bashrc.contains("# >>> xtoolbox env >>>") && bashrc.contains("completions/xtoolbox")
+        );
+        assert!(
+            zshrc.contains("# >>> xtoolbox env >>>") && zshrc.contains("autoload -Uz compinit")
+        );
+        assert!(fishrc.contains("fish_complete_path") && fishrc.contains("xtoolbox.fish"));
+
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(tb_home.clone()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        ToolboxConfig::set_apple_account(&paths, Some("persisted@example.test")).unwrap();
+        let status_out = run_cli_isolated(&tb_home, &fake_home, &["apple", "status", "--json"]);
+        assert!(status_out.status.success());
+        let status_json: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
+        assert_eq!(status_json["account"], "persisted@example.test");
+    }
+
+    #[test]
+    fn cli_disk_status_disk_apple_prune_partials_and_gc_safety() {
+        use std::path::PathBuf;
+        use xtoolbox_core::manifest::ComponentId;
+
+        let dir = TempDir::new().unwrap();
+        let tb_home = dir.path().join("tb");
+        let fake_home = dir.path().join("home");
+        fs::create_dir_all(&fake_home).unwrap();
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(tb_home.clone()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        let partial_dir = paths.downloads_dir().join("deadbeef12345678");
+        fs::create_dir_all(&partial_dir).unwrap();
+        fs::write(partial_dir.join("iOS_26.5.dmg.part"), vec![9u8; 4_096]).unwrap();
+
+        let staging = paths
+            .component_staging_dir(ComponentId::Xtool, "1.22.2", 42, 7)
+            .unwrap();
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("tmp-payload"), vec![4u8; 2_048]).unwrap();
+
+        let xip = dir.path().join("Xcode_16.2.xip");
+        fs::write(&xip, synthetic_xip("16.2", b"keep-me")).unwrap();
+        let imported = successful_json(run_cli_isolated(
+            &tb_home,
+            &fake_home,
+            &["apple", "import", xip.to_str().unwrap(), "--copy", "--json"],
+        ));
+        let keep_blob = PathBuf::from(imported["blob_path"].as_str().unwrap());
+
+        let disk_human = run_cli_isolated(&tb_home, &fake_home, &["disk"]);
+        assert!(disk_human.status.success());
+        let disk_txt = String::from_utf8(disk_human.stdout).unwrap();
+        assert!(disk_txt.contains("apple store:") && disk_txt.contains("downloads:"));
+        assert!(disk_txt.contains("xsim:"));
+
+        let status_disk = successful_json(run_cli_isolated(
+            &tb_home,
+            &fake_home,
+            &["status", "--disk", "--json"],
+        ));
+        assert!(
+            status_disk["disk"]["downloads"]["partial_count"]
+                .as_u64()
+                .unwrap()
+                >= 1
+        );
+        verify_prune_and_gc_safety(&tb_home, &fake_home, &partial_dir, &staging, &keep_blob);
+    }
+
+    fn verify_prune_and_gc_safety(
+        tb_home: &Path,
+        fake_home: &Path,
+        partial_dir: &Path,
+        staging: &Path,
+        keep_blob: &Path,
+    ) {
+        let refused = run_cli_isolated(tb_home, fake_home, &["apple", "prune", "--partials"]);
+        assert!(!refused.status.success());
+        assert!(partial_dir.exists());
+
+        let dry_prune = successful_json(run_cli_isolated(
+            tb_home,
+            fake_home,
+            &["apple", "prune", "--partials", "--dry-run", "--json"],
+        ));
+        assert_eq!(dry_prune["dry_run"], true);
+        assert_eq!(dry_prune["removed_count"], 1);
+        assert!(partial_dir.exists());
+
+        let applied_prune = successful_json(run_cli_isolated(
+            tb_home,
+            fake_home,
+            &["apple", "prune", "--partials", "--yes", "--json"],
+        ));
+        assert_eq!(applied_prune["dry_run"], false);
+        assert_eq!(applied_prune["removed_count"], 1);
+        assert!(!partial_dir.exists());
+        assert!(keep_blob.is_file());
+
+        let gc_refused = run_cli_isolated(tb_home, fake_home, &["gc"]);
+        assert!(!gc_refused.status.success());
+        assert!(staging.exists());
+
+        let gc_applied = successful_json(run_cli_isolated(
+            tb_home,
+            fake_home,
+            &["gc", "-y", "--json"],
+        ));
+        assert_eq!(gc_applied["removed_count"], 1);
+        assert!(!staging.exists());
+        assert!(keep_blob.is_file());
+    }
 }
