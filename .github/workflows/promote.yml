@@ -144,9 +144,14 @@ jobs:
             --use-production-pubkey \
             --require-all-targets \
             --json
-          # ADR-002 guardrail: never promote Apple .xip or .dmg artifacts.
-          if find stable-out desktop-in -type f \( -iname '*.xip' -o -iname '*.dmg' \) | grep -q .; then
-            echo "Refusing promoted bundle containing Apple artifacts (.xip/.dmg)" >&2
+          # ADR-002 guardrail: never promote Apple .xip or non-canonical .dmg artifacts.
+          if find stable-out -type f \( -iname '*.xip' -o -iname '*.dmg' \) | grep -q .; then
+            echo "Refusing promoted CLI bundle containing Apple artifacts (.xip/.dmg)" >&2
+            exit 1
+          fi
+          bad_desktop_apple=$(find desktop-in \( -iname '*.xip' -o \( -iname '*.dmg' ! \( -type f \( -path 'desktop-in/xtoolbox-app-macos-x86_64.dmg' -o -path 'desktop-in/xtoolbox-app-macos-aarch64.dmg' \) \) \) \) -print)
+          if [ -n "${bad_desktop_apple}" ]; then
+            echo "Refusing promoted desktop bundle containing Apple or non-canonical artifacts: ${bad_desktop_apple}" >&2
             exit 1
           fi
 

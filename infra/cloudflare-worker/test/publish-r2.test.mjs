@@ -498,6 +498,9 @@ test("GitHub release, promote, and CDN workflows enforce input switches, desktop
   assert.match(promoteYml, /PROMOTED_VERSION.*EXPECTED_VERSION/s);
   assert.match(promoteYml, /xtoolbox-release verify-desktop/);
   assert.match(promoteYml, /--expected-version "\$\{EXPECTED_VERSION\}"/);
+  assert.match(promoteYml, /find stable-out -type f \\\( -iname '\*\.xip' -o -iname '\*\.dmg' \\\)/);
+  assert.match(promoteYml, /desktop-in\/xtoolbox-app-macos-x86_64\.dmg/);
+  assert.match(promoteYml, /desktop-in\/xtoolbox-app-macos-aarch64\.dmg/);
   assert.match(promoteYml, /desktop_artifact_name:\s*promoted-desktop-/);
   assert.match(promoteYml, /R2_ACCESS_KEY_ID:/);
   assert.match(promoteYml, /R2_SECRET_ACCESS_KEY:/);
