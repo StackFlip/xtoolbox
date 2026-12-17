@@ -26,6 +26,12 @@ pub const INFO_PLIST_BYTES_MAX: u64 = 1_048_576;
 /// Fixed 64 KiB streaming I/O buffer used for checksum computation.
 pub const STREAM_BUFFER_BYTES: usize = 65_536;
 
+/// Fixed 5 MiB part size used for App Store Connect composite MD5 checksums.
+pub const COMPOSITE_MD5_CHUNK_BYTES: u64 = 5 * 1024 * 1024;
+
+/// Maximum optional `--asset-description` plist size permitted (1 MiB).
+pub const ASSET_DESCRIPTION_BYTES_MAX: u64 = 1_048_576;
+
 /// Maximum directory nesting depth permitted for `.ipa` archive entries.
 pub const PATH_DEPTH_MAX: usize = 64;
 
@@ -89,15 +95,33 @@ pub enum SignaturePolicy {
     AllowUnsigned,
 }
 
-/// Streaming MD5 and SHA-256 digests alongside exact byte size for an `.ipa` file.
+/// Streaming MD5, SHA-256, and composite MD5 digests alongside exact byte size.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FileChecksums {
     /// Lowercase hexadecimal MD5 digest (32 characters).
     pub md5_hex: String,
     /// Lowercase hexadecimal SHA-256 digest (64 characters).
     pub sha256_hex: String,
+    /// Multipart composite MD5 formatted as `<md5>-<parts>-5242880`.
+    pub composite_md5: String,
     /// Exact number of bytes hashed.
     pub file_size: u64,
+}
+
+/// Validated optional `ASSET_DESCRIPTION` plist metadata (zero filename restriction).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AssetDescriptionMetadata {
+    /// Base file name of the supplied plist (any valid filename accepted).
+    pub file_name: String,
+    /// Total file size in bytes.
+    pub file_size: u64,
+    /// App Store Connect UTI (`com.apple.xml-property-list` or `com.apple.binary-property-list`).
+    pub uti: String,
+    /// Streaming MD5, SHA-256, and composite MD5 checksums.
+    pub checksums: FileChecksums,
+    /// Captured file size and Unix `(dev, ino)` used to detect mid-upload mutation.
+    #[serde(skip)]
+    pub(crate) file_identity: Option<FileIdentity>,
 }
 
 /// Extracted `.ipa` metadata and streaming checksums produced by local preflight.
@@ -201,6 +225,13 @@ pub enum IpaError {
         /// Whether `embedded.mobileprovision` was found.
         has_mobileprovision: bool,
     },
+    /// Optional `--asset-description` plist failed local validation.
+    InvalidAssetDescription {
+        /// Plist path.
+        path: PathBuf,
+        /// Safe failure explanation.
+        message: String,
+    },
 }
 
 impl fmt::Display for IpaError {
@@ -250,6 +281,13 @@ impl fmt::Display for IpaError {
                  (has_code_signature={has_code_signature}, \
                  has_mobileprovision={has_mobileprovision}); pass --allow-unsigned to override"
             ),
+            Self::InvalidAssetDescription { path, message } => {
+                write!(
+                    f,
+                    "invalid asset description '{}': {message}",
+                    path.display()
+                )
+            }
         }
     }
 }
@@ -341,7 +379,75 @@ pub fn inspect_ipa(
     })
 }
 
-/// Computes streaming MD5 and SHA-256 digests in a single pass using a 64 KiB buffer.
+/// Validates an optional `--asset-description` plist file at any path or filename
+/// and computes streaming checksums without mutating the file.
+///
+/// Unlike `iTMSTransporter`, any valid XML or binary property-list dictionary path
+/// is accepted (no `AppStoreInfo.plist` filename restriction).
+///
+/// # Errors
+///
+/// Returns [`IpaError::Io`] or [`IpaError::InvalidAssetDescription`] if the file is
+/// missing, exceeds [`ASSET_DESCRIPTION_BYTES_MAX`], is not a valid plist dictionary,
+/// or changes on disk during hashing.
+pub fn inspect_asset_description(path: &Path) -> Result<AssetDescriptionMetadata, IpaError> {
+    let file =
+        File::open(path).map_err(|err| io_err("open asset description plist", path, &err))?;
+    let (file_name, identity) = validate_open_ipa_file(&file, path)?;
+    if identity.file_size > ASSET_DESCRIPTION_BYTES_MAX {
+        return Err(IpaError::InvalidAssetDescription {
+            path: path.to_path_buf(),
+            message: format!(
+                "file size {} exceeds {ASSET_DESCRIPTION_BYTES_MAX}-byte cap",
+                identity.file_size
+            ),
+        });
+    }
+    let mut hash_file = file
+        .try_clone()
+        .map_err(|err| io_err("clone asset description handle", path, &err))?;
+    let mut bytes = Vec::new();
+    file.take(ASSET_DESCRIPTION_BYTES_MAX.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| io_err("read asset description plist", path, &err))?;
+    let actual_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if actual_len > ASSET_DESCRIPTION_BYTES_MAX {
+        return Err(IpaError::InvalidAssetDescription {
+            path: path.to_path_buf(),
+            message: format!("plist exceeds {ASSET_DESCRIPTION_BYTES_MAX}-byte cap"),
+        });
+    }
+    let parsed: plist::Value =
+        plist::from_bytes(&bytes).map_err(|err| IpaError::InvalidAssetDescription {
+            path: path.to_path_buf(),
+            message: format!("failed to parse plist: {err}"),
+        })?;
+    if !matches!(parsed, plist::Value::Dictionary(_)) {
+        return Err(IpaError::InvalidAssetDescription {
+            path: path.to_path_buf(),
+            message: String::from("asset description plist root must be a dictionary"),
+        });
+    }
+    let uti = if bytes.starts_with(b"bplist") {
+        String::from("com.apple.binary-property-list")
+    } else {
+        String::from("com.apple.xml-property-list")
+    };
+    hash_file
+        .seek(SeekFrom::Start(0))
+        .map_err(|err| io_err("rewind asset description plist", path, &err))?;
+    let checksums = compute_reader_checksums(&mut hash_file, path, identity.file_size)?;
+    verify_file_unchanged(&hash_file, path, identity, checksums.file_size)?;
+    Ok(AssetDescriptionMetadata {
+        file_name,
+        file_size: identity.file_size,
+        uti,
+        checksums,
+        file_identity: Some(identity),
+    })
+}
+
+/// Computes streaming MD5, SHA-256, and composite MD5 digests in a single pass.
 ///
 /// # Errors
 ///
@@ -361,6 +467,59 @@ pub fn compute_file_checksums(path: &Path) -> Result<FileChecksums, IpaError> {
     Ok(sums)
 }
 
+struct CompositeMd5Hasher {
+    part_hasher: Md5,
+    composite_hasher: Md5,
+    part_bytes: u64,
+    part_count: u64,
+}
+
+impl CompositeMd5Hasher {
+    fn new() -> Self {
+        Self {
+            part_hasher: Md5::new(),
+            composite_hasher: Md5::new(),
+            part_bytes: 0,
+            part_count: 0,
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        while !data.is_empty() {
+            let remaining = COMPOSITE_MD5_CHUNK_BYTES.saturating_sub(self.part_bytes);
+            let take = usize::try_from(remaining)
+                .unwrap_or(usize::MAX)
+                .min(data.len());
+            let chunk = data.get(..take).unwrap_or(&[]);
+            self.part_hasher.update(chunk);
+            self.part_bytes = self
+                .part_bytes
+                .saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+            data = data.get(take..).unwrap_or(&[]);
+            if self.part_bytes == COMPOSITE_MD5_CHUNK_BYTES {
+                self.flush_part();
+            }
+        }
+    }
+
+    fn flush_part(&mut self) {
+        let part_digest = self.part_hasher.finalize_reset();
+        self.composite_hasher.update(part_digest);
+        self.part_bytes = 0;
+        self.part_count = self.part_count.saturating_add(1);
+    }
+
+    fn finish(mut self) -> String {
+        if self.part_bytes > 0 || self.part_count == 0 {
+            self.flush_part();
+        }
+        assert!(self.part_count >= 1);
+        let hex = encode_lower_hex(&self.composite_hasher.finalize());
+        assert_eq!(hex.len(), 32);
+        format!("{hex}-{}-{COMPOSITE_MD5_CHUNK_BYTES}", self.part_count)
+    }
+}
+
 fn compute_reader_checksums<R: Read>(
     reader: &mut R,
     path: &Path,
@@ -368,6 +527,7 @@ fn compute_reader_checksums<R: Read>(
 ) -> Result<FileChecksums, IpaError> {
     let mut md5_hasher = Md5::new();
     let mut sha256_hasher = Sha256::new();
+    let mut composite = CompositeMd5Hasher::new();
     let mut buffer = vec![0u8; STREAM_BUFFER_BYTES];
     let mut total_bytes: u64 = 0;
 
@@ -383,6 +543,7 @@ fn compute_reader_checksums<R: Read>(
         let slice = buffer.get(..count).unwrap_or(&[]);
         md5_hasher.update(slice);
         sha256_hasher.update(slice);
+        composite.update(slice);
         let delta = u64::try_from(count).map_err(|_| IpaError::InvalidArchive {
             path: path.to_path_buf(),
             message: String::from("read chunk size exceeds u64"),
@@ -397,12 +558,14 @@ fn compute_reader_checksums<R: Read>(
 
     let md5_hex = encode_lower_hex(&md5_hasher.finalize());
     let sha256_hex = encode_lower_hex(&sha256_hasher.finalize());
+    let composite_md5 = composite.finish();
     assert_eq!(md5_hex.len(), 32);
     assert_eq!(sha256_hex.len(), 64);
 
     Ok(FileChecksums {
         md5_hex,
         sha256_hex,
+        composite_md5,
         file_size: total_bytes,
     })
 }
@@ -1067,5 +1230,75 @@ mod tests {
         let drift_err =
             verify_file_unchanged(&f, &empty_dir_ipa, id, id.file_size + 1).unwrap_err();
         assert!(matches!(drift_err, IpaError::InvalidArchive { .. }));
+    }
+
+    #[test]
+    fn computes_composite_md5_across_single_and_multi_5mib_boundaries() {
+        let chunk = usize::try_from(COMPOSITE_MD5_CHUNK_BYTES).unwrap();
+        for total_len in [100usize, chunk, chunk + 1, chunk * 2 + 17] {
+            let data: Vec<u8> = (0..total_len)
+                .map(|i| u8::try_from((i * 19 + 3) % 251).unwrap())
+                .collect();
+            let mut cursor = std::io::Cursor::new(&data);
+            let sums =
+                compute_reader_checksums(&mut cursor, Path::new("mem.ipa"), total_len as u64)
+                    .unwrap();
+
+            let mut expected_outer = Md5::new();
+            let mut parts = 0usize;
+            for part in data.chunks(chunk) {
+                expected_outer.update(Md5::digest(part));
+                parts += 1;
+            }
+            let expected = format!(
+                "{}-{parts}-{COMPOSITE_MD5_CHUNK_BYTES}",
+                encode_lower_hex(&expected_outer.finalize())
+            );
+            assert_eq!(sums.composite_md5, expected, "len={total_len}");
+        }
+    }
+
+    #[test]
+    fn inspect_asset_description_accepts_arbitrary_names_and_rejects_invalid() {
+        let dir = TempDir::new().unwrap();
+        let xml_path = dir.path().join("custom-metadata-v2.plist");
+        let dict = sample_plist_dict(Some("iphoneos"), Some("iPhoneOS"));
+        fs::write(&xml_path, encode_xml_plist(&dict)).unwrap();
+        let xml_meta = inspect_asset_description(&xml_path).unwrap();
+        assert_eq!(xml_meta.file_name, "custom-metadata-v2.plist");
+        assert_eq!(xml_meta.uti, "com.apple.xml-property-list");
+
+        let bin_path = dir.path().join("anything.binplist");
+        fs::write(&bin_path, encode_binary_plist(&dict)).unwrap();
+        let bin_meta = inspect_asset_description(&bin_path).unwrap();
+        assert_eq!(bin_meta.file_name, "anything.binplist");
+        assert_eq!(bin_meta.uti, "com.apple.binary-property-list");
+
+        let array_path = dir.path().join("not-dict.plist");
+        let mut array_bytes = Vec::new();
+        plist::to_writer_xml(&mut array_bytes, &vec!["one", "two"]).unwrap();
+        fs::write(&array_path, array_bytes).unwrap();
+        assert!(matches!(
+            inspect_asset_description(&array_path),
+            Err(IpaError::InvalidAssetDescription { .. })
+        ));
+
+        let bad_xml = dir.path().join("corrupt.plist");
+        fs::write(&bad_xml, b"not a plist").unwrap();
+        assert!(matches!(
+            inspect_asset_description(&bad_xml),
+            Err(IpaError::InvalidAssetDescription { .. })
+        ));
+
+        let big = dir.path().join("huge.plist");
+        fs::write(
+            &big,
+            vec![b' '; usize::try_from(ASSET_DESCRIPTION_BYTES_MAX + 8).unwrap()],
+        )
+        .unwrap();
+        assert!(matches!(
+            inspect_asset_description(&big),
+            Err(IpaError::InvalidAssetDescription { .. })
+        ));
     }
 }

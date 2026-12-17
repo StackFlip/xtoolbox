@@ -326,7 +326,7 @@ fn help_text() -> String {
          \x20   mcp --print-config                                          Print MCP client configuration as JSON\n\
          \x20   hub [--bind 127.0.0.1:<port>] [--token-env <VAR>] [--json]  Run loopback Browser Hub & HTTP MCP\n\
          \x20   upload <PATH> [--wait] [--dry-run] [--json]  Submit an IPA to App Store Connect\n\
-         \x20       Use a Team API Key, Individual API Key or iris web cookies (upload --help)\n\
+         \x20       Use App-Specific Password (--mode asp / upload login), Team API Key, Individual API Key, or iris (upload --help)\n\
          \x20   sign --app <path.app> --profile <file> --cert <pem> --key <pem> [--output-ipa <ipa>] [--verify-only] [--dry-run] [--json]  Sign/verify App Store .app/.ipa\n\
          \n\
          GLOBAL FLAGS:\n\

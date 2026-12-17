@@ -1,22 +1,23 @@
-//! App Store Connect authentication (`v1` ES256 JWT and `iris` session cookies).
+//! App Store Connect authentication (`v1` ES256 JWT, `iris` cookies, and
+//! `asp` App-Specific Password `iTMSTransporter` JSON-RPC sessions).
 //!
-//! All secret material (`.p8` PEM private keys, signed JWTs, and `myacinfo` /
-//! `itctx` cookies) is wrapped in [`SecretString`] which zeroizes memory on drop
-//! and redacts `Debug` output as `"[REDACTED]"`.
-//!
-//! In `iris` mode (ADR-003 section 2 Tier 2), [`IrisSession::from_keyring`]
-//! reuses `myacinfo` and optional `itctx` cookies persisted in [`crate::apple_auth::OsKeyring`]
-//! by `xtoolbox apple login`. Note that [`crate::apple_auth::IdmsaClient`] currently
-//! implements legacy plaintext `POST /signin` with trusted-device 2FA only (no SRP-6a,
-//! no Hashcash, and no Olympus `/v1/session` exchange for `itctx`): offline tests
-//! verify keyring reuse, override precedence, redaction, and loopback uploads, while
-//! live Apple Account sign-in and live `iris` uploads still require SRP-6a and live
-//! Apple verification.
+//! All secret material (`.p8` PEM private keys, signed JWTs, App-Specific
+//! Passwords, `SessionId`, `SharedSecret`, `DSToken`, and `myacinfo` / `itctx`
+//! cookies) is wrapped in [`SecretString`] which zeroizes memory on drop and
+//! redacts `Debug` output as `"[REDACTED]"`.
 
+use std::env;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::File;
-use std::io::Read;
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::process::{Child, Command, ExitStatus, Stdio};
+#[cfg(unix)]
+use std::thread;
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -26,11 +27,26 @@ use p256::ecdsa::signature::Signer as _;
 use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
 use p256::pkcs8::DecodePrivateKey as _;
 use serde::Serialize;
+#[cfg(not(unix))]
 use zeroize::Zeroizing;
+#[cfg(unix)]
+use zeroize::{Zeroize, Zeroizing};
 
+use super::itms::AppleConnectToken;
 use crate::CoreError;
+#[cfg(unix)]
+use crate::apple_auth::KeyringAvailability;
+#[cfg(not(unix))]
+use crate::apple_auth::KeyringAvailability;
 pub use crate::apple_auth::SecretString;
-use crate::apple_auth::{AppleSessionCookies, KeyringBackend, validate_keyring_account};
+use crate::apple_auth::{
+    AppleSessionCookies, KeyringBackend, KeyringProbeEnv, probe_keyring_availability,
+    validate_keyring_account,
+};
+#[cfg(unix)]
+use crate::atomic::set_fd_nonblocking;
+use crate::doctor::find_executable_in_os_path;
+use crate::swift::SUBPROCESS_OUTPUT_BYTES_MAX;
 
 /// ES256 JWT lifetime in seconds (15 minutes; Apple permits up to 20 minutes).
 pub const JWT_TTL_SECS: u64 = 900;
@@ -50,24 +66,38 @@ pub const PRIVATE_KEY_PEM_BYTES_MAX: u64 = 16_384;
 /// Maximum accepted `myacinfo` cookie file size (16 KiB).
 pub const COOKIE_FILE_BYTES_MAX: u64 = 16_384;
 
+/// OS keyring service reserved for Apple App-Specific Passwords used by `xtoolbox upload`.
+pub const ASP_KEYRING_SERVICE_NAME: &str = "xtoolbox-apple-app-password";
+
+#[cfg(unix)]
+const ASP_KEYRING_TIMEOUT_SECS: u64 = 15;
+#[cfg(unix)]
+const ASP_KEYRING_POLL_MS: u64 = 10;
+#[cfg(unix)]
+const ASP_PASSWORD_BYTES_MAX: usize = 512;
+
 /// Target App Store Connect endpoint mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum ApiMode {
     /// Official public API (`https://api.appstoreconnect.apple.com/v1`) with `.p8` ES256 JWT.
     #[serde(rename = "v1")]
     V1,
-    /// Apple web `iris` API (`https://appstoreconnect.apple.com/iris/v1`) with `myacinfo` cookie.
+    /// Apple web `iris` API (`https://appstoreconnect.apple.com/iris/v1` or provider-prefixed).
     #[serde(rename = "iris")]
     Iris,
+    /// App-Specific Password via `iTMSTransporter` JSON-RPC + `/iris/provider/<uuid>/v1`.
+    #[serde(rename = "asp")]
+    Asp,
 }
 
 impl ApiMode {
-    /// Parses `--mode` strings (`v1` or `iris`).
+    /// Parses `--mode` strings (`v1`, `iris`, or `asp`).
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "v1" => Some(Self::V1),
             "iris" => Some(Self::Iris),
+            "asp" => Some(Self::Asp),
             _ => None,
         }
     }
@@ -77,7 +107,7 @@ impl ApiMode {
     pub const fn default_base_url(self) -> &'static str {
         match self {
             Self::V1 => "https://api.appstoreconnect.apple.com/v1",
-            Self::Iris => "https://appstoreconnect.apple.com/iris/v1",
+            Self::Iris | Self::Asp => "https://appstoreconnect.apple.com/iris/v1",
         }
     }
 
@@ -87,8 +117,15 @@ impl ApiMode {
         match self {
             Self::V1 => "v1",
             Self::Iris => "iris",
+            Self::Asp => "asp",
         }
     }
+}
+
+/// Builds the Apple provider-prefixed `iris` base URL for `provider_id`.
+#[must_use]
+pub fn provider_iris_base_url(provider_id: &str) -> String {
+    format!("https://appstoreconnect.apple.com/iris/provider/{provider_id}/v1")
 }
 
 /// Non-secret key classification used in upload reports.
@@ -566,10 +603,138 @@ impl fmt::Debug for IrisSession {
     }
 }
 
+/// Non-secret provenance of an App-Specific Password credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AspCredentialSource {
+    /// Read from an interactive hidden terminal prompt.
+    Prompt,
+    /// Read from piped stdin via `--password-stdin`.
+    Stdin,
+    /// Read from `XTOOLBOX_APPLE_APP_PASSWORD`.
+    Env,
+    /// Loaded from the host OS keyring (`xtoolbox upload login`).
+    Keyring,
+    /// Validated locally for `--dry-run` without network exchange.
+    DryRun,
+}
+
+/// Ephemeral provider-scoped `DSToken` cookie session minted via `iTMSTransporter` JSON-RPC.
+pub struct AspSession {
+    apple_id: String,
+    provider_name: String,
+    provider_id: String,
+    cookie_name: String,
+    ds_token: SecretString,
+    session_expiration: Option<String>,
+    credential_source: AspCredentialSource,
+}
+
+impl AspSession {
+    /// Validates and constructs an [`AspSession`] from a minted [`AppleConnectToken`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthError`] if identifiers or the `DSToken` cookie value are invalid.
+    pub fn from_token(
+        apple_id: &str,
+        token: &AppleConnectToken,
+        session_expiration: Option<String>,
+        credential_source: AspCredentialSource,
+    ) -> Result<Self, AuthError> {
+        let clean_apple_id = validate_identifier(apple_id, "apple_id")?;
+        let clean_provider_name =
+            validate_provider_identifier(&token.provider.shortname, "provider_name")?;
+        let clean_provider_id =
+            validate_provider_identifier(&token.provider.public_id, "provider_id")?;
+        let clean_cookie_name = validate_cookie_name_field(&token.cookie_name)?;
+        let clean_token = sanitize_cookie_value(token.ds_token.expose(), "DSToken")?;
+        Ok(Self {
+            apple_id: clean_apple_id,
+            provider_name: clean_provider_name,
+            provider_id: clean_provider_id,
+            cookie_name: clean_cookie_name,
+            ds_token: clean_token,
+            session_expiration,
+            credential_source,
+        })
+    }
+
+    /// Returns the non-secret Apple ID email address.
+    #[must_use]
+    pub fn apple_id(&self) -> &str {
+        &self.apple_id
+    }
+
+    /// Returns the resolved provider shortname (`ItcProviderName`).
+    #[must_use]
+    pub fn provider_name(&self) -> &str {
+        &self.provider_name
+    }
+
+    /// Returns the resolved provider UUID used in `/iris/provider/<uuid>/v1`.
+    #[must_use]
+    pub fn provider_id(&self) -> &str {
+        &self.provider_id
+    }
+
+    /// Returns the non-secret session expiration string if returned by Apple.
+    #[must_use]
+    pub fn session_expiration(&self) -> Option<&str> {
+        self.session_expiration.as_deref()
+    }
+
+    /// Returns the provider-prefixed App Store Connect `iris` base URL for this session.
+    #[must_use]
+    pub fn provider_base_url(&self) -> String {
+        provider_iris_base_url(&self.provider_id)
+    }
+
+    /// Formats the `Cookie` HTTP header value inside a [`SecretString`].
+    #[must_use]
+    pub fn cookie_header_value(&self) -> SecretString {
+        let cap = self
+            .cookie_name
+            .len()
+            .saturating_add(1)
+            .saturating_add(self.ds_token.len());
+        let mut raw = String::with_capacity(cap);
+        raw.push_str(&self.cookie_name);
+        raw.push('=');
+        raw.push_str(self.ds_token.expose());
+        SecretString::new(raw)
+    }
+}
+
+impl fmt::Debug for AspSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AspSession")
+            .field("apple_id", &self.apple_id)
+            .field("provider_name", &self.provider_name)
+            .field("provider_id", &self.provider_id)
+            .field("cookie_name", &self.cookie_name)
+            .field("ds_token", &self.ds_token)
+            .field("session_expiration", &self.session_expiration)
+            .field("credential_source", &self.credential_source)
+            .finish()
+    }
+}
+
+/// Non-secret metadata for zero-network `--dry-run` in `asp` mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AspDryRunConfig {
+    /// Apple ID email address.
+    pub apple_id: String,
+    /// Optional `--provider` shortname or UUID hint.
+    pub provider_hint: Option<String>,
+    /// Provenance of the locally validated App-Specific Password.
+    pub credential_source: AspCredentialSource,
+}
+
 /// Redacted summary safe for logs and `--json` reports.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RedactedAuthSummary {
-    /// Selected endpoint mode (`v1` or `iris`).
+    /// Selected endpoint mode (`v1`, `iris`, or `asp`).
     pub mode: ApiMode,
     /// HTTP header name carrying authentication (`Authorization` or `Cookie`).
     pub header_name: &'static str,
@@ -577,16 +742,25 @@ pub struct RedactedAuthSummary {
     pub header_preview: String,
     /// Non-secret ASC Key ID (populated in `v1` mode).
     pub key_id: Option<String>,
-    /// Team or individual for v1, absent for iris.
+    /// Team or individual for v1, absent for iris/asp.
     pub key_kind: Option<AscKeyKind>,
     /// Non-secret ASC Issuer ID for Team API Keys only.
     pub issuer_id: Option<String>,
     /// Non-secret credential provenance for `iris` sessions (`explicit`, `file`, or `keyring`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_source: Option<IrisSessionSource>,
-    /// Non-secret Apple Account identifier when loaded from the OS keyring.
+    /// Non-secret Apple Account identifier when loaded from keyring or `asp` mode.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account_name: Option<String>,
+    /// Non-secret App Store Connect provider shortname (`asp` mode).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_name: Option<String>,
+    /// Non-secret App Store Connect provider UUID (`asp` or provider-scoped `iris`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    /// Non-secret App-Specific Password provenance (`asp` mode).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential_source: Option<AspCredentialSource>,
 }
 
 /// Configured App Store Connect authentication mechanism.
@@ -595,6 +769,10 @@ pub enum AuthMode {
     PublicV1(AscJwtGenerator),
     /// Web `iris` API using `myacinfo` (and optional `itctx`) cookies.
     Iris(IrisSession),
+    /// App-Specific Password `iTMSTransporter` session targeting `/iris/provider/<uuid>/v1`.
+    Asp(AspSession),
+    /// Zero-network dry-run placeholder for `asp` mode.
+    AspDryRun(AspDryRunConfig),
 }
 
 impl AuthMode {
@@ -604,6 +782,7 @@ impl AuthMode {
         match self {
             Self::PublicV1(_) => ApiMode::V1,
             Self::Iris(_) => ApiMode::Iris,
+            Self::Asp(_) | Self::AspDryRun(_) => ApiMode::Asp,
         }
     }
 
@@ -611,7 +790,7 @@ impl AuthMode {
     ///
     /// # Errors
     ///
-    /// Returns [`AuthError`] if JWT generation fails.
+    /// Returns [`AuthError`] if JWT generation fails or a dry-run session is used live.
     pub fn authorization_header(&mut self) -> Result<(&'static str, SecretString), AuthError> {
         match self {
             Self::PublicV1(generator) => {
@@ -622,6 +801,11 @@ impl AuthMode {
                 ))
             }
             Self::Iris(session) => Ok(("Cookie", session.cookie_header_value())),
+            Self::Asp(session) => Ok(("Cookie", session.cookie_header_value())),
+            Self::AspDryRun(_) => Err(AuthError::InvalidCredentialField {
+                field: "ds_token",
+                reason: "dry-run ASP auth cannot perform live HTTP requests",
+            }),
         }
     }
 
@@ -630,7 +814,7 @@ impl AuthMode {
     ///
     /// # Errors
     ///
-    /// Returns [`AuthError`] if signing or cookie checks fail.
+    /// Returns [`AuthError`] if signing, cookie, or Apple ID checks fail.
     pub fn validate_ready(&mut self) -> Result<(), AuthError> {
         match self {
             Self::PublicV1(generator) => {
@@ -644,6 +828,19 @@ impl AuthMode {
                         reason: "value is empty",
                     });
                 }
+                Ok(())
+            }
+            Self::Asp(session) => {
+                if session.ds_token.is_empty() {
+                    return Err(AuthError::InvalidCookie {
+                        field: "DSToken",
+                        reason: "value is empty",
+                    });
+                }
+                Ok(())
+            }
+            Self::AspDryRun(cfg) => {
+                let _ = validate_identifier(&cfg.apple_id, "apple_id")?;
                 Ok(())
             }
         }
@@ -671,6 +868,12 @@ impl AuthMode {
                     out.push(itctx.expose());
                 }
             }
+            Self::Asp(session) => {
+                if !session.ds_token.is_empty() {
+                    out.push(session.ds_token.expose());
+                }
+            }
+            Self::AspDryRun(_) => {}
         }
         out
     }
@@ -688,6 +891,9 @@ impl AuthMode {
                 issuer_id: generator.issuer_id().map(str::to_owned),
                 session_source: None,
                 account_name: None,
+                provider_name: None,
+                provider_id: None,
+                credential_source: None,
             },
             Self::Iris(session) => RedactedAuthSummary {
                 mode: ApiMode::Iris,
@@ -702,6 +908,35 @@ impl AuthMode {
                 issuer_id: None,
                 session_source: Some(session.source),
                 account_name: session.account_name.clone(),
+                provider_name: None,
+                provider_id: None,
+                credential_source: None,
+            },
+            Self::Asp(session) => RedactedAuthSummary {
+                mode: ApiMode::Asp,
+                header_name: "Cookie",
+                header_preview: format!("{}=[REDACTED]", session.cookie_name),
+                key_id: None,
+                key_kind: None,
+                issuer_id: None,
+                session_source: None,
+                account_name: Some(session.apple_id.clone()),
+                provider_name: Some(session.provider_name.clone()),
+                provider_id: Some(session.provider_id.clone()),
+                credential_source: Some(session.credential_source),
+            },
+            Self::AspDryRun(cfg) => RedactedAuthSummary {
+                mode: ApiMode::Asp,
+                header_name: "Cookie",
+                header_preview: String::from("myacinfo=[REDACTED]"),
+                key_id: None,
+                key_kind: None,
+                issuer_id: None,
+                session_source: None,
+                account_name: Some(cfg.apple_id.clone()),
+                provider_name: cfg.provider_hint.clone(),
+                provider_id: None,
+                credential_source: Some(cfg.credential_source),
             },
         }
     }
@@ -712,8 +947,539 @@ impl fmt::Debug for AuthMode {
         match self {
             Self::PublicV1(generator) => f.debug_tuple("PublicV1").field(generator).finish(),
             Self::Iris(session) => f.debug_tuple("Iris").field(session).finish(),
+            Self::Asp(session) => f.debug_tuple("Asp").field(session).finish(),
+            Self::AspDryRun(cfg) => f.debug_tuple("AspDryRun").field(cfg).finish(),
         }
     }
+}
+
+/// OS keyring storage abstraction for Apple App-Specific Passwords (`xtoolbox upload login`).
+pub trait AspKeyringBackend: fmt::Debug {
+    /// Reports whether the host OS keyring is unlocked and reachable.
+    fn availability(&self) -> KeyringAvailability;
+
+    /// Persists an App-Specific Password for `account` in the isolated keyring entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::KeyringUnavailable`] when unavailable or storage fails.
+    fn store_password(&self, account: &str, password: &SecretString) -> Result<(), CoreError>;
+
+    /// Loads a previously persisted App-Specific Password for `account`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::KeyringUnavailable`] when unavailable or lookup fails.
+    fn load_password(&self, account: &str) -> Result<Option<SecretString>, CoreError>;
+
+    /// Removes any saved App-Specific Password for `account`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::KeyringUnavailable`] when unavailable or removal fails.
+    fn clear_password(&self, account: &str) -> Result<(), CoreError>;
+}
+
+/// Stores App-Specific Passwords using `secret-tool` (Linux) or `security` (macOS).
+#[derive(Debug, Clone)]
+pub struct OsAspKeyring {
+    env: KeyringProbeEnv,
+    path_env: Option<OsString>,
+}
+
+impl OsAspKeyring {
+    /// Captures keyring environment and `PATH` from the running process.
+    #[must_use]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "process-boundary snapshot of PATH for ASP keyring CLI discovery"
+    )]
+    pub fn from_process() -> Self {
+        Self::new(KeyringProbeEnv::from_process(), env::var_os("PATH"))
+    }
+
+    /// Constructs an OS keyring backend over explicit environment settings.
+    #[must_use]
+    pub const fn new(env: KeyringProbeEnv, path_env: Option<OsString>) -> Self {
+        Self { env, path_env }
+    }
+
+    fn executable(&self) -> Option<PathBuf> {
+        let path = self.path_env.as_deref();
+        match self.env.os.as_str() {
+            "linux" => find_executable_in_os_path("secret-tool", path),
+            "macos" => find_executable_in_os_path("security", path)
+                .or_else(|| find_executable_in_os_path("security", Some(OsStr::new("/usr/bin")))),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl OsAspKeyring {
+    fn build_command(&self, account: &str, action: &str) -> Result<Command, CoreError> {
+        validate_keyring_account(account)?;
+        let avail = self.availability();
+        if !avail.available {
+            return Err(CoreError::KeyringUnavailable {
+                reason: avail.reason,
+            });
+        }
+        let bin = self
+            .executable()
+            .ok_or_else(|| CoreError::KeyringUnavailable {
+                reason: String::from("keyring executable disappeared"),
+            })?;
+        let mut command = Command::new(bin);
+        if self.env.os == "linux" {
+            configure_asp_secret_service(&mut command, &self.env)?;
+            asp_secret_tool_args(&mut command, action, account);
+        } else {
+            asp_security_args(&mut command, action, account);
+        }
+        Ok(command)
+    }
+}
+
+impl AspKeyringBackend for OsAspKeyring {
+    fn availability(&self) -> KeyringAvailability {
+        let mut avail = probe_keyring_availability(&self.env);
+        if !avail.available {
+            return avail;
+        }
+        if let Some(bin) = self.executable() {
+            #[cfg(unix)]
+            if self.env.os == "linux" && probe_asp_secret_service(&bin, &self.env).is_err() {
+                avail.available = false;
+                avail.reason = String::from("D-Bus Secret Service is unavailable or locked");
+            } else if self.env.os == "macos" && probe_asp_macos_keychain(&bin).is_err() {
+                avail.available = false;
+                avail.backend = "macos-keychain-locked";
+                avail.reason = String::from("macOS Keychain is locked or unavailable");
+            }
+            #[cfg(not(unix))]
+            let _ = bin;
+        } else {
+            avail.available = false;
+            avail.reason = match self.env.os.as_str() {
+                "linux" => String::from(
+                    "D-Bus session bus present; install secret-tool (libsecret-tools) to use the OS keyring",
+                ),
+                _ => String::from("macOS Keychain requires the security executable"),
+            };
+        }
+        avail
+    }
+
+    #[cfg(unix)]
+    fn store_password(&self, account: &str, password: &SecretString) -> Result<(), CoreError> {
+        let trimmed = validate_asp_secret(password)?;
+        let mut command = self.build_command(account, "store")?;
+        let input = if self.env.os == "macos" {
+            asp_macos_store_input(account, trimmed.as_bytes())?
+        } else {
+            Zeroizing::new(trimmed.as_bytes().to_vec())
+        };
+        let output = run_asp_keyring_command(&mut command, input)?;
+        if output.status.success() {
+            return Ok(());
+        }
+        Err(CoreError::KeyringUnavailable {
+            reason: String::from("could not store App-Specific Password in OS keyring"),
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn store_password(&self, _account: &str, _password: &SecretString) -> Result<(), CoreError> {
+        Err(CoreError::KeyringUnavailable {
+            reason: String::from("OS keyring subprocesses require Unix"),
+        })
+    }
+
+    #[cfg(unix)]
+    fn load_password(&self, account: &str) -> Result<Option<SecretString>, CoreError> {
+        let mut command = self.build_command(account, "lookup")?;
+        let output = run_asp_keyring_command(&mut command, Zeroizing::new(Vec::new()))?;
+        if output.status.success() {
+            return decode_asp_keyring_output(&output.stdout, self.env.os == "macos").map(Some);
+        }
+        let missing_linux = self.env.os == "linux"
+            && output.status.code() == Some(1)
+            && output.stdout.is_empty()
+            && output.stderr.is_empty();
+        let missing_macos =
+            self.env.os == "macos" && output.status.code() == Some(44) && output.stdout.is_empty();
+        if missing_linux || missing_macos {
+            return Ok(None);
+        }
+        Err(CoreError::KeyringUnavailable {
+            reason: String::from("could not load App-Specific Password from OS keyring"),
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn load_password(&self, _account: &str) -> Result<Option<SecretString>, CoreError> {
+        Err(CoreError::KeyringUnavailable {
+            reason: String::from("OS keyring subprocesses require Unix"),
+        })
+    }
+
+    #[cfg(unix)]
+    fn clear_password(&self, account: &str) -> Result<(), CoreError> {
+        let mut command = self.build_command(account, "clear")?;
+        let output = run_asp_keyring_command(&mut command, Zeroizing::new(Vec::new()))?;
+        if output.status.success()
+            || (self.env.os == "macos"
+                && output.status.code() == Some(44)
+                && output.stdout.is_empty())
+        {
+            return Ok(());
+        }
+        Err(CoreError::KeyringUnavailable {
+            reason: String::from("could not clear App-Specific Password from OS keyring"),
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn clear_password(&self, _account: &str) -> Result<(), CoreError> {
+        Err(CoreError::KeyringUnavailable {
+            reason: String::from("OS keyring subprocesses require Unix"),
+        })
+    }
+}
+
+#[cfg(unix)]
+fn asp_secret_tool_args(command: &mut Command, action: &str, account: &str) {
+    command.arg(action);
+    if action == "store" {
+        command.arg("--label=xtoolbox Apple App-Specific Password");
+    }
+    if account.starts_with('-') {
+        command.arg("--");
+    }
+    command.args(["service", ASP_KEYRING_SERVICE_NAME, "account", account]);
+}
+
+#[cfg(unix)]
+fn asp_security_args(command: &mut Command, action: &str, account: &str) {
+    match action {
+        "store" => {
+            command.arg("-i");
+        }
+        "lookup" => {
+            command.args([
+                "find-generic-password",
+                "-w",
+                "-s",
+                ASP_KEYRING_SERVICE_NAME,
+                "-a",
+                account,
+            ]);
+        }
+        _ => {
+            command.args([
+                "delete-generic-password",
+                "-s",
+                ASP_KEYRING_SERVICE_NAME,
+                "-a",
+                account,
+            ]);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn configure_asp_secret_service(
+    command: &mut Command,
+    probe: &KeyringProbeEnv,
+) -> Result<(), CoreError> {
+    let address = probe
+        .dbus_session_bus_address
+        .as_deref()
+        .and_then(usable_asp_keyring_bus);
+    let runtime_bus;
+    let effective = if let Some(addr) = address {
+        addr
+    } else {
+        let path = probe
+            .xdg_runtime_dir
+            .as_ref()
+            .map(|dir| dir.join("bus"))
+            .filter(|path| path.is_absolute() && is_asp_unix_socket(path))
+            .ok_or_else(|| CoreError::KeyringUnavailable {
+                reason: String::from("no local D-Bus session bus socket"),
+            })?;
+        let path_str = path.to_str().ok_or_else(|| CoreError::KeyringUnavailable {
+            reason: String::from("unsupported D-Bus session bus path"),
+        })?;
+        runtime_bus = format!("unix:path={path_str}");
+        &runtime_bus
+    };
+    command
+        .env("DBUS_SESSION_BUS_ADDRESS", effective)
+        .env_remove("XDG_RUNTIME_DIR");
+    Ok(())
+}
+
+#[cfg(unix)]
+fn usable_asp_keyring_bus(address: &str) -> Option<&str> {
+    address.trim().split(';').find(|segment| {
+        let endpoint = segment.split(',').next().unwrap_or("");
+        if let Some(path) = endpoint.strip_prefix("unix:path=") {
+            return Path::new(path).is_absolute()
+                && !path.contains(['%', ',', ';'])
+                && is_asp_unix_socket(Path::new(path));
+        }
+        cfg!(target_os = "linux")
+            && endpoint
+                .strip_prefix("unix:abstract=")
+                .is_some_and(|p| !p.is_empty() && !p.contains(['%', ',', ';']))
+    })
+}
+
+#[cfg(unix)]
+fn is_asp_unix_socket(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt as _;
+    std::fs::metadata(path).is_ok_and(|meta| meta.file_type().is_socket())
+}
+
+#[cfg(unix)]
+fn probe_asp_secret_service(bin: &Path, env: &KeyringProbeEnv) -> Result<(), CoreError> {
+    let mut command = Command::new(bin);
+    configure_asp_secret_service(&mut command, env)?;
+    asp_secret_tool_args(&mut command, "lookup", "__xtoolbox_asp_probe__");
+    let output = run_asp_keyring_command(&mut command, Zeroizing::new(Vec::new()))?;
+    if output.status.success()
+        || (output.status.code() == Some(1) && output.stdout.is_empty() && output.stderr.is_empty())
+    {
+        return Ok(());
+    }
+    Err(CoreError::KeyringUnavailable {
+        reason: String::from("D-Bus Secret Service is unavailable or locked"),
+    })
+}
+
+#[cfg(unix)]
+fn probe_asp_macos_keychain(bin: &Path) -> Result<(), CoreError> {
+    let mut command = Command::new(bin);
+    command.arg("show-keychain-info");
+    let output = run_asp_keyring_command(&mut command, Zeroizing::new(Vec::new()))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(CoreError::KeyringUnavailable {
+        reason: String::from("macOS Keychain is locked or unavailable"),
+    })
+}
+
+#[cfg(unix)]
+fn validate_asp_secret(password: &SecretString) -> Result<&str, CoreError> {
+    let trimmed = password.expose().trim();
+    if trimmed.is_empty()
+        || trimmed.len() > ASP_PASSWORD_BYTES_MAX
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(CoreError::KeyringUnavailable {
+            reason: String::from("invalid App-Specific Password format"),
+        });
+    }
+    Ok(trimmed)
+}
+
+#[cfg(unix)]
+fn asp_macos_store_input(account: &str, payload: &[u8]) -> Result<Zeroizing<Vec<u8>>, CoreError> {
+    let mut prefix = format!("add-generic-password -U -s {ASP_KEYRING_SERVICE_NAME} -a \"");
+    for ch in account.chars() {
+        if matches!(ch, '"' | '\\') {
+            prefix.push('\\');
+        }
+        prefix.push(ch);
+    }
+    prefix.push_str("\" -w ");
+    let mut input = Zeroizing::new(Vec::with_capacity(
+        prefix
+            .len()
+            .saturating_add(payload.len().saturating_mul(2))
+            .saturating_add(1),
+    ));
+    input.extend_from_slice(prefix.as_bytes());
+    for byte in payload {
+        write!(input, "{byte:02x}").map_err(|_| CoreError::KeyringUnavailable {
+            reason: String::from("could not encode Keychain input"),
+        })?;
+    }
+    input.push(b'\n');
+    Ok(input)
+}
+
+#[cfg(unix)]
+fn decode_asp_keyring_output(output: &[u8], macos: bool) -> Result<SecretString, CoreError> {
+    let trimmed = output.trim_ascii();
+    if trimmed.is_empty() {
+        return Err(CoreError::KeyringUnavailable {
+            reason: String::from("empty keyring password entry"),
+        });
+    }
+    let decoded =
+        if macos && trimmed.len().is_multiple_of(2) && trimmed.iter().all(u8::is_ascii_hexdigit) {
+            let mut bytes = Zeroizing::new(Vec::with_capacity(trimmed.len() / 2));
+            for pair in trimmed.chunks(2) {
+                let val = std::str::from_utf8(pair)
+                    .ok()
+                    .and_then(|s| u8::from_str_radix(s, 16).ok())
+                    .ok_or_else(|| CoreError::KeyringUnavailable {
+                        reason: String::from("invalid Keychain password data"),
+                    })?;
+                bytes.push(val);
+            }
+            bytes
+        } else {
+            Zeroizing::new(trimmed.to_vec())
+        };
+    let text = String::from_utf8(decoded.to_vec()).map_err(|err| {
+        drop(Zeroizing::new(err.into_bytes()));
+        CoreError::KeyringUnavailable {
+            reason: String::from("stored keyring password is not valid UTF-8"),
+        }
+    })?;
+    let secret = SecretString::new(text);
+    let _ = validate_asp_secret(&secret)?;
+    Ok(secret)
+}
+
+#[cfg(unix)]
+struct AspKeyringOutput {
+    status: ExitStatus,
+    stdout: Zeroizing<Vec<u8>>,
+    stderr: Zeroizing<Vec<u8>>,
+}
+
+#[cfg(unix)]
+fn run_asp_keyring_command(
+    command: &mut Command,
+    input: Zeroizing<Vec<u8>>,
+) -> Result<AspKeyringOutput, CoreError> {
+    let deadline = Instant::now() + Duration::from_secs(ASP_KEYRING_TIMEOUT_SECS);
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|_| CoreError::KeyringUnavailable {
+        reason: String::from("could not start OS keyring command"),
+    })?;
+    let res = exchange_asp_pipes(&mut child, deadline, input);
+    if res.is_err() {
+        if let Err(_err) = child.kill() {}
+        if let Err(_err) = child.wait() {}
+    }
+    res
+}
+
+#[cfg(unix)]
+fn exchange_asp_pipes(
+    child: &mut Child,
+    deadline: Instant,
+    mut input: Zeroizing<Vec<u8>>,
+) -> Result<AspKeyringOutput, CoreError> {
+    let pipe_err = || CoreError::KeyringUnavailable {
+        reason: String::from("OS keyring command pipe failed"),
+    };
+    let mut stdin = Some(child.stdin.take().ok_or_else(pipe_err)?);
+    let mut stdout = Some(child.stdout.take().ok_or_else(pipe_err)?);
+    let mut stderr = Some(child.stderr.take().ok_or_else(pipe_err)?);
+    if let Some(s) = stdin.as_ref() {
+        set_fd_nonblocking(s).map_err(|_| pipe_err())?;
+    }
+    if let Some(s) = stdout.as_ref() {
+        set_fd_nonblocking(s).map_err(|_| pipe_err())?;
+    }
+    if let Some(s) = stderr.as_ref() {
+        set_fd_nonblocking(s).map_err(|_| pipe_err())?;
+    }
+    let mut out_buf = Zeroizing::new(Vec::with_capacity(SUBPROCESS_OUTPUT_BYTES_MAX));
+    let mut err_buf = Zeroizing::new(Vec::with_capacity(4096));
+    let mut written = 0usize;
+    let mut status = None;
+    let max_ticks = ASP_KEYRING_TIMEOUT_SECS
+        .saturating_mul(1_000)
+        .div_ceil(ASP_KEYRING_POLL_MS);
+    for _ in 0..=max_ticks {
+        if Instant::now() >= deadline {
+            break;
+        }
+        if let Some(pipe) = stdin.as_mut() {
+            written = write_asp_pipe(pipe, &input, written).map_err(|()| pipe_err())?;
+            if written == input.len() {
+                input.zeroize();
+                stdin.take();
+            }
+        }
+        drain_asp_pipe(&mut stdout, &mut out_buf, SUBPROCESS_OUTPUT_BYTES_MAX)?;
+        drain_asp_pipe(&mut stderr, &mut err_buf, 4096)?;
+        if status.is_none() {
+            status = child.try_wait().map_err(|_| pipe_err())?;
+        }
+        if let Some(exit) = status
+            && stdout.is_none()
+            && stderr.is_none()
+        {
+            return Ok(AspKeyringOutput {
+                status: exit,
+                stdout: out_buf,
+                stderr: err_buf,
+            });
+        }
+        thread::sleep(Duration::from_millis(ASP_KEYRING_POLL_MS));
+    }
+    Err(CoreError::KeyringUnavailable {
+        reason: String::from("OS keyring command timed out"),
+    })
+}
+
+#[cfg(unix)]
+fn write_asp_pipe(pipe: &mut impl Write, input: &[u8], written: usize) -> Result<usize, ()> {
+    let rest = input.get(written..).ok_or(())?;
+    match pipe.write(rest) {
+        Ok(n) => Ok(written.saturating_add(n)),
+        Err(err) if matches!(err.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => {
+            Ok(written)
+        }
+        Err(_) => Err(()),
+    }
+}
+
+#[cfg(unix)]
+fn drain_asp_pipe(
+    pipe: &mut Option<impl Read>,
+    output: &mut Vec<u8>,
+    limit: usize,
+) -> Result<(), CoreError> {
+    let Some(reader) = pipe.as_mut() else {
+        return Ok(());
+    };
+    let mut buf = Zeroizing::new([0u8; 4096]);
+    match reader.read(&mut *buf) {
+        Ok(0) => {
+            pipe.take();
+        }
+        Ok(n) => {
+            let rem = limit.saturating_sub(output.len());
+            output.extend_from_slice(buf.get(..n.min(rem)).ok_or_else(|| {
+                CoreError::KeyringUnavailable {
+                    reason: String::from("OS keyring output slice failed"),
+                }
+            })?);
+        }
+        Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+        Err(_) => {
+            return Err(CoreError::KeyringUnavailable {
+                reason: String::from("OS keyring command pipe failed"),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Errors produced during credential loading, validation, or JWT signing.
@@ -852,6 +1618,34 @@ fn validate_identifier(raw: &str, field: &'static str) -> Result<String, AuthErr
         return Err(AuthError::InvalidCredentialField {
             field,
             reason: "value must be printable ASCII without whitespace",
+        });
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_provider_identifier(raw: &str, field: &'static str) -> Result<String, AuthError> {
+    let trimmed = validate_identifier(raw, field)?;
+    if trimmed.contains(['/', '\\', '?', '#', '@']) {
+        return Err(AuthError::InvalidCredentialField {
+            field,
+            reason: "value contains disallowed path characters",
+        });
+    }
+    Ok(trimmed)
+}
+
+fn validate_cookie_name_field(raw: &str) -> Result<String, AuthError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || !trimmed.is_ascii()
+        || trimmed.contains(['=', ';'])
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(AuthError::InvalidCookie {
+            field: "DSTokenCookieName",
+            reason: "cookie name contains invalid characters",
         });
     }
     Ok(trimmed.to_owned())
@@ -1122,8 +1916,8 @@ mod tests {
     }
 
     impl KeyringBackend for TestKeyring {
-        fn availability(&self) -> crate::apple_auth::KeyringAvailability {
-            crate::apple_auth::KeyringAvailability {
+        fn availability(&self) -> KeyringAvailability {
+            KeyringAvailability {
                 available: self.available,
                 backend: if self.available { "test" } else { "none" },
                 reason: if self.available {
@@ -1354,7 +2148,7 @@ mod tests {
     ) {
         use std::os::unix::{fs::PermissionsExt as _, net::UnixListener};
 
-        use crate::apple_auth::{KeyringProbeEnv, OsKeyring};
+        use crate::apple_auth::OsKeyring;
 
         let bus_listener = UnixListener::bind(dir.path().join("bus")).unwrap();
         let binary = if cfg!(target_os = "macos") {
@@ -1379,7 +2173,7 @@ mod tests {
 
         let keyring = OsKeyring::new(
             KeyringProbeEnv {
-                os: std::env::consts::OS.to_owned(),
+                os: env::consts::OS.to_owned(),
                 dbus_session_bus_address: None,
                 xdg_runtime_dir: Some(dir.path().to_path_buf()),
             },
@@ -1472,5 +2266,102 @@ mod tests {
             iris.cookie_header_value().expose(),
             "myacinfo=idmsa_saved_myac; itctx=idmsa_saved_itctx"
         );
+    }
+
+    #[test]
+    fn asp_session_redacts_secrets_and_builds_provider_url() {
+        use super::super::itms::SelectedProvider;
+
+        let tok = AppleConnectToken {
+            ds_token: SecretString::new("secret-ds-tok-999"),
+            cookie_name: String::from("myacinfo"),
+            provider: SelectedProvider {
+                shortname: String::from("StackFlip"),
+                public_id: String::from("11111111-2222-3333-4444-555555555555"),
+            },
+        };
+        let session = AspSession::from_token(
+            "dev@stackflip.dev",
+            &tok,
+            Some(String::from("2026-12-31")),
+            AspCredentialSource::Keyring,
+        )
+        .unwrap();
+        assert_eq!(
+            session.provider_base_url(),
+            "https://appstoreconnect.apple.com/iris/provider/11111111-2222-3333-4444-555555555555/v1"
+        );
+        assert_eq!(
+            session.cookie_header_value().expose(),
+            "myacinfo=secret-ds-tok-999"
+        );
+
+        let dbg = format!("{session:?}");
+        assert!(!dbg.contains("secret-ds-tok-999"));
+
+        let mut mode = AuthMode::Asp(session);
+        let summary = mode.redacted_summary();
+        assert_eq!(summary.mode, ApiMode::Asp);
+        assert_eq!(summary.provider_name.as_deref(), Some("StackFlip"));
+        assert_eq!(
+            summary.provider_id.as_deref(),
+            Some("11111111-2222-3333-4444-555555555555")
+        );
+        assert_eq!(summary.header_preview, "myacinfo=[REDACTED]");
+        assert_eq!(
+            mode.authorization_header().unwrap().1.expose(),
+            "myacinfo=secret-ds-tok-999"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn os_asp_keyring_stores_loads_and_clears_without_leaking_secret() {
+        use crate::apple_auth::KeyringProbeEnv;
+        use std::os::unix::{fs::PermissionsExt as _, net::UnixListener};
+
+        let dir = TempDir::new().unwrap();
+        let _bus = UnixListener::bind(dir.path().join("bus")).unwrap();
+        let binary = if cfg!(target_os = "macos") {
+            "security"
+        } else {
+            "secret-tool"
+        };
+        let script = if cfg!(target_os = "macos") {
+            format!(
+                "#!/bin/sh\ncd -- '{}'\ncase \"$1\" in\n  show-keychain-info) exit 0 ;;\n  -i) read -r line && printf '%s\\n' \"${{line##* }}\" > asp_pw ;;\n  find-generic-password) test -f asp_pw || exit 44; /bin/cat asp_pw ;;\n  delete-generic-password) /bin/rm -f asp_pw ;;\nesac\n",
+                dir.path().display()
+            )
+        } else {
+            format!(
+                "#!/bin/sh\ncd -- '{}'\ncase \"$1\" in\n  store) /bin/cat > asp_pw ;;\n  lookup) test -f asp_pw && /bin/cat asp_pw || exit 1 ;;\n  clear) /bin/rm -f asp_pw ;;\nesac\n",
+                dir.path().display()
+            )
+        };
+        let bin_path = dir.path().join(binary);
+        fs::write(&bin_path, script).unwrap();
+        fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let kr = OsAspKeyring::new(
+            KeyringProbeEnv {
+                os: env::consts::OS.to_owned(),
+                dbus_session_bus_address: None,
+                xdg_runtime_dir: Some(dir.path().to_path_buf()),
+            },
+            Some(dir.path().as_os_str().to_owned()),
+        );
+        assert!(kr.availability().available);
+        assert_eq!(kr.load_password("dev@stackflip.dev").unwrap(), None);
+        let pw = SecretString::new("aaaa-bbbb-cccc-dddd");
+        kr.store_password("dev@stackflip.dev", &pw).unwrap();
+        assert_eq!(
+            kr.load_password("dev@stackflip.dev")
+                .unwrap()
+                .unwrap()
+                .expose(),
+            "aaaa-bbbb-cccc-dddd"
+        );
+        kr.clear_password("dev@stackflip.dev").unwrap();
+        assert_eq!(kr.load_password("dev@stackflip.dev").unwrap(), None);
     }
 }

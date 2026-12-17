@@ -1,18 +1,21 @@
-//! App Store Connect `ASSET`-only Build Uploads API client (`v1` and `iris`).
+//! App Store Connect Build Uploads API client (`v1`, `iris`, and `asp`).
 //!
-//! Executes the Build Uploads workflow (`GET /apps`, `POST /buildUploads`,
-//! `POST /buildUploadFiles`, chunked presigned `PUT`s, `PATCH /buildUploadFiles/{id}`,
-//! and optional `GET /buildUploads/{id}` polling) with strict secret redaction and
-//! separate `ureq::Agent` configurations for JSON API calls vs raw-byte presigned PUTs.
+//! Executes the Build Uploads workflow (`GET /apps`, optional existing container
+//! and file reservation reuse, `POST /buildUploads`, `POST /buildUploadFiles`,
+//! chunked presigned `PUT`s with throttled progress, `PATCH /buildUploadFiles/{id}`,
+//! and optional `GET /buildUploads/{id}` polling) with strict secret redaction,
+//! transparent gzip response decompression, and separate `ureq::Agent` configurations
+//! for JSON API calls vs raw-byte presigned PUTs.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use ureq::SendBody;
@@ -20,9 +23,10 @@ use ureq::config::AutoHeaderValue;
 
 use super::auth::{ApiMode, AuthError, AuthMode, RedactedAuthSummary, SecretString};
 use super::ipa::{
-    FileChecksums, FileIdentity, IpaMetadata, STREAM_BUFFER_BYTES, capture_metadata_identity,
-    metadata_matches_identity,
+    AssetDescriptionMetadata, FileChecksums, FileIdentity, IpaMetadata, STREAM_BUFFER_BYTES,
+    capture_metadata_identity, metadata_matches_identity,
 };
+use super::itms::read_and_decode_http_body;
 
 /// Default parallel worker count for presigned chunk `PUT` uploads.
 pub const DEFAULT_CONCURRENCY: usize = 4;
@@ -65,6 +69,9 @@ pub const DEFAULT_POLL_INTERVAL_SECS: u64 = 5;
 
 /// Hard upper bound on `--poll-interval-secs`.
 pub const MAX_POLL_INTERVAL_SECS: u64 = 300;
+
+const PROGRESS_THROTTLE_MS: u64 = 250;
+const PROGRESS_POLL_MS: u64 = 100;
 
 /// Checksum algorithm submitted in `sourceFileChecksums`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -163,6 +170,15 @@ impl Default for AscClientConfig {
     }
 }
 
+/// Optional `--asset-description` plist upload descriptor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetDescriptionUpload {
+    /// Local path to the validated plist file (any filename accepted).
+    pub path: PathBuf,
+    /// Extracted plist metadata and streaming checksums.
+    pub metadata: AssetDescriptionMetadata,
+}
+
 /// Per-invocation options for [`AscClient::upload_ipa`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UploadOptions {
@@ -174,6 +190,26 @@ pub struct UploadOptions {
     pub poll: PollMode,
     /// Live network upload vs zero-network dry run.
     pub execution: ExecutionMode,
+    /// Optional `--asset-description` plist uploaded as `ASSET_DESCRIPTION`.
+    pub asset_description: Option<AssetDescriptionUpload>,
+    /// Emit structured NDJSON events on `stderr` instead of human-readable lines.
+    pub emit_json_events: bool,
+    /// Format `\r` live status updates when writing human progress to a terminal.
+    pub is_stderr_tty: bool,
+}
+
+impl Default for UploadOptions {
+    fn default() -> Self {
+        Self {
+            app_id_override: None,
+            checksum_algo: ChecksumAlgorithm::Sha256,
+            poll: PollMode::Disabled,
+            execution: ExecutionMode::Live,
+            asset_description: None,
+            emit_json_events: false,
+            is_stderr_tty: false,
+        }
+    }
 }
 
 /// Diagnostic item returned inside `BuildUpload` status (`infos`, `warnings`, `errors`).
@@ -256,10 +292,16 @@ pub struct UploadReport {
     pub checksum_algo: ChecksumAlgorithm,
     /// Matched or supplied App Store Connect app ID (`None` in dry-run without `--app-id`).
     pub app_id: Option<String>,
-    /// Created `buildUploads` resource ID.
+    /// Created or reused `buildUploads` resource ID.
     pub build_upload_id: Option<String>,
-    /// Created `buildUploadFiles` resource ID.
+    /// Created or reused `buildUploadFiles` resource ID for the `.ipa` `ASSET`.
     pub build_upload_file_id: Option<String>,
+    /// Created or reused `buildUploadFiles` resource ID for `--asset-description`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asset_description_file_id: Option<String>,
+    /// Metadata for the optional `--asset-description` plist when supplied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asset_description: Option<AssetDescriptionMetadata>,
     /// Total presigned chunk `PUT` operations completed.
     pub chunks_uploaded: u64,
     /// Total bytes uploaded across all presigned chunks.
@@ -435,6 +477,15 @@ pub struct AscClient {
     put_agent: ureq::Agent,
 }
 
+type IncludedFilesMap = BTreeMap<String, serde_json::Value>;
+
+struct ChunkRetryCtx<'a> {
+    chunk_index: usize,
+    total_chunks: usize,
+    in_flight: &'a AtomicU64,
+    log_tx: &'a mpsc::Sender<String>,
+}
+
 impl AscClient {
     /// Builds a validated [`AscClient`] with dedicated JSON API and raw-byte PUT transports.
     ///
@@ -503,46 +554,56 @@ impl AscClient {
     ) -> Result<UploadReport, AscError> {
         let file_identity = resolve_live_file_identity(ipa_path, ipa)?;
         let app_id = self.resolve_app_id(auth, &ipa.bundle_id, options, stderr)?;
-        write_line(
-            stderr,
-            format_args!("Creating buildUpload for app {app_id}..."),
-        );
-        let build_upload_id = self.create_build_upload(auth, &app_id, ipa)?;
+        let provider_workflow = uses_provider_workflow(auth, &self.config.base_url);
+        let use_composite = provider_workflow || options.checksum_algo == ChecksumAlgorithm::Md5;
 
-        write_line(
+        let (build_upload_id, included_files) = self.prepare_build_upload_container(
+            auth,
+            &app_id,
+            ipa,
+            provider_workflow,
+            options,
             stderr,
-            format_args!(
-                "Reserving buildUploadFile (ASSET, com.apple.ipa, {} bytes)...",
-                ipa.file_size
-            ),
-        );
-        let (file_id, ops) = self.create_build_upload_file(auth, &build_upload_id, ipa)?;
-        self.validate_upload_operations(&ops, ipa.file_size)?;
+        )?;
+        let existing_files = if provider_workflow {
+            self.list_build_upload_files(auth, &build_upload_id)?
+        } else {
+            Vec::new()
+        };
 
-        let (chunks_uploaded, bytes_uploaded) =
-            self.execute_upload_operations(ipa_path, file_identity, &ops, stderr)?;
-        write_line(
+        let (file_id, asset_chunks, asset_bytes) = self.upload_asset_file(
+            auth,
+            &build_upload_id,
+            ipa_path,
+            ipa,
+            file_identity,
+            &existing_files,
+            &included_files,
+            provider_workflow,
+            use_composite,
+            options,
             stderr,
-            format_args!(
-                "Committing buildUploadFile {file_id} ({})...",
-                options.checksum_algo.as_api_str()
-            ),
-        );
-        self.commit_upload_file(auth, &file_id, options.checksum_algo, &ipa.checksums)?;
+        )?;
 
-        let final_status = match options.poll {
-            PollMode::Disabled => None,
-            PollMode::Enabled {
-                max_attempts,
-                interval_secs,
-            } => Some(self.poll_build_upload(
+        let (desc_file_id, desc_meta, desc_chunks, desc_bytes) = self
+            .maybe_upload_asset_description(
                 auth,
                 &build_upload_id,
-                max_attempts,
-                interval_secs,
+                &existing_files,
+                &included_files,
+                provider_workflow,
+                use_composite,
+                options,
                 stderr,
-            )?),
-        };
+            )?;
+
+        let final_status = self.maybe_poll_build_upload(
+            auth,
+            &build_upload_id,
+            provider_workflow,
+            options,
+            stderr,
+        )?;
 
         Ok(UploadReport {
             dry_run: false,
@@ -554,11 +615,40 @@ impl AscClient {
             app_id: Some(app_id),
             build_upload_id: Some(build_upload_id),
             build_upload_file_id: Some(file_id),
-            chunks_uploaded,
-            bytes_uploaded,
+            asset_description_file_id: desc_file_id,
+            asset_description: desc_meta,
+            chunks_uploaded: asset_chunks.saturating_add(desc_chunks),
+            bytes_uploaded: asset_bytes.saturating_add(desc_bytes),
             final_status,
             planned_requests: Vec::new(),
         })
+    }
+
+    fn maybe_poll_build_upload(
+        &self,
+        auth: &mut AuthMode,
+        build_upload_id: &str,
+        provider_workflow: bool,
+        options: &UploadOptions,
+        stderr: &mut dyn Write,
+    ) -> Result<Option<BuildUploadStatus>, AscError> {
+        match options.poll {
+            PollMode::Disabled => Ok(None),
+            PollMode::Enabled {
+                max_attempts,
+                interval_secs,
+            } => self
+                .poll_build_upload(
+                    auth,
+                    build_upload_id,
+                    max_attempts,
+                    interval_secs,
+                    provider_workflow,
+                    options.emit_json_events,
+                    stderr,
+                )
+                .map(Some),
+        }
     }
 
     fn resolve_app_id(
@@ -571,8 +661,10 @@ impl AscClient {
         if let Some(id) = options.app_id_override.as_deref() {
             Ok(id.trim().to_owned())
         } else {
-            write_line(
+            emit_step(
                 stderr,
+                options.emit_json_events,
+                "lookup_app",
                 format_args!("Looking up App Store Connect app for '{bundle_id}'..."),
             );
             self.lookup_app_id(auth, bundle_id)
@@ -586,7 +678,7 @@ impl AscClient {
         options: &UploadOptions,
     ) -> UploadReport {
         let auth_summary = auth.redacted_summary();
-        let planned = self.build_planned_requests(ipa, &auth_summary, options);
+        let planned = self.build_planned_requests(ipa, auth, &auth_summary, options);
         UploadReport {
             dry_run: true,
             mode: auth.api_mode(),
@@ -597,6 +689,11 @@ impl AscClient {
             app_id: options.app_id_override.clone(),
             build_upload_id: None,
             build_upload_file_id: None,
+            asset_description_file_id: None,
+            asset_description: options
+                .asset_description
+                .as_ref()
+                .map(|desc| desc.metadata.clone()),
             chunks_uploaded: 0,
             bytes_uploaded: 0,
             final_status: None,
@@ -607,6 +704,7 @@ impl AscClient {
     fn build_planned_requests(
         &self,
         ipa: &IpaMetadata,
+        auth: &AuthMode,
         auth_summary: &RedactedAuthSummary,
         options: &UploadOptions,
     ) -> Vec<PlannedRequest> {
@@ -616,6 +714,8 @@ impl AscClient {
             .as_deref()
             .map_or("<APP_ID>", str::trim);
         let base = &self.config.base_url;
+        let provider_workflow = uses_provider_workflow(auth, base);
+        let use_composite = provider_workflow || options.checksum_algo == ChecksumAlgorithm::Md5;
         let mut planned = Vec::new();
         if options.app_id_override.is_none() {
             let url = format!(
@@ -624,41 +724,31 @@ impl AscClient {
             );
             planned.push(planned_req("lookup_app", "GET", url, &headers, None, None));
         }
-        planned.push(planned_req(
-            "create_build_upload",
-            "POST",
-            format!("{base}/buildUploads"),
+        append_container_plan(&mut planned, base, app_id, ipa, &headers, provider_workflow);
+        append_asset_plan(
+            &mut planned,
+            base,
+            ipa,
             &headers,
-            Some(build_upload_request_json(app_id, ipa)),
-            None,
-        ));
-        planned.push(planned_req(
-            "reserve_build_upload_file",
-            "POST",
-            format!("{base}/buildUploadFiles"),
-            &headers,
-            Some(build_upload_file_request_json("<BUILD_UPLOAD_ID>", ipa)),
-            None,
-        ));
-        planned.push(build_put_plan_step());
-        let commit_body = commit_upload_file_request_json(
-            "<BUILD_UPLOAD_FILE_ID>",
             options.checksum_algo,
-            &ipa.checksums,
+            use_composite,
         );
-        planned.push(planned_req(
-            "commit_build_upload_file",
-            "PATCH",
-            format!("{base}/buildUploadFiles/<BUILD_UPLOAD_FILE_ID>"),
-            &headers,
-            Some(commit_body),
-            None,
-        ));
+        if let Some(desc) = options.asset_description.as_ref() {
+            append_asset_desc_plan(
+                &mut planned,
+                base,
+                &headers,
+                desc,
+                options.checksum_algo,
+                use_composite,
+            );
+        }
         if !matches!(options.poll, PollMode::Disabled) {
+            let poll_url = build_poll_url(base, "<BUILD_UPLOAD_ID>", provider_workflow);
             planned.push(planned_req(
                 "poll_build_upload",
                 "GET",
-                format!("{base}/buildUploads/<BUILD_UPLOAD_ID>"),
+                poll_url,
                 &headers,
                 None,
                 None,
@@ -720,6 +810,310 @@ impl AscClient {
         })
     }
 
+    fn prepare_build_upload_container(
+        &self,
+        auth: &mut AuthMode,
+        app_id: &str,
+        ipa: &IpaMetadata,
+        provider_workflow: bool,
+        options: &UploadOptions,
+        stderr: &mut dyn Write,
+    ) -> Result<(String, IncludedFilesMap), AscError> {
+        if provider_workflow
+            && let Some((existing_id, included)) =
+                self.find_existing_build_upload(auth, app_id, ipa)?
+        {
+            emit_step(
+                stderr,
+                options.emit_json_events,
+                "reuse_build_upload",
+                format_args!("Reusing existing open buildUpload {existing_id}..."),
+            );
+            return Ok((existing_id, included));
+        }
+        emit_step(
+            stderr,
+            options.emit_json_events,
+            "create_build_upload",
+            format_args!("Creating buildUpload for app {app_id}..."),
+        );
+        match self.create_build_upload(auth, app_id, ipa) {
+            Ok(id) => Ok((id, BTreeMap::new())),
+            Err(AscError::ApiRejected { status: 409, .. }) => {
+                if let Some((existing_id, included)) =
+                    self.find_existing_build_upload(auth, app_id, ipa)?
+                {
+                    emit_step(
+                        stderr,
+                        options.emit_json_events,
+                        "reuse_build_upload",
+                        format_args!("Reusing existing open buildUpload {existing_id}..."),
+                    );
+                    Ok((existing_id, included))
+                } else {
+                    self.create_build_upload(auth, app_id, ipa)
+                        .map(|id| (id, BTreeMap::new()))
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn find_existing_build_upload(
+        &self,
+        auth: &mut AuthMode,
+        app_id: &str,
+        ipa: &IpaMetadata,
+    ) -> Result<Option<(String, IncludedFilesMap)>, AscError> {
+        let url = build_uploads_lookup_url(&self.config.base_url, app_id, ipa);
+        let value = self.send_api_json(auth, ApiMethod::Get, &url, None, "lookup buildUploads")?;
+        let secrets = auth.secret_fragments();
+        let included = index_included_files(&value, &secrets);
+        let Some(items) = value.get("data").and_then(serde_json::Value::as_array) else {
+            return Ok(None);
+        };
+        for item in items {
+            if let Some(id) = match_open_build_upload(item, ipa, &secrets) {
+                return Ok(Some((id, included)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn list_build_upload_files(
+        &self,
+        auth: &mut AuthMode,
+        build_upload_id: &str,
+    ) -> Result<Vec<serde_json::Value>, AscError> {
+        let url = format!(
+            "{}/buildUploads/{build_upload_id}/buildUploadFiles",
+            self.config.base_url
+        );
+        let value =
+            self.send_api_json(auth, ApiMethod::Get, &url, None, "lookup buildUploadFiles")?;
+        Ok(value
+            .get("data")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "coordinates asset reservation reuse, chunk upload, and commit for a single buildUploadFile"
+    )]
+    fn upload_asset_file(
+        &self,
+        auth: &mut AuthMode,
+        build_upload_id: &str,
+        ipa_path: &Path,
+        ipa: &IpaMetadata,
+        file_identity: FileIdentity,
+        existing_files: &[serde_json::Value],
+        included_files: &BTreeMap<String, serde_json::Value>,
+        provider_workflow: bool,
+        use_composite: bool,
+        options: &UploadOptions,
+        stderr: &mut dyn Write,
+    ) -> Result<(String, u64, u64), AscError> {
+        let spec = FileSpec {
+            asset_type: "ASSET",
+            file_name: &ipa.file_name,
+            file_size: ipa.file_size,
+            uti: "com.apple.ipa",
+            checksums: &ipa.checksums,
+        };
+        self.upload_single_build_file(
+            auth,
+            build_upload_id,
+            ipa_path,
+            file_identity,
+            &spec,
+            existing_files,
+            included_files,
+            provider_workflow,
+            use_composite,
+            options,
+            stderr,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "handles optional ASSET_DESCRIPTION upload using the shared single-file upload pipeline"
+    )]
+    fn maybe_upload_asset_description(
+        &self,
+        auth: &mut AuthMode,
+        build_upload_id: &str,
+        existing_files: &[serde_json::Value],
+        included_files: &BTreeMap<String, serde_json::Value>,
+        provider_workflow: bool,
+        use_composite: bool,
+        options: &UploadOptions,
+        stderr: &mut dyn Write,
+    ) -> Result<(Option<String>, Option<AssetDescriptionMetadata>, u64, u64), AscError> {
+        let Some(desc) = options.asset_description.as_ref() else {
+            return Ok((None, None, 0, 0));
+        };
+        let identity = resolve_path_identity(
+            &desc.path,
+            desc.metadata.file_size,
+            desc.metadata.file_identity,
+        )?;
+        let spec = FileSpec {
+            asset_type: "ASSET_DESCRIPTION",
+            file_name: &desc.metadata.file_name,
+            file_size: desc.metadata.file_size,
+            uti: &desc.metadata.uti,
+            checksums: &desc.metadata.checksums,
+        };
+        let (file_id, chunks, bytes) = self.upload_single_build_file(
+            auth,
+            build_upload_id,
+            &desc.path,
+            identity,
+            &spec,
+            existing_files,
+            included_files,
+            provider_workflow,
+            use_composite,
+            options,
+            stderr,
+        )?;
+        Ok((Some(file_id), Some(desc.metadata.clone()), chunks, bytes))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared single-file reuse/reserve/PUT/PATCH helper avoids duplicating ASSET and ASSET_DESCRIPTION flows"
+    )]
+    fn upload_single_build_file(
+        &self,
+        auth: &mut AuthMode,
+        build_upload_id: &str,
+        file_path: &Path,
+        file_identity: FileIdentity,
+        spec: &FileSpec<'_>,
+        existing_files: &[serde_json::Value],
+        included_files: &BTreeMap<String, serde_json::Value>,
+        provider_workflow: bool,
+        use_composite: bool,
+        options: &UploadOptions,
+        stderr: &mut dyn Write,
+    ) -> Result<(String, u64, u64), AscError> {
+        let secrets = auth.secret_fragments();
+        let existing = match_existing_file(existing_files, included_files, spec, &secrets)?;
+        let (file_id, ops, already_uploaded) = match existing {
+            Some(ExistingFileMatch::AlreadyUploaded(id)) => {
+                emit_step(
+                    stderr,
+                    options.emit_json_events,
+                    "reuse_build_upload_file",
+                    format_args!(
+                        "Reusing uploaded buildUploadFile {id} ({})...",
+                        spec.asset_type
+                    ),
+                );
+                return Ok((id, 0, 0));
+            }
+            Some(ExistingFileMatch::Pending { id, ops }) => {
+                emit_step(
+                    stderr,
+                    options.emit_json_events,
+                    "reuse_build_upload_file",
+                    format_args!(
+                        "Reusing existing buildUploadFile reservation {id} ({})...",
+                        spec.asset_type
+                    ),
+                );
+                (id, ops, false)
+            }
+            None => {
+                emit_step(
+                    stderr,
+                    options.emit_json_events,
+                    "reserve_build_upload_file",
+                    format_args!(
+                        "Reserving buildUploadFile ({}, {}, {} bytes)...",
+                        spec.asset_type, spec.uti, spec.file_size
+                    ),
+                );
+                self.reserve_or_reuse_file(auth, build_upload_id, spec, provider_workflow)?
+            }
+        };
+        if already_uploaded {
+            return Ok((file_id, 0, 0));
+        }
+        self.validate_upload_operations(&ops, spec.file_size)?;
+        let (chunks, bytes) = self.execute_upload_operations(
+            file_path,
+            file_identity,
+            spec.file_name,
+            &ops,
+            options,
+            stderr,
+        )?;
+        emit_step(
+            stderr,
+            options.emit_json_events,
+            "commit_build_upload_file",
+            format_args!(
+                "Committing buildUploadFile {file_id} ({})...",
+                options.checksum_algo.as_api_str()
+            ),
+        );
+        self.commit_upload_file(
+            auth,
+            &file_id,
+            options.checksum_algo,
+            spec.checksums,
+            use_composite,
+        )?;
+        Ok((file_id, chunks, bytes))
+    }
+
+    fn reserve_or_reuse_file(
+        &self,
+        auth: &mut AuthMode,
+        build_upload_id: &str,
+        spec: &FileSpec<'_>,
+        _provider_workflow: bool,
+    ) -> Result<(String, Vec<UploadOperation>, bool), AscError> {
+        let url = format!("{}/buildUploadFiles", self.config.base_url);
+        let payload = build_upload_file_spec_json(build_upload_id, spec);
+        match self.send_api_json(
+            auth,
+            ApiMethod::Post,
+            &url,
+            Some(&payload),
+            "reserve buildUploadFile",
+        ) {
+            Ok(mut value) => {
+                let secrets = auth.secret_fragments();
+                let file_id = extract_json_api_id(&value, "reserve buildUploadFile", &secrets)?;
+                let ops = extract_upload_operations(&mut value)?;
+                Ok((file_id, ops, false))
+            }
+            Err(AscError::ApiRejected { status: 409, .. }) => {
+                let files = self.list_build_upload_files(auth, build_upload_id)?;
+                let secrets = auth.secret_fragments();
+                let empty = BTreeMap::new();
+                match match_existing_file(&files, &empty, spec, &secrets)? {
+                    Some(ExistingFileMatch::AlreadyUploaded(id)) => Ok((id, Vec::new(), true)),
+                    Some(ExistingFileMatch::Pending { id, ops }) => Ok((id, ops, false)),
+                    None => Err(AscError::InvalidResponse {
+                        operation: "reserve buildUploadFile",
+                        message: String::from(
+                            "buildUploadFile already exists but could not be matched",
+                        ),
+                    }),
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     fn create_build_upload(
         &self,
         auth: &mut AuthMode,
@@ -736,38 +1130,6 @@ impl AscClient {
             "create buildUpload",
         )?;
         extract_json_api_id(&value, "create buildUpload", &auth.secret_fragments())
-    }
-
-    fn create_build_upload_file(
-        &self,
-        auth: &mut AuthMode,
-        build_upload_id: &str,
-        ipa: &IpaMetadata,
-    ) -> Result<(String, Vec<UploadOperation>), AscError> {
-        let url = format!("{}/buildUploadFiles", self.config.base_url);
-        let payload = build_upload_file_request_json(build_upload_id, ipa);
-        let mut value = self.send_api_json(
-            auth,
-            ApiMethod::Post,
-            &url,
-            Some(&payload),
-            "reserve buildUploadFile",
-        )?;
-        let file_id =
-            extract_json_api_id(&value, "reserve buildUploadFile", &auth.secret_fragments())?;
-        let ops_val = value
-            .pointer_mut("/data/attributes/uploadOperations")
-            .map(serde_json::Value::take)
-            .ok_or_else(|| AscError::InvalidResponse {
-                operation: "reserve buildUploadFile",
-                message: String::from("missing data.attributes.uploadOperations"),
-            })?;
-        let ops: Vec<UploadOperation> =
-            serde_json::from_value(ops_val).map_err(|_| AscError::InvalidResponse {
-                operation: "reserve buildUploadFile",
-                message: String::from("malformed uploadOperations entry structure"),
-            })?;
-        Ok((file_id, ops))
     }
 
     fn validate_upload_operations(
@@ -831,9 +1193,11 @@ impl AscClient {
 
     fn execute_upload_operations(
         &self,
-        ipa_path: &Path,
+        file_path: &Path,
         file_identity: FileIdentity,
+        file_label: &str,
         ops: &[UploadOperation],
+        options: &UploadOptions,
         stderr: &mut dyn Write,
     ) -> Result<(u64, u64), AscError> {
         let workers = self
@@ -845,29 +1209,51 @@ impl AscClient {
         let abort_flag = AtomicBool::new(false);
         let chunks_uploaded = AtomicU64::new(0);
         let bytes_uploaded = AtomicU64::new(0);
+        let in_flight: [AtomicU64; MAX_CONCURRENCY] =
+            [const { AtomicU64::new(0) }; MAX_CONCURRENCY];
+        let total_bytes: u64 = ops
+            .iter()
+            .fold(0u64, |acc, op| acc.saturating_add(op.length));
         let first_error: Mutex<Option<AscError>> = Mutex::new(None);
         let (log_tx, log_rx) = mpsc::channel::<String>();
 
+        let max_ticks = (ops.len() as u64)
+            .saturating_mul(u64::from(self.config.chunk_retries_max))
+            .saturating_mul(self.config.chunk_send_timeout_secs.saturating_add(60))
+            .saturating_mul(1_000)
+            .div_ceil(PROGRESS_POLL_MS)
+            .max(1);
+        let progress = ProgressView {
+            file_label,
+            total_chunks: ops.len(),
+            total_bytes,
+            chunks_uploaded: &chunks_uploaded,
+            bytes_uploaded: &bytes_uploaded,
+            in_flight: in_flight.get(..workers).unwrap_or(&in_flight),
+            emit_json: options.emit_json_events,
+            is_tty: options.is_stderr_tty,
+        };
+
         thread::scope(|scope| {
-            for _ in 0..workers {
+            for (worker_idx, worker_in_flight) in in_flight.iter().take(workers).enumerate() {
+                let _ = worker_idx;
                 let ctx = ChunkWorkerCtx {
                     client: self,
-                    ipa_path,
+                    ipa_path: file_path,
                     file_identity,
                     ops,
                     next_idx: &next_idx,
                     abort_flag: &abort_flag,
                     chunks_uploaded: &chunks_uploaded,
                     bytes_uploaded: &bytes_uploaded,
+                    in_flight: worker_in_flight,
                     first_error: &first_error,
                     log_tx: log_tx.clone(),
                 };
                 scope.spawn(move || run_chunk_worker(&ctx));
             }
             drop(log_tx);
-            for line in log_rx {
-                write_line(stderr, format_args!("{line}"));
-            }
+            drain_progress_until_done(&log_rx, &progress, max_ticks, stderr);
         });
 
         let error_opt = match first_error.into_inner() {
@@ -887,28 +1273,27 @@ impl AscClient {
         &self,
         ipa_path: &Path,
         file_identity: FileIdentity,
-        chunk_index: usize,
-        total_chunks: usize,
         op: &UploadOperation,
-        log_tx: &mpsc::Sender<String>,
+        retry: &ChunkRetryCtx<'_>,
     ) -> Result<(), AscError> {
         let mut last_err: Option<AscError> = None;
         for attempt in 1..=self.config.chunk_retries_max {
-            match self.send_single_chunk_put(ipa_path, file_identity, op) {
+            retry.in_flight.store(0, Ordering::Relaxed);
+            match self.send_single_chunk_put(ipa_path, file_identity, op, retry.in_flight) {
                 Ok(()) => {
-                    if let Err(_err) = log_tx.send(format!(
-                        "Uploaded chunk {}/{total_chunks} (offset={}, bytes={})",
-                        chunk_index.saturating_add(1),
-                        op.offset,
-                        op.length
-                    )) {}
+                    retry.in_flight.store(0, Ordering::Relaxed);
                     return Ok(());
                 }
-                Err(ChunkAttemptError::Fatal(err)) => return Err(err),
+                Err(ChunkAttemptError::Fatal(err)) => {
+                    retry.in_flight.store(0, Ordering::Relaxed);
+                    return Err(err);
+                }
                 Err(ChunkAttemptError::Retryable(err)) => {
-                    if let Err(_err) = log_tx.send(format!(
-                        "Chunk {}/{total_chunks} attempt {attempt}/{} failed: {err}",
-                        chunk_index.saturating_add(1),
+                    retry.in_flight.store(0, Ordering::Relaxed);
+                    if let Err(_err) = retry.log_tx.send(format!(
+                        "Chunk {}/{} attempt {attempt}/{} failed: {err}",
+                        retry.chunk_index.saturating_add(1),
+                        retry.total_chunks,
                         self.config.chunk_retries_max
                     )) {}
                     last_err = Some(err);
@@ -931,6 +1316,7 @@ impl AscClient {
         ipa_path: &Path,
         file_identity: FileIdentity,
         op: &UploadOperation,
+        in_flight: &AtomicU64,
     ) -> Result<(), ChunkAttemptError> {
         let mut file = File::open(ipa_path).map_err(|err| {
             ChunkAttemptError::Fatal(AscError::Io {
@@ -961,15 +1347,17 @@ impl AscClient {
         let mut reader = FixedChunkReader {
             file,
             remaining: op.length,
+            in_flight,
         };
         let response = req
             .send(SendBody::from_reader(&mut reader))
             .map_err(|err| map_chunk_transport_error(&err))?;
 
         let status = response.status().as_u16();
-        if let Err(_err) =
-            read_bounded_bytes(response.into_body().into_reader(), API_RESPONSE_BYTES_MAX)
-        {}
+        if let Err(_err) = super::itms::read_bounded_bytes(
+            response.into_body().into_reader(),
+            API_RESPONSE_BYTES_MAX,
+        ) {}
         if (200..300).contains(&status) {
             if reader.remaining != 0 {
                 return Err(ChunkAttemptError::Retryable(AscError::HttpTransport {
@@ -1000,9 +1388,10 @@ impl AscClient {
         file_id: &str,
         algo: ChecksumAlgorithm,
         checksums: &FileChecksums,
+        use_composite: bool,
     ) -> Result<(), AscError> {
         let url = format!("{}/buildUploadFiles/{file_id}", self.config.base_url);
-        let payload = commit_upload_file_request_json(file_id, algo, checksums);
+        let payload = commit_upload_file_request_json(file_id, algo, checksums, use_composite);
         let _ = self.send_api_json(
             auth,
             ApiMethod::Patch,
@@ -1013,30 +1402,27 @@ impl AscClient {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "bounded poll cycle requires auth, target upload ID, limits, mode flags, and stderr sink"
+    )]
     fn poll_build_upload(
         &self,
         auth: &mut AuthMode,
         build_upload_id: &str,
         max_attempts: u32,
         interval_secs: u64,
+        provider_workflow: bool,
+        emit_json: bool,
         stderr: &mut dyn Write,
     ) -> Result<BuildUploadStatus, AscError> {
-        let url = format!("{}/buildUploads/{build_upload_id}", self.config.base_url);
+        let url = build_poll_url(&self.config.base_url, build_upload_id, provider_workflow);
         let mut last_status: Option<BuildUploadStatus> = None;
         for attempt in 1..=max_attempts {
             let value = self.send_api_json(auth, ApiMethod::Get, &url, None, "poll buildUpload")?;
             let secrets = auth.secret_fragments();
             let status = parse_build_upload_status(build_upload_id, &value, attempt, &secrets)?;
-            write_line(
-                stderr,
-                format_args!(
-                    "Poll {attempt}/{max_attempts}: state={} (infos={}, warnings={}, errors={})",
-                    status.state,
-                    status.infos.len(),
-                    status.warnings.len(),
-                    status.errors.len()
-                ),
-            );
+            emit_poll_status(stderr, emit_json, &status, attempt, max_attempts);
             if status.state == "COMPLETE" || status.state == "FAILED" || status.state == "INVALID" {
                 return Ok(status);
             }
@@ -1124,20 +1510,27 @@ impl AscClient {
 
         let response = resp_res.map_err(|err| map_api_transport_error(&err, operation))?;
         let status = response.status().as_u16();
-        let bytes = read_bounded_bytes(response.into_body().into_reader(), API_RESPONSE_BYTES_MAX)
-            .map_err(|msg| {
-                ApiAttemptError::Fatal(AscError::InvalidResponse {
-                    operation,
-                    message: msg,
-                })
-            })?;
+        let bytes = read_and_decode_http_body(response, API_RESPONSE_BYTES_MAX).map_err(|msg| {
+            ApiAttemptError::Fatal(AscError::InvalidResponse {
+                operation,
+                message: msg,
+            })
+        })?;
 
-        parse_api_response(auth, method, operation, status, &bytes)
+        parse_api_response(
+            auth,
+            &self.config.base_url,
+            method,
+            operation,
+            status,
+            &bytes,
+        )
     }
 }
 
 fn parse_api_response(
     auth: &AuthMode,
+    base_url: &str,
     method: ApiMethod,
     operation: &'static str,
     status: u16,
@@ -1159,7 +1552,11 @@ fn parse_api_response(
     if (300..400).contains(&status) {
         let detail = match auth {
             AuthMode::Iris(session) => iris_expired_redirect_detail(session.account_name()),
-            AuthMode::PublicV1(_) => String::from(
+            AuthMode::Asp(session) => format!(
+                "unexpected HTTP redirect (ephemeral DSToken for '{}' expired; retry upload)",
+                session.apple_id()
+            ),
+            AuthMode::PublicV1(_) | AuthMode::AspDryRun(_) => String::from(
                 "unexpected HTTP redirect (check endpoint URL or expired iris session)",
             ),
         };
@@ -1172,10 +1569,8 @@ fn parse_api_response(
 
     let secrets = auth.secret_fragments();
     let mut detail = format_api_error(bytes, &secrets);
-    if matches!(status, 401 | 403)
-        && let AuthMode::Iris(session) = auth
-    {
-        detail.push_str(&iris_expired_auth_hint(session.account_name()));
+    if matches!(status, 401 | 403) {
+        append_auth_rejected_hint(&mut detail, auth, base_url, status);
     }
     let err = AscError::ApiRejected {
         operation,
@@ -1186,6 +1581,33 @@ fn parse_api_response(
         Err(ApiAttemptError::Retryable(err))
     } else {
         Err(ApiAttemptError::Fatal(err))
+    }
+}
+
+fn append_auth_rejected_hint(detail: &mut String, auth: &AuthMode, base_url: &str, status: u16) {
+    match auth {
+        AuthMode::Iris(session) => {
+            detail.push_str(&iris_expired_auth_hint(session.account_name()));
+            if status == 403
+                && (!base_url.contains("/iris/provider/") || detail.contains("FORBIDDEN_ERROR"))
+            {
+                detail.push_str(
+                    "; Apple's /iris/v1/buildUploads endpoint requires a provider-prefixed session — \
+                     use --mode asp --apple-id <email> with an App-Specific Password or pass \
+                     --mode iris --provider <provider-uuid>",
+                );
+            }
+        }
+        AuthMode::Asp(session) => {
+            if let Err(_err) = fmt::Write::write_fmt(
+                detail,
+                format_args!(
+                    " (ephemeral DSToken for '{}' was rejected; verify App-Specific Password or provider permissions)",
+                    session.apple_id()
+                ),
+            ) {}
+        }
+        AuthMode::PublicV1(_) | AuthMode::AspDryRun(_) => {}
     }
 }
 
@@ -1246,6 +1668,7 @@ struct ChunkWorkerCtx<'a> {
     abort_flag: &'a AtomicBool,
     chunks_uploaded: &'a AtomicU64,
     bytes_uploaded: &'a AtomicU64,
+    in_flight: &'a AtomicU64,
     first_error: &'a Mutex<Option<AscError>>,
     log_tx: mpsc::Sender<String>,
 }
@@ -1259,14 +1682,16 @@ fn run_chunk_worker(ctx: &ChunkWorkerCtx<'_>) {
         let Some(op) = ctx.ops.get(idx) else {
             break;
         };
-        if let Err(err) = ctx.client.upload_single_chunk_with_retries(
-            ctx.ipa_path,
-            ctx.file_identity,
-            idx,
-            ctx.ops.len(),
-            op,
-            &ctx.log_tx,
-        ) {
+        let retry = ChunkRetryCtx {
+            chunk_index: idx,
+            total_chunks: ctx.ops.len(),
+            in_flight: ctx.in_flight,
+            log_tx: &ctx.log_tx,
+        };
+        if let Err(err) =
+            ctx.client
+                .upload_single_chunk_with_retries(ctx.ipa_path, ctx.file_identity, op, &retry)
+        {
             ctx.abort_flag.store(true, Ordering::Release);
             let mut guard = match ctx.first_error.lock() {
                 Ok(g) => g,
@@ -1282,12 +1707,13 @@ fn run_chunk_worker(ctx: &ChunkWorkerCtx<'_>) {
     }
 }
 
-struct FixedChunkReader {
+struct FixedChunkReader<'a> {
     file: File,
     remaining: u64,
+    in_flight: &'a AtomicU64,
 }
 
-impl Read for FixedChunkReader {
+impl Read for FixedChunkReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if self.remaining == 0 || buf.is_empty() {
             return Ok(0);
@@ -1301,6 +1727,7 @@ impl Read for FixedChunkReader {
         let n = self.file.read(slice)?;
         let read_u64 = u64::try_from(n).unwrap_or(u64::MAX);
         self.remaining = self.remaining.saturating_sub(read_u64);
+        self.in_flight.fetch_add(read_u64, Ordering::Relaxed);
         Ok(n)
     }
 }
@@ -1309,30 +1736,197 @@ fn resolve_live_file_identity(
     ipa_path: &Path,
     ipa: &IpaMetadata,
 ) -> Result<FileIdentity, AscError> {
-    let file = File::open(ipa_path).map_err(|err| AscError::Io {
-        operation: "open .ipa for upload",
+    resolve_path_identity(ipa_path, ipa.file_size, ipa.file_identity)
+}
+
+fn resolve_path_identity(
+    path: &Path,
+    expected_size: u64,
+    recorded: Option<FileIdentity>,
+) -> Result<FileIdentity, AscError> {
+    let file = File::open(path).map_err(|err| AscError::Io {
+        operation: "open upload file",
         message: err.to_string(),
     })?;
     let meta = file.metadata().map_err(|err| AscError::Io {
-        operation: "stat .ipa for upload",
+        operation: "stat upload file",
         message: err.to_string(),
     })?;
-    if let Some(expected) = ipa.file_identity {
+    if let Some(expected) = recorded {
         if !metadata_matches_identity(&meta, expected) {
             return Err(AscError::Io {
-                operation: "verify .ipa identity",
-                message: String::from(".ipa file changed or was replaced after preflight"),
+                operation: "verify upload file identity",
+                message: String::from("upload file changed or was replaced after preflight"),
             });
         }
         return Ok(expected);
     }
-    if !meta.is_file() || meta.len() != ipa.file_size {
+    if !meta.is_file() || meta.len() != expected_size {
         return Err(AscError::Io {
-            operation: "verify .ipa size",
-            message: String::from(".ipa size changed or path is not a regular file"),
+            operation: "verify upload file size",
+            message: String::from("upload file size changed or path is not a regular file"),
         });
     }
     Ok(capture_metadata_identity(&meta))
+}
+
+struct ProgressView<'a> {
+    file_label: &'a str,
+    total_chunks: usize,
+    total_bytes: u64,
+    chunks_uploaded: &'a AtomicU64,
+    bytes_uploaded: &'a AtomicU64,
+    in_flight: &'a [AtomicU64],
+    emit_json: bool,
+    is_tty: bool,
+}
+
+fn drain_progress_until_done(
+    log_rx: &mpsc::Receiver<String>,
+    view: &ProgressView<'_>,
+    max_ticks: u64,
+    stderr: &mut dyn Write,
+) {
+    let started = Instant::now();
+    let mut last_emit: Option<Instant> = None;
+    let mut tty_active = false;
+    for _ in 0..max_ticks {
+        match log_rx.recv_timeout(Duration::from_millis(PROGRESS_POLL_MS)) {
+            Ok(msg) => {
+                clear_tty_line(&mut tty_active, view.emit_json, view.is_tty, stderr);
+                emit_step(stderr, view.emit_json, "chunk_retry", format_args!("{msg}"));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        maybe_emit_progress(
+            view,
+            started,
+            &mut last_emit,
+            &mut tty_active,
+            false,
+            stderr,
+        );
+    }
+    let completed_chunks = view.chunks_uploaded.load(Ordering::Acquire);
+    if completed_chunks == u64::try_from(view.total_chunks).unwrap_or(u64::MAX) {
+        maybe_emit_progress(view, started, &mut last_emit, &mut tty_active, true, stderr);
+        if tty_active
+            && !view.emit_json
+            && let Err(_err) = writeln!(stderr)
+        {}
+    } else {
+        clear_tty_line(&mut tty_active, view.emit_json, view.is_tty, stderr);
+    }
+}
+
+fn clear_tty_line(tty_active: &mut bool, emit_json: bool, is_tty: bool, stderr: &mut dyn Write) {
+    if *tty_active && is_tty && !emit_json {
+        if let Err(_err) = write!(stderr, "\r\x1b[2K") {}
+        if let Err(_err) = stderr.flush() {}
+        *tty_active = false;
+    }
+}
+
+fn maybe_emit_progress(
+    view: &ProgressView<'_>,
+    started: Instant,
+    last_emit: &mut Option<Instant>,
+    tty_active: &mut bool,
+    force: bool,
+    stderr: &mut dyn Write,
+) {
+    if !force
+        && last_emit
+            .is_some_and(|prev| prev.elapsed() < Duration::from_millis(PROGRESS_THROTTLE_MS))
+    {
+        return;
+    }
+    let done_bytes = view.bytes_uploaded.load(Ordering::Relaxed);
+    let inflight_bytes: u64 = view
+        .in_flight
+        .iter()
+        .fold(0u64, |acc, v| acc.saturating_add(v.load(Ordering::Relaxed)));
+    let current = done_bytes
+        .saturating_add(inflight_bytes)
+        .min(view.total_bytes);
+    let chunks_done = view.chunks_uploaded.load(Ordering::Relaxed);
+    let elapsed_ms = started.elapsed().as_millis().max(1);
+    let bytes_per_sec =
+        u64::try_from(u128::from(current).saturating_mul(1000) / elapsed_ms).unwrap_or(u64::MAX);
+    let eta_secs = view
+        .total_bytes
+        .saturating_sub(current)
+        .checked_div(bytes_per_sec)
+        .unwrap_or(0);
+    let pct_tenths = u128::from(current).saturating_mul(1000) / u128::from(view.total_bytes.max(1));
+    *last_emit = Some(Instant::now());
+
+    if view.emit_json {
+        let event = serde_json::json!({
+            "event": "upload_progress",
+            "file": view.file_label,
+            "chunks_done": chunks_done,
+            "total_chunks": view.total_chunks,
+            "bytes_uploaded": current,
+            "total_bytes": view.total_bytes,
+            "percent": format!("{}.{}", pct_tenths / 10, pct_tenths % 10),
+            "bytes_per_sec": bytes_per_sec,
+            "eta_secs": eta_secs,
+        });
+        if let Err(_err) = writeln!(stderr, "{event}") {}
+        return;
+    }
+    let line = format_progress_line(
+        view.file_label,
+        current,
+        view.total_bytes,
+        pct_tenths,
+        bytes_per_sec,
+        eta_secs,
+    );
+    if view.is_tty {
+        if let Err(_err) = write!(stderr, "\r\x1b[2K{line}") {}
+        if let Err(_err) = stderr.flush() {}
+        *tty_active = true;
+    } else if let Err(_err) = writeln!(stderr, "{line}") {
+    }
+}
+
+fn format_progress_line(
+    file_label: &str,
+    current: u64,
+    total: u64,
+    pct_tenths: u128,
+    bytes_per_sec: u64,
+    eta_secs: u64,
+) -> String {
+    const MIB: u128 = 1024 * 1024;
+    let cur_mib = u128::from(current).saturating_mul(10) / MIB;
+    let tot_mib = u128::from(total).saturating_mul(10) / MIB;
+    let mb_s_hundredths = u128::from(bytes_per_sec).saturating_mul(100) / 1_000_000;
+    let eta = format_eta(eta_secs);
+    format!(
+        "xtoolbox upload: Uploading {file_label}: {}.{} MiB / {}.{} MiB ({}.{}%, {}.{:02} MB/s, ETA {eta})",
+        cur_mib / 10,
+        cur_mib % 10,
+        tot_mib / 10,
+        tot_mib % 10,
+        pct_tenths / 10,
+        pct_tenths % 10,
+        mb_s_hundredths / 100,
+        mb_s_hundredths % 100,
+    )
+}
+
+fn format_eta(secs: u64) -> String {
+    if secs >= 3600 {
+        format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 {
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
+    }
 }
 
 fn verify_contiguous_coverage(ranges: &mut [(u64, u64)], file_size: u64) -> Result<(), AscError> {
@@ -1655,15 +2249,337 @@ fn build_upload_request_json(app_id: &str, ipa: &IpaMetadata) -> serde_json::Val
     })
 }
 
+struct FileSpec<'a> {
+    asset_type: &'static str,
+    file_name: &'a str,
+    file_size: u64,
+    uti: &'a str,
+    checksums: &'a FileChecksums,
+}
+
+enum ExistingFileMatch {
+    AlreadyUploaded(String),
+    Pending {
+        id: String,
+        ops: Vec<UploadOperation>,
+    },
+}
+
+fn uses_provider_workflow(auth: &AuthMode, base_url: &str) -> bool {
+    matches!(auth, AuthMode::Asp(_) | AuthMode::AspDryRun(_))
+        || base_url.contains("/iris/provider/")
+}
+
+fn build_uploads_lookup_url(base_url: &str, app_id: &str, ipa: &IpaMetadata) -> String {
+    format!(
+        "{base_url}/apps/{app_id}/buildUploads?include=assetFile,assetDescriptionFile&\
+         filter[cfBundleVersion]={}&filter[cfBundleShortVersionString]={}&filter[platform]={}",
+        percent_encode_component(&ipa.bundle_version),
+        percent_encode_component(&ipa.short_version),
+        ipa.platform.as_api_str(),
+    )
+}
+
+fn build_poll_url(base_url: &str, build_upload_id: &str, provider_workflow: bool) -> String {
+    if provider_workflow {
+        format!("{base_url}/buildUploads/{build_upload_id}?include=assetFile,assetDescriptionFile")
+    } else {
+        format!("{base_url}/buildUploads/{build_upload_id}")
+    }
+}
+
+fn index_included_files(
+    value: &serde_json::Value,
+    secrets: &[&str],
+) -> BTreeMap<String, serde_json::Value> {
+    let mut out = BTreeMap::new();
+    let Some(items) = value.get("included").and_then(serde_json::Value::as_array) else {
+        return out;
+    };
+    for item in items {
+        let is_file = item
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(|t| t == "buildUploadFiles");
+        if is_file
+            && let Some(id) = item.get("id").and_then(serde_json::Value::as_str)
+            && valid_response_token(id, secrets)
+        {
+            out.insert(id.to_owned(), item.clone());
+        }
+    }
+    out
+}
+
+fn match_open_build_upload(
+    item: &serde_json::Value,
+    ipa: &IpaMetadata,
+    secrets: &[&str],
+) -> Option<String> {
+    let id = item
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| valid_response_token(id, secrets))?;
+    let attrs = item.get("attributes")?;
+    if let Some(ver) = attrs
+        .get("cfBundleVersion")
+        .and_then(serde_json::Value::as_str)
+        && ver != ipa.bundle_version
+    {
+        return None;
+    }
+    if let Some(short) = attrs
+        .get("cfBundleShortVersionString")
+        .and_then(serde_json::Value::as_str)
+        && short != ipa.short_version
+    {
+        return None;
+    }
+    if let Some(plat) = attrs.get("platform").and_then(serde_json::Value::as_str)
+        && plat != ipa.platform.as_api_str()
+    {
+        return None;
+    }
+    let state = extract_item_state(attrs);
+    if matches!(
+        state.as_deref(),
+        Some("COMPLETE" | "PROCESSING" | "FAILED" | "INVALID")
+    ) {
+        return None;
+    }
+    Some(id.to_owned())
+}
+
+fn extract_item_state(attrs: &serde_json::Value) -> Option<String> {
+    match attrs.get("state") {
+        Some(serde_json::Value::String(s)) => Some(s.clone()),
+        Some(serde_json::Value::Object(map)) => map
+            .get("state")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        _ => None,
+    }
+}
+
+fn match_existing_file(
+    files: &[serde_json::Value],
+    included: &BTreeMap<String, serde_json::Value>,
+    spec: &FileSpec<'_>,
+    secrets: &[&str],
+) -> Result<Option<ExistingFileMatch>, AscError> {
+    for item in files {
+        let Some(attrs) = item.get("attributes") else {
+            continue;
+        };
+        let matches_type = attrs
+            .get("assetType")
+            .and_then(serde_json::Value::as_str)
+            .map_or_else(
+                || {
+                    attrs
+                        .get("uti")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|u| u == spec.uti)
+                },
+                |t| t == spec.asset_type,
+            );
+        if !matches_type {
+            continue;
+        }
+        let id = item
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| valid_response_token(id, secrets))
+            .ok_or_else(|| AscError::InvalidResponse {
+                operation: "lookup buildUploadFiles",
+                message: String::from("existing buildUploadFile missing valid id"),
+            })?
+            .to_owned();
+        if let Some(size) = attrs.get("fileSize").and_then(serde_json::Value::as_u64)
+            && size != spec.file_size
+        {
+            return Err(AscError::InvalidUploadOperation {
+                message: format!(
+                    "existing {} reservation '{id}' has fileSize {size} != local file size {}; \
+                     increment CFBundleVersion for a new buildUpload",
+                    spec.asset_type, spec.file_size
+                ),
+            });
+        }
+        let delivery_state = attrs
+            .get("assetDeliveryState")
+            .and_then(|s| s.get("state"))
+            .and_then(serde_json::Value::as_str);
+        if attrs.get("uploaded").and_then(serde_json::Value::as_bool) == Some(true)
+            || matches!(delivery_state, Some("UPLOAD_COMPLETE" | "COMPLETE"))
+        {
+            return Ok(Some(ExistingFileMatch::AlreadyUploaded(id)));
+        }
+        let ops_val = attrs.get("uploadOperations").or_else(|| {
+            included
+                .get(&id)
+                .and_then(|inc| inc.pointer("/attributes/uploadOperations"))
+        });
+        if let Some(raw_ops) = ops_val {
+            let ops: Vec<UploadOperation> =
+                serde_json::from_value(raw_ops.clone()).map_err(|_| AscError::InvalidResponse {
+                    operation: "lookup buildUploadFiles",
+                    message: String::from("malformed existing uploadOperations structure"),
+                })?;
+            if !ops.is_empty() {
+                return Ok(Some(ExistingFileMatch::Pending { id, ops }));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn extract_upload_operations(
+    value: &mut serde_json::Value,
+) -> Result<Vec<UploadOperation>, AscError> {
+    let ops_val = value
+        .pointer_mut("/data/attributes/uploadOperations")
+        .map(serde_json::Value::take)
+        .ok_or_else(|| AscError::InvalidResponse {
+            operation: "reserve buildUploadFile",
+            message: String::from("missing data.attributes.uploadOperations"),
+        })?;
+    serde_json::from_value(ops_val).map_err(|_| AscError::InvalidResponse {
+        operation: "reserve buildUploadFile",
+        message: String::from("malformed uploadOperations entry structure"),
+    })
+}
+
+fn append_container_plan(
+    planned: &mut Vec<PlannedRequest>,
+    base: &str,
+    app_id: &str,
+    ipa: &IpaMetadata,
+    headers: &[RedactedHeader],
+    provider_workflow: bool,
+) {
+    if provider_workflow {
+        planned.push(planned_req(
+            "lookup_existing_build_upload",
+            "GET",
+            build_uploads_lookup_url(base, app_id, ipa),
+            headers,
+            None,
+            None,
+        ));
+    }
+    planned.push(planned_req(
+        "create_build_upload",
+        "POST",
+        format!("{base}/buildUploads"),
+        headers,
+        Some(build_upload_request_json(app_id, ipa)),
+        None,
+    ));
+    if provider_workflow {
+        planned.push(planned_req(
+            "lookup_build_upload_files",
+            "GET",
+            format!("{base}/buildUploads/<BUILD_UPLOAD_ID>/buildUploadFiles"),
+            headers,
+            None,
+            None,
+        ));
+    }
+}
+
+fn append_asset_plan(
+    planned: &mut Vec<PlannedRequest>,
+    base: &str,
+    ipa: &IpaMetadata,
+    headers: &[RedactedHeader],
+    checksum_algo: ChecksumAlgorithm,
+    use_composite: bool,
+) {
+    planned.push(planned_req(
+        "reserve_build_upload_file",
+        "POST",
+        format!("{base}/buildUploadFiles"),
+        headers,
+        Some(build_upload_file_request_json("<BUILD_UPLOAD_ID>", ipa)),
+        None,
+    ));
+    planned.push(build_put_plan_step());
+    let commit_body = commit_upload_file_request_json(
+        "<BUILD_UPLOAD_FILE_ID>",
+        checksum_algo,
+        &ipa.checksums,
+        use_composite,
+    );
+    planned.push(planned_req(
+        "commit_build_upload_file",
+        "PATCH",
+        format!("{base}/buildUploadFiles/<BUILD_UPLOAD_FILE_ID>"),
+        headers,
+        Some(commit_body),
+        None,
+    ));
+}
+
+fn append_asset_desc_plan(
+    planned: &mut Vec<PlannedRequest>,
+    base: &str,
+    headers: &[RedactedHeader],
+    desc: &AssetDescriptionUpload,
+    checksum_algo: ChecksumAlgorithm,
+    use_composite: bool,
+) {
+    let spec = FileSpec {
+        asset_type: "ASSET_DESCRIPTION",
+        file_name: &desc.metadata.file_name,
+        file_size: desc.metadata.file_size,
+        uti: &desc.metadata.uti,
+        checksums: &desc.metadata.checksums,
+    };
+    planned.push(planned_req(
+        "reserve_asset_description_file",
+        "POST",
+        format!("{base}/buildUploadFiles"),
+        headers,
+        Some(build_upload_file_spec_json("<BUILD_UPLOAD_ID>", &spec)),
+        None,
+    ));
+    planned.push(build_put_plan_step());
+    planned.push(planned_req(
+        "commit_asset_description_file",
+        "PATCH",
+        format!("{base}/buildUploadFiles/<ASSET_DESCRIPTION_FILE_ID>"),
+        headers,
+        Some(commit_upload_file_request_json(
+            "<ASSET_DESCRIPTION_FILE_ID>",
+            checksum_algo,
+            &desc.metadata.checksums,
+            use_composite,
+        )),
+        None,
+    ));
+}
+
 fn build_upload_file_request_json(build_upload_id: &str, ipa: &IpaMetadata) -> serde_json::Value {
+    let spec = FileSpec {
+        asset_type: "ASSET",
+        file_name: &ipa.file_name,
+        file_size: ipa.file_size,
+        uti: "com.apple.ipa",
+        checksums: &ipa.checksums,
+    };
+    build_upload_file_spec_json(build_upload_id, &spec)
+}
+
+fn build_upload_file_spec_json(build_upload_id: &str, spec: &FileSpec<'_>) -> serde_json::Value {
     serde_json::json!({
         "data": {
             "type": "buildUploadFiles",
             "attributes": {
-                "assetType": "ASSET",
-                "fileName": ipa.file_name,
-                "fileSize": ipa.file_size,
-                "uti": "com.apple.ipa",
+                "assetType": spec.asset_type,
+                "fileName": spec.file_name,
+                "fileSize": spec.file_size,
+                "uti": spec.uti,
             },
             "relationships": {
                 "buildUpload": {
@@ -1681,22 +2597,78 @@ fn commit_upload_file_request_json(
     file_id: &str,
     algo: ChecksumAlgorithm,
     checksums: &FileChecksums,
+    use_composite: bool,
 ) -> serde_json::Value {
+    let mut source_checksums = serde_json::json!({
+        "file": {
+            "algorithm": algo.as_api_str(),
+            "hash": algo.select_hash(checksums),
+        }
+    });
+    if use_composite && let Some(obj) = source_checksums.as_object_mut() {
+        obj.insert(
+            String::from("composite"),
+            serde_json::json!({
+                "algorithm": "MD5",
+                "hash": checksums.composite_md5,
+            }),
+        );
+    }
     serde_json::json!({
         "data": {
             "type": "buildUploadFiles",
             "id": file_id,
             "attributes": {
                 "uploaded": true,
-                "sourceFileChecksums": {
-                    "file": {
-                        "algorithm": algo.as_api_str(),
-                        "hash": algo.select_hash(checksums),
-                    }
-                }
+                "sourceFileChecksums": source_checksums,
             }
         }
     })
+}
+
+fn emit_step(stderr: &mut dyn Write, emit_json: bool, step: &str, args: fmt::Arguments<'_>) {
+    if emit_json {
+        let ev = serde_json::json!({
+            "event": step,
+            "message": format!("xtoolbox upload: {args}"),
+        });
+        if let Err(_err) = writeln!(stderr, "{ev}") {}
+    } else {
+        write_line(stderr, args);
+    }
+}
+
+fn emit_poll_status(
+    stderr: &mut dyn Write,
+    emit_json: bool,
+    status: &BuildUploadStatus,
+    attempt: u32,
+    max_attempts: u32,
+) {
+    if emit_json {
+        let ev = serde_json::json!({
+            "event": "poll_status",
+            "build_upload_id": status.build_upload_id,
+            "attempt": attempt,
+            "max_attempts": max_attempts,
+            "state": status.state,
+            "infos": status.infos.len(),
+            "warnings": status.warnings.len(),
+            "errors": status.errors.len(),
+        });
+        if let Err(_err) = writeln!(stderr, "{ev}") {}
+    } else {
+        write_line(
+            stderr,
+            format_args!(
+                "Poll {attempt}/{max_attempts}: state={} (infos={}, warnings={}, errors={})",
+                status.state,
+                status.infos.len(),
+                status.warnings.len(),
+                status.errors.len()
+            ),
+        );
+    }
 }
 
 // Resource IDs become path segments and progress messages. Reject reflected
@@ -1814,22 +2786,6 @@ fn parse_state_details(raw: Option<&serde_json::Value>, secrets: &[&str]) -> Vec
         out.push(StateDetail { code, description });
     }
     out
-}
-
-fn read_bounded_bytes<R: Read>(
-    reader: R,
-    max_bytes: u64,
-) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
-    let mut out = zeroize::Zeroizing::new(Vec::new());
-    reader
-        .take(max_bytes.saturating_add(1))
-        .read_to_end(&mut out)
-        .map_err(|_| String::from("failed to read API response body"))?;
-    let actual = u64::try_from(out.len()).unwrap_or(u64::MAX);
-    if actual > max_bytes {
-        return Err(format!("response exceeds {max_bytes}-byte cap"));
-    }
-    Ok(out)
 }
 
 fn format_api_error(bytes: &[u8], secrets: &[&str]) -> String {
@@ -1969,7 +2925,6 @@ fn percent_encode_component(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::io::{BufRead, BufReader};
     use std::net::{TcpListener, TcpStream};
     use std::sync::Arc;
@@ -2114,7 +3069,7 @@ mod tests {
         (format!("http://{addr}"), recorded, handle)
     }
 
-    fn build_large_test_ipa(dir: &TempDir) -> std::path::PathBuf {
+    fn build_large_test_ipa(dir: &TempDir) -> PathBuf {
         let path = dir.path().join("Throwaway.ipa");
         let file = File::create(&path).unwrap();
         let mut writer = ZipWriter::new(file);
@@ -2324,6 +3279,7 @@ mod tests {
                 interval_secs: 0,
             },
             execution: ExecutionMode::Live,
+            ..UploadOptions::default()
         };
         let mut stderr_buf = Vec::new();
         let report = client
@@ -2464,6 +3420,7 @@ mod tests {
             checksum_algo: ChecksumAlgorithm::Md5,
             poll: PollMode::Disabled,
             execution: ExecutionMode::Live,
+            ..UploadOptions::default()
         };
         let mut stderr_buf = Vec::new();
         let report = client
@@ -2516,6 +3473,7 @@ mod tests {
                 interval_secs: 1,
             },
             execution: ExecutionMode::DryRun,
+            ..UploadOptions::default()
         };
         let mut stderr_buf = Vec::new();
         let report = client
@@ -2571,6 +3529,7 @@ mod tests {
             checksum_algo: ChecksumAlgorithm::Sha256,
             poll: PollMode::Disabled,
             execution: ExecutionMode::Live,
+            ..UploadOptions::default()
         };
         let oob_err = client
             .upload_ipa(&ipa_path, &ipa, &mut auth, &opts, &mut Vec::new())
@@ -2603,6 +3562,7 @@ mod tests {
             checksum_algo: ChecksumAlgorithm::Sha256,
             poll: PollMode::Disabled,
             execution: ExecutionMode::Live,
+            ..UploadOptions::default()
         };
         let err = client
             .upload_ipa(&ipa_path, &ipa, &mut auth, &opts, &mut Vec::new())
@@ -2700,6 +3660,7 @@ mod tests {
             checksum_algo: ChecksumAlgorithm::Sha256,
             poll: PollMode::Disabled,
             execution: ExecutionMode::Live,
+            ..UploadOptions::default()
         };
         let err = client
             .upload_ipa(&ipa_path, &ipa, &mut auth, &opts, &mut Vec::new())
@@ -2782,6 +3743,7 @@ mod tests {
             checksum_algo: ChecksumAlgorithm::Sha256,
             poll: PollMode::Disabled,
             execution: ExecutionMode::Live,
+            ..UploadOptions::default()
         };
         client
             .upload_ipa(&ipa_path, &ipa, &mut auth, &opts, &mut Vec::new())
@@ -2859,6 +3821,7 @@ mod tests {
                 interval_secs: 1,
             },
             execution: ExecutionMode::Live,
+            ..UploadOptions::default()
         };
         let report = client
             .upload_ipa(&ipa_path, &ipa, &mut auth, &opts, &mut Vec::new())
@@ -2895,6 +3858,7 @@ mod tests {
             checksum_algo: ChecksumAlgorithm::Sha256,
             poll: PollMode::Disabled,
             execution: ExecutionMode::Live,
+            ..UploadOptions::default()
         };
         assert!(
             client
@@ -2937,6 +3901,7 @@ mod tests {
             checksum_algo: ChecksumAlgorithm::Md5,
             poll: PollMode::Disabled,
             execution: ExecutionMode::DryRun,
+            ..UploadOptions::default()
         };
         let report = client
             .upload_ipa(&path, &ipa, &mut auth, &opts, &mut Vec::new())
@@ -2995,30 +3960,21 @@ mod tests {
             adc_download_auth: None,
         };
 
+        let json_err = |code: &str, title: &str, detail: &str| {
+            serde_json::json!({"errors": [{"code": code, "title": title, "detail": detail}]})
+                .to_string()
+                .into_bytes()
+        };
         for (status, body) in [
             (
                 401,
-                serde_json::json!({
-                    "errors": [{
-                        "code": "NOT_AUTHORIZED",
-                        "title": "Session expired for expired_myac_secret_99",
-                        "detail": "Token expired_itctx_secret_99 invalid"
-                    }]
-                })
-                .to_string()
-                .into_bytes(),
+                json_err(
+                    "NOT_AUTHORIZED",
+                    "Session expired for expired_myac_secret_99",
+                    "Token expired_itctx_secret_99 invalid",
+                ),
             ),
-            (
-                403,
-                serde_json::json!({
-                    "errors": [{
-                        "code": "FORBIDDEN",
-                        "detail": "Missing context"
-                    }]
-                })
-                .to_string()
-                .into_bytes(),
-            ),
+            (403, json_err("FORBIDDEN", "Forbidden", "Missing context")),
             (302, Vec::new()),
         ] {
             let (base_url, rec, handle) = spawn_loopback_server(1, move |_| MockResponse {
@@ -3042,6 +3998,7 @@ mod tests {
                 checksum_algo: ChecksumAlgorithm::Sha256,
                 poll: PollMode::Disabled,
                 execution: ExecutionMode::Live,
+                ..UploadOptions::default()
             };
             let err = client
                 .upload_ipa(&ipa_path, &ipa, &mut auth, &opts, &mut Vec::new())
@@ -3056,5 +4013,261 @@ mod tests {
             assert!(!msg.contains("expired_myac_secret_99"));
             assert!(!msg.contains("expired_itctx_secret_99"));
         }
+    }
+
+    fn gzip_response_body(val: &serde_json::Value) -> Vec<u8> {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+
+        let raw = serde_json::to_vec(val).unwrap();
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&raw).unwrap();
+        enc.finish().unwrap()
+    }
+
+    fn test_asp_auth_mode() -> AuthMode {
+        use crate::upload::auth::{AspCredentialSource, AspSession};
+        use crate::upload::itms::{AppleConnectToken, SelectedProvider};
+
+        let tok = AppleConnectToken {
+            ds_token: SecretString::new("asp-secret-ds-token"),
+            cookie_name: String::from("myacinfo"),
+            provider: SelectedProvider {
+                shortname: String::from("StackFlip"),
+                public_id: String::from("prov-uuid-123"),
+            },
+        };
+        AuthMode::Asp(
+            AspSession::from_token(
+                "dev@stackflip.dev",
+                &tok,
+                None,
+                AspCredentialSource::Keyring,
+            )
+            .unwrap(),
+        )
+    }
+
+    fn asp_reuse_lookup_response(ipa_size: u64, host: &str, target: &str) -> Option<MockResponse> {
+        let pfx = "/iris/provider/prov-uuid-123/v1";
+        if target.starts_with(&format!("{pfx}/apps?")) {
+            let gz = gzip_response_body(&serde_json::json!({
+                "data": [{"type": "apps", "id": "app-99", "attributes": {"bundleId": "dev.stackflip.Throwaway"}}]
+            }));
+            return Some(MockResponse {
+                status: 200,
+                headers: vec![(
+                    String::from("Content-Type"),
+                    String::from("application/json"),
+                )],
+                body: gz,
+            });
+        }
+        if target.starts_with(&format!("{pfx}/apps/app-99/buildUploads?")) {
+            return Some(MockResponse::json(
+                200,
+                &serde_json::json!({
+                    "data": [
+                        {"type": "buildUploads", "id": "bu-old", "attributes": {"cfBundleVersion": "99", "cfBundleShortVersionString": "1.0.0", "platform": "IOS", "state": "FAILED"}},
+                        {"type": "buildUploads", "id": "bu-open", "attributes": {"cfBundleVersion": "99", "cfBundleShortVersionString": "1.0.0", "platform": "IOS", "state": {"state": "AWAITING_UPLOAD"}}}
+                    ]
+                }),
+            ));
+        }
+        if target == format!("{pfx}/buildUploads/bu-open/buildUploadFiles") {
+            return Some(MockResponse::json(
+                200,
+                &serde_json::json!({
+                    "data": [{
+                        "type": "buildUploadFiles", "id": "buf-reused",
+                        "attributes": {
+                            "assetType": "ASSET", "fileSize": ipa_size, "uploaded": false,
+                            "uploadOperations": [{"method": "PUT", "url": format!("http://{host}/put/asset?tok=sec-tok"), "offset": 0, "length": ipa_size, "requestHeaders": []}]
+                        }
+                    }]
+                }),
+            ));
+        }
+        None
+    }
+
+    fn asp_reuse_mock_handler(
+        ipa_size: u64,
+        desc_size: u64,
+        req: &RecordedRequest,
+    ) -> MockResponse {
+        if req.method == "PUT" {
+            return MockResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: Vec::new(),
+            };
+        }
+        assert_eq!(
+            req.headers.get("cookie").map(String::as_str),
+            Some("myacinfo=asp-secret-ds-token")
+        );
+        let host = req.headers.get("host").unwrap();
+        if req.method == "GET"
+            && let Some(resp) = asp_reuse_lookup_response(ipa_size, host, &req.target)
+        {
+            return resp;
+        }
+        match (req.method.as_str(), req.target.as_str()) {
+            ("POST", "/iris/provider/prov-uuid-123/v1/buildUploadFiles") => {
+                // Raw gzip 0x1f 0x8b without Content-Encoding header on POST.
+                let gz = gzip_response_body(&serde_json::json!({
+                    "data": {
+                        "type": "buildUploadFiles", "id": "buf-desc",
+                        "attributes": {
+                            "uploadOperations": [{"method": "PUT", "url": format!("http://{host}/put/desc?tok=sec-desc"), "offset": 0, "length": desc_size, "requestHeaders": []}]
+                        }
+                    }
+                }));
+                MockResponse {
+                    status: 201,
+                    headers: vec![(
+                        String::from("Content-Type"),
+                        String::from("application/json"),
+                    )],
+                    body: gz,
+                }
+            }
+            ("PATCH", "/iris/provider/prov-uuid-123/v1/buildUploadFiles/buf-reused") => {
+                MockResponse::json(200, &serde_json::json!({"data": {"id": "buf-reused"}}))
+            }
+            ("PATCH", "/iris/provider/prov-uuid-123/v1/buildUploadFiles/buf-desc") => {
+                MockResponse::json(200, &serde_json::json!({"data": {"id": "buf-desc"}}))
+            }
+            (
+                "GET",
+                "/iris/provider/prov-uuid-123/v1/buildUploads/bu-open?include=assetFile,assetDescriptionFile",
+            ) => MockResponse::json(
+                200,
+                &serde_json::json!({
+                    "data": {"id": "bu-open", "attributes": {"state": {"state": "COMPLETE", "infos": [], "warnings": [], "errors": []}}}
+                }),
+            ),
+            _ => MockResponse::json(404, &serde_json::json!({})),
+        }
+    }
+
+    fn assert_asp_reuse_outputs(
+        report: &UploadReport,
+        reqs: &[RecordedRequest],
+        ipa: &IpaMetadata,
+        stderr: &[u8],
+    ) {
+        assert_eq!(report.build_upload_id.as_deref(), Some("bu-open"));
+        assert_eq!(report.build_upload_file_id.as_deref(), Some("buf-reused"));
+        assert_eq!(
+            report.asset_description_file_id.as_deref(),
+            Some("buf-desc")
+        );
+        assert_eq!(report.final_status.as_ref().unwrap().state, "COMPLETE");
+        assert!(
+            !reqs
+                .iter()
+                .any(|r| r.method == "POST" && r.target.ends_with("/buildUploads"))
+        );
+        let patch = reqs
+            .iter()
+            .find(|r| r.method == "PATCH" && r.target.ends_with("buf-reused"))
+            .unwrap();
+        let patch_json: serde_json::Value = serde_json::from_slice(&patch.body).unwrap();
+        assert_eq!(
+            patch_json["data"]["attributes"]["sourceFileChecksums"]["composite"]["hash"],
+            ipa.checksums.composite_md5
+        );
+        let stderr_str = std::str::from_utf8(stderr).unwrap();
+        assert!(
+            stderr_str
+                .lines()
+                .all(|l| serde_json::from_str::<serde_json::Value>(l).is_ok())
+        );
+        assert!(stderr_str.contains("\"event\":\"upload_progress\""));
+        assert!(!stderr_str.contains("asp-secret-ds-token") && !stderr_str.contains("sec-tok"));
+    }
+
+    #[test]
+    fn provider_prefixed_asp_reuses_container_and_file_handles_gzip_and_composite_md5() {
+        use crate::upload::ipa::inspect_asset_description;
+
+        let dir = TempDir::new().unwrap();
+        let ipa_path = build_large_test_ipa(&dir);
+        let ipa = inspect_ipa(&ipa_path, SignaturePolicy::RequireSigned).unwrap();
+        let desc_path = dir.path().join("arbitrary-meta.plist");
+        std::fs::write(
+            &desc_path,
+            b"<plist version=\"1.0\"><dict><key>Note</key><string>ok</string></dict></plist>",
+        )
+        .unwrap();
+        let desc = inspect_asset_description(&desc_path).unwrap();
+        let (srv_url, recorded, handle) = spawn_loopback_server(9, {
+            let (ipa_len, desc_len) = (ipa.file_size, desc.file_size);
+            move |req| asp_reuse_mock_handler(ipa_len, desc_len, req)
+        });
+        let client = AscClient::new(AscClientConfig {
+            base_url: format!("{srv_url}/iris/provider/prov-uuid-123/v1"),
+            ..AscClientConfig::default()
+        })
+        .unwrap();
+        let mut auth = test_asp_auth_mode();
+        let opts = UploadOptions {
+            checksum_algo: ChecksumAlgorithm::Md5,
+            poll: PollMode::Enabled {
+                max_attempts: 2,
+                interval_secs: 0,
+            },
+            asset_description: Some(AssetDescriptionUpload {
+                path: desc_path,
+                metadata: desc,
+            }),
+            emit_json_events: true,
+            ..UploadOptions::default()
+        };
+        let mut stderr = Vec::new();
+        let report = client
+            .upload_ipa(&ipa_path, &ipa, &mut auth, &opts, &mut stderr)
+            .unwrap();
+        handle.join().unwrap();
+        assert_asp_reuse_outputs(&report, &recorded.lock().unwrap(), &ipa, &stderr);
+    }
+
+    #[test]
+    fn iris_403_forbidden_error_suggests_asp_mode_and_provider_flag() {
+        let dir = TempDir::new().unwrap();
+        let ipa_path = build_large_test_ipa(&dir);
+        let ipa = inspect_ipa(&ipa_path, SignaturePolicy::RequireSigned).unwrap();
+        let (base_url, _rec, handle) = spawn_loopback_server(1, |_| {
+            MockResponse::json(
+                403,
+                &serde_json::json!({
+                    "errors": [{
+                        "code": "FORBIDDEN_ERROR",
+                        "title": "Not allowed",
+                        "detail": "Provider path required"
+                    }]
+                }),
+            )
+        });
+        let client = AscClient::new(AscClientConfig {
+            base_url: format!("{base_url}/iris/v1"),
+            ..AscClientConfig::default()
+        })
+        .unwrap();
+        let mut auth =
+            AuthMode::Iris(IrisSession::new(&SecretString::new("cookie-tok"), None).unwrap());
+        let opts = UploadOptions {
+            app_id_override: Some(String::from("123")),
+            ..UploadOptions::default()
+        };
+        let err = client
+            .upload_ipa(&ipa_path, &ipa, &mut auth, &opts, &mut Vec::new())
+            .unwrap_err()
+            .to_string();
+        handle.join().unwrap();
+        assert!(err.contains("--mode asp"));
+        assert!(err.contains("--provider"));
     }
 }
