@@ -18,7 +18,7 @@ mod dispatch;
 
 use std::env;
 use std::io::{self, IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 use xtoolbox_core::config::ToolboxConfig;
@@ -36,12 +36,6 @@ use xtoolbox_core::{DOMAIN, ORG_NAME, PRODUCT_NAME, TOOLBOX_VERSION, unix_timest
 
 use crate::dispatch::EXIT_UNAVAILABLE;
 
-struct RunContext {
-    is_stderr_tty: bool,
-    update_env: UpdateCheckEnv,
-    cwd: Option<PathBuf>,
-}
-
 #[expect(
     clippy::disallowed_methods,
     reason = "process entry point captures CLI argv, cwd for .xtool-version, and bypass env var"
@@ -51,21 +45,16 @@ fn main() -> ExitCode {
     let argv0 = raw_args.next();
     let args: Vec<String> = raw_args.collect();
     let bypass_raw = env::var(ENV_XTOOLBOX_BYPASS).ok();
-    let env_snapshot = EnvSnapshot::from_process();
-    let ctx = RunContext {
-        is_stderr_tty: io::stderr().is_terminal(),
-        update_env: UpdateCheckEnv::from_process(),
-        cwd: env::current_dir().ok(),
-    };
-
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
+
+    let mode = resolve_invocation(argv0.as_deref());
     run(
-        argv0.as_deref(),
+        mode,
         &args,
         bypass_raw.as_deref(),
-        &env_snapshot,
-        &ctx,
+        EnvSnapshot::from_process,
+        || env::current_dir().ok(),
         &mut stdout,
         &mut stderr,
     )
@@ -79,15 +68,25 @@ pub(crate) fn write_raw(writer: &mut dyn Write, args: std::fmt::Arguments<'_>) {
     if let Err(_err) = write!(writer, "{args}") {}
 }
 
-fn run(
-    argv0: Option<&str>,
+fn run<E, C>(
+    mode: InvocationMode,
     args: &[String],
     bypass_raw: Option<&str>,
-    env_snapshot: &EnvSnapshot,
-    ctx: &RunContext,
+    resolve_env: E,
+    mut resolve_cwd: C,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
-) -> ExitCode {
+) -> ExitCode
+where
+    E: FnOnce() -> EnvSnapshot,
+    C: FnMut() -> Option<PathBuf>,
+{
+    if mode == InvocationMode::Toolbox
+        && let Some(early) = handle_stateless_toolbox_flags(args, stdout)
+    {
+        return early;
+    }
+
     let bypass = match BypassPolicy::parse(bypass_raw) {
         Ok(policy) => policy,
         Err(error) => {
@@ -96,14 +95,8 @@ fn run(
         }
     };
 
-    let mode = resolve_invocation(argv0);
-    if mode == InvocationMode::Toolbox
-        && let Some(early) = handle_stateless_toolbox_flags(args, stdout)
-    {
-        return early;
-    }
-
-    let paths = match ToolboxPaths::resolve(env_snapshot) {
+    let env_snapshot = resolve_env();
+    let paths = match ToolboxPaths::resolve(&env_snapshot) {
         Ok(resolved) => resolved,
         Err(error) => {
             write_line(stderr, format_args!("{PRODUCT_NAME}: {error}"));
@@ -113,9 +106,14 @@ fn run(
 
     match mode {
         InvocationMode::Shim(tool) => {
-            dispatch::run_shim(tool, args, bypass, &paths, ctx.cwd.as_deref(), stderr)
+            let cwd = if bypass.is_bypassed(tool) {
+                None
+            } else {
+                resolve_cwd()
+            };
+            dispatch::run_shim(tool, args, bypass, &paths, cwd.as_deref(), stderr)
         }
-        InvocationMode::Toolbox => run_toolbox(args, &paths, ctx, stdout, stderr),
+        InvocationMode::Toolbox => run_toolbox(args, &paths, &mut resolve_cwd, stdout, stderr),
     }
 }
 
@@ -133,13 +131,20 @@ fn handle_stateless_toolbox_flags(args: &[String], stdout: &mut dyn Write) -> Op
     }
 }
 
-fn run_toolbox(
+fn subcommand_uses_cwd(subcommand: &str) -> bool {
+    matches!(subcommand, "status" | "which" | "run")
+}
+
+fn run_toolbox<F>(
     args: &[String],
     paths: &ToolboxPaths,
-    ctx: &RunContext,
+    resolve_cwd: &mut F,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
-) -> ExitCode {
+) -> ExitCode
+where
+    F: FnMut() -> Option<PathBuf>,
+{
     let Some(subcommand) = args.first().map(String::as_str) else {
         write_raw(stdout, format_args!("{}", help_text()));
         return ExitCode::SUCCESS;
@@ -147,14 +152,36 @@ fn run_toolbox(
     let tail = args.get(1..).unwrap_or(&[]);
 
     if let Some(tool) = resolve_prefixed_subcommand(Some(subcommand)) {
-        return dispatch::run_prefixed(tool, tail, paths, ctx.cwd.as_deref(), stderr);
+        let cwd = resolve_cwd();
+        return dispatch::run_prefixed(tool, tail, paths, cwd.as_deref(), stderr);
     }
 
-    let exit = match subcommand {
-        "status" => commands::cmd_status(tail, paths, ctx.cwd.as_deref(), stdout, stderr),
+    let cwd = if subcommand_uses_cwd(subcommand) {
+        resolve_cwd()
+    } else {
+        None
+    };
+    let exit = dispatch_toolbox_subcommand(subcommand, tail, paths, cwd.as_deref(), stdout, stderr);
+
+    if exit == ExitCode::SUCCESS && should_emit_update_notice(subcommand, tail) {
+        maybe_handle_tty_update_checks(subcommand, tail, paths, stderr);
+    }
+    exit
+}
+
+fn dispatch_toolbox_subcommand(
+    subcommand: &str,
+    tail: &[String],
+    paths: &ToolboxPaths,
+    cwd: Option<&Path>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    match subcommand {
+        "status" => commands::cmd_status(tail, paths, cwd, stdout, stderr),
         "disk" => commands::cmd_disk(tail, paths, stdout, stderr),
         "gc" => commands::cmd_gc(tail, paths, stdout, stderr),
-        "which" => commands::cmd_which(tail, paths, ctx.cwd.as_deref(), stdout, stderr),
+        "which" => commands::cmd_which(tail, paths, cwd, stdout, stderr),
         "pin" => commands::cmd_pin(tail, paths, stdout, stderr),
         "unpin" => commands::cmd_unpin(tail, paths, stdout, stderr),
         "rollback" => commands::cmd_rollback(tail, paths, stdout, stderr),
@@ -168,7 +195,7 @@ fn run_toolbox(
         "apple" => cmd_stage2::cmd_apple(tail, paths, stdout, stderr),
         "doctor" => cmd_stage2::cmd_doctor(tail, paths, stdout, stderr),
         "setup" => cmd_stage2::cmd_setup(tail, paths, stdout, stderr),
-        "run" => cmd_stage4::cmd_run(tail, paths, ctx.cwd.as_deref(), stdout, stderr),
+        "run" => cmd_stage4::cmd_run(tail, paths, cwd, stdout, stderr),
         "serve" => cmd_stage4::cmd_serve(tail, paths, stdout, stderr),
         "rpc" => cmd_stage4::cmd_rpc(tail, paths, stdout, stderr),
         "lldb-setup" => cmd_stage4_2::cmd_lldb_setup(tail, paths, stdout, stderr),
@@ -190,13 +217,24 @@ fn run_toolbox(
             );
             ExitCode::from(EXIT_UNAVAILABLE)
         }
-    };
-
-    if exit == ExitCode::SUCCESS && should_emit_update_notice(subcommand, tail) {
-        maybe_emit_cached_update_notice(paths, ctx, stderr);
-        maybe_spawn_background_update_check(subcommand, tail, paths, ctx);
     }
-    exit
+}
+
+fn maybe_handle_tty_update_checks(
+    subcommand: &str,
+    tail: &[String],
+    paths: &ToolboxPaths,
+    stderr: &mut dyn Write,
+) {
+    if !io::stderr().is_terminal() {
+        return;
+    }
+    let update_env = UpdateCheckEnv::from_process();
+    if is_update_check_suppressed(&update_env) {
+        return;
+    }
+    maybe_emit_cached_update_notice(paths, &update_env, stderr);
+    maybe_spawn_background_update_check(subcommand, tail, paths, &update_env);
 }
 
 fn should_emit_update_notice(subcommand: &str, tail: &[String]) -> bool {
@@ -237,7 +275,7 @@ fn maybe_spawn_background_update_check(
     subcommand: &str,
     tail: &[String],
     paths: &ToolboxPaths,
-    ctx: &RunContext,
+    update_env: &UpdateCheckEnv,
 ) {
     let record = load_update_check_record(paths).ok().flatten();
     let channel = ToolboxConfig::load(paths).map_or(Channel::Stable, |cfg| {
@@ -247,8 +285,8 @@ fn maybe_spawn_background_update_check(
     if !should_spawn_background_check(
         subcommand,
         tail,
-        ctx.is_stderr_tty,
-        &ctx.update_env,
+        true,
+        update_env,
         record.as_ref(),
         channel,
         now,
@@ -267,21 +305,16 @@ fn maybe_spawn_background_update_check(
     {}
 }
 
-fn maybe_emit_cached_update_notice(paths: &ToolboxPaths, ctx: &RunContext, stderr: &mut dyn Write) {
-    if !ctx.is_stderr_tty || is_update_check_suppressed(&ctx.update_env) {
-        return;
-    }
+fn maybe_emit_cached_update_notice(
+    paths: &ToolboxPaths,
+    update_env: &UpdateCheckEnv,
+    stderr: &mut dyn Write,
+) {
     let Ok(Some(record)) = load_update_check_record(paths) else {
         return;
     };
     let now = unix_timestamp_secs();
-    if let Some(notice) = format_tty_notice(
-        &record,
-        TOOLBOX_VERSION,
-        ctx.is_stderr_tty,
-        &ctx.update_env,
-        now,
-    ) {
+    if let Some(notice) = format_tty_notice(&record, TOOLBOX_VERSION, true, update_env, now) {
         write_line(stderr, format_args!("{PRODUCT_NAME}: {notice}"));
         if let Err(_err) = mark_notice_prompted(paths, &record, now) {}
     }
@@ -427,5 +460,71 @@ mod tests {
         ));
         assert!(!should_emit_update_notice("uninstall", &[]));
         assert!(!should_emit_update_notice("implode", &[]));
+    }
+
+    #[test]
+    fn shim_and_stateless_hot_paths_skip_cwd_probe() {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut cwd_calls = 0usize;
+        let mut env_calls = 0usize;
+        let help_args = [String::from("--help")];
+        let code = run(
+            InvocationMode::Toolbox,
+            &help_args,
+            None,
+            || {
+                env_calls += 1;
+                EnvSnapshot::default()
+            },
+            || {
+                cwd_calls += 1;
+                None
+            },
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert_eq!(cwd_calls, 0);
+        assert_eq!(env_calls, 0);
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let isolated = EnvSnapshot {
+            xtoolbox_home: Some(dir.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        };
+        let mut bypass_out = Vec::new();
+        let mut bypass_err = Vec::new();
+        let bypass_code = run(
+            InvocationMode::Shim(xtoolbox_core::shim::ShimTool::Simctl),
+            &[],
+            Some("simctl"),
+            || isolated.clone(),
+            || {
+                cwd_calls += 1;
+                None
+            },
+            &mut bypass_out,
+            &mut bypass_err,
+        );
+        assert_eq!(cwd_calls, 0);
+        assert_ne!(bypass_code, ExitCode::SUCCESS);
+
+        let version_args = [String::from("version")];
+        let mut ver_out = Vec::new();
+        let mut ver_err = Vec::new();
+        let ver_code = run(
+            InvocationMode::Toolbox,
+            &version_args,
+            None,
+            || isolated.clone(),
+            || {
+                cwd_calls += 1;
+                None
+            },
+            &mut ver_out,
+            &mut ver_err,
+        );
+        assert_eq!(cwd_calls, 0);
+        assert_ne!(ver_code, ExitCode::SUCCESS);
     }
 }

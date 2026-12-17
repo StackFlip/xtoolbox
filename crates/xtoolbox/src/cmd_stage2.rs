@@ -23,7 +23,7 @@ use xtoolbox_core::apple_catalog::{
     select_catalog_entry_for_arch,
 };
 use xtoolbox_core::apple_store::{
-    AppleArtifactKind, AppleArtifactRecord, CleanupMode, ImportOptions, ImportOutcome,
+    AppleArtifactKind, AppleArtifactRecord, CleanupMode, ImportMode, ImportOptions, ImportOutcome,
     ImportProgressPhase, PrunePartialsReport, available_disk_space_bytes,
     import_artifact_with_wait_progress, list_artifacts, prune_apple_partials,
     remove_artifact_with_wait,
@@ -33,7 +33,10 @@ use xtoolbox_core::artifact_downloader::{
 };
 use xtoolbox_core::config::ToolboxConfig;
 use xtoolbox_core::doctor::{CheckStatus, DoctorContext, DoctorReport, run_doctor};
-use xtoolbox_core::downloader::{format_bytes_human, format_eta_secs, format_speed_human};
+use xtoolbox_core::downloader::{
+    format_bytes_human, format_elapsed_human, format_eta_secs, format_mib_per_sec,
+    format_speed_human,
+};
 use xtoolbox_core::manifest::ComponentId;
 use xtoolbox_core::mobile_asset::{
     DEFAULT_PALLAS_ASSETS_URL, MOBILE_ASSET_DISK_FLOOR_BYTES, MobileAssetDownloadOptions,
@@ -396,33 +399,73 @@ fn run_apple_online(
                 let filtered = filter_catalog_entries_for_listing(entries, flags);
                 emit_catalog(filtered, flags.json, stdout, stderr)
             }),
-        "download" => apple_download(flags, keyring, endpoints, paths, stderr).map(|outcome| {
-            if flags.json {
-                emit_json(&outcome, stdout, stderr)
-            } else {
-                emit_apple_import(&outcome.import, false, stdout, stderr)
-            }
-        }),
-        "install-sdk" => install_xtool_sdk_from_store_with_options(
-            paths,
-            flags.query.as_deref(),
-            !flags.no_wait,
-            !flags.json,
-            stderr,
-        )
-        .map_err(|err| err.to_string())
-        .map(|outcome| {
-            emit_apple_result(
-                &outcome,
-                flags.json,
-                stdout,
-                stderr,
-                &outcome.output_summary,
-            )
-        }),
+        "download" => run_apple_download_action(flags, keyring, endpoints, paths, stdout, stderr),
+        "install-sdk" => run_apple_install_sdk_action(flags, paths, stdout, stderr),
         _ => return fail_msg(stderr, "unknown Apple Account command"),
     };
     result.unwrap_or_else(|err| fail_msg(stderr, &err))
+}
+
+fn run_apple_download_action(
+    flags: &AppleOnlineFlags,
+    keyring: &OsKeyring,
+    endpoints: &AppleEndpoints<'_>,
+    paths: &ToolboxPaths,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> Result<ExitCode, String> {
+    let started = Instant::now();
+    let outcome = apple_download(flags, keyring, endpoints, paths, stderr)?;
+    if flags.json {
+        return Ok(emit_json(&outcome, stdout, stderr));
+    }
+    let code = emit_apple_import(&outcome.import, false, stdout, stderr);
+    let elapsed = started.elapsed();
+    write_line(
+        stderr,
+        format_args!(
+            "Completed apple download of {} ({}) in {} ({})",
+            outcome.import.record.original_filename,
+            format_bytes_human(outcome.import.record.bytes),
+            format_elapsed_human(elapsed),
+            format_mib_per_sec(outcome.import.record.bytes, elapsed),
+        ),
+    );
+    Ok(code)
+}
+
+fn run_apple_install_sdk_action(
+    flags: &AppleOnlineFlags,
+    paths: &ToolboxPaths,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> Result<ExitCode, String> {
+    let started = Instant::now();
+    let outcome = install_xtool_sdk_from_store_with_options(
+        paths,
+        flags.query.as_deref(),
+        !flags.no_wait,
+        !flags.json,
+        stderr,
+    )
+    .map_err(|err| err.to_string())?;
+    let code = emit_apple_result(
+        &outcome,
+        flags.json,
+        stdout,
+        stderr,
+        &outcome.output_summary,
+    );
+    if !flags.json {
+        write_line(
+            stderr,
+            format_args!(
+                "Completed apple install-sdk in {}",
+                format_elapsed_human(started.elapsed()),
+            ),
+        );
+    }
+    Ok(code)
 }
 
 fn emit_apple_result<T: Serialize>(
@@ -1113,15 +1156,28 @@ impl<'a> DownloadProgressUi<'a> {
 
     fn emit_completed(&mut self, bytes: u64, stderr: &mut dyn Write) {
         self.finish_tty(stderr);
+        let elapsed = self.started_at.elapsed();
+        let throughput = format_mib_per_sec(bytes, elapsed);
         if self.json {
             Self::emit_json_event(
-                &serde_json::json!({ "event": "completed", "filename": self.filename, "bytes": bytes }),
+                &serde_json::json!({
+                    "event": "completed",
+                    "filename": self.filename,
+                    "bytes": bytes,
+                    "elapsed_ms": u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                    "throughput": throughput,
+                }),
                 stderr,
             );
         } else {
             write_line(
                 stderr,
-                format_args!("Verified {} ({})", self.filename, format_bytes_human(bytes)),
+                format_args!(
+                    "Verified {} ({}) in {} ({throughput})",
+                    self.filename,
+                    format_bytes_human(bytes),
+                    format_elapsed_human(elapsed),
+                ),
             );
         }
     }
@@ -1400,6 +1456,8 @@ fn cmd_apple_import(
         |n| n.to_string_lossy().into_owned(),
     );
     let tty = io::stderr().is_terminal();
+    let started_at = Instant::now();
+    let prompt_paused = std::cell::Cell::new(Duration::ZERO);
     let import_ui = std::cell::RefCell::new((
         DownloadProgressUi::new(&label, flags.json, tty),
         &mut *stderr,
@@ -1413,10 +1471,13 @@ fn cmd_apple_import(
             if flags.json {
                 return false;
             }
+            let pause_started = Instant::now();
             let mut guard = import_ui.borrow_mut();
             let (ui, err_writer) = &mut *guard;
             ui.finish_tty(*err_writer);
-            prompt_source_delete(src, *err_writer)
+            let answer = prompt_source_delete(src, *err_writer);
+            prompt_paused.set(prompt_paused.get().saturating_add(pause_started.elapsed()));
+            answer
         },
         |phase, done, total| {
             let mut guard = import_ui.borrow_mut();
@@ -1429,9 +1490,40 @@ fn cmd_apple_import(
         let (ui, err_writer) = &mut *guard;
         ui.finish_tty(*err_writer);
     }
+    let elapsed = started_at.elapsed().saturating_sub(prompt_paused.get());
     match outcome {
-        Ok(result) => emit_apple_import(&result, flags.json, stdout, stderr),
+        Ok(result) => {
+            let code = emit_apple_import(&result, flags.json, stdout, stderr);
+            if !flags.json {
+                emit_apple_import_timing(&result, elapsed, stderr);
+            }
+            code
+        }
         Err(err) => fail_msg(stderr, &err.to_string()),
+    }
+}
+
+fn emit_apple_import_timing(outcome: &ImportOutcome, elapsed: Duration, stderr: &mut dyn Write) {
+    match outcome.mode {
+        ImportMode::Copy | ImportMode::CrossFsCopy => write_line(
+            stderr,
+            format_args!(
+                "Completed apple import of {} ({}) in {} ({})",
+                outcome.record.original_filename,
+                format_bytes_human(outcome.record.bytes),
+                format_elapsed_human(elapsed),
+                format_mib_per_sec(outcome.record.bytes, elapsed),
+            ),
+        ),
+        ImportMode::SameFsMove | ImportMode::Deduplicated => write_line(
+            stderr,
+            format_args!(
+                "Completed apple import of {} ({}) in {}",
+                outcome.record.original_filename,
+                format_bytes_human(outcome.record.bytes),
+                format_elapsed_human(elapsed),
+            ),
+        ),
     }
 }
 
@@ -3202,5 +3294,31 @@ esac
         assert_eq!(lines[0]["event"], "progress");
         assert_eq!(lines[0]["percent"], 50);
         assert_eq!(lines[1]["event"], "completed");
+    }
+
+    #[test]
+    fn apple_import_timing_includes_elapsed_and_throughput_for_copies() {
+        let copy_outcome = ImportOutcome {
+            record: AppleArtifactRecord {
+                sha256: String::from("0123456789abcdef"),
+                kind: AppleArtifactKind::SimulatorRuntimeDmg,
+                version: Some(String::from("26.5")),
+                original_filename: String::from("iOS_26.5.dmg"),
+                bytes: 4 * 1024 * 1024,
+                imported_at_unix: 1_700_000_000,
+                references: Vec::new(),
+            },
+            blob_path: PathBuf::from("/tmp/blob"),
+            mode: ImportMode::CrossFsCopy,
+            deduplicated: false,
+            source_deleted: false,
+            source_deletion_pending: true,
+        };
+        let mut buf = Vec::new();
+        emit_apple_import_timing(&copy_outcome, Duration::from_millis(500), &mut buf);
+        let msg = String::from_utf8(buf).unwrap();
+        assert!(msg.contains("Completed apple import of iOS_26.5.dmg"));
+        assert!(msg.contains("500ms"));
+        assert!(msg.contains("8.00 MiB/s"));
     }
 }

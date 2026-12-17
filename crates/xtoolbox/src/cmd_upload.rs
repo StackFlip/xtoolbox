@@ -14,8 +14,10 @@ use std::io::{self, IsTerminal as _, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 use std::str::FromStr;
+use std::time::Instant;
 
 use xtoolbox_core::apple_auth::{KeyringBackend, OsKeyring, read_secret_line};
+use xtoolbox_core::downloader::{format_elapsed_human, format_mib_per_sec};
 use xtoolbox_core::swift::{BoundedProcessOutput, run_command_bounded};
 use xtoolbox_core::upload::asc::{
     AscClient, AscClientConfig, AssetDescriptionUpload, ChecksumAlgorithm, DEFAULT_CONCURRENCY,
@@ -242,7 +244,7 @@ fn run_upload_command(args: &[String], ctx: &mut UploadIo<'_>) -> ExitCode {
     }
 
     let result = parse_args(args)
-        .and_then(|opts| execute_upload(opts, json, ctx))
+        .and_then(|opts| execute_upload(&opts, json, ctx))
         .and_then(|report| emit_report(&report, json, ctx.stdout, ctx.stderr));
     match result {
         Ok(exit) => exit,
@@ -411,6 +413,10 @@ fn apply_arg_or_positional<'a>(
                 bounded(next_flag_value(arg, iter)?, arg, 0, MAX_POLL_INTERVAL_SECS)?;
         }
         "--ipa" => set_unique_ipa_path(opts, next_flag_value(arg, iter)?)?,
+        _ if arg.starts_with("--concurrency=") => {
+            let val = arg.strip_prefix("--concurrency=").unwrap_or("");
+            opts.concurrency = bounded(val, "--concurrency", 1, MAX_CONCURRENCY)?;
+        }
         _ if arg.starts_with('-') || arg.trim().is_empty() => {
             return Err("unknown argument (run xtoolbox upload --help)".into());
         }
@@ -693,10 +699,11 @@ fn read_stdin_password(input: &mut dyn Read) -> Result<SecretString, String> {
 }
 
 fn execute_upload(
-    opts: CliOptions,
+    opts: &CliOptions,
     json: bool,
     ctx: &mut UploadIo<'_>,
 ) -> Result<UploadReport, String> {
+    let started = Instant::now();
     let path = opts
         .ipa_path
         .as_deref()
@@ -713,23 +720,53 @@ fn execute_upload(
     );
     let asset_description =
         load_asset_description(opts.asset_description.as_deref(), json, ctx.stderr)?;
-    let mut auth = resolve_auth(&opts, json, ctx)?;
-    if let AuthMode::Iris(session) = &auth
+    let mut auth = resolve_auth(opts, json, ctx)?;
+    emit_iris_reuse_notice(&auth, json, ctx.stderr);
+    let report = invoke_asc_client(opts, &ipa, path, &mut auth, asset_description, json, ctx)?;
+    if opts.execution == ExecutionMode::Live {
+        let elapsed = started.elapsed();
+        emit_cli_event(
+            ctx.stderr,
+            json,
+            "upload_finished",
+            format_args!(
+                "Upload finished in {} ({})",
+                format_elapsed_human(elapsed),
+                format_mib_per_sec(report.bytes_uploaded, elapsed)
+            ),
+        );
+    }
+    Ok(report)
+}
+
+fn emit_iris_reuse_notice(auth: &AuthMode, json: bool, stderr: &mut dyn Write) {
+    if let AuthMode::Iris(session) = auth
         && let Some(account) = session.account_name()
     {
         emit_cli_event(
-            ctx.stderr,
+            stderr,
             json,
             "reuse_iris_session",
             format_args!("reusing saved OS keyring iris session for {account}"),
         );
     }
+}
+
+fn invoke_asc_client(
+    opts: &CliOptions,
+    ipa: &xtoolbox_core::upload::ipa::IpaMetadata,
+    path: &std::path::Path,
+    auth: &mut AuthMode,
+    asset_description: Option<AssetDescriptionUpload>,
+    json: bool,
+    ctx: &mut UploadIo<'_>,
+) -> Result<UploadReport, String> {
     let iris_provider = opts
         .provider
         .as_deref()
         .map(str::trim)
         .filter(|_| auth.api_mode() == ApiMode::Iris);
-    let base_url = effective_base_url(opts.base_url.as_deref(), &auth, iris_provider);
+    let base_url = effective_base_url(opts.base_url.as_deref(), auth, iris_provider);
     let client = AscClient::new(AscClientConfig {
         base_url,
         concurrency: opts.concurrency,
@@ -749,7 +786,7 @@ fn execute_upload(
         PollMode::Disabled
     };
     let options = UploadOptions {
-        app_id_override: opts.app_id,
+        app_id_override: opts.app_id.clone(),
         checksum_algo,
         poll,
         execution: opts.execution,
@@ -758,7 +795,7 @@ fn execute_upload(
         is_stderr_tty: ctx.is_stderr_tty,
     };
     client
-        .upload_ipa(path, &ipa, &mut auth, &options, ctx.stderr)
+        .upload_ipa(path, ipa, auth, &options, ctx.stderr)
         .map_err(|err| err.to_string())
 }
 
@@ -2098,5 +2135,38 @@ mod tests {
             msg.contains("AlphaTeam") && msg.contains("BetaTeam") && msg.contains("--provider"),
             "{msg}"
         );
+    }
+
+    #[test]
+    fn concurrency_flag_validates_bounds_including_equals_syntax() {
+        for (raw_args, expected) in [
+            (vec!["app.ipa"], DEFAULT_CONCURRENCY),
+            (vec!["app.ipa", "--concurrency", "1"], 1),
+            (vec!["app.ipa", "--concurrency", "4"], 4),
+            (vec!["app.ipa", "--concurrency", "8"], 8),
+            (vec!["app.ipa", "--concurrency=4"], 4),
+        ] {
+            let owned: Vec<String> = raw_args.into_iter().map(String::from).collect();
+            let parsed = parse_args(&owned).unwrap();
+            assert_eq!(parsed.concurrency, expected);
+        }
+
+        for bad_args in [
+            vec!["app.ipa", "--concurrency", "0"],
+            vec!["app.ipa", "--concurrency", "9"],
+            vec!["app.ipa", "--concurrency", "-1"],
+            vec!["app.ipa", "--concurrency", "abc"],
+            vec!["app.ipa", "--concurrency"],
+            vec!["app.ipa", "--concurrency=0"],
+            vec!["app.ipa", "--concurrency=9"],
+            vec!["app.ipa", "--concurrency=abc"],
+        ] {
+            let owned: Vec<String> = bad_args.into_iter().map(String::from).collect();
+            let err = parse_args(&owned).unwrap_err();
+            assert!(
+                err.contains("--concurrency"),
+                "unexpected error message: {err}"
+            );
+        }
     }
 }

@@ -13,11 +13,13 @@ use std::process::{Command, ExitCode};
 use xtoolbox_core::config::ToolboxConfig;
 use xtoolbox_core::manifest::ComponentId;
 use xtoolbox_core::paths::ToolboxPaths;
-use xtoolbox_core::project::discover_project_pins;
+use xtoolbox_core::project::{ProjectPins, discover_project_pins};
 use xtoolbox_core::shim::{BypassPolicy, PrefixedTool, ShimTool};
 use xtoolbox_core::store::ComponentStore;
 use xtoolbox_core::swift::{IsolatedSwiftlyProvider, SwiftProvider};
-use xtoolbox_core::xsim::{apply_xsim_command_env, resolve_xsim_bin_override};
+use xtoolbox_core::xsim::{
+    ContainerEngine, ENV_XSIM_ENGINE, apply_xsim_command_env, resolve_xsim_bin_override,
+};
 use xtoolbox_core::{CoreError, PRODUCT_NAME};
 
 use crate::write_line;
@@ -41,19 +43,47 @@ pub(crate) fn resolve_tool_executable(
         Some(dir) => discover_project_pins(dir)?,
         None => None,
     };
-    let pin = project_pins
-        .as_ref()
-        .and_then(|pins| pins.version_for(component));
     let store = ComponentStore::new(paths);
     let provider = IsolatedSwiftlyProvider;
+    resolve_tool_with_pins(store, provider, project_pins.as_ref(), component)
+}
+
+fn resolve_tool_with_pins(
+    store: ComponentStore<'_>,
+    provider: IsolatedSwiftlyProvider,
+    project_pins: Option<&ProjectPins>,
+    component: ComponentId,
+) -> Result<Option<PathBuf>, CoreError> {
+    if component == ComponentId::Xsim
+        && let Some(override_bin) = resolve_xsim_bin_override()?
+    {
+        return Ok(Some(override_bin));
+    }
+    let pin = project_pins.and_then(|pins| pins.version_for(component));
     store.resolve_effective_executable(component, pin, &provider)
 }
 
-/// Applies the `xsim` directory and container-engine environment seam onto `command`.
-pub(crate) fn apply_xsim_env(command: &mut Command, paths: &ToolboxPaths) {
-    let configured = ToolboxConfig::load(paths)
+fn resolve_xsim_configured_engine(
+    paths: &ToolboxPaths,
+    env_xsim_engine: Option<&std::ffi::OsStr>,
+) -> Option<ContainerEngine> {
+    let unset_or_empty = env_xsim_engine.is_none_or(std::ffi::OsStr::is_empty);
+    if !unset_or_empty {
+        return None;
+    }
+    ToolboxConfig::load(paths)
         .ok()
-        .and_then(|cfg| cfg.container_engine);
+        .and_then(|cfg| cfg.container_engine)
+}
+
+/// Applies the `xsim` directory and container-engine environment seam onto `command`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "exec seam: skips config.toml read when XSIM_ENGINE is already set"
+)]
+pub(crate) fn apply_xsim_env(command: &mut Command, paths: &ToolboxPaths) {
+    let env_engine = env::var_os(ENV_XSIM_ENGINE);
+    let configured = resolve_xsim_configured_engine(paths, env_engine.as_deref());
     apply_xsim_command_env(command, paths, configured);
 }
 
@@ -102,7 +132,24 @@ fn run_xdev(
     cwd: Option<&Path>,
     stderr: &mut dyn Write,
 ) -> ExitCode {
-    let executable = match resolve_tool_executable(paths, cwd, ComponentId::Xdev) {
+    let project_pins = match cwd {
+        Some(dir) => match discover_project_pins(dir) {
+            Ok(pins) => pins,
+            Err(err) => {
+                write_line(stderr, format_args!("{PRODUCT_NAME}: {err}"));
+                return ExitCode::from(EXIT_UNAVAILABLE);
+            }
+        },
+        None => None,
+    };
+    let store = ComponentStore::new(paths);
+    let swift_provider = IsolatedSwiftlyProvider;
+    let executable = match resolve_tool_with_pins(
+        store,
+        swift_provider,
+        project_pins.as_ref(),
+        ComponentId::Xdev,
+    ) {
         Ok(Some(path)) => path,
         Ok(None) => {
             write_line(
@@ -117,7 +164,6 @@ fn run_xdev(
         }
     };
 
-    let swift_provider = IsolatedSwiftlyProvider;
     let mut command = Command::new(&executable);
     command.args(args);
     command.env(
@@ -127,7 +173,13 @@ fn run_xdev(
     for (key, value) in swift_provider.env_pairs(paths) {
         command.env(key, value);
     }
-    apply_xdev_sibling_env(&mut command, paths, cwd);
+    apply_xdev_sibling_env(
+        &mut command,
+        paths,
+        store,
+        swift_provider,
+        project_pins.as_ref(),
+    );
 
     // Fallback automatically when FUSE is absent on Linux containers/hosts so `XTOOLBOX_XTOOL`
     // AppImage can execute inside `xdev` subprocesses too.
@@ -152,21 +204,31 @@ fn set_appimage_extract_env_if_no_fuse(command: &mut Command) {
     clippy::disallowed_methods,
     reason = "exec seam: checks XTOOLBOX_DARWIN_SDK override and HOME/.swiftpm darwin.artifactbundle"
 )]
-fn apply_xdev_sibling_env(command: &mut Command, paths: &ToolboxPaths, cwd: Option<&Path>) {
+fn apply_xdev_sibling_env(
+    command: &mut Command,
+    paths: &ToolboxPaths,
+    store: ComponentStore<'_>,
+    swift_provider: IsolatedSwiftlyProvider,
+    project_pins: Option<&ProjectPins>,
+) {
     // Keep XTOOLBOX_HOME untouched so nested `xtoolbox which` / `simctl` calls see the root.
     command.env("XTOOLBOX_DATA_DIR", paths.data_dir());
     command.env("XTOOLBOX_CACHE_DIR", paths.cache_dir());
-    if let Ok(Some(xtool_bin)) = resolve_tool_executable(paths, cwd, ComponentId::Xtool) {
+    if let Ok(Some(xtool_bin)) =
+        resolve_tool_with_pins(store, swift_provider, project_pins, ComponentId::Xtool)
+    {
         command.env("XTOOLBOX_XTOOL", xtool_bin);
     }
-    if let Ok(Some(swift_bin)) = resolve_tool_executable(paths, cwd, ComponentId::Swift) {
+    if let Ok(Some(swift_bin)) =
+        resolve_tool_with_pins(store, swift_provider, project_pins, ComponentId::Swift)
+    {
         command.env("XTOOLBOX_SWIFT", swift_bin);
     }
     #[cfg(target_os = "macos")]
     command.env("XTOOLBOX_SIMCTL", "/usr/bin/xcrun");
     #[cfg(not(target_os = "macos"))]
     if matches!(
-        resolve_tool_executable(paths, cwd, ComponentId::Xsim),
+        resolve_tool_with_pins(store, swift_provider, project_pins, ComponentId::Xsim),
         Ok(Some(_))
     ) {
         let xtoolbox_shim = paths.bin_dir().join("xtoolbox");
@@ -436,5 +498,44 @@ fn exec_or_status(command: &mut Command, display_path: &Path, stderr: &mut dyn W
             );
             ExitCode::from(EXIT_UNAVAILABLE)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::fs;
+    use xtoolbox_core::paths::EnvSnapshot;
+
+    #[test]
+    fn resolve_xsim_configured_engine_skips_config_load_when_env_is_non_empty() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(dir.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        fs::create_dir_all(paths.config_dir()).unwrap();
+        fs::write(paths.config_dir().join("config.toml"), "invalid = [toml").unwrap();
+
+        assert_eq!(
+            resolve_xsim_configured_engine(&paths, Some(OsStr::new("podman"))),
+            None
+        );
+
+        fs::write(
+            paths.config_dir().join("config.toml"),
+            "container_engine = \"docker\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_xsim_configured_engine(&paths, None),
+            Some(ContainerEngine::Docker)
+        );
+        assert_eq!(
+            resolve_xsim_configured_engine(&paths, Some(OsStr::new(""))),
+            Some(ContainerEngine::Docker)
+        );
     }
 }

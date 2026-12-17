@@ -278,8 +278,14 @@ pub const fn resolve_engine(
 /// Probes `podman --version` and `docker info` on `path_env` with a bounded timeout.
 #[must_use]
 pub fn probe_host_engines(path_env: Option<&OsStr>) -> EngineProbe {
-    let podman_available = check_engine_binary("podman", "--version", path_env);
-    let docker_daemon_reachable = check_engine_binary("docker", "info", path_env);
+    let (podman_available, docker_daemon_reachable) = std::thread::scope(|scope| {
+        let podman = scope.spawn(|| check_engine_binary("podman", "--version", path_env));
+        let docker = scope.spawn(|| check_engine_binary("docker", "info", path_env));
+        (
+            podman.join().unwrap_or(false),
+            docker.join().unwrap_or(false),
+        )
+    });
     EngineProbe {
         podman_available,
         docker_daemon_reachable,
@@ -1400,5 +1406,38 @@ mod tests {
         let found = discover_ios_runtimes(&paths).unwrap();
         let versions: Vec<&str> = found.iter().map(|r| r.version.as_str()).collect();
         assert_eq!(versions, vec!["26.4", "26.5", "27.0"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_host_engines_runs_podman_and_docker_concurrently() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TempDir::new().unwrap();
+        let bin_dir = dir.path().join("bin");
+        let sync_dir = dir.path().join("sync");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&sync_dir).unwrap();
+        for (name, peer) in [("podman", "docker"), ("docker", "podman")] {
+            let script = format!(
+                "#!/bin/sh\n\
+                 touch '{sync}/{name}.ready'\n\
+                 i=0\n\
+                 while [ ! -f '{sync}/{peer}.ready' ] && [ $i -lt 80 ]; do\n\
+                   sleep 0.02\n\
+                   i=$((i + 1))\n\
+                 done\n\
+                 [ -f '{sync}/{peer}.ready' ]\n",
+                sync = sync_dir.display(),
+            );
+            let path = bin_dir.join(name);
+            fs::write(&path, script).unwrap();
+            let mut perms = fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&path, perms).unwrap();
+        }
+        let probe = probe_host_engines(Some(bin_dir.as_os_str()));
+        assert!(probe.podman_available);
+        assert!(probe.docker_daemon_reachable);
     }
 }

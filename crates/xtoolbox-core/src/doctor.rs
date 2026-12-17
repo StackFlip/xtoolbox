@@ -203,27 +203,7 @@ fn is_unix_socket(path: &Path) -> bool {
 /// Panics only if an internal check-count invariant is violated.
 #[must_use]
 pub fn run_doctor(ctx: &DoctorContext) -> DoctorReport {
-    let mut checks = vec![
-        check_os_arch(ctx),
-        check_disk_space(ctx),
-        check_fuse_appimage(ctx),
-        check_usbmuxd(ctx),
-        check_aria2c(ctx),
-        check_upstream_dir(
-            "upstream_xtool_state",
-            ctx.user_home.as_deref(),
-            ".config/xtool",
-        ),
-        check_upstream_dir(
-            "upstream_swiftpm_state",
-            ctx.user_home.as_deref(),
-            ".swiftpm",
-        ),
-        check_components(ctx),
-        check_compat(ctx),
-        check_container_engine(ctx),
-        check_xsim_runtime(ctx),
-    ];
+    let mut checks = run_core_checks_concurrently(ctx);
     if ctx.os == "macos" {
         checks.extend(check_macos_diagnostics(ctx.macos_host.as_ref()));
         assert_eq!(checks.len(), 16);
@@ -237,6 +217,58 @@ pub fn run_doctor(ctx: &DoctorContext) -> DoctorReport {
         arch: ctx.arch.clone(),
         checks,
     }
+}
+
+fn join_check(
+    handle: std::thread::ScopedJoinHandle<'_, DoctorCheck>,
+    fallback_id: &'static str,
+) -> DoctorCheck {
+    handle.join().unwrap_or_else(|_panic| DoctorCheck {
+        id: String::from(fallback_id),
+        status: CheckStatus::Fail,
+        summary: String::from("diagnostic probe panicked"),
+        detail: String::from("internal thread error while running doctor check"),
+    })
+}
+
+fn run_core_checks_concurrently(ctx: &DoctorContext) -> Vec<DoctorCheck> {
+    std::thread::scope(|scope| {
+        let disk = scope.spawn(|| check_disk_space(ctx));
+        let fuse = scope.spawn(|| check_fuse_appimage(ctx));
+        let usbmuxd = scope.spawn(|| check_usbmuxd(ctx));
+        let aria2c = scope.spawn(|| check_aria2c(ctx));
+        let xtool_state = scope.spawn(|| {
+            check_upstream_dir(
+                "upstream_xtool_state",
+                ctx.user_home.as_deref(),
+                ".config/xtool",
+            )
+        });
+        let swiftpm_state = scope.spawn(|| {
+            check_upstream_dir(
+                "upstream_swiftpm_state",
+                ctx.user_home.as_deref(),
+                ".swiftpm",
+            )
+        });
+        let components = scope.spawn(|| check_components(ctx));
+        let compat = scope.spawn(|| check_compat(ctx));
+        let engine = scope.spawn(|| check_container_engine(ctx));
+        let xsim_runtime = scope.spawn(|| check_xsim_runtime(ctx));
+        vec![
+            check_os_arch(ctx),
+            join_check(disk, "disk_space"),
+            join_check(fuse, "fuse_appimage"),
+            join_check(usbmuxd, "usbmuxd"),
+            join_check(aria2c, "aria2c"),
+            join_check(xtool_state, "upstream_xtool_state"),
+            join_check(swiftpm_state, "upstream_swiftpm_state"),
+            join_check(components, "components"),
+            join_check(compat, "compat"),
+            join_check(engine, "container_engine"),
+            join_check(xsim_runtime, "xsim_runtime"),
+        ]
+    })
 }
 
 fn check_os_arch(ctx: &DoctorContext) -> DoctorCheck {
@@ -1347,5 +1379,65 @@ mod tests {
                 .contains("xtoolbox apple download <ver> --kind simulator")
         );
         assert!(xsim_rt.detail.contains("xtoolbox simctl runtime add <dmg>"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_doctor_preserves_deterministic_order_under_concurrency() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TempDir::new().unwrap();
+        let bin_dir = dir.path().join("bin");
+        let sync_dir = dir.path().join("sync");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&sync_dir).unwrap();
+        for (name, peer) in [("podman", "docker"), ("docker", "podman")] {
+            let script = format!(
+                "#!/bin/sh\n\
+                 touch '{sync}/{name}.ready'\n\
+                 i=0\n\
+                 while [ ! -f '{sync}/{peer}.ready' ] && [ $i -lt 80 ]; do\n\
+                   sleep 0.02\n\
+                   i=$((i + 1))\n\
+                 done\n\
+                 [ -f '{sync}/{peer}.ready' ]\n",
+                sync = sync_dir.display(),
+            );
+            let path = bin_dir.join(name);
+            fs::write(&path, script).unwrap();
+            let mut perms = fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&path, perms).unwrap();
+        }
+
+        let mut ctx = make_isolated_ctx(&dir);
+        ctx.os = String::from("linux");
+        ctx.path_env = Some(bin_dir.into_os_string());
+        let expected_ids = vec![
+            "os_arch",
+            "disk_space",
+            "fuse_appimage",
+            "usbmuxd",
+            "aria2c",
+            "upstream_xtool_state",
+            "upstream_swiftpm_state",
+            "components",
+            "compat",
+            "container_engine",
+            "xsim_runtime",
+        ];
+        for _ in 0..3 {
+            if let Err(_err) = fs::remove_file(sync_dir.join("podman.ready")) {}
+            if let Err(_err) = fs::remove_file(sync_dir.join("docker.ready")) {}
+            let report = run_doctor(&ctx);
+            let ids: Vec<&str> = report.checks.iter().map(|c| c.id.as_str()).collect();
+            assert_eq!(ids, expected_ids);
+            let engine = report
+                .checks
+                .iter()
+                .find(|c| c.id == "container_engine")
+                .unwrap();
+            assert_eq!(engine.status, CheckStatus::Ok);
+        }
     }
 }

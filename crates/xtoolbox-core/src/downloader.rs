@@ -103,6 +103,43 @@ pub fn format_eta_secs(secs: u64) -> String {
     }
 }
 
+/// Formats an elapsed duration cleanly (`42ms`, `1.25s`, `2m 05s`, `1h 04m`).
+#[must_use]
+pub fn format_elapsed_human(elapsed: Duration) -> String {
+    let millis = elapsed.as_millis();
+    if millis < 1_000 {
+        return format!("{millis}ms");
+    }
+    let secs = elapsed.as_secs();
+    if secs >= 3_600 {
+        let hours = secs / 3_600;
+        let mins = (secs % 3_600) / 60;
+        return format!("{hours}h {mins:02}m");
+    }
+    if secs >= 60 {
+        let mins = secs / 60;
+        let rem = secs % 60;
+        return format!("{mins}m {rem:02}s");
+    }
+    let hundredths = (millis % 1_000) / 10;
+    format!("{secs}.{hundredths:02}s")
+}
+
+/// Formats average transfer throughput in binary `MiB/s` using deterministic integer arithmetic.
+#[must_use]
+pub fn format_mib_per_sec(bytes: u64, elapsed: Duration) -> String {
+    const MIB: u128 = 1024 * 1024;
+    let micros = elapsed.as_micros().max(1);
+    let bytes_per_sec = u128::from(bytes).saturating_mul(1_000_000) / micros;
+    if bytes_per_sec >= 10 * MIB {
+        let tenths = bytes_per_sec.saturating_mul(10).saturating_add(MIB / 2) / MIB;
+        format!("{}.{} MiB/s", tenths / 10, tenths % 10)
+    } else {
+        let hundredths = bytes_per_sec.saturating_mul(100).saturating_add(MIB / 2) / MIB;
+        format!("{}.{:02} MiB/s", hundredths / 100, hundredths % 100)
+    }
+}
+
 /// Retry a single I/O operation. A successful short transfer resets the budget.
 pub(crate) fn retry_interrupted<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     for _ in 0..EINTR_RETRIES_MAX {
@@ -700,18 +737,47 @@ pub fn sha256_file_streaming(path: &Path) -> Result<(String, u64), CoreError> {
 /// Panics only if an internal SHA-256 hex length invariant is violated.
 pub fn sha256_file_streaming_with_progress<F>(
     path: &Path,
+    on_progress: F,
+) -> Result<(String, u64), CoreError>
+where
+    F: FnMut(u64, u64),
+{
+    sha256_file_streaming_with_buffer(
+        path,
+        DOWNLOAD_BUFFER_BYTES,
+        HASH_PROGRESS_EMIT_BYTES,
+        on_progress,
+    )
+}
+
+/// Computes lowercase hex SHA-256 and exact byte length using an explicit heap buffer size
+/// and progress callback interval.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Io`] on open, stat, or read failure.
+///
+/// # Panics
+///
+/// Panics if `buffer_bytes == 0` or if an internal SHA-256 hex length invariant is violated.
+pub fn sha256_file_streaming_with_buffer<F>(
+    path: &Path,
+    buffer_bytes: usize,
+    progress_step_bytes: u64,
     mut on_progress: F,
 ) -> Result<(String, u64), CoreError>
 where
     F: FnMut(u64, u64),
 {
+    assert!(buffer_bytes > 0);
     let mut file =
         File::open(path).map_err(|err| CoreError::io("open file for sha256", path, &err))?;
     let expected_total = file.metadata().map_or(0, |meta| meta.len());
     let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; DOWNLOAD_BUFFER_BYTES];
+    let mut buffer = vec![0u8; buffer_bytes];
     let mut total_bytes: u64 = 0;
     let mut last_reported: u64 = 0;
+    let step = progress_step_bytes.max(1);
 
     loop {
         let read_count = retry_interrupted(|| file.read(&mut buffer))
@@ -722,7 +788,7 @@ where
         let slice = buffer.get(..read_count).unwrap_or(&[]);
         hasher.update(slice);
         total_bytes = total_bytes.saturating_add(read_count as u64);
-        if total_bytes.saturating_sub(last_reported) >= HASH_PROGRESS_EMIT_BYTES {
+        if total_bytes.saturating_sub(last_reported) >= step {
             last_reported = total_bytes;
             on_progress(total_bytes, expected_total.max(total_bytes));
         }

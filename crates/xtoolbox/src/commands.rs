@@ -15,7 +15,8 @@ use xtoolbox_core::apple_store::{
 use xtoolbox_core::atomic::{ComponentLock, format_lock_held_error, read_lock_holder};
 use xtoolbox_core::config::ToolboxConfig;
 use xtoolbox_core::downloader::{
-    DownloadClient, DownloadConfig, format_bytes_human, format_eta_secs, format_speed_human,
+    DownloadClient, DownloadConfig, format_bytes_human, format_elapsed_human, format_eta_secs,
+    format_mib_per_sec, format_speed_human,
 };
 use xtoolbox_core::installer::{
     InstallOptions, InstallOutcome, UpdateCheckEntry, collect_compat_warnings,
@@ -543,6 +544,7 @@ struct ComponentProgressState {
     started_at: Instant,
     last_emit: Option<Instant>,
     last_milestone_pct: u64,
+    total_bytes: u64,
     tty: bool,
     inline_active: bool,
 }
@@ -554,6 +556,7 @@ impl ComponentProgressState {
             started_at: Instant::now(),
             last_emit: None,
             last_milestone_pct: 0,
+            total_bytes: 0,
             tty,
             inline_active: false,
         }
@@ -563,6 +566,7 @@ impl ComponentProgressState {
         if total == 0 {
             return;
         }
+        self.total_bytes = total;
         let pct = done
             .saturating_mul(100)
             .checked_div(total)
@@ -662,6 +666,51 @@ fn attach_component_progress(
     (wired, Some(state))
 }
 
+fn emit_component_completion_timing(
+    verb: &str,
+    component: ComponentId,
+    version: &str,
+    bytes: u64,
+    elapsed: std::time::Duration,
+    stderr: &mut dyn Write,
+) {
+    let elapsed_str = format_elapsed_human(elapsed);
+    if bytes > 0 {
+        let throughput = format_mib_per_sec(bytes, elapsed);
+        write_line(
+            stderr,
+            format_args!(
+                "[{}] {verb}: {} {version} in {elapsed_str} ({throughput})",
+                component.as_str(),
+                component.as_str(),
+            ),
+        );
+    } else {
+        write_line(
+            stderr,
+            format_args!(
+                "[{}] {verb}: {} {version} in {elapsed_str}",
+                component.as_str(),
+                component.as_str(),
+            ),
+        );
+    }
+}
+
+fn finish_component_tracker(
+    tracker: Option<Arc<Mutex<ComponentProgressState>>>,
+    stderr: &mut dyn Write,
+) -> u64 {
+    let Some(state) = tracker else {
+        return 0;
+    };
+    let Ok(mut guard) = state.lock() else {
+        return 0;
+    };
+    guard.finish_line(stderr);
+    guard.total_bytes
+}
+
 fn run_install_op(
     paths: &ToolboxPaths,
     component: ComponentId,
@@ -669,6 +718,7 @@ fn run_install_op(
     flags: &ManifestFlags,
     stderr: &mut dyn Write,
 ) -> Result<InstallOutcome, CoreError> {
+    let started = Instant::now();
     let config = ToolboxConfig::load(paths)?;
     if flags.wait == LockWaitPolicy::NoWait {
         check_component_lock_no_wait(paths, component)?;
@@ -696,22 +746,22 @@ fn run_install_op(
         requested_version,
         &options,
     );
-    if let Some(state) = tracker
-        && let Ok(mut guard) = state.lock()
-    {
-        guard.finish_line(stderr);
-    }
+    let total_bytes = finish_component_tracker(tracker, stderr);
     if let Ok(ref installed) = outcome
         && !json
     {
-        write_line(
+        let transferred = if installed.already_installed {
+            0
+        } else {
+            total_bytes
+        };
+        emit_component_completion_timing(
+            "Ready",
+            component,
+            &installed.version,
+            transferred,
+            started.elapsed(),
             stderr,
-            format_args!(
-                "[{}] Ready: {} {}",
-                component.as_str(),
-                component.as_str(),
-                installed.version
-            ),
         );
     }
     outcome
@@ -726,6 +776,7 @@ fn apply_single_update_entry(
     flags: &ManifestFlags,
     stderr: &mut dyn Write,
 ) -> Result<InstallOutcome, CoreError> {
+    let started = Instant::now();
     if flags.wait == LockWaitPolicy::NoWait {
         check_component_lock_no_wait(paths, entry.component)?;
     }
@@ -752,21 +803,21 @@ fn apply_single_update_entry(
         None,
         &options,
     );
-    if let Some(state) = tracker
-        && let Ok(mut guard) = state.lock()
-    {
-        guard.finish_line(stderr);
-    }
+    let total_bytes = finish_component_tracker(tracker, stderr);
     let outcome = outcome?;
     if !json {
-        write_line(
+        let transferred = if outcome.already_installed {
+            0
+        } else {
+            total_bytes
+        };
+        emit_component_completion_timing(
+            "Updated",
+            entry.component,
+            &outcome.version,
+            transferred,
+            started.elapsed(),
             stderr,
-            format_args!(
-                "[{}] Updated {} {}",
-                entry.component.as_str(),
-                entry.component.as_str(),
-                outcome.version
-            ),
         );
     }
     Ok(outcome)
@@ -801,6 +852,7 @@ fn run_update_op(
         ));
     }
 
+    let started = Instant::now();
     let mut applied = Vec::new();
     let mut skipped_pinned = Vec::new();
     for entry in &plan {
@@ -814,6 +866,17 @@ fn run_update_op(
         applied.push(apply_single_update_entry(
             paths, &config, &client, &manifest, entry, flags, stderr,
         )?);
+    }
+
+    if !json {
+        write_line(
+            stderr,
+            format_args!(
+                "Completed update ({} component(s) applied) in {}",
+                applied.len(),
+                format_elapsed_human(started.elapsed()),
+            ),
+        );
     }
 
     let summary = UpdateApplyOutput {
@@ -1460,4 +1523,37 @@ fn fail_err(stderr: &mut dyn Write, err: &CoreError) -> ExitCode {
 fn fail_msg(stderr: &mut dyn Write, message: &str) -> ExitCode {
     write_line(stderr, format_args!("{PRODUCT_NAME}: {message}"));
     ExitCode::from(EXIT_UNAVAILABLE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn component_completion_timing_formats_elapsed_and_optional_throughput() {
+        let mut with_bytes = Vec::new();
+        emit_component_completion_timing(
+            "Ready",
+            ComponentId::Xtool,
+            "1.2.3",
+            2 * 1024 * 1024,
+            std::time::Duration::from_millis(250),
+            &mut with_bytes,
+        );
+        let msg = String::from_utf8(with_bytes).unwrap();
+        assert!(msg.contains("[xtool] Ready: xtool 1.2.3 in 250ms (8.00 MiB/s)"));
+
+        let mut cached = Vec::new();
+        emit_component_completion_timing(
+            "Updated",
+            ComponentId::Swift,
+            "6.1",
+            0,
+            std::time::Duration::from_millis(40),
+            &mut cached,
+        );
+        let cached_msg = String::from_utf8(cached).unwrap();
+        assert!(cached_msg.contains("[swift] Updated: swift 6.1 in 40ms"));
+        assert!(!cached_msg.contains("MiB/s"));
+    }
 }

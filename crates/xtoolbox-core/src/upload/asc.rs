@@ -27,6 +27,7 @@ use super::ipa::{
     capture_metadata_identity, metadata_matches_identity,
 };
 use super::itms::read_and_decode_http_body;
+use crate::downloader::{format_bytes_human, format_elapsed_human, format_mib_per_sec};
 
 /// Default parallel worker count for presigned chunk `PUT` uploads.
 pub const DEFAULT_CONCURRENCY: usize = 4;
@@ -275,6 +276,20 @@ pub struct PlannedRequest {
     pub note: Option<String>,
 }
 
+/// Per-chunk upload receipt recorded in deterministic `uploadOperations` index order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ChunkUploadReceipt {
+    /// Zero-based `uploadOperations` index.
+    pub chunk_index: usize,
+    /// Byte offset within the uploaded file.
+    pub offset: u64,
+    /// Exact byte length of this chunk.
+    pub length: u64,
+    /// Sanitized `ETag` response header returned by the presigned `PUT`, if present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+}
+
 /// Machine-readable upload summary (strictly free of credentials and presigned URLs).
 #[derive(Debug, Clone, Serialize)]
 pub struct UploadReport {
@@ -306,6 +321,9 @@ pub struct UploadReport {
     pub chunks_uploaded: u64,
     /// Total bytes uploaded across all presigned chunks.
     pub bytes_uploaded: u64,
+    /// Ordered per-chunk receipts (with response `ETag`s) for the asset file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chunk_receipts: Vec<ChunkUploadReceipt>,
     /// Final polled status when `--wait` was enabled.
     pub final_status: Option<BuildUploadStatus>,
     /// Planned requests populated during `--dry-run`.
@@ -482,6 +500,7 @@ type IncludedFilesMap = BTreeMap<String, serde_json::Value>;
 struct ChunkRetryCtx<'a> {
     chunk_index: usize,
     total_chunks: usize,
+    abort_flag: &'a AtomicBool,
     in_flight: &'a AtomicU64,
     log_tx: &'a mpsc::Sender<String>,
 }
@@ -571,7 +590,7 @@ impl AscClient {
             Vec::new()
         };
 
-        let (file_id, asset_chunks, asset_bytes) = self.upload_asset_file(
+        let (file_id, asset_chunks, asset_bytes, asset_receipts) = self.upload_asset_file(
             auth,
             &build_upload_id,
             ipa_path,
@@ -619,6 +638,7 @@ impl AscClient {
             asset_description: desc_meta,
             chunks_uploaded: asset_chunks.saturating_add(desc_chunks),
             bytes_uploaded: asset_bytes.saturating_add(desc_bytes),
+            chunk_receipts: asset_receipts,
             final_status,
             planned_requests: Vec::new(),
         })
@@ -696,6 +716,7 @@ impl AscClient {
                 .map(|desc| desc.metadata.clone()),
             chunks_uploaded: 0,
             bytes_uploaded: 0,
+            chunk_receipts: Vec::new(),
             final_status: None,
             planned_requests: planned,
         }
@@ -915,7 +936,7 @@ impl AscClient {
         use_composite: bool,
         options: &UploadOptions,
         stderr: &mut dyn Write,
-    ) -> Result<(String, u64, u64), AscError> {
+    ) -> Result<(String, u64, u64, Vec<ChunkUploadReceipt>), AscError> {
         let spec = FileSpec {
             asset_type: "ASSET",
             file_name: &ipa.file_name,
@@ -968,7 +989,7 @@ impl AscClient {
             uti: &desc.metadata.uti,
             checksums: &desc.metadata.checksums,
         };
-        let (file_id, chunks, bytes) = self.upload_single_build_file(
+        let (file_id, chunks, bytes, _receipts) = self.upload_single_build_file(
             auth,
             build_upload_id,
             &desc.path,
@@ -1001,7 +1022,7 @@ impl AscClient {
         use_composite: bool,
         options: &UploadOptions,
         stderr: &mut dyn Write,
-    ) -> Result<(String, u64, u64), AscError> {
+    ) -> Result<(String, u64, u64, Vec<ChunkUploadReceipt>), AscError> {
         let secrets = auth.secret_fragments();
         let existing = match_existing_file(existing_files, included_files, spec, &secrets)?;
         let (file_id, ops, already_uploaded) = match existing {
@@ -1015,7 +1036,7 @@ impl AscClient {
                         spec.asset_type
                     ),
                 );
-                return Ok((id, 0, 0));
+                return Ok((id, 0, 0, Vec::new()));
             }
             Some(ExistingFileMatch::Pending { id, ops }) => {
                 emit_step(
@@ -1043,10 +1064,10 @@ impl AscClient {
             }
         };
         if already_uploaded {
-            return Ok((file_id, 0, 0));
+            return Ok((file_id, 0, 0, Vec::new()));
         }
         self.validate_upload_operations(&ops, spec.file_size)?;
-        let (chunks, bytes) = self.execute_upload_operations(
+        let (chunks, bytes, receipts) = self.execute_upload_operations(
             file_path,
             file_identity,
             spec.file_name,
@@ -1070,7 +1091,7 @@ impl AscClient {
             spec.checksums,
             use_composite,
         )?;
-        Ok((file_id, chunks, bytes))
+        Ok((file_id, chunks, bytes, receipts))
     }
 
     fn reserve_or_reuse_file(
@@ -1199,7 +1220,7 @@ impl AscClient {
         ops: &[UploadOperation],
         options: &UploadOptions,
         stderr: &mut dyn Write,
-    ) -> Result<(u64, u64), AscError> {
+    ) -> Result<(u64, u64, Vec<ChunkUploadReceipt>), AscError> {
         let workers = self
             .config
             .concurrency
@@ -1215,14 +1236,15 @@ impl AscClient {
             .iter()
             .fold(0u64, |acc, op| acc.saturating_add(op.length));
         let first_error: Mutex<Option<AscError>> = Mutex::new(None);
+        let receipts: Vec<Mutex<Option<ChunkUploadReceipt>>> =
+            (0..ops.len()).map(|_| Mutex::new(None)).collect();
         let (log_tx, log_rx) = mpsc::channel::<String>();
-
-        let max_ticks = (ops.len() as u64)
-            .saturating_mul(u64::from(self.config.chunk_retries_max))
-            .saturating_mul(self.config.chunk_send_timeout_secs.saturating_add(60))
-            .saturating_mul(1_000)
-            .div_ceil(PROGRESS_POLL_MS)
-            .max(1);
+        let started = Instant::now();
+        let max_ticks = compute_progress_max_ticks(
+            ops.len(),
+            self.config.chunk_retries_max,
+            self.config.chunk_send_timeout_secs,
+        );
         let progress = ProgressView {
             file_label,
             total_chunks: ops.len(),
@@ -1235,8 +1257,7 @@ impl AscClient {
         };
 
         thread::scope(|scope| {
-            for (worker_idx, worker_in_flight) in in_flight.iter().take(workers).enumerate() {
-                let _ = worker_idx;
+            for worker_in_flight in in_flight.iter().take(workers) {
                 let ctx = ChunkWorkerCtx {
                     client: self,
                     ipa_path: file_path,
@@ -1248,25 +1269,26 @@ impl AscClient {
                     bytes_uploaded: &bytes_uploaded,
                     in_flight: worker_in_flight,
                     first_error: &first_error,
+                    receipts: &receipts,
                     log_tx: log_tx.clone(),
                 };
                 scope.spawn(move || run_chunk_worker(&ctx));
             }
             drop(log_tx);
-            drain_progress_until_done(&log_rx, &progress, max_ticks, stderr);
+            drain_progress_until_done(&log_rx, &progress, started, max_ticks, stderr);
         });
 
-        let error_opt = match first_error.into_inner() {
-            Ok(opt) => opt,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        if let Some(err) = error_opt {
-            return Err(err);
-        }
-        Ok((
-            chunks_uploaded.load(Ordering::SeqCst),
-            bytes_uploaded.load(Ordering::SeqCst),
-        ))
+        finalize_upload_operations(
+            file_label,
+            ops.len(),
+            &chunks_uploaded,
+            &bytes_uploaded,
+            first_error,
+            receipts,
+            started,
+            options.emit_json_events,
+            stderr,
+        )
     }
 
     fn upload_single_chunk_with_retries(
@@ -1275,14 +1297,20 @@ impl AscClient {
         file_identity: FileIdentity,
         op: &UploadOperation,
         retry: &ChunkRetryCtx<'_>,
-    ) -> Result<(), AscError> {
+    ) -> Result<Option<String>, AscError> {
         let mut last_err: Option<AscError> = None;
         for attempt in 1..=self.config.chunk_retries_max {
+            if retry.abort_flag.load(Ordering::Acquire) {
+                return Err(AscError::HttpTransport {
+                    operation: "chunk PUT",
+                    message: String::from("aborted after sibling chunk failure"),
+                });
+            }
             retry.in_flight.store(0, Ordering::Relaxed);
             match self.send_single_chunk_put(ipa_path, file_identity, op, retry.in_flight) {
-                Ok(()) => {
+                Ok(etag) => {
                     retry.in_flight.store(0, Ordering::Relaxed);
-                    return Ok(());
+                    return Ok(etag);
                 }
                 Err(ChunkAttemptError::Fatal(err)) => {
                     retry.in_flight.store(0, Ordering::Relaxed);
@@ -1297,10 +1325,11 @@ impl AscClient {
                         self.config.chunk_retries_max
                     )) {}
                     last_err = Some(err);
-                    sleep_retry_backoff(
+                    sleep_retry_backoff_abortable(
                         self.config.retry_backoff_ms,
                         attempt,
                         self.config.chunk_retries_max,
+                        retry.abort_flag,
                     );
                 }
             }
@@ -1317,7 +1346,7 @@ impl AscClient {
         file_identity: FileIdentity,
         op: &UploadOperation,
         in_flight: &AtomicU64,
-    ) -> Result<(), ChunkAttemptError> {
+    ) -> Result<Option<String>, ChunkAttemptError> {
         let mut file = File::open(ipa_path).map_err(|err| {
             ChunkAttemptError::Fatal(AscError::Io {
                 operation: "open .ipa for chunk PUT",
@@ -1354,6 +1383,7 @@ impl AscClient {
             .map_err(|err| map_chunk_transport_error(&err))?;
 
         let status = response.status().as_u16();
+        let etag = extract_chunk_etag(response.headers());
         if let Err(_err) = super::itms::read_bounded_bytes(
             response.into_body().into_reader(),
             API_RESPONSE_BYTES_MAX,
@@ -1368,7 +1398,7 @@ impl AscClient {
                     ),
                 }));
             }
-            return Ok(());
+            return Ok(etag);
         }
         let err = AscError::ApiRejected {
             operation: "chunk PUT",
@@ -1670,6 +1700,7 @@ struct ChunkWorkerCtx<'a> {
     bytes_uploaded: &'a AtomicU64,
     in_flight: &'a AtomicU64,
     first_error: &'a Mutex<Option<AscError>>,
+    receipts: &'a [Mutex<Option<ChunkUploadReceipt>>],
     log_tx: mpsc::Sender<String>,
 }
 
@@ -1685,25 +1716,179 @@ fn run_chunk_worker(ctx: &ChunkWorkerCtx<'_>) {
         let retry = ChunkRetryCtx {
             chunk_index: idx,
             total_chunks: ctx.ops.len(),
+            abort_flag: ctx.abort_flag,
             in_flight: ctx.in_flight,
             log_tx: &ctx.log_tx,
         };
-        if let Err(err) =
-            ctx.client
-                .upload_single_chunk_with_retries(ctx.ipa_path, ctx.file_identity, op, &retry)
-        {
-            ctx.abort_flag.store(true, Ordering::Release);
-            let mut guard = match ctx.first_error.lock() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            if guard.is_none() {
-                *guard = Some(err);
+        match ctx.client.upload_single_chunk_with_retries(
+            ctx.ipa_path,
+            ctx.file_identity,
+            op,
+            &retry,
+        ) {
+            Ok(etag) => {
+                if let Some(slot) = ctx.receipts.get(idx) {
+                    let mut guard = match slot.lock() {
+                        Ok(g) => g,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    *guard = Some(ChunkUploadReceipt {
+                        chunk_index: idx,
+                        offset: op.offset,
+                        length: op.length,
+                        etag,
+                    });
+                }
+                ctx.chunks_uploaded.fetch_add(1, Ordering::Relaxed);
+                ctx.bytes_uploaded.fetch_add(op.length, Ordering::Relaxed);
             }
+            Err(err) => {
+                ctx.abort_flag.store(true, Ordering::Release);
+                let mut guard = match ctx.first_error.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                if guard.is_none() {
+                    *guard = Some(err);
+                }
+                break;
+            }
+        }
+    }
+}
+
+fn compute_progress_max_ticks(
+    op_count: usize,
+    chunk_retries_max: u32,
+    chunk_send_timeout_secs: u64,
+) -> u64 {
+    (op_count as u64)
+        .saturating_mul(u64::from(chunk_retries_max))
+        .saturating_mul(chunk_send_timeout_secs.saturating_add(60))
+        .saturating_mul(1_000)
+        .div_ceil(PROGRESS_POLL_MS)
+        .max(1)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Combines parallel chunk worker outcomes and emits final summary"
+)]
+fn finalize_upload_operations(
+    file_label: &str,
+    expected_chunks: usize,
+    chunks_uploaded: &AtomicU64,
+    bytes_uploaded: &AtomicU64,
+    first_error: Mutex<Option<AscError>>,
+    receipts: Vec<Mutex<Option<ChunkUploadReceipt>>>,
+    started: Instant,
+    emit_json: bool,
+    stderr: &mut dyn Write,
+) -> Result<(u64, u64, Vec<ChunkUploadReceipt>), AscError> {
+    let error_opt = match first_error.into_inner() {
+        Ok(opt) => opt,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some(err) = error_opt {
+        return Err(err);
+    }
+    let ordered_receipts = collect_ordered_receipts(receipts, expected_chunks)?;
+    let chunks_done = chunks_uploaded.load(Ordering::SeqCst);
+    let bytes_done = bytes_uploaded.load(Ordering::SeqCst);
+    emit_upload_transfer_summary(
+        file_label,
+        chunks_done,
+        bytes_done,
+        started.elapsed(),
+        emit_json,
+        stderr,
+    );
+    Ok((chunks_done, bytes_done, ordered_receipts))
+}
+
+fn collect_ordered_receipts(
+    receipts: Vec<Mutex<Option<ChunkUploadReceipt>>>,
+    expected_len: usize,
+) -> Result<Vec<ChunkUploadReceipt>, AscError> {
+    let mut ordered = Vec::with_capacity(expected_len);
+    for (idx, slot) in receipts.into_iter().enumerate() {
+        let receipt_opt = match slot.into_inner() {
+            Ok(opt) => opt,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let receipt = receipt_opt.ok_or_else(|| AscError::HttpTransport {
+            operation: "chunk PUT",
+            message: format!("missing completion receipt for chunk #{idx}"),
+        })?;
+        ordered.push(receipt);
+    }
+    Ok(ordered)
+}
+
+fn extract_chunk_etag(headers: &ureq::http::HeaderMap) -> Option<String> {
+    const ETAG_BYTES_MAX: usize = 256;
+    let raw = headers.get("etag")?.to_str().ok()?.trim();
+    if raw.is_empty() || raw.len() > ETAG_BYTES_MAX {
+        return None;
+    }
+    let clean = sanitize_diagnostic_text(raw, &[]);
+    if clean == "[REDACTED]" {
+        return None;
+    }
+    Some(clean)
+}
+
+fn emit_upload_transfer_summary(
+    file_label: &str,
+    chunks_done: u64,
+    bytes_done: u64,
+    elapsed: Duration,
+    emit_json: bool,
+    stderr: &mut dyn Write,
+) {
+    let throughput = format_mib_per_sec(bytes_done, elapsed);
+    if emit_json {
+        let ev = serde_json::json!({
+            "event": "upload_completed",
+            "file": file_label,
+            "chunks_uploaded": chunks_done,
+            "bytes_uploaded": bytes_done,
+            "elapsed_ms": u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+            "throughput": throughput,
+        });
+        if let Err(_err) = writeln!(stderr, "{ev}") {}
+    } else {
+        write_line(
+            stderr,
+            format_args!(
+                "Uploaded {file_label} ({}, {chunks_done} chunk(s)) in {} ({throughput})",
+                format_bytes_human(bytes_done),
+                format_elapsed_human(elapsed),
+            ),
+        );
+    }
+}
+
+fn sleep_retry_backoff_abortable(
+    base_ms: u64,
+    attempt: u32,
+    max_attempts: u32,
+    abort_flag: &AtomicBool,
+) {
+    const SLICE_MS: u64 = 25;
+    if attempt >= max_attempts || base_ms == 0 {
+        return;
+    }
+    let total_ms = base_ms.saturating_mul(u64::from(attempt));
+    let slices = total_ms.div_ceil(SLICE_MS).max(1);
+    let mut remaining = total_ms;
+    for _ in 0..slices {
+        if abort_flag.load(Ordering::Acquire) || remaining == 0 {
             break;
         }
-        ctx.chunks_uploaded.fetch_add(1, Ordering::Relaxed);
-        ctx.bytes_uploaded.fetch_add(op.length, Ordering::Relaxed);
+        let step = remaining.min(SLICE_MS);
+        thread::sleep(Duration::from_millis(step));
+        remaining = remaining.saturating_sub(step);
     }
 }
 
@@ -1784,12 +1969,13 @@ struct ProgressView<'a> {
 fn drain_progress_until_done(
     log_rx: &mpsc::Receiver<String>,
     view: &ProgressView<'_>,
+    started: Instant,
     max_ticks: u64,
     stderr: &mut dyn Write,
 ) {
-    let started = Instant::now();
     let mut last_emit: Option<Instant> = None;
     let mut tty_active = false;
+    let mut peak_bytes = 0u64;
     for _ in 0..max_ticks {
         match log_rx.recv_timeout(Duration::from_millis(PROGRESS_POLL_MS)) {
             Ok(msg) => {
@@ -1803,6 +1989,7 @@ fn drain_progress_until_done(
             view,
             started,
             &mut last_emit,
+            &mut peak_bytes,
             &mut tty_active,
             false,
             stderr,
@@ -1810,7 +1997,15 @@ fn drain_progress_until_done(
     }
     let completed_chunks = view.chunks_uploaded.load(Ordering::Acquire);
     if completed_chunks == u64::try_from(view.total_chunks).unwrap_or(u64::MAX) {
-        maybe_emit_progress(view, started, &mut last_emit, &mut tty_active, true, stderr);
+        maybe_emit_progress(
+            view,
+            started,
+            &mut last_emit,
+            &mut peak_bytes,
+            &mut tty_active,
+            true,
+            stderr,
+        );
         if tty_active
             && !view.emit_json
             && let Err(_err) = writeln!(stderr)
@@ -1832,6 +2027,7 @@ fn maybe_emit_progress(
     view: &ProgressView<'_>,
     started: Instant,
     last_emit: &mut Option<Instant>,
+    peak_bytes: &mut u64,
     tty_active: &mut bool,
     force: bool,
     stderr: &mut dyn Write,
@@ -1847,11 +2043,14 @@ fn maybe_emit_progress(
         .in_flight
         .iter()
         .fold(0u64, |acc, v| acc.saturating_add(v.load(Ordering::Relaxed)));
-    let current = done_bytes
+    let raw_current = done_bytes
         .saturating_add(inflight_bytes)
         .min(view.total_bytes);
+    *peak_bytes = (*peak_bytes).max(raw_current);
+    let current = *peak_bytes;
     let chunks_done = view.chunks_uploaded.load(Ordering::Relaxed);
-    let elapsed_ms = started.elapsed().as_millis().max(1);
+    let elapsed = started.elapsed();
+    let elapsed_ms = elapsed.as_millis().max(1);
     let bytes_per_sec =
         u64::try_from(u128::from(current).saturating_mul(1000) / elapsed_ms).unwrap_or(u64::MAX);
     let eta_secs = view
@@ -1882,7 +2081,7 @@ fn maybe_emit_progress(
         current,
         view.total_bytes,
         pct_tenths,
-        bytes_per_sec,
+        elapsed,
         eta_secs,
     );
     if view.is_tty {
@@ -1898,24 +2097,22 @@ fn format_progress_line(
     current: u64,
     total: u64,
     pct_tenths: u128,
-    bytes_per_sec: u64,
+    elapsed: Duration,
     eta_secs: u64,
 ) -> String {
     const MIB: u128 = 1024 * 1024;
     let cur_mib = u128::from(current).saturating_mul(10) / MIB;
     let tot_mib = u128::from(total).saturating_mul(10) / MIB;
-    let mb_s_hundredths = u128::from(bytes_per_sec).saturating_mul(100) / 1_000_000;
+    let speed = format_mib_per_sec(current, elapsed);
     let eta = format_eta(eta_secs);
     format!(
-        "xtoolbox upload: Uploading {file_label}: {}.{} MiB / {}.{} MiB ({}.{}%, {}.{:02} MB/s, ETA {eta})",
+        "Uploading {file_label}: {}.{} MiB / {}.{} MiB ({}.{}%, {speed}, ETA {eta})",
         cur_mib / 10,
         cur_mib % 10,
         tot_mib / 10,
         tot_mib % 10,
         pct_tenths / 10,
         pct_tenths % 10,
-        mb_s_hundredths / 100,
-        mb_s_hundredths % 100,
     )
 }
 
@@ -4269,5 +4466,305 @@ mod tests {
         handle.join().unwrap();
         assert!(err.contains("--mode asp"));
         assert!(err.contains("--provider"));
+    }
+
+    fn build_chunk_specs(file_len: u64, chunk_count: usize) -> Vec<(u64, u64)> {
+        let base_len = file_len / u64::try_from(chunk_count).unwrap();
+        let mut specs = Vec::with_capacity(chunk_count);
+        let mut offset = 0u64;
+        for idx in 0..chunk_count {
+            let len = if idx + 1 == chunk_count {
+                file_len - offset
+            } else {
+                base_len
+            };
+            specs.push((offset, len));
+            offset += len;
+        }
+        specs
+    }
+
+    fn v1_ops_from_specs(base: &str, specs: &[(u64, u64)]) -> serde_json::Value {
+        let hdrs = serde_json::json!([
+            {"name": "Content-Type", "value": "application/octet-stream"},
+            {"name": "X-Apple-Upload-Token", "value": "secret-upload-header-val"}
+        ]);
+        let ops: Vec<serde_json::Value> = specs
+            .iter()
+            .enumerate()
+            .map(|(idx, (offset, len))| {
+                serde_json::json!({
+                    "method": "PUT",
+                    "url": format!("{base}/upload/chunk/{idx}?sig=secret-presigned-url-token"),
+                    "offset": offset,
+                    "length": len,
+                    "requestHeaders": hdrs
+                })
+            })
+            .collect();
+        serde_json::Value::Array(ops)
+    }
+
+    fn parse_chunk_index(target: &str) -> Option<usize> {
+        let rest = target.strip_prefix("/upload/chunk/")?;
+        let idx_str = rest.split('?').next()?;
+        idx_str.parse::<usize>().ok()
+    }
+
+    fn v1_static_control_response(
+        base: &str,
+        specs: &[(u64, u64)],
+        req: &RecordedRequest,
+    ) -> MockResponse {
+        match (req.method.as_str(), req.target.as_str()) {
+            ("GET", t) if t.starts_with("/v1/apps?") => MockResponse::json(
+                200,
+                &serde_json::json!({"data": [{"type": "apps", "id": "app-42", "attributes": {"bundleId": "dev.stackflip.Throwaway"}}]}),
+            ),
+            ("POST", "/v1/buildUploads") => MockResponse::json(
+                201,
+                &serde_json::json!({"data": {"type": "buildUploads", "id": "bu-100"}}),
+            ),
+            ("POST", "/v1/buildUploadFiles") => MockResponse::json(
+                201,
+                &serde_json::json!({"data": {"type": "buildUploadFiles", "id": "buf-200", "attributes": {"uploadOperations": v1_ops_from_specs(base, specs)}}}),
+            ),
+            ("PATCH", "/v1/buildUploadFiles/buf-200") => MockResponse::json(
+                200,
+                &serde_json::json!({"data": {"type": "buildUploadFiles", "id": "buf-200"}}),
+            ),
+            ("GET", "/v1/buildUploads/bu-100") => MockResponse::json(
+                200,
+                &serde_json::json!({"data": {"type": "buildUploads", "id": "bu-100", "attributes": {"state": {"state": "COMPLETE", "infos": [], "warnings": [], "errors": []}}}}),
+            ),
+            _ => MockResponse::json(404, &serde_json::json!({})),
+        }
+    }
+
+    fn handle_parallel_chunk_request(
+        req: &RecordedRequest,
+        specs: &[(u64, u64)],
+        active: &AtomicUsize,
+        peak: &AtomicUsize,
+    ) -> MockResponse {
+        if req.method != "PUT" {
+            let b = format!("http://{}", req.headers.get("host").unwrap());
+            return v1_static_control_response(&b, specs, req);
+        }
+        let now_active = active.fetch_add(1, Ordering::SeqCst) + 1;
+        peak.fetch_max(now_active, Ordering::SeqCst);
+        let idx = parse_chunk_index(&req.target).unwrap();
+        let delay_ms = if idx < 2 { 80 } else { 20 };
+        thread::sleep(Duration::from_millis(delay_ms));
+        active.fetch_sub(1, Ordering::SeqCst);
+        MockResponse {
+            status: 200,
+            headers: vec![(String::from("ETag"), format!("\"etag-chunk-{idx}\""))],
+            body: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn parallel_chunks_track_concurrency_eta_etags_in_order_and_reassemble() {
+        let dir = TempDir::new().unwrap();
+        let ipa_path = build_large_test_ipa(&dir);
+        let ipa_bytes = std::fs::read(&ipa_path).unwrap();
+        let ipa = inspect_ipa(&ipa_path, SignaturePolicy::RequireSigned).unwrap();
+        let (pem, jwt_gen, _) = test_v1_auth();
+        let specs = build_chunk_specs(ipa.file_size, 4);
+        let active_puts = Arc::new(AtomicUsize::new(0));
+        let peak_puts = Arc::new(AtomicUsize::new(0));
+        let (server_url, recorded, handle) = spawn_loopback_server(9, {
+            let active = Arc::clone(&active_puts);
+            let peak = Arc::clone(&peak_puts);
+            let specs_cloned = specs.clone();
+            move |req| handle_parallel_chunk_request(req, &specs_cloned, &active, &peak)
+        });
+        let client = AscClient::new(AscClientConfig {
+            base_url: format!("{server_url}/v1"),
+            concurrency: 4,
+            ..AscClientConfig::default()
+        })
+        .unwrap();
+        let mut auth = AuthMode::PublicV1(jwt_gen);
+        let options = UploadOptions {
+            poll: PollMode::Enabled {
+                max_attempts: 2,
+                interval_secs: 0,
+            },
+            execution: ExecutionMode::Live,
+            is_stderr_tty: true,
+            ..UploadOptions::default()
+        };
+        let mut stderr_buf = Vec::new();
+        let report = client
+            .upload_ipa(&ipa_path, &ipa, &mut auth, &options, &mut stderr_buf)
+            .unwrap();
+        handle.join().unwrap();
+
+        assert!(peak_puts.load(Ordering::SeqCst) >= 2 && peak_puts.load(Ordering::SeqCst) <= 4);
+        assert_eq!(report.chunks_uploaded, 4);
+        assert_eq!(report.bytes_uploaded, ipa.file_size);
+        assert_eq!(report.chunk_receipts.len(), 4);
+        for (idx, (offset, len)) in specs.iter().enumerate() {
+            assert_eq!(report.chunk_receipts[idx].chunk_index, idx);
+            assert_eq!(report.chunk_receipts[idx].offset, *offset);
+            assert_eq!(report.chunk_receipts[idx].length, *len);
+            assert_eq!(
+                report.chunk_receipts[idx].etag.as_deref(),
+                Some(format!("\"etag-chunk-{idx}\"").as_str())
+            );
+        }
+        verify_parallel_put_reassembly(&recorded.lock().unwrap(), &specs, &ipa_bytes);
+        let stderr_str = String::from_utf8(stderr_buf.clone()).unwrap();
+        assert!(stderr_str.contains("MiB/s"));
+        assert!(stderr_str.contains("4 chunk(s)"));
+        verify_redaction(&report, &pem, stderr_buf);
+    }
+
+    fn verify_parallel_put_reassembly(
+        reqs: &[RecordedRequest],
+        specs: &[(u64, u64)],
+        ipa_bytes: &[u8],
+    ) {
+        let mut out = vec![0u8; ipa_bytes.len()];
+        let mut put_count = 0usize;
+        for req in reqs {
+            if req.method == "PUT" {
+                put_count += 1;
+                let idx = parse_chunk_index(&req.target).unwrap();
+                let offset = usize::try_from(specs[idx].0).unwrap();
+                out[offset..offset + req.body.len()].copy_from_slice(&req.body);
+            }
+        }
+        assert_eq!(put_count, specs.len());
+        assert_eq!(out, ipa_bytes);
+    }
+
+    fn handle_abort_request(
+        req: &RecordedRequest,
+        specs: &[(u64, u64)],
+        hits: &AtomicUsize,
+    ) -> MockResponse {
+        if req.method != "PUT" {
+            let b = format!("http://{}", req.headers.get("host").unwrap());
+            return v1_static_control_response(&b, specs, req);
+        }
+        if hits.fetch_add(1, Ordering::SeqCst) == 0 {
+            return MockResponse {
+                status: 503,
+                headers: Vec::new(),
+                body: Vec::new(),
+            };
+        }
+        thread::sleep(Duration::from_millis(40));
+        MockResponse {
+            status: 422,
+            headers: Vec::new(),
+            body: b"fatal chunk failure secret-presigned-url-token".to_vec(),
+        }
+    }
+
+    #[test]
+    fn parallel_upload_aborts_pending_retries_cleanly_on_sibling_fatal_error() {
+        let dir = TempDir::new().unwrap();
+        let ipa_path = build_large_test_ipa(&dir);
+        let ipa = inspect_ipa(&ipa_path, SignaturePolicy::RequireSigned).unwrap();
+        let (pem, jwt_gen, _) = test_v1_auth();
+        let specs = build_chunk_specs(ipa.file_size, 6);
+        let put_hits = Arc::new(AtomicUsize::new(0));
+        let (server_url, _recorded, handle) = spawn_loopback_server(5, {
+            let hits = Arc::clone(&put_hits);
+            move |req| handle_abort_request(req, &specs, &hits)
+        });
+        let client = AscClient::new(AscClientConfig {
+            base_url: format!("{server_url}/v1"),
+            concurrency: 2,
+            chunk_retries_max: 3,
+            retry_backoff_ms: 4_000,
+            ..AscClientConfig::default()
+        })
+        .unwrap();
+        let mut auth = AuthMode::PublicV1(jwt_gen);
+        let opts = UploadOptions {
+            poll: PollMode::Disabled,
+            execution: ExecutionMode::Live,
+            ..UploadOptions::default()
+        };
+        let started = Instant::now();
+        let mut stderr_buf = Vec::new();
+        let err = client
+            .upload_ipa(&ipa_path, &ipa, &mut auth, &opts, &mut stderr_buf)
+            .unwrap_err()
+            .to_string();
+        let elapsed = started.elapsed();
+        handle.join().unwrap();
+
+        assert_eq!(put_hits.load(Ordering::SeqCst), 2);
+        assert!(elapsed < Duration::from_secs(2));
+        assert!(err.contains("422"));
+        assert!(!err.contains("secret-presigned-url-token"));
+        assert!(!err.contains(&pem));
+    }
+
+    #[test]
+    fn single_chunk_upload_falls_back_with_concurrency_four() {
+        let dir = TempDir::new().unwrap();
+        let ipa_path = build_large_test_ipa(&dir);
+        let ipa = inspect_ipa(&ipa_path, SignaturePolicy::RequireSigned).unwrap();
+        let (pem, jwt_gen, _) = test_v1_auth();
+        let specs = build_chunk_specs(ipa.file_size, 1);
+        let put_hits = Arc::new(AtomicUsize::new(0));
+        let (server_url, _, handle) = spawn_loopback_server(6, {
+            let hits = Arc::clone(&put_hits);
+            move |req| {
+                if req.method == "PUT" {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    return MockResponse {
+                        status: 200,
+                        headers: vec![(String::from("ETag"), String::from("\"single-etag\""))],
+                        body: Vec::new(),
+                    };
+                }
+                let b = format!("http://{}", req.headers.get("host").unwrap());
+                v1_static_control_response(&b, &specs, req)
+            }
+        });
+        let client = AscClient::new(AscClientConfig {
+            base_url: format!("{server_url}/v1"),
+            concurrency: 4,
+            ..AscClientConfig::default()
+        })
+        .unwrap();
+        let mut auth = AuthMode::PublicV1(jwt_gen);
+        let opts = UploadOptions {
+            poll: PollMode::Enabled {
+                max_attempts: 2,
+                interval_secs: 0,
+            },
+            execution: ExecutionMode::Live,
+            ..UploadOptions::default()
+        };
+        let mut stderr_buf = Vec::new();
+        let report = client
+            .upload_ipa(&ipa_path, &ipa, &mut auth, &opts, &mut stderr_buf)
+            .unwrap();
+        handle.join().unwrap();
+
+        assert_eq!(put_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(report.chunks_uploaded, 1);
+        assert_eq!(report.chunk_receipts.len(), 1);
+        assert_eq!(report.chunk_receipts[0].chunk_index, 0);
+        assert_eq!(report.chunk_receipts[0].offset, 0);
+        assert_eq!(report.chunk_receipts[0].length, ipa.file_size);
+        assert_eq!(
+            report.chunk_receipts[0].etag.as_deref(),
+            Some("\"single-etag\"")
+        );
+        let stderr_str = String::from_utf8(stderr_buf.clone()).unwrap();
+        assert!(stderr_str.contains("Uploaded Throwaway.ipa ("));
+        assert!(stderr_str.contains("1 chunk(s)) in "));
+        assert!(stderr_str.contains("MiB/s"));
+        verify_redaction(&report, &pem, stderr_buf);
     }
 }

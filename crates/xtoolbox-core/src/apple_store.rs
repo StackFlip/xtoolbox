@@ -21,8 +21,7 @@ use crate::atomic::{
     read_lock_holder, remove_file_best_effort, write_atomic,
 };
 use crate::downloader::{
-    DOWNLOAD_BUFFER_BYTES, format_bytes_human, sha256_file_streaming,
-    sha256_file_streaming_with_progress,
+    format_bytes_human, retry_interrupted, sha256_file_streaming_with_buffer, write_all_bounded,
 };
 use crate::manifest::{ComponentId, is_valid_sha256_hex};
 use crate::paths::ToolboxPaths;
@@ -117,6 +116,10 @@ pub const DMG_KOLY_TRAILER_LEN: u64 = 512;
 /// Expected UDIF `koly` trailer format version.
 pub const DMG_KOLY_VERSION: u32 = 4;
 
+/// Large 4 MiB streaming I/O buffer for multi-gigabyte Apple Artifact hashing and copy.
+pub const APPLE_IMPORT_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+
+const APPLE_IMPORT_PROGRESS_STEP_BYTES: u64 = APPLE_IMPORT_BUFFER_BYTES as u64;
 const XAR_HEADER_LEN_MAX: usize = 1_024;
 const DMG_PLIST_XML_BYTES_MAX: u64 = 4 * 1024 * 1024;
 const ANCESTOR_WALK_MAX: usize = 128;
@@ -438,6 +441,36 @@ pub fn inspect_artifact_with_progress<F>(
 where
     F: FnMut(u64, u64),
 {
+    let (kind, version_hint, file_len) = inspect_artifact_metadata(path)?;
+
+    on_progress(0, file_len);
+    let (sha256, streamed_bytes) = sha256_file_streaming_with_buffer(
+        path,
+        APPLE_IMPORT_BUFFER_BYTES,
+        APPLE_IMPORT_PROGRESS_STEP_BYTES,
+        on_progress,
+    )?;
+    if streamed_bytes != file_len {
+        return Err(CoreError::ArtifactInvalid {
+            path: path.to_path_buf(),
+            message: format!(
+                "artifact size changed during hashing (expected {file_len}, hashed {streamed_bytes})"
+            ),
+        });
+    }
+    assert!(is_valid_sha256_hex(&sha256));
+
+    Ok(DetectedArtifact {
+        kind,
+        version_hint,
+        sha256,
+        bytes: file_len,
+    })
+}
+
+fn inspect_artifact_metadata(
+    path: &Path,
+) -> Result<(AppleArtifactKind, Option<String>, u64), CoreError> {
     let mut file = File::open(path).map_err(|err| CoreError::io("open artifact", path, &err))?;
     let meta = file
         .metadata()
@@ -455,29 +488,9 @@ where
             message: String::from("artifact file is empty"),
         });
     }
-
     let (kind, meta_version) = detect_kind_and_version(&mut file, path, file_len)?;
-    drop(file);
-
-    on_progress(0, file_len);
-    let (sha256, streamed_bytes) = sha256_file_streaming_with_progress(path, on_progress)?;
-    if streamed_bytes != file_len {
-        return Err(CoreError::ArtifactInvalid {
-            path: path.to_path_buf(),
-            message: format!(
-                "artifact size changed during hashing (expected {file_len}, hashed {streamed_bytes})"
-            ),
-        });
-    }
-    assert!(is_valid_sha256_hex(&sha256));
-
     let version_hint = meta_version.or_else(|| extract_version_from_filename(path));
-    Ok(DetectedArtifact {
-        kind,
-        version_hint,
-        sha256,
-        bytes: file_len,
-    })
+    Ok((kind, version_hint, file_len))
 }
 
 fn detect_kind_and_version(
@@ -927,44 +940,289 @@ where
     let blobs_dir = paths.apple_blobs_dir();
     ensure_dir(&blobs_dir)?;
     let (source_id, is_symlink) = capture_source_identity(source_path)?;
-    let detected = inspect_artifact_with_progress(source_path, |done, total| {
-        on_progress(ImportProgressPhase::Hashing, done, total);
-    })?;
-    if detected.bytes != source_id.bytes {
+    let (kind, version_hint, file_len) = inspect_artifact_metadata(source_path)?;
+    if file_len != source_id.bytes {
         return Err(CoreError::ByteCountMismatch {
             expected: source_id.bytes,
-            actual: detected.bytes,
+            actual: file_len,
         });
     }
     let filename = original_filename_for(source_path);
     let mut index = load_index(paths)?;
 
-    let blob_path = blob_path_for(paths, &detected.sha256);
-    if let Some(outcome) =
-        try_deduplicate_blob(paths, &mut index, &blob_path, &detected, &filename)?
-    {
-        return Ok(outcome);
+    let attempt_same_fs_move = !options.copy
+        && !is_symlink
+        && !options.force_cross_fs
+        && is_same_filesystem(source_id, &blobs_dir);
+    let has_dedup_candidate = index
+        .artifacts
+        .values()
+        .any(|rec| rec.bytes == source_id.bytes && rec.kind == kind);
+
+    if attempt_same_fs_move || has_dedup_candidate {
+        return import_prehashed_artifact(
+            paths,
+            source_path,
+            &blobs_dir,
+            &mut index,
+            PrehashSpec {
+                kind,
+                version_hint,
+                filename,
+                source_id,
+                is_symlink,
+                options,
+            },
+            confirm_delete,
+            &mut on_progress,
+        );
     }
 
-    ensure_index_capacity_for(paths, &index, &detected, &filename)?;
-    let placement = place_blob_for_import(
+    import_single_pass_copy(
+        paths,
         source_path,
-        &blob_path,
         &blobs_dir,
-        &detected,
-        PlacementSpec {
+        &mut index,
+        SinglePassSpec {
+            kind,
+            version_hint,
+            filename,
             source_id,
             is_symlink,
             options,
         },
+        confirm_delete,
         &mut on_progress,
+    )
+}
+
+struct PrehashSpec<'a> {
+    kind: AppleArtifactKind,
+    version_hint: Option<String>,
+    filename: String,
+    source_id: SourceIdentity,
+    is_symlink: bool,
+    options: &'a ImportOptions,
+}
+
+type SinglePassSpec<'a> = PrehashSpec<'a>;
+
+fn import_prehashed_artifact<C>(
+    paths: &ToolboxPaths,
+    source_path: &Path,
+    blobs_dir: &Path,
+    index: &mut AppleArtifactIndex,
+    spec: PrehashSpec<'_>,
+    confirm_delete: C,
+    on_progress: &mut dyn FnMut(ImportProgressPhase, u64, u64),
+) -> Result<ImportOutcome, CoreError>
+where
+    C: FnMut(&Path) -> bool,
+{
+    on_progress(ImportProgressPhase::Hashing, 0, spec.source_id.bytes);
+    let (sha256, streamed_bytes) = sha256_file_streaming_with_buffer(
+        source_path,
+        APPLE_IMPORT_BUFFER_BYTES,
+        APPLE_IMPORT_PROGRESS_STEP_BYTES,
+        |done, total| on_progress(ImportProgressPhase::Hashing, done, total),
+    )?;
+    if streamed_bytes != spec.source_id.bytes {
+        return Err(CoreError::ByteCountMismatch {
+            expected: spec.source_id.bytes,
+            actual: streamed_bytes,
+        });
+    }
+    assert!(is_valid_sha256_hex(&sha256));
+    let detected = DetectedArtifact {
+        kind: spec.kind,
+        version_hint: spec.version_hint,
+        sha256,
+        bytes: spec.source_id.bytes,
+    };
+
+    let blob_path = blob_path_for(paths, &detected.sha256);
+    if let Some(outcome) =
+        try_deduplicate_blob(paths, index, &blob_path, &detected, &spec.filename)?
+    {
+        return Ok(outcome);
+    }
+
+    ensure_index_capacity_for(paths, index, &detected, &spec.filename)?;
+    let placement = place_blob_for_import(
+        source_path,
+        &blob_path,
+        blobs_dir,
+        &detected,
+        PlacementSpec {
+            source_id: spec.source_id,
+            is_symlink: spec.is_symlink,
+            options: spec.options,
+        },
+        on_progress,
     )?;
 
-    let record = match upsert_index_record(paths, &mut index, &detected, &filename) {
+    commit_imported_record(
+        paths,
+        source_path,
+        &blob_path,
+        index,
+        &detected,
+        &spec.filename,
+        spec.source_id,
+        placement,
+        spec.options,
+        confirm_delete,
+    )
+}
+
+fn import_single_pass_copy<C>(
+    paths: &ToolboxPaths,
+    source_path: &Path,
+    blobs_dir: &Path,
+    index: &mut AppleArtifactIndex,
+    spec: SinglePassSpec<'_>,
+    confirm_delete: C,
+    on_progress: &mut dyn FnMut(ImportProgressPhase, u64, u64),
+) -> Result<ImportOutcome, CoreError>
+where
+    C: FnMut(&Path) -> bool,
+{
+    ensure_index_slot_available(paths, index)?;
+    ensure_disk_space(
+        blobs_dir,
+        spec.source_id.bytes,
+        spec.options.disk_space_floor_bytes,
+    )?;
+    let nonce = PART_NONCE.fetch_add(1, Ordering::Relaxed);
+    let part_path = blobs_dir.join(format!(".importing.{}.{nonce}.part", std::process::id()));
+    let sha256 = match copy_and_hash_stream(
+        source_path,
+        &part_path,
+        spec.source_id.bytes,
+        Some(spec.source_id),
+        on_progress,
+    ) {
+        Ok(hash) => hash,
+        Err(err) => {
+            remove_file_best_effort(&part_path);
+            return Err(err);
+        }
+    };
+    let detected = DetectedArtifact {
+        kind: spec.kind,
+        version_hint: spec.version_hint,
+        sha256,
+        bytes: spec.source_id.bytes,
+    };
+    finalize_single_pass_blob(
+        paths,
+        source_path,
+        &part_path,
+        blobs_dir,
+        index,
+        &detected,
+        &spec.filename,
+        spec.source_id,
+        spec.is_symlink,
+        spec.options,
+        confirm_delete,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "commits a single-pass staged part file into the blob store and index"
+)]
+fn finalize_single_pass_blob<C>(
+    paths: &ToolboxPaths,
+    source_path: &Path,
+    part_path: &Path,
+    blobs_dir: &Path,
+    index: &mut AppleArtifactIndex,
+    detected: &DetectedArtifact,
+    filename: &str,
+    source_id: SourceIdentity,
+    is_symlink: bool,
+    options: &ImportOptions,
+    confirm_delete: C,
+) -> Result<ImportOutcome, CoreError>
+where
+    C: FnMut(&Path) -> bool,
+{
+    if let Err(err) = ensure_index_capacity_for(paths, index, detected, filename) {
+        remove_file_best_effort(part_path);
+        return Err(err);
+    }
+    let blob_path = blob_path_for(paths, &detected.sha256);
+    match try_deduplicate_blob(paths, index, &blob_path, detected, filename) {
+        Ok(Some(outcome)) => {
+            remove_file_best_effort(part_path);
+            return Ok(outcome);
+        }
+        Ok(None) => {}
+        Err(err) => {
+            remove_file_best_effort(part_path);
+            return Err(err);
+        }
+    }
+    if let Err(err) = fs::rename(part_path, &blob_path) {
+        remove_file_best_effort(part_path);
+        return Err(CoreError::io(
+            "commit apple artifact blob",
+            &blob_path,
+            &err,
+        ));
+    }
+    sync_dir_best_effort(blobs_dir);
+    let placement = if options.copy || is_symlink {
+        PlacementResult {
+            mode: ImportMode::Copy,
+            cross_fs_copied: false,
+        }
+    } else {
+        PlacementResult {
+            mode: ImportMode::CrossFsCopy,
+            cross_fs_copied: true,
+        }
+    };
+    commit_imported_record(
+        paths,
+        source_path,
+        &blob_path,
+        index,
+        detected,
+        filename,
+        source_id,
+        placement,
+        options,
+        confirm_delete,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "commits index record and runs cross-FS source deletion confirmation after placement"
+)]
+fn commit_imported_record<C>(
+    paths: &ToolboxPaths,
+    source_path: &Path,
+    blob_path: &Path,
+    index: &mut AppleArtifactIndex,
+    detected: &DetectedArtifact,
+    filename: &str,
+    source_id: SourceIdentity,
+    placement: PlacementResult,
+    options: &ImportOptions,
+    confirm_delete: C,
+) -> Result<ImportOutcome, CoreError>
+where
+    C: FnMut(&Path) -> bool,
+{
+    let record = match upsert_index_record(paths, index, detected, filename) {
         Ok(rec) => rec,
         Err(err) => {
             if placement.mode != ImportMode::SameFsMove {
-                remove_file_best_effort(&blob_path);
+                remove_file_best_effort(blob_path);
             }
             return Err(err);
         }
@@ -979,12 +1237,37 @@ where
 
     Ok(ImportOutcome {
         record,
-        blob_path,
+        blob_path: blob_path.to_path_buf(),
         mode: placement.mode,
         deduplicated: false,
         source_deleted,
         source_deletion_pending,
     })
+}
+
+fn ensure_index_slot_available(
+    paths: &ToolboxPaths,
+    index: &AppleArtifactIndex,
+) -> Result<(), CoreError> {
+    if index.artifacts.len() >= APPLE_INDEX_ENTRIES_MAX {
+        return Err(CoreError::ArtifactInvalid {
+            path: paths.apple_index_path(),
+            message: format!("apple index exceeds {APPLE_INDEX_ENTRIES_MAX}-entry cap"),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn is_same_filesystem(source_id: SourceIdentity, target_dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+
+    fs::metadata(target_dir).is_ok_and(|meta| meta.dev() == source_id.dev)
+}
+
+#[cfg(not(unix))]
+fn is_same_filesystem(_source_id: SourceIdentity, _target_dir: &Path) -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1050,6 +1333,7 @@ fn ensure_index_capacity_for(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
 struct PlacementResult {
     mode: ImportMode,
     cross_fs_copied: bool,
@@ -1243,7 +1527,12 @@ fn try_deduplicate_blob(
     if !blob_path.is_file() {
         return Ok(None);
     }
-    let existing_ok = match sha256_file_streaming(blob_path) {
+    let existing_ok = match sha256_file_streaming_with_buffer(
+        blob_path,
+        APPLE_IMPORT_BUFFER_BYTES,
+        APPLE_IMPORT_PROGRESS_STEP_BYTES,
+        |_, _| {},
+    ) {
         Ok((sha, len)) => sha == detected.sha256 && len == detected.bytes,
         Err(_) => false,
     };
@@ -1306,19 +1595,25 @@ fn stream_copy_verify_and_commit(
         detected.sha256,
         std::process::id()
     ));
-    if let Err(err) = stream_copy_and_hash(
+    let copied_sha = match copy_and_hash_stream(
         source_path,
         &part_path,
-        detected,
+        detected.bytes,
         expected_source,
         on_progress,
     ) {
+        Ok(sha) => sha,
+        Err(err) => {
+            remove_file_best_effort(&part_path);
+            return Err(err);
+        }
+    };
+    if copied_sha != detected.sha256 {
         remove_file_best_effort(&part_path);
-        return Err(err);
-    }
-    if let Err(err) = verify_staged_blob(&part_path, detected, on_progress) {
-        remove_file_best_effort(&part_path);
-        return Err(err);
+        return Err(CoreError::ChecksumMismatch {
+            expected: detected.sha256.clone(),
+            actual: copied_sha,
+        });
     }
     if let Err(err) = fs::rename(&part_path, blob_path) {
         remove_file_best_effort(&part_path);
@@ -1328,25 +1623,17 @@ fn stream_copy_verify_and_commit(
     Ok(())
 }
 
-fn stream_copy_and_hash(
+fn copy_and_hash_stream(
     source_path: &Path,
     part_path: &Path,
-    detected: &DetectedArtifact,
+    expected_bytes: u64,
     expected_source: Option<SourceIdentity>,
     on_progress: &mut dyn FnMut(ImportProgressPhase, u64, u64),
-) -> Result<(), CoreError> {
+) -> Result<String, CoreError> {
     let mut reader = File::open(source_path)
         .map_err(|err| CoreError::io("open artifact for copy", source_path, &err))?;
     if let Some(expected_id) = expected_source {
-        let meta = reader
-            .metadata()
-            .map_err(|err| CoreError::io("stat open artifact", source_path, &err))?;
-        if metadata_to_identity(source_path, &meta)? != expected_id {
-            return Err(CoreError::ArtifactInvalid {
-                path: source_path.to_path_buf(),
-                message: String::from("source artifact replaced before copy"),
-            });
-        }
+        verify_open_source_identity(&reader, source_path, expected_id, "before copy")?;
     }
     let mut writer = OpenOptions::new()
         .write(true)
@@ -1354,79 +1641,120 @@ fn stream_copy_and_hash(
         .open(part_path)
         .map_err(|err| CoreError::io("create staging blob", part_path, &err))?;
 
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; DOWNLOAD_BUFFER_BYTES];
-    let mut total_bytes: u64 = 0;
-    let mut last_reported: u64 = 0;
-    on_progress(ImportProgressPhase::Copying, 0, detected.bytes);
+    let (copied_sha, total_bytes) = stream_copy_loop(
+        &mut reader,
+        &mut writer,
+        source_path,
+        part_path,
+        expected_bytes,
+        on_progress,
+    )?;
+    finalize_staged_copy(
+        &reader,
+        &mut writer,
+        source_path,
+        part_path,
+        expected_bytes,
+        total_bytes,
+        expected_source,
+    )?;
+    assert!(is_valid_sha256_hex(&copied_sha));
+    Ok(copied_sha)
+}
 
-    loop {
-        let read_count = reader
-            .read(&mut buffer)
-            .map_err(|err| CoreError::io("read artifact chunk", source_path, &err))?;
-        if read_count == 0 {
-            break;
-        }
-        total_bytes = total_bytes.saturating_add(read_count as u64);
-        if total_bytes > detected.bytes {
-            return Err(CoreError::ByteCountMismatch {
-                expected: detected.bytes,
-                actual: total_bytes,
-            });
-        }
-        let slice = buffer.get(..read_count).unwrap_or(&[]);
-        hasher.update(slice);
-        writer
-            .write_all(slice)
-            .map_err(|err| CoreError::io("write staging blob", part_path, &err))?;
-        if total_bytes.saturating_sub(last_reported) >= 1_048_576 {
-            last_reported = total_bytes;
-            on_progress(ImportProgressPhase::Copying, total_bytes, detected.bytes);
-        }
-    }
-    if total_bytes > 0 && last_reported != total_bytes {
-        on_progress(ImportProgressPhase::Copying, total_bytes, detected.bytes);
-    }
-    writer
-        .sync_all()
-        .map_err(|err| CoreError::io("sync staging blob", part_path, &err))?;
-    if total_bytes != detected.bytes {
-        return Err(CoreError::ByteCountMismatch {
-            expected: detected.bytes,
-            actual: total_bytes,
-        });
-    }
-    let copied_sha = encode_lower_hex(&hasher.finalize());
-    if copied_sha != detected.sha256 {
-        return Err(CoreError::ChecksumMismatch {
-            expected: detected.sha256.clone(),
-            actual: copied_sha,
+fn verify_open_source_identity(
+    reader: &File,
+    source_path: &Path,
+    expected_id: SourceIdentity,
+    stage_note: &str,
+) -> Result<(), CoreError> {
+    let meta = reader
+        .metadata()
+        .map_err(|err| CoreError::io("stat open artifact", source_path, &err))?;
+    if metadata_to_identity(source_path, &meta)? != expected_id {
+        return Err(CoreError::ArtifactInvalid {
+            path: source_path.to_path_buf(),
+            message: format!("source artifact mutated or replaced {stage_note}"),
         });
     }
     Ok(())
 }
 
-fn verify_staged_blob(
+fn stream_copy_loop(
+    reader: &mut File,
+    writer: &mut File,
+    source_path: &Path,
     part_path: &Path,
-    detected: &DetectedArtifact,
+    expected_bytes: u64,
     on_progress: &mut dyn FnMut(ImportProgressPhase, u64, u64),
+) -> Result<(String, u64), CoreError> {
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; APPLE_IMPORT_BUFFER_BYTES];
+    let mut total_bytes: u64 = 0;
+    let mut last_reported: u64 = 0;
+    on_progress(ImportProgressPhase::Copying, 0, expected_bytes);
+
+    loop {
+        let read_count = retry_interrupted(|| reader.read(&mut buffer))
+            .map_err(|err| CoreError::io("read artifact chunk", source_path, &err))?;
+        if read_count == 0 {
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(read_count as u64);
+        if total_bytes > expected_bytes {
+            return Err(CoreError::ByteCountMismatch {
+                expected: expected_bytes,
+                actual: total_bytes,
+            });
+        }
+        let slice = buffer.get(..read_count).unwrap_or(&[]);
+        hasher.update(slice);
+        write_all_bounded(writer, slice)
+            .map_err(|err| CoreError::io("write staging blob", part_path, &err))?;
+        if total_bytes.saturating_sub(last_reported) >= APPLE_IMPORT_PROGRESS_STEP_BYTES {
+            last_reported = total_bytes;
+            on_progress(ImportProgressPhase::Copying, total_bytes, expected_bytes);
+        }
+    }
+    if total_bytes > 0 && last_reported != total_bytes {
+        on_progress(ImportProgressPhase::Copying, total_bytes, expected_bytes);
+    }
+    Ok((encode_lower_hex(&hasher.finalize()), total_bytes))
+}
+
+fn finalize_staged_copy(
+    reader: &File,
+    writer: &mut File,
+    source_path: &Path,
+    part_path: &Path,
+    expected_bytes: u64,
+    total_bytes: u64,
+    expected_source: Option<SourceIdentity>,
 ) -> Result<(), CoreError> {
-    on_progress(ImportProgressPhase::VerifyingStagedBlob, 0, detected.bytes);
-    let (actual_sha, actual_bytes) =
-        sha256_file_streaming_with_progress(part_path, |done, total| {
-            on_progress(ImportProgressPhase::VerifyingStagedBlob, done, total);
-        })?;
-    if actual_bytes != detected.bytes {
+    writer
+        .flush()
+        .map_err(|err| CoreError::io("flush staging blob", part_path, &err))?;
+    writer
+        .sync_all()
+        .map_err(|err| CoreError::io("sync staging blob", part_path, &err))?;
+    if total_bytes != expected_bytes {
         return Err(CoreError::ByteCountMismatch {
-            expected: detected.bytes,
-            actual: actual_bytes,
+            expected: expected_bytes,
+            actual: total_bytes,
         });
     }
-    if actual_sha != detected.sha256 {
-        return Err(CoreError::ChecksumMismatch {
-            expected: detected.sha256.clone(),
-            actual: actual_sha,
+    let staged_len = writer
+        .metadata()
+        .map_err(|err| CoreError::io("stat staging blob", part_path, &err))?
+        .len();
+    if staged_len != expected_bytes {
+        return Err(CoreError::ByteCountMismatch {
+            expected: expected_bytes,
+            actual: staged_len,
         });
+    }
+    if let Some(expected_id) = expected_source {
+        verify_open_source_identity(reader, source_path, expected_id, "during copy")?;
     }
     Ok(())
 }
@@ -3461,5 +3789,105 @@ mod tests {
         assert_eq!(gc.skipped_active_count, 1);
         assert!(!staging.exists());
         assert!(blob_path_for(&paths, &imported.record.sha256).is_file());
+    }
+
+    #[test]
+    fn cross_fs_single_pass_copy_and_hash_skips_second_read_and_streams_large_buffers() {
+        let (dir, paths) = make_paths();
+        // 9 MiB payload spans multiple 4 MiB buffers.
+        let payload: Vec<u8> = (0..9 * 1024 * 1024)
+            .map(|idx| u8::try_from((idx * 17 + 3) % 251).unwrap())
+            .collect();
+        let raw_xip = build_synthetic_xip("16.8", &payload);
+        let expected_sha = encode_lower_hex(&Sha256::digest(&raw_xip));
+        let src_xip = dir.path().join("Xcode_16.8.xip");
+        fs::write(&src_xip, &raw_xip).unwrap();
+
+        let opts = ImportOptions {
+            yes: true,
+            disk_space_floor_bytes: 1_024,
+            force_cross_fs: true,
+            ..ImportOptions::default()
+        };
+        let mut phases = Vec::new();
+        let mut progress_bytes = Vec::new();
+        let outcome = import_artifact_with_wait_progress(
+            &paths,
+            &src_xip,
+            &opts,
+            true,
+            |_| true,
+            |phase, done, total| {
+                phases.push(phase);
+                progress_bytes.push((done, total));
+            },
+        )
+        .unwrap();
+
+        assert_eq!(outcome.mode, ImportMode::CrossFsCopy);
+        assert!(outcome.source_deleted);
+        assert_eq!(outcome.record.sha256, expected_sha);
+        assert_eq!(outcome.record.bytes, raw_xip.len() as u64);
+        assert!(!src_xip.exists());
+        assert_eq!(fs::read(&outcome.blob_path).unwrap(), raw_xip);
+
+        // Single-pass copy emits only Copying (no Hashing pre-pass, no VerifyingStagedBlob post-read).
+        assert_ne!(phases, Vec::new());
+        assert!(phases.iter().all(|p| *p == ImportProgressPhase::Copying));
+        assert_eq!(
+            progress_bytes.first().copied(),
+            Some((0, raw_xip.len() as u64))
+        );
+        assert_eq!(
+            progress_bytes.last().copied(),
+            Some((raw_xip.len() as u64, raw_xip.len() as u64))
+        );
+        assert!(progress_bytes.windows(2).all(|w| w[0].0 <= w[1].0));
+    }
+
+    #[test]
+    fn single_pass_copy_rejects_concurrent_truncation_and_cleans_staging_part() {
+        let (dir, paths) = make_paths();
+        let raw_xip = build_synthetic_xip("16.9", &vec![0x5Au8; 6 * 1024 * 1024]);
+        let src_xip = dir.path().join("Xcode_16.9.xip");
+        fs::write(&src_xip, &raw_xip).unwrap();
+        let (source_id, _) = capture_source_identity(&src_xip).unwrap();
+
+        let blobs_dir = paths.apple_blobs_dir();
+        ensure_dir(&blobs_dir).unwrap();
+        let part_path = blobs_dir.join(".importing.test.part");
+
+        // Truncate source before copy begins -> must detect mutation and clean staging cleanly.
+        let truncated = build_synthetic_xip("16.9", b"short");
+        fs::write(&src_xip, &truncated).unwrap();
+        let err = copy_and_hash_stream(
+            &src_xip,
+            &part_path,
+            source_id.bytes,
+            Some(source_id),
+            &mut |_, _, _| {},
+        )
+        .unwrap_err();
+        assert!(matches!(err, CoreError::ArtifactInvalid { .. }));
+
+        // Corrupt an existing blob in store -> single-pass copy deduplication check replaces it cleanly.
+        fs::write(&src_xip, &raw_xip).unwrap();
+        let expected_sha = encode_lower_hex(&Sha256::digest(&raw_xip));
+        let blob_path = blob_path_for(&paths, &expected_sha);
+        fs::write(&blob_path, b"corrupt-blob-bytes").unwrap();
+        let opts = ImportOptions {
+            copy: true,
+            disk_space_floor_bytes: 1_024,
+            ..ImportOptions::default()
+        };
+        let outcome = import_artifact(&paths, &src_xip, &opts).unwrap();
+        assert_eq!(outcome.mode, ImportMode::Copy);
+        assert_eq!(fs::read(&outcome.blob_path).unwrap(), raw_xip);
+        let leftovers: Vec<_> = fs::read_dir(&blobs_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+            .collect();
+        assert!(leftovers.is_empty());
     }
 }
