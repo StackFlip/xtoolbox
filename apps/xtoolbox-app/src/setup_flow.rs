@@ -6,8 +6,8 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde::Deserialize;
 use xtoolbox_core::CoreError;
@@ -1284,6 +1284,8 @@ pub struct SetupUiState {
     pub active_apple_download: Option<ActiveAppleDownloadKind>,
     /// Cooperative cancel/pause flag signalled when clicking `Pause`.
     pub active_download_cancel: Option<Arc<AtomicBool>>,
+    /// Only the latest DMG byte counts are retained between display refreshes.
+    pub extraction: Arc<Mutex<Option<(u64, u64)>>>,
 }
 
 impl SetupUiState {
@@ -1323,6 +1325,7 @@ impl SetupUiState {
             resumable_downloads,
             active_apple_download: None,
             active_download_cancel: None,
+            extraction: Arc::default(),
         }
     }
 

@@ -1322,7 +1322,14 @@ fn execute_verified_mobile_asset_transfer(
         return Err(err);
     }
     let import = if let Some(key) = &resolved.archive_key {
-        import_archive(paths, resolved, &download.part_path, key, inner_floor)?
+        import_archive(
+            paths,
+            resolved,
+            &download.part_path,
+            key,
+            inner_floor,
+            on_event,
+        )?
     } else {
         apple_store::commit_downloaded_artifact(
             paths,
@@ -1356,6 +1363,7 @@ fn import_archive(
     archive: &Path,
     key: &[u8; 32],
     floor: u64,
+    on_event: &mut dyn FnMut(&DownloadEvent),
 ) -> Result<apple_store::ImportOutcome, CoreError> {
     let staged = archive.with_file_name(&resolved.filename);
     let available = available_disk_space_bytes(
@@ -1373,9 +1381,21 @@ fn import_archive(
     remove_file_best_effort(&staged);
     let mut output = fs::File::create_new(&staged)
         .map_err(|e| CoreError::io("stage runtime DMG", &staged, &e))?;
-    let result = crate::apple_archive::extract(input, resolved.bytes, key, limit, &mut output)
-        .and_then(|()| output.sync_all())
-        .map_err(|e| catalog_error(format!("AppleArchive extraction failed: {e}")));
+    let result = crate::apple_archive::extract(
+        input,
+        resolved.bytes,
+        key,
+        limit,
+        &mut output,
+        &mut |extracted_bytes, total_bytes| {
+            on_event(&DownloadEvent::Extracting {
+                extracted_bytes,
+                total_bytes,
+            });
+        },
+    )
+    .and_then(|()| output.sync_all())
+    .map_err(|e| catalog_error(format!("AppleArchive extraction failed: {e}")));
     drop(output);
     let import = result.and_then(|()| {
         apple_store::commit_downloaded_artifact(paths, &staged, &resolved.filename, floor)

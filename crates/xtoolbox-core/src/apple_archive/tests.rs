@@ -9,7 +9,14 @@ const NESTED: &[u8] = include_bytes!("fixtures/nested.bin");
 
 fn unpack(data: &[u8], key: &[u8; 32], limit: u64) -> io::Result<Vec<u8>> {
     let mut output = Vec::new();
-    extract(data, data.len() as u64, key, limit, &mut output)?;
+    extract(
+        data,
+        data.len() as u64,
+        key,
+        limit,
+        &mut output,
+        &mut |_, _| {},
+    )?;
     Ok(output)
 }
 
@@ -50,7 +57,17 @@ fn rejects_corruption_at_each_layer() {
     assert!(unpack(include_bytes!("fixtures/checksum.bin"), &[0; 32], 512).is_err());
     for end in 0..RAW.len() {
         let mut out = Vec::new();
-        assert!(extract(&RAW[..end], RAW.len() as u64, &[0; 32], 512, &mut out).is_err());
+        assert!(
+            extract(
+                &RAW[..end],
+                RAW.len() as u64,
+                &[0; 32],
+                512,
+                &mut out,
+                &mut |_, _| {}
+            )
+            .is_err()
+        );
     }
 }
 
@@ -79,9 +96,9 @@ fn rejects_unsafe_ambiguous_and_missing_dmg() {
         good.repeat(2),
         [good.clone(), entry("../bad", b'F')].concat(),
     ] {
-        assert!(yaa::extract(bad.as_slice(), 512, &mut Vec::new()).is_err());
+        assert!(yaa::extract(bad.as_slice(), 512, &mut Vec::new(), &mut |_, _| {}).is_err());
     }
-    assert!(yaa::extract(good.as_slice(), 1, &mut Vec::new()).is_ok());
+    assert!(yaa::extract(good.as_slice(), 1, &mut Vec::new(), &mut |_, _| {}).is_ok());
 }
 
 #[test]
@@ -139,15 +156,44 @@ fn nested_records_share_the_entry_budget_and_split_headers() {
     envelope.extend(u16::try_from(packed.len()).unwrap().to_le_bytes());
     envelope.extend(packed);
     let mut output = Vec::new();
-    yaa::extract(envelope.as_slice(), 1, &mut output).unwrap();
+    yaa::extract(envelope.as_slice(), 1, &mut output, &mut |_, _| {}).unwrap();
     assert_eq!(output, [42]);
     let mut uncompressed = envelope[..20].to_vec();
     uncompressed.extend(u16::try_from(file.len()).unwrap().to_le_bytes());
     uncompressed.extend(&file);
-    assert!(yaa::extract(uncompressed.as_slice(), 1, &mut Vec::new()).is_ok());
+    assert!(yaa::extract(uncompressed.as_slice(), 1, &mut Vec::new(), &mut |_, _| {}).is_ok());
     envelope.extend(file);
-    assert!(yaa::extract(envelope.as_slice(), 1, &mut Vec::new()).is_err());
+    assert!(yaa::extract(envelope.as_slice(), 1, &mut Vec::new(), &mut |_, _| {}).is_err());
     let mut many = entry("readme", b'F').repeat(65_536);
     many.extend(entry("end.dmg", b'F'));
-    assert!(yaa::extract(many.as_slice(), 1, &mut Vec::new()).is_err());
+    assert!(yaa::extract(many.as_slice(), 1, &mut Vec::new(), &mut |_, _| {}).is_err());
+}
+
+#[test]
+fn extraction_counts_only_dmg_bytes_and_finishes_after_authentication() {
+    for corrupt in [false, true] {
+        let mut data = NESTED.to_vec();
+        if corrupt {
+            *data.last_mut().unwrap() ^= 1;
+        }
+        let mut events = Vec::new();
+        let result = extract(
+            data.as_slice(),
+            data.len() as u64,
+            &[0; 32],
+            MAX_BYTES,
+            &mut io::sink(),
+            &mut |done, total| events.push((done, total)),
+        );
+        assert_eq!(result.is_err(), corrupt);
+        assert_eq!(events.first(), Some(&(0, 30512)));
+        assert!((3..=101).contains(&events.len()));
+        assert!(
+            events
+                .iter()
+                .all(|&(done, total)| done <= total && total == 30512)
+        );
+        assert!(events.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        assert_eq!(events.last() == Some(&(30512, 30512)), !corrupt);
+    }
 }

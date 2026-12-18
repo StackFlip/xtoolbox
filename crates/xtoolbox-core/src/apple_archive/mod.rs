@@ -294,8 +294,11 @@ pub(crate) fn extract(
     key: &[u8; 32],
     limit: u64,
     out: &mut impl Write,
+    progress: &mut dyn FnMut(u64, u64),
 ) -> io::Result<()> {
     let mut archive = Archive::new(input, size, &Zeroizing::new(*key))?;
-    yaa::extract(&mut archive, limit, out)?;
-    archive.finish()
+    let total = yaa::extract(&mut archive, limit, out, progress)?;
+    archive.finish()?;
+    progress(total, total);
+    Ok(())
 }

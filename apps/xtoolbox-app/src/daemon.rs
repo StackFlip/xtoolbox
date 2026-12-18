@@ -864,11 +864,17 @@ pub fn run_ios_runtime_download_cancellable(
     version: &str,
     arch: &str,
     cancel: &AtomicBool,
+    on_extraction: impl FnMut(u64, u64),
 ) -> Result<CancellableDownloadOutcome, CoreError> {
     let binary = resolve_xtoolbox_binary(current_exe, Some(paths));
     let command = build_ios_runtime_download_command(&binary, paths, sandbox_home, version, arch)?;
-    let completed =
-        run_cancellable_command(command, "run xtoolbox apple download", &binary, cancel)?;
+    let completed = run_cancellable_command(
+        command,
+        "run xtoolbox apple download",
+        &binary,
+        cancel,
+        on_extraction,
+    )?;
     if !completed {
         return Ok(CancellableDownloadOutcome::Paused);
     }
@@ -977,8 +983,13 @@ pub fn run_xcode_download_cancellable(
 ) -> Result<CancellableDownloadOutcome, CoreError> {
     let binary = resolve_xtoolbox_binary(current_exe, Some(paths));
     let command = build_xcode_download_command(&binary, paths, sandbox_home, account)?;
-    let completed =
-        run_cancellable_command(command, "run xtoolbox apple download", &binary, cancel)?;
+    let completed = run_cancellable_command(
+        command,
+        "run xtoolbox apple download",
+        &binary,
+        cancel,
+        |_, _| {},
+    )?;
     if !completed {
         return Ok(CancellableDownloadOutcome::Paused);
     }
@@ -1431,11 +1442,22 @@ pub(crate) fn run_cancellable_output(
 
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(80);
 
+fn extraction_event(line: &str) -> Option<(u64, u64)> {
+    let event: serde_json::Value = serde_json::from_str(line).ok()?;
+    if event.get("event")? != "extracting" {
+        return None;
+    }
+    let done = event.get("extracted_bytes")?.as_u64()?;
+    let total = event.get("total_bytes")?.as_u64()?;
+    (total > 0 && done <= total).then_some((done, total))
+}
+
 pub(crate) fn run_cancellable_command(
     mut command: Command,
     context: &'static str,
     binary: &Path,
     cancel: &AtomicBool,
+    mut on_extraction: impl FnMut(u64, u64),
 ) -> Result<bool, CoreError> {
     command
         .stdin(Stdio::null())
@@ -1462,7 +1484,11 @@ pub(crate) fn run_cancellable_command(
         match rx.recv_timeout(CANCEL_POLL_INTERVAL) {
             Ok((is_stderr, line)) => {
                 if is_stderr {
-                    last_stderr = Some(line);
+                    if let Some((done, total)) = extraction_event(&line) {
+                        on_extraction(done, total);
+                    } else {
+                        last_stderr = Some(line);
+                    }
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -3960,6 +3986,34 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn cancellable_child_reports_only_valid_extraction_events_on_stderr() {
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            r#"
+            echo '{"event":"extracting","extracted_bytes":2,"total_bytes":8}'
+            echo '{"event":"progress","extracted_bytes":1,"total_bytes":8}' >&2
+            echo '{"event":"extracting","extracted_bytes":0,"total_bytes":0}' >&2
+            echo '{"event":"extracting","extracted_bytes":9,"total_bytes":8}' >&2
+            echo '{"event":"extracting","extracted_bytes":4,"total_bytes":8}' >&2
+        "#,
+        ]);
+        let mut events = Vec::new();
+        assert!(
+            run_cancellable_command(
+                command,
+                "progress test",
+                Path::new("sh"),
+                &AtomicBool::new(false),
+                |done, total| events.push((done, total))
+            )
+            .unwrap()
+        );
+        assert_eq!(events, [(4, 8)]);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn cancellable_command_terminates_promptly_when_paused() {
         let mut command = Command::new("sh");
         command.args(["-c", "exec sleep 5"]);
@@ -3971,7 +4025,8 @@ mod tests {
         });
         let started = Instant::now();
         let outcome =
-            run_cancellable_command(command, "sleep test", Path::new("sh"), &cancel).unwrap();
+            run_cancellable_command(command, "sleep test", Path::new("sh"), &cancel, |_, _| {})
+                .unwrap();
         handle.join().unwrap();
         assert!(!outcome);
         assert!(started.elapsed() < Duration::from_secs(3));

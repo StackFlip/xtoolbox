@@ -149,6 +149,13 @@ pub enum DownloadEvent {
         /// Expected total artifact size in bytes.
         total_bytes: u64,
     },
+    /// Runtime DMG extraction from a verified archive.
+    Extracting {
+        /// Cumulative output bytes written.
+        extracted_bytes: u64,
+        /// DMG entry length, excluding metadata and other files.
+        total_bytes: u64,
+    },
     /// Streaming SHA-256 verification began.
     VerifyingSha256 {
         /// Downloaded file path being hashed.

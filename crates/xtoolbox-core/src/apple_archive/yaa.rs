@@ -92,7 +92,8 @@ fn parse_header(input: &mut impl Read, magic: [u8; 4]) -> io::Result<Entry> {
 
 struct Target<'a, W> {
     out: &'a mut W,
-    found: bool,
+    dmg_bytes: Option<u64>,
+    progress: &'a mut dyn FnMut(u64, u64),
     limit: u64,
     budget: u64,
     entries: u32,
@@ -137,7 +138,7 @@ impl<W: Write> Target<'_, W> {
         check(entry.kind == b'F' || size == 0)?;
         let path = entry.path.as_deref().ok_or_else(invalid)?;
         if path.to_ascii_lowercase().ends_with(".dmg") {
-            check(!self.found && size > 0)?;
+            check(self.dmg_bytes.is_none() && size > 0)?;
             if size > self.limit {
                 return Err(io::Error::new(
                     io::ErrorKind::StorageFull,
@@ -147,8 +148,17 @@ impl<W: Write> Target<'_, W> {
                     ),
                 ));
             }
-            self.found = true;
-            transfer(input, size, self.out)?;
+            self.dmg_bytes = Some(size);
+            // At most one hundred updates, regardless of stream fragmentation.
+            // The caller reports completion only after the archive authenticates.
+            let step = size.div_ceil(100);
+            let mut done = 0;
+            while done < size {
+                (self.progress)(done, size);
+                let count = step.min(size - done);
+                transfer(input, count, self.out)?;
+                done += count;
+            }
         } else {
             transfer(input, size, &mut io::sink())?;
         }
@@ -156,10 +166,16 @@ impl<W: Write> Target<'_, W> {
     }
 }
 
-pub(super) fn extract(mut input: impl Read, limit: u64, out: &mut impl Write) -> io::Result<()> {
+pub(super) fn extract(
+    mut input: impl Read,
+    limit: u64,
+    out: &mut impl Write,
+    progress: &mut dyn FnMut(u64, u64),
+) -> io::Result<u64> {
     let mut target = Target {
         out,
-        found: false,
+        dmg_bytes: None,
+        progress,
         limit,
         budget: MAX_BYTES,
         entries: MAX_ENTRIES,
@@ -177,13 +193,12 @@ pub(super) fn extract(mut input: impl Read, limit: u64, out: &mut impl Write) ->
         }
         transfer(&mut input, entry.extra, &mut io::sink())?;
     }
-    if !target.found {
-        return Err(io::Error::new(
+    target.dmg_bytes.ok_or_else(|| {
+        io::Error::new(
             io::ErrorKind::InvalidData,
             "AppleArchive has no runtime DMG",
-        ));
-    }
-    Ok(())
+        )
+    })
 }
 
 struct Pbzx<R> {

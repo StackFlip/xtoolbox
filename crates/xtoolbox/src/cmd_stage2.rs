@@ -1060,6 +1060,10 @@ impl<'a> DownloadProgressUi<'a> {
                 bytes_downloaded,
                 total_bytes,
             } => self.emit_transfer_progress(*bytes_downloaded, *total_bytes, stderr),
+            DownloadEvent::Extracting {
+                extracted_bytes,
+                total_bytes,
+            } => self.emit_extraction(*extracted_bytes, *total_bytes, stderr),
             DownloadEvent::VerifyingSha256 { .. } => self.emit_verifying(stderr),
             DownloadEvent::Completed { bytes, .. } => self.emit_completed(*bytes, stderr),
         }
@@ -1180,6 +1184,50 @@ impl<'a> DownloadProgressUi<'a> {
                 ),
             );
         }
+    }
+
+    fn emit_extraction(&mut self, done: u64, total: u64, stderr: &mut dyn Write) {
+        let pct = done.saturating_mul(100).checked_div(total).unwrap_or(0);
+        if self.json {
+            Self::emit_json_event(
+                &serde_json::json!({
+                    "event": "extracting",
+                    "extracted_bytes": done,
+                    "total_bytes": total,
+                    "percent": pct,
+                }),
+                stderr,
+            );
+            return;
+        }
+        if done == 0 {
+            self.finish_tty(stderr);
+            self.last_milestone_pct = 0;
+        }
+        let milestone = pct / 25;
+        if !self.tty && done != 0 && milestone <= self.last_milestone_pct {
+            return;
+        }
+        self.last_milestone_pct = milestone;
+        let size = format_bytes_human(total);
+        let written = format_bytes_human(done);
+        if self.tty {
+            let bar = render_ascii_bar(pct);
+            write_raw(
+                stderr,
+                format_args!("\r\x1b[2KExtracting [{bar}] {pct:>3}%  {written} / {size}"),
+            );
+            self.inline_active = true;
+            if done == total {
+                self.finish_tty(stderr);
+            }
+        } else {
+            write_line(
+                stderr,
+                format_args!("Extracting {}: {pct}% ({written} / {size})", self.filename),
+            );
+        }
+        drop(stderr.flush());
     }
 
     fn emit_transfer_progress(&mut self, done: u64, total: u64, stderr: &mut dyn Write) {
@@ -2984,6 +3032,14 @@ esac
         );
         assert!(!dl.to_string().contains(ARCHIVE_KEY));
         assert!(!stderr.contains(ARCHIVE_KEY));
+        let events = stderr
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|item| item["event"] == "extracting")
+            .collect::<Vec<_>>();
+        assert_eq!(events.first().unwrap()["extracted_bytes"], 0);
+        assert_eq!(events.last().unwrap()["extracted_bytes"], 30512);
+        assert!(events.iter().all(|event| event["total_bytes"] == 30512));
         let mut expected = b"abc123".repeat(5000);
         expected.extend(b"koly\0\0\0\x04\0\0\x02\0");
         expected.extend([0; 500]);
@@ -3468,6 +3524,33 @@ esac
         assert!(
             tty_str.contains("Verifying SHA-256") && tty_str.contains("Verified Xcode_16.3.xip")
         );
+    }
+
+    #[test]
+    fn extraction_resets_download_milestones_and_closes_the_bar() {
+        for tty in [false, true] {
+            let mut stderr = Vec::new();
+            let mut ui = DownloadProgressUi::new("runtime.dmg", false, tty);
+            ui.emit_transfer_progress(200, 200, &mut stderr);
+            ui.emit_completed(200, &mut stderr);
+            for extracted_bytes in 0..=100 {
+                ui.on_download_event(
+                    &DownloadEvent::Extracting {
+                        extracted_bytes,
+                        total_bytes: 100,
+                    },
+                    &mut stderr,
+                );
+            }
+            let text = String::from_utf8(stderr).unwrap();
+            assert!(text.contains("Extracting"));
+            assert!(text.ends_with('\n'));
+            assert!(!ui.inline_active);
+            if !tty {
+                assert_eq!(text.matches("Extracting").count(), 5);
+                assert!(text.contains("75%"));
+            }
+        }
     }
 
     #[test]

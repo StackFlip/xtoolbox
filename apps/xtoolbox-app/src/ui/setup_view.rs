@@ -831,6 +831,12 @@ impl AppShellWindow {
         let version = self.setup_ui.selected_ios_runtime.clone();
         let arch = self.setup_ui.runtime_arch();
         let cancel = Arc::new(AtomicBool::new(false));
+        let extraction = Arc::clone(&self.setup_ui.extraction);
+        let on_extraction = move |done, total| {
+            if let Ok(mut latest) = extraction.lock() {
+                *latest = Some((done, total));
+            }
+        };
         self.setup_ui.active_apple_download = Some(ActiveAppleDownloadKind::IosRuntime);
         self.setup_ui.active_download_cancel = Some(Arc::clone(&cancel));
         self.setup_ui.task_status = TaskStatus::Running {
@@ -851,6 +857,7 @@ impl AppShellWindow {
                         &version,
                         arch,
                         &cancel,
+                        on_extraction,
                     )
                     .map_err(|err| err.to_string())
                 })
@@ -872,6 +879,7 @@ impl AppShellWindow {
     ) {
         self.setup_ui.active_apple_download = None;
         self.setup_ui.active_download_cancel = None;
+        self.setup_ui.extraction = Arc::default();
         self.setup_ui.resumable_downloads = scan_resumable_apple_downloads(&self.launch.paths);
         self.trigger_host_probe(cx);
         let active_core_label = active_core_install_banner_label(&self.setup_ui.install_queue);
@@ -1132,6 +1140,11 @@ impl AppShellWindow {
         let keep_polling = self.setup_ui.active_apple_download.is_some();
         if keep_polling {
             self.setup_ui.resumable_downloads = partials;
+            if let Some((done, total)) = self.runtime_extraction() {
+                self.setup_ui.task_status = TaskStatus::Running {
+                    label: extraction_readout(done, total).1,
+                };
+            }
             cx.notify();
         }
         keep_polling
@@ -3382,6 +3395,13 @@ impl AppShellWindow {
         }
     }
 
+    fn runtime_extraction(&self) -> Option<(u64, u64)> {
+        if self.setup_ui.active_apple_download != Some(ActiveAppleDownloadKind::IosRuntime) {
+            return None;
+        }
+        *self.setup_ui.extraction.lock().ok()?
+    }
+
     fn render_apple_download_progress(
         &self,
         id_prefix: &'static str,
@@ -3390,6 +3410,12 @@ impl AppShellWindow {
         cx: &mut Context<'_, Self>,
     ) -> Option<Div> {
         let mono = self.typography.mono_family.clone();
+        if phase.is_active()
+            && let Some((done, total)) = self.runtime_extraction()
+        {
+            let (fraction, label) = extraction_readout(done, total);
+            return Some(inline_progress_bar(Some(fraction), label, mono, tokens));
+        }
         match phase {
             DownloadRowPhase::Fresh => None,
             DownloadRowPhase::Active(None) => Some(inline_progress_bar(
@@ -3756,6 +3782,17 @@ fn render_summary_row(
                 ),
         )
         .child(trailing)
+}
+
+fn extraction_readout(done: u64, total: u64) -> (f32, String) {
+    let percent = u128::from(done) * 100 / u128::from(total.max(1));
+    let pct = u8::try_from(percent.min(100)).unwrap_or(100);
+    let label = format!(
+        "Extracting runtime DMG · {pct}% · {} / {}",
+        format_gigabytes(done),
+        format_gigabytes(total)
+    );
+    (f32::from(pct) / 100.0, label)
 }
 
 fn apply_polled_progress(
@@ -4284,6 +4321,17 @@ fn ios_runtime_space_note(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extraction_progress_uses_the_dmg_size() {
+        assert_eq!(
+            extraction_readout(1 << 30, 4 << 30),
+            (
+                0.25,
+                String::from("Extracting runtime DMG · 25% · 1.0 GB / 4.0 GB")
+            )
+        );
+    }
 
     #[test]
     fn xcode_commands_follow_sign_in_state() {
