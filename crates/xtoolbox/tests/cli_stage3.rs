@@ -162,6 +162,11 @@ mod stage3_cli_tests {
     fn run_cli(home: &Path, args: &[&str]) -> Output {
         Command::new(bin_path())
             .env("XTOOLBOX_HOME", home)
+            .env("HOME", home.parent().unwrap_or(home).join("home"))
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("XDG_STATE_HOME")
             .env_remove("XSIM_APPLE_STORE")
             .env_remove("XSIM_RUNTIMES_DIR")
             .env_remove("XSIM_STATE_DIR")
@@ -237,8 +242,14 @@ mod stage3_cli_tests {
         assert!(simctl_line.contains(&format!("CONFIG={}", home.join("config/xsim").display())));
         assert!(simctl_line.contains("ENGINE=docker"));
 
+        let fake_home = dir_path.join("home");
         let override_out = Command::new(bin_path())
             .env("XTOOLBOX_HOME", home)
+            .env("HOME", &fake_home)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("XDG_STATE_HOME")
             .env("XSIM_ENGINE", "podman")
             .args(["xsim", "compat", "audit", "--strict"])
             .output()
@@ -252,6 +263,11 @@ mod stage3_cli_tests {
         symlink(bin_path(), &shim_path).unwrap();
         let shim_out = Command::new(&shim_path)
             .env("XTOOLBOX_HOME", home)
+            .env("HOME", &fake_home)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("XDG_STATE_HOME")
             .env_remove("XSIM_ENGINE")
             .args(["boot", "UDID-1"])
             .output()
@@ -265,9 +281,20 @@ mod stage3_cli_tests {
     }
 
     #[cfg(not(target_os = "macos"))]
-    fn assert_xsim_install_and_setup(home: &Path, mock_bin: &Path, m1_url: &str, pubkey: &str) {
+    fn assert_xsim_install_and_setup(
+        home: &Path,
+        fake_home: &Path,
+        mock_bin: &Path,
+        m1_url: &str,
+        pubkey: &str,
+    ) {
         let setup_out = Command::new(bin_path())
             .env("XTOOLBOX_HOME", home)
+            .env("HOME", fake_home)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("XDG_STATE_HOME")
             .env("PATH", mock_bin)
             .args(["setup", "--engine", "docker", "--json"])
             .output()
@@ -278,6 +305,12 @@ mod stage3_cli_tests {
             String::from_utf8_lossy(&setup_out.stdout),
             String::from_utf8_lossy(&setup_out.stderr)
         );
+        let bashrc = fs::read_to_string(fake_home.join(".bashrc")).unwrap();
+        assert!(bashrc.contains(&home.join("config/env").display().to_string()));
+        let zshrc = fs::read_to_string(fake_home.join(".zshrc")).unwrap();
+        assert!(zshrc.contains(&home.join("config/env").display().to_string()));
+        let fish_rc = fs::read_to_string(fake_home.join(".config/fish/config.fish")).unwrap();
+        assert!(fish_rc.contains(&home.join("config/env.fish").display().to_string()));
 
         let inst1 = run_manifest_cli(home, &["install", "xsim"], m1_url, pubkey);
         assert!(
@@ -342,6 +375,8 @@ mod stage3_cli_tests {
     fn cli_stage3_install_setup_dispatch_update_and_rollback_xsim() {
         let dir = TempDir::new().unwrap();
         let home = dir.path().join("tb");
+        let fake_home = dir.path().join("home");
+        fs::create_dir_all(&fake_home).unwrap();
         let mock_bin = dir.path().join("mock-bin");
         fs::create_dir_all(&mock_bin).unwrap();
         write_mock_executable(&mock_bin, "docker", "#!/bin/sh\necho 'Docker mock ok'\n");
@@ -371,7 +406,7 @@ mod stage3_cli_tests {
 
         let m1_url = format!("{server_url}/v1/manifest.json");
         let m2_url = format!("{server_url}/v2/manifest.json");
-        assert_xsim_install_and_setup(&home, &mock_bin, &m1_url, &pubkey);
+        assert_xsim_install_and_setup(&home, &fake_home, &mock_bin, &m1_url, &pubkey);
         assert_xsim_dispatch_and_shims(dir.path(), &home);
         assert_xsim_update_and_rollback(&home, &m2_url, &pubkey);
         server.join().unwrap();
@@ -466,6 +501,11 @@ mod stage3_cli_tests {
         let custom_state = dir.path().join("custom-state");
         let override_out = Command::new(bin_path())
             .env("XTOOLBOX_HOME", &home)
+            .env("HOME", dir.path().join("home"))
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("XDG_STATE_HOME")
             .env("XSIM_APPLE_STORE", &custom_store)
             .env("XSIM_RUNTIMES_DIR", &custom_runtimes)
             .env("XSIM_STATE_DIR", &custom_state)

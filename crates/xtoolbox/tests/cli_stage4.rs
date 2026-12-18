@@ -66,6 +66,11 @@ mod stage4_cli_tests {
         Command::new(bin_path())
             .current_dir(cwd)
             .env("XTOOLBOX_HOME", home)
+            .env("HOME", home.join(".test-home"))
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("XDG_STATE_HOME")
             .env("XTOOLBOX_SCREENSHOT_DELAY_MS", "0")
             .env_remove("CI")
             .env_remove("XTOOLBOX_NO_UPDATE_CHECK")
@@ -397,6 +402,11 @@ mod stage4_cli_tests {
 
         let child = Command::new(bin_path())
             .env("XTOOLBOX_HOME", &home)
+            .env("HOME", home.join(".test-home"))
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("XDG_STATE_HOME")
             .env_remove("CI")
             .args([
                 "serve",
@@ -562,6 +572,11 @@ mod stage4_cli_tests {
         let sock = paths.rpc_socket_path();
         let child = Command::new(bin_path())
             .env("XTOOLBOX_HOME", &home)
+            .env("HOME", home.join(".test-home"))
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("XDG_STATE_HOME")
             .env_remove("CI")
             .args(["serve", "--max-requests", max_reqs, "--json"])
             .stdout(Stdio::piped())

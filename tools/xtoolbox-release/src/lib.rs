@@ -4018,6 +4018,7 @@ cmp "$8" "$RELEASE_DIR/SHA256SUMS.minisig"
             .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
             .env("RELEASE_DIR", &release_dir)
             .env("XTOOLBOX_MINISIGN_PUBKEY", keys.public_key_base64)
+            .env("HOME", &home)
             .env("XTOOLBOX_HOME", &home)
             .env("XTOOLBOX_RELEASE_BASE_URL", &base_url)
             .env("XTOOLBOX_SKIP_SETUP", "0")

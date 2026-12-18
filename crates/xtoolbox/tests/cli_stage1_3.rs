@@ -114,6 +114,11 @@ mod stage1_3_tests {
     fn run_cli(home: &Path, args: &[&str]) -> Output {
         Command::new(bin_path())
             .env("XTOOLBOX_HOME", home)
+            .env("HOME", home.join(".test-home"))
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("XDG_STATE_HOME")
             .env_remove("CI")
             .env_remove("XTOOLBOX_NO_UPDATE_CHECK")
             .args(args)
@@ -712,6 +717,11 @@ mod stage1_3_tests {
     fn run_bg_with_env(home: &Path, url: &str, pubkey: &str, key: &str, val: &str) -> String {
         let out = Command::new(bin_path())
             .env("XTOOLBOX_HOME", home)
+            .env("HOME", home.join(".test-home"))
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("XDG_STATE_HOME")
             .env_remove("CI")
             .env_remove("XTOOLBOX_NO_UPDATE_CHECK")
             .env(key, val)

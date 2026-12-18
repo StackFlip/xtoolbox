@@ -22,6 +22,11 @@ mod stage4_4_cli_tests {
     fn run_cli(home: &Path, args: &[&str]) -> Output {
         Command::new(bin_path())
             .env("XTOOLBOX_HOME", home)
+            .env("HOME", home.join(".test-home"))
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("XDG_STATE_HOME")
             .env("CI", "1")
             .env("XTOOLBOX_NO_UPDATE_CHECK", "1")
             .args(args)

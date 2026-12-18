@@ -37,9 +37,19 @@ mod stage4_3_cli_tests {
         .unwrap()
     }
 
+    fn isolated_bin(home: &Path) -> Command {
+        let mut cmd = Command::new(bin_path());
+        cmd.env("XTOOLBOX_HOME", home)
+            .env("HOME", home.join(".test-home"))
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("XDG_STATE_HOME");
+        cmd
+    }
+
     fn run_cli(home: &Path, args: &[&str]) -> Output {
-        Command::new(bin_path())
-            .env("XTOOLBOX_HOME", home)
+        isolated_bin(home)
             .env_remove("CI")
             .env_remove("XTOOLBOX_NO_UPDATE_CHECK")
             .args(args)
@@ -192,8 +202,7 @@ mod stage4_3_cli_tests {
         let home = dir.path().join("tb");
         let paths = resolve_home_paths(&home);
         seed_mock_xsim(&paths, &dir.path().join("rpc.log"));
-        let child = Command::new(bin_path())
-            .env("XTOOLBOX_HOME", &home)
+        let child = isolated_bin(&home)
             .args(["serve", "--max-requests", "2", "--json"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -251,8 +260,7 @@ mod stage4_3_cli_tests {
         let log_path = dir.path().join("mcp-sim.log");
         seed_mock_xsim(&paths, &log_path);
 
-        let mut child = Command::new(bin_path())
-            .env("XTOOLBOX_HOME", &home)
+        let mut child = isolated_bin(&home)
             .env_remove("CI")
             .args(["mcp", "--max-requests", "6"])
             .stdin(Stdio::piped())
@@ -326,8 +334,7 @@ mod stage4_3_cli_tests {
         BufReader<std::process::ChildStderr>,
         String,
     ) {
-        let mut child = Command::new(bin_path())
-            .env("XTOOLBOX_HOME", home)
+        let mut child = isolated_bin(home)
             .env("XTOOLBOX_TEST_HUB_TOKEN", token)
             .env_remove("CI")
             .args([

@@ -122,9 +122,19 @@ mod cli_tests {
         (raw, sig)
     }
 
+    fn isolated_cmd(program: impl AsRef<std::ffi::OsStr>, home: &Path) -> Command {
+        let mut cmd = Command::new(program);
+        cmd.env("XTOOLBOX_HOME", home)
+            .env("HOME", home.join(".test-home"))
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("XDG_STATE_HOME");
+        cmd
+    }
+
     fn run_cli(home: &Path, args: &[&str]) -> Output {
-        Command::new(bin_path())
-            .env("XTOOLBOX_HOME", home)
+        isolated_cmd(bin_path(), home)
             .env_remove("XTOOLBOX_XSIM_BIN")
             .env_remove("XSIM_BIN")
             .args(args)
@@ -317,8 +327,7 @@ mod cli_tests {
         let shim = shim_dir.join("xtool");
         symlink(bin_path(), &shim).unwrap();
 
-        let shim_out = Command::new(&shim)
-            .env("XTOOLBOX_HOME", dir.path())
+        let shim_out = isolated_cmd(&shim, dir.path())
             .arg("via-shim")
             .output()
             .unwrap();
@@ -335,8 +344,7 @@ mod cli_tests {
         fs::set_permissions(&fallback_xtool, fs::Permissions::from_mode(0o755)).unwrap();
 
         let path_env = format!("{}:{}", shim_dir.display(), fallback_dir.display());
-        let bypassed = Command::new(&shim)
-            .env("XTOOLBOX_HOME", dir.path())
+        let bypassed = isolated_cmd(&shim, dir.path())
             .env("XTOOLBOX_BYPASS", "xtool")
             .env("PATH", path_env)
             .arg("bypass-arg")
@@ -463,8 +471,7 @@ mod cli_tests {
 
             let shim_path = dir.path().join("simctl");
             symlink(bin_path(), &shim_path).unwrap();
-            let shim_out = Command::new(&shim_path)
-                .env("XTOOLBOX_HOME", dir.path())
+            let shim_out = isolated_cmd(&shim_path, dir.path())
                 .env_remove("XTOOLBOX_XSIM_BIN")
                 .env_remove("XSIM_BIN")
                 .args(["list", "devices", "--json"])
@@ -492,19 +499,33 @@ mod cli_tests {
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
+    fn run_xsim_override_cmd(
+        home: &Path,
+        xtoolbox_xsim_bin: Option<&Path>,
+        xsim_bin: &Path,
+        args: &[&str],
+    ) -> Output {
+        let mut cmd = isolated_cmd(bin_path(), home);
+        match xtoolbox_xsim_bin {
+            Some(path) => {
+                cmd.env("XTOOLBOX_XSIM_BIN", path);
+            }
+            None => {
+                cmd.env_remove("XTOOLBOX_XSIM_BIN");
+            }
+        }
+        cmd.env("XSIM_BIN", xsim_bin).args(args).output().unwrap()
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn simctl_xsim_and_which_honor_xsim_bin_override() {
         let dir = TempDir::new().unwrap();
         let mock_a = write_mock_xsim(dir.path(), "mock-xsim-a");
         let mock_b = write_mock_xsim(dir.path(), "mock-xsim-b");
 
-        let simctl_out = Command::new(bin_path())
-            .env("XTOOLBOX_HOME", dir.path())
-            .env_remove("XTOOLBOX_XSIM_BIN")
-            .env("XSIM_BIN", &mock_a)
-            .args(["simctl", "list", "--json"])
-            .output()
-            .unwrap();
+        let simctl_out =
+            run_xsim_override_cmd(dir.path(), None, &mock_a, &["simctl", "list", "--json"]);
         assert!(simctl_out.status.success());
         assert_eq!(simctl_out.stderr, [] as [u8; 0]);
         assert_eq!(
@@ -512,39 +533,22 @@ mod cli_tests {
             "mock-xsim-a:simctl list --json"
         );
 
-        let xsim_out = Command::new(bin_path())
-            .env("XTOOLBOX_HOME", dir.path())
-            .env_remove("XTOOLBOX_XSIM_BIN")
-            .env("XSIM_BIN", &mock_a)
-            .args(["xsim", "doctor"])
-            .output()
-            .unwrap();
+        let xsim_out = run_xsim_override_cmd(dir.path(), None, &mock_a, &["xsim", "doctor"]);
         assert!(xsim_out.status.success());
         assert_eq!(
             String::from_utf8(xsim_out.stdout).unwrap().trim(),
             "mock-xsim-a:doctor"
         );
 
-        let which_out = Command::new(bin_path())
-            .env("XTOOLBOX_HOME", dir.path())
-            .env_remove("XTOOLBOX_XSIM_BIN")
-            .env("XSIM_BIN", &mock_a)
-            .args(["which", "simctl"])
-            .output()
-            .unwrap();
+        let which_out = run_xsim_override_cmd(dir.path(), None, &mock_a, &["which", "simctl"]);
         assert!(which_out.status.success());
         assert_eq!(
             String::from_utf8(which_out.stdout).unwrap().trim(),
             mock_a.to_string_lossy()
         );
 
-        let precedence_out = Command::new(bin_path())
-            .env("XTOOLBOX_HOME", dir.path())
-            .env("XTOOLBOX_XSIM_BIN", &mock_b)
-            .env("XSIM_BIN", &mock_a)
-            .args(["simctl", "booted"])
-            .output()
-            .unwrap();
+        let precedence_out =
+            run_xsim_override_cmd(dir.path(), Some(&mock_b), &mock_a, &["simctl", "booted"]);
         assert!(precedence_out.status.success());
         assert_eq!(
             String::from_utf8(precedence_out.stdout).unwrap().trim(),
@@ -552,13 +556,8 @@ mod cli_tests {
         );
 
         let missing = dir.path().join("nonexistent-xsim");
-        let bad_out = Command::new(bin_path())
-            .env("XTOOLBOX_HOME", dir.path())
-            .env_remove("XTOOLBOX_XSIM_BIN")
-            .env("XSIM_BIN", &missing)
-            .args(["simctl", "list", "--json"])
-            .output()
-            .unwrap();
+        let bad_out =
+            run_xsim_override_cmd(dir.path(), None, &missing, &["simctl", "list", "--json"]);
         assert!(!bad_out.status.success());
         assert_eq!(bad_out.stdout, [] as [u8; 0]);
         assert!(
