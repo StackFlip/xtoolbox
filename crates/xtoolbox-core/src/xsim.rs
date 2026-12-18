@@ -540,16 +540,17 @@ pub fn discover_ios_runtimes(paths: &ToolboxPaths) -> Result<Vec<PreparedRuntime
     let runtimes_root = paths.runtimes_dir();
     let prefixes_root = paths.xsim_prefixes_dir();
     let mut found = Vec::new();
-    let mut seen_paths = BTreeSet::new();
-
-    scan_runtimes_dir(
-        &runtimes_root,
-        &prefixes_root,
-        &mut seen_paths,
-        &mut found,
-        true,
-    )?;
-
+    if !runtimes_root.is_dir() {
+        return Ok(found);
+    }
+    let canonical = fs::canonicalize(&runtimes_root)
+        .map_err(|err| CoreError::io("resolve runtimes dir", &runtimes_root, &err))?;
+    let mut seen_paths = BTreeSet::from([canonical]);
+    let platforms = scan_runtimes_dir(&runtimes_root, &prefixes_root, &mut seen_paths, &mut found)?;
+    // Only the root and one platform level are part of the public layout.
+    for platform in platforms {
+        scan_runtimes_dir(&platform, &prefixes_root, &mut seen_paths, &mut found)?;
+    }
     found.sort_by(|left, right| {
         left.version
             .cmp(&right.version)
@@ -563,34 +564,25 @@ fn scan_runtimes_dir(
     prefixes_root: &Path,
     seen_paths: &mut BTreeSet<PathBuf>,
     out: &mut Vec<PreparedRuntimeInfo>,
-    recurse_subdirs: bool,
-) -> Result<(), CoreError> {
-    if !dir.is_dir() {
-        return Ok(());
-    }
+) -> Result<Vec<PathBuf>, CoreError> {
+    let mut platforms = Vec::new();
     let entries = fs::read_dir(dir).map_err(|err| CoreError::io("read runtimes dir", dir, &err))?;
-    for (idx, entry_res) in entries.enumerate() {
-        if idx >= RUNTIME_SCAN_MAX {
-            break;
-        }
-        let Ok(entry) = entry_res else {
-            continue;
-        };
+    let mut entries: Vec<_> = entries.take(RUNTIME_SCAN_MAX).flatten().collect();
+    entries.sort_by_key(fs::DirEntry::file_name);
+    for entry in entries {
         let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
+        if !fs::metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+            continue;
+        }
+        let Ok(canonical) = fs::canonicalize(&path) else {
             continue;
         };
-        if meta.file_type().is_symlink() || !meta.is_dir() {
+        if !seen_paths.insert(canonical) {
             continue;
         }
         let manifest_path = path.join("prepared-manifest.json");
         if !manifest_path.is_file() {
-            if recurse_subdirs {
-                scan_runtimes_dir(&path, prefixes_root, seen_paths, out, false)?;
-            }
-            continue;
-        }
-        if !seen_paths.insert(path.clone()) {
+            platforms.push(path);
             continue;
         }
         let Ok(raw) = read_bounded(&manifest_path, MANIFEST_BYTES_MAX) else {
@@ -615,7 +607,7 @@ fn scan_runtimes_dir(
             prefix_dir,
         });
     }
-    Ok(())
+    Ok(platforms)
 }
 
 /// Receipt produced when staging an iOS simulator runtime DMG reference for `xsim`.
@@ -1378,6 +1370,38 @@ mod tests {
                 "expected error for '{invalid}'"
             );
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn runtime_links_are_bounded_and_deduplicated() {
+        use std::os::unix::fs::symlink;
+        let home = TempDir::new().unwrap();
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(home.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        let root = paths.runtimes_dir();
+        let external = home.path().join("external");
+        for dir in [&external, &root.join("too/deep/runtime")] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(
+                dir.join("prepared-manifest.json"),
+                br#"{"runtime_version":"26.5"}"#,
+            )
+            .unwrap();
+        }
+        symlink(&root, root.join("cycle")).unwrap();
+        symlink("missing", root.join("broken")).unwrap();
+        symlink(&external, root.join("prepared-ios26.5")).unwrap();
+        symlink(&external, root.join("second")).unwrap();
+        let found = discover_ios_runtimes(&paths).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            found[0].path.canonicalize().unwrap(),
+            external.canonicalize().unwrap()
+        );
     }
 
     #[test]
