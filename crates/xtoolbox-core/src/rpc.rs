@@ -165,7 +165,14 @@ pub fn dispatch_rpc_request(paths: &ToolboxPaths, raw_line: &str) -> (RpcRespons
             false,
         );
     }
-    dispatch_method(paths, req.id, req.method.as_str(), &req.params)
+    // Desktop storage settings may change during the lifetime of the daemon.
+    match paths.with_configured_storage() {
+        Ok(current) => dispatch_method(&current, req.id, req.method.as_str(), &req.params),
+        Err(err) => (
+            err_response(req.id, "config_invalid", err.to_string()),
+            false,
+        ),
+    }
 }
 
 const POOL_TTL_SECS_MAX: u64 = 86_400;
@@ -1561,6 +1568,30 @@ mod tests {
             ..EnvSnapshot::default()
         })
         .unwrap()
+    }
+
+    #[test]
+    fn running_rpc_service_observes_storage_changes_between_requests() {
+        let dir = TempDir::new().unwrap();
+        let paths = test_paths(&dir);
+        let list = || {
+            let (response, _) =
+                dispatch_rpc_request(&paths, r#"{"id":1,"method":"runtimes.list"}"#);
+            assert!(response.ok);
+            response.result.unwrap()
+        };
+        assert_eq!(list(), serde_json::json!([]));
+        let chosen = ToolboxConfig::set_storage_folder(&paths, Some(dir.path())).unwrap();
+        let runtime = chosen.runtimes_dir().join("test");
+        fs::create_dir_all(&runtime).unwrap();
+        fs::write(
+            runtime.join("prepared-manifest.json"),
+            br#"{"runtime_version":"26.5"}"#,
+        )
+        .unwrap();
+        assert_eq!(list()[0]["version"], "26.5");
+        ToolboxConfig::set_storage_folder(&paths, None).unwrap();
+        assert_eq!(list(), serde_json::json!([]));
     }
 
     #[test]

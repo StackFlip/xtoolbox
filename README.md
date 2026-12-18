@@ -56,13 +56,21 @@ On Linux, `install.sh` starts `xtoolbox setup` for you, and `setup`, `doctor`, a
 [simulator guide](https://xtoolbox.dev/guides/simulator-and-simctl) walk through each step,
 including creating your first simulator device.
 
-### Simulator downloads
+### Simulator downloads and storage
 
 In the desktop app, open **Xcode & Runtimes** and select **Choose Runtime…** to load
 Apple’s public iOS catalog. Choose a version and architecture. The picker recommends
 26.5 on x86_64 and 27.x on arm64. **Any** means the catalog omits architecture metadata.
 The Toolbox accepts simulator DMGs. If Apple supplies a build only as AppleArchive,
 import a matching DMG with `xtoolbox apple import <path>`.
+
+**Choose Storage Folder…** selects an existing directory. The Toolbox creates an
+`xtoolbox` subfolder for the Apple Artifact Store, resumable Apple downloads and
+prepared runtimes. The CLI and desktop share the `storage_folder` setting in
+`CONFIG/config.toml`. Changing folders leaves existing files in place. Select their
+original folder or **Use Default** to see them again. Keep the drive mounted while
+using the Toolbox. If it is unavailable, remount it or remove the `storage_folder`
+line from the configuration.
 
 ## What's Included
 
@@ -87,7 +95,7 @@ Beyond the CLI, one 48-command schema also drives a local RPC daemon, an MCP ser
 - **Apple `simctl` parity.** No custom simulator CLI. `xtoolbox simctl` matches Apple's
   `xcrun simctl` inputs, exit codes, and JSON output, running `xsim` on Linux and passing straight
   through to `xcrun simctl` on macOS.
-- **Isolated layout, clean exit.** Everything lives in XDG directories (or one `XTOOLBOX_HOME`).
+- **Isolated layout, clean exit.** The default layout uses XDG directories (or one `XTOOLBOX_HOME`).
   Each Activation is an atomic rename, `xtoolbox rollback` restores the previous version offline,
   and `xtoolbox uninstall` removes it cleanly.
 

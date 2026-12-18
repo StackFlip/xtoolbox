@@ -1162,7 +1162,7 @@ where
         "{:x}",
         Sha256::digest(redact_url_for_diagnostics(&resolved.download_url).as_bytes())
     );
-    let destination_dir = paths.downloads_dir().join(&fingerprint);
+    let destination_dir = paths.apple_downloads_dir().join(&fingerprint);
     let part_path = destination_dir.join(&resolved.filename);
     let already_on_disk = fs::metadata(&part_path).map_or(0, |meta| meta.len().min(resolved.bytes));
     let blobs_dir = paths.apple_blobs_dir();
@@ -1844,7 +1844,7 @@ mod tests {
             "{:x}",
             Sha256::digest(redact_url_for_diagnostics(&resolved.download_url).as_bytes())
         );
-        let staged_dir = paths.downloads_dir().join(fp);
+        let staged_dir = paths.apple_downloads_dir().join(fp);
         let part_path = staged_dir.join("iOS_26.5.dmg");
         let chunks_path = staged_dir.join("iOS_26.5.dmg.chunks.json");
         assert!(staged_dir.is_dir());

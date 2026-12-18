@@ -2,6 +2,7 @@
 //! retention, and optional bare Shims (ADR-001 & ADR-002).
 
 use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
 
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -76,6 +77,9 @@ pub struct ToolboxConfig {
     /// Explicit desktop architecture for the selected iOS runtime.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_ios_runtime_arch: Option<crate::apple_catalog::ArchFilter>,
+    /// Parent of the dedicated `xtoolbox` folder for Apple downloads, archives and runtimes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_folder: Option<PathBuf>,
     /// Default signed-in Apple Account email persisted by `xtoolbox apple login`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub apple_account: Option<String>,
@@ -102,12 +106,69 @@ impl Default for ToolboxConfig {
             container_engine: None,
             preferred_ios_runtime: None,
             preferred_ios_runtime_arch: None,
+            storage_folder: None,
             apple_account: None,
         }
     }
 }
 
+fn validate_storage_folder(folder: &Path) -> Result<(), CoreError> {
+    if !folder.is_absolute()
+        || folder.parent().is_none()
+        || folder.components().any(|part| part == Component::ParentDir)
+        || folder
+            .to_str()
+            .is_none_or(|text| text.chars().any(char::is_control))
+        || !folder.is_dir()
+    {
+        return Err(CoreError::ConfigInvalid {
+            message: String::from(
+                "Choose an existing absolute storage folder other than the filesystem root",
+            ),
+        });
+    }
+    let root = folder.join("xtoolbox");
+    for path in [
+        &root,
+        &root.join("apple"),
+        &root.join("downloads"),
+        &root.join("runtimes"),
+    ] {
+        if path.is_symlink() || (path.exists() && !path.is_dir()) {
+            return Err(CoreError::ConfigInvalid {
+                message: format!("Storage requires a real directory at {}", path.display()),
+            });
+        }
+    }
+    Ok(())
+}
+
 impl ToolboxConfig {
+    /// Switches Apple storage without copying or deleting existing archives.
+    ///
+    /// # Errors
+    ///
+    /// Rejects unsafe folders or an inaccessible configuration.
+    pub fn set_storage_folder(
+        paths: &ToolboxPaths,
+        folder: Option<&Path>,
+    ) -> Result<ToolboxPaths, CoreError> {
+        let mut config = Self::load(paths)?;
+        config.storage_folder = if let Some(folder) = folder {
+            validate_storage_folder(folder)?;
+            let canonical = folder
+                .canonicalize()
+                .map_err(|err| CoreError::io("resolve storage folder", folder, &err))?;
+            validate_storage_folder(&canonical)?;
+            crate::atomic::ensure_dir(&canonical.join("xtoolbox"))?;
+            Some(canonical)
+        } else {
+            None
+        };
+        config.save(paths)?;
+        paths.with_configured_storage()
+    }
+
     /// Returns the combined [`ShimPolicy`] implied by this configuration.
     #[must_use]
     pub const fn shim_policy(&self) -> ShimPolicy {
@@ -189,6 +250,9 @@ impl ToolboxConfig {
                     reason: "preferred_ios_runtime must start with a digit",
                 });
             }
+        }
+        if let Some(folder) = &self.storage_folder {
+            validate_storage_folder(folder)?;
         }
         if let Some(account) = &self.apple_account {
             crate::apple_auth::validate_keyring_account(account).map_err(|err| {
@@ -281,6 +345,40 @@ mod tests {
         })
         .unwrap();
         (dir, paths)
+    }
+
+    #[test]
+    fn storage_follows_config_across_processes_without_moving_files() {
+        let (home, paths) = test_paths();
+        let storage = home.path().join("external drive");
+        std::fs::create_dir(&storage).unwrap();
+        std::fs::create_dir_all(paths.apple_store_dir()).unwrap();
+        let marker = paths.apple_store_dir().join("original");
+        std::fs::write(&marker, b"untouched").unwrap();
+        let selected = ToolboxConfig::set_storage_folder(&paths, Some(&storage)).unwrap();
+        let refreshed = paths.with_configured_storage().unwrap();
+        assert_eq!(selected, refreshed);
+        let root = storage.canonicalize().unwrap().join("xtoolbox");
+        assert_eq!(selected.apple_store_dir(), root.join("apple"));
+        assert_eq!(selected.apple_downloads_dir(), root.join("downloads"));
+        assert_eq!(selected.runtimes_dir(), root.join("runtimes"));
+        assert_eq!(selected.downloads_dir(), paths.downloads_dir());
+        assert_eq!(selected.bin_dir(), paths.bin_dir());
+        assert!(marker.is_file());
+        for bad in [
+            Path::new("relative"),
+            Path::new("/"),
+            &storage.join(".."),
+            &marker,
+            &storage.join("absent"),
+        ] {
+            assert!(ToolboxConfig::set_storage_folder(&paths, Some(bad)).is_err());
+            assert_eq!(paths.with_configured_storage().unwrap(), selected);
+        }
+        assert_eq!(
+            ToolboxConfig::set_storage_folder(&selected, None).unwrap(),
+            paths
+        );
     }
 
     #[test]

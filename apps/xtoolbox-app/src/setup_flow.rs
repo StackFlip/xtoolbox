@@ -591,7 +591,7 @@ pub enum AppleStorageTier {
 /// `DATA/apple` so pre-download headroom checks cover split mounts.
 #[must_use]
 pub fn probe_download_disk_space(paths: &ToolboxPaths) -> Option<DiskSpaceStats> {
-    let downloads = disk_space_stats_bytes(&paths.downloads_dir()).ok();
+    let downloads = disk_space_stats_bytes(&paths.apple_downloads_dir()).ok();
     let store = disk_space_stats_bytes(&paths.apple_store_dir()).ok();
     match (downloads, store) {
         (Some(dl), Some(st)) => Some(if dl.available_bytes <= st.available_bytes {
@@ -820,7 +820,7 @@ struct ChunkStateEntry {
 #[must_use]
 pub fn scan_resumable_apple_downloads(paths: &ToolboxPaths) -> ResumableAppleDownloads {
     let mut result = ResumableAppleDownloads::default();
-    let downloads_dir = paths.downloads_dir();
+    let downloads_dir = paths.apple_downloads_dir();
     let Ok(entries) = fs::read_dir(&downloads_dir) else {
         return result;
     };
@@ -1042,7 +1042,7 @@ pub fn discard_resumable_apple_download(
             message: format!("invalid staged download identifier '{dir_name}'"),
         });
     }
-    let target = paths.downloads_dir().join(dir_name);
+    let target = paths.apple_downloads_dir().join(dir_name);
     match target.symlink_metadata() {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_dir() {

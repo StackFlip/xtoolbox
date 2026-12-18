@@ -1090,7 +1090,7 @@ pub fn download_and_import_catalog_entry(
         "{:x}",
         Sha256::digest(redact_url_for_diagnostics(download_url).as_bytes())
     );
-    let destination_dir = paths.downloads_dir().join(&fingerprint);
+    let destination_dir = paths.apple_downloads_dir().join(&fingerprint);
 
     // Keep the outer lock outside staging so a waiter cannot lock an unlinked file.
     let locks_dir = paths.locks_dir().join("catalog");
@@ -1168,7 +1168,7 @@ pub fn ensure_catalog_download_uncontended(
     ensure_dir(&locks_dir)?;
     let _cleanup_guard =
         lock_catalog_download_with_wait(&locks_dir.join(fingerprint), false, None)?;
-    let destination_dir = paths.downloads_dir().join(fingerprint);
+    let destination_dir = paths.apple_downloads_dir().join(fingerprint);
     if destination_dir.is_dir() {
         let _dl_guard =
             lock_catalog_download_with_wait(&destination_dir.join("download.lock"), false, None)?;
@@ -1405,7 +1405,7 @@ mod tests {
             download_and_import_catalog_entry(&paths, entry, None, None, false, &mut |_| {})
                 .unwrap_err();
         assert!(error.to_string().contains("xtoolbox apple import <path>"));
-        assert!(!paths.downloads_dir().exists());
+        assert!(!paths.apple_downloads_dir().exists());
     }
 
     #[test]
@@ -1565,7 +1565,7 @@ mod tests {
             "{:x}",
             Sha256::digest(format!("http://{address}/iOS_18.2.dmg"))
         );
-        let staging = paths.downloads_dir().join(fingerprint);
+        let staging = paths.apple_downloads_dir().join(fingerprint);
         fs::create_dir_all(&staging).unwrap();
         fs::write(staging.join("stale.part"), b"fixture").unwrap();
         let result =

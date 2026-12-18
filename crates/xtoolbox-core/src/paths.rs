@@ -76,6 +76,7 @@ impl EnvSnapshot {
 /// Resolved `xtoolbox` XDG directory roots (ADR-002).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolboxPaths {
+    storage: Option<PathBuf>,
     data: PathBuf,
     cache: PathBuf,
     config: PathBuf,
@@ -185,11 +186,37 @@ impl ToolboxPaths {
         assert!(state.is_absolute());
 
         Ok(Self {
+            storage: None,
             data,
             cache,
             config,
             state,
         })
+    }
+
+    /// Reloads the storage setting for a process launch or long-lived RPC connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns the config error if the selected storage location cannot be used.
+    pub fn with_configured_storage(&self) -> Result<Self, CoreError> {
+        let mut resolved = self.clone();
+        resolved.storage = crate::config::ToolboxConfig::load(self)?
+            .storage_folder
+            .map(|path| path.join("xtoolbox"));
+        Ok(resolved)
+    }
+
+    /// Custom Apple storage root, if selected.
+    #[must_use]
+    pub fn storage_root(&self) -> Option<&Path> {
+        self.storage.as_deref()
+    }
+
+    /// Apple staging follows custom storage while Component transfers stay under CACHE.
+    #[must_use]
+    pub fn apple_downloads_dir(&self) -> PathBuf {
+        self.storage_root().unwrap_or(&self.cache).join("downloads")
     }
 
     /// Root `DATA` directory (`~/.local/share/xtoolbox`).
@@ -254,7 +281,7 @@ impl ToolboxPaths {
     /// Content-addressed Apple Artifact Store root (`DATA/apple`).
     #[must_use]
     pub fn apple_store_dir(&self) -> PathBuf {
-        self.data.join("apple")
+        self.storage_root().unwrap_or(&self.data).join("apple")
     }
 
     /// Content-addressed Apple blob directory (`DATA/apple/blobs/sha256`).
@@ -272,7 +299,7 @@ impl ToolboxPaths {
     /// Extracted runtimes directory (`DATA/runtimes`).
     #[must_use]
     pub fn runtimes_dir(&self) -> PathBuf {
-        self.data.join("runtimes")
+        self.storage_root().unwrap_or(&self.data).join("runtimes")
     }
 
     /// Stage 3 extracted iOS runtime directory (`DATA/runtimes/ios/<version>`).

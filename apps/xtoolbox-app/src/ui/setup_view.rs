@@ -164,6 +164,7 @@ impl AppShellWindow {
             self.setup_ui.selected_ios_runtime.clone(),
             self.setup_ui.runtime_arch(),
         );
+        let storage = paths.storage_root().map(std::path::Path::to_owned);
         cx.spawn(async move |this, cx| {
             let (probe, partials) = cx
                 .background_executor()
@@ -174,6 +175,9 @@ impl AppShellWindow {
                 })
                 .await;
             drop(this.update(cx, |shell, cx| {
+                if shell.launch.paths.storage_root() != storage.as_deref() {
+                    return;
+                }
                 let mut probe = probe;
                 if shell.setup_ui.selected_ios_runtime != selection.0
                     || shell.setup_ui.runtime_arch() != selection.1
@@ -2496,12 +2500,123 @@ impl AppShellWindow {
             })
     }
 
+    fn choose_storage_folder(&self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.is_apple_action_locked() || self.launch.is_ephemeral_sandbox {
+            return;
+        }
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(SharedString::from("Choose Storage Folder")),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await
+                && let Some(folder) = paths.first()
+            {
+                drop(this.update_in(cx, |shell, window, cx| {
+                    shell.change_storage_folder(Some(folder), window, cx);
+                }));
+            }
+        })
+        .detach();
+    }
+
+    fn change_storage_folder(
+        &mut self,
+        folder: Option<&std::path::Path>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.is_apple_action_locked()
+            || self.setup_ui.auth_busy
+            || self.launch.is_ephemeral_sandbox
+        {
+            return;
+        }
+        match xtoolbox_core::config::ToolboxConfig::set_storage_folder(&self.launch.paths, folder) {
+            Ok(paths) => {
+                self.launch.paths = paths;
+                self.setup_ui.resumable_downloads = ResumableAppleDownloads::default();
+                self.setup_ui.host_probe.disk_space = None;
+                self.trigger_host_probe(cx);
+                self.trigger_daemon_connect(true, cx);
+                Self::push_status_toast(
+                    window,
+                    cx,
+                    true,
+                    "Storage",
+                    String::from(
+                        "Storage changed. Existing files remain in their original folder.",
+                    ),
+                );
+            }
+            Err(err) => Self::push_status_toast(window, cx, false, "Storage", err.to_string()),
+        }
+    }
+
+    fn storage_folder_controls(&self, tokens: &CupertinoTokens, cx: &mut Context<'_, Self>) -> Div {
+        let busy = self.is_apple_action_locked() || self.setup_ui.auth_busy;
+        let paths = &self.launch.paths;
+        let current = paths.storage_root().unwrap_or_else(|| paths.data_dir());
+        let choose = cupertino_button(
+            "choose-storage",
+            CupertinoButtonLabel::Text("Choose Storage Folder…"),
+            CupertinoButtonVariant::Bordered,
+            CupertinoButtonSize::Medium,
+            busy,
+            tokens,
+        )
+        .when(!busy, |button| {
+            button.on_click(cx.listener(|this, _, window, cx| {
+                this.choose_storage_folder(window, cx);
+            }))
+        });
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(11.))
+                    .text_color(tokens.label_secondary)
+                    .child(format!(
+                        "{} · Changing folders leaves existing files in place.",
+                        current.display()
+                    )),
+            )
+            .when(paths.storage_root().is_some(), |row| {
+                row.child(
+                    cupertino_button(
+                        "default-storage",
+                        CupertinoButtonLabel::Text("Use Default"),
+                        CupertinoButtonVariant::Bordered,
+                        CupertinoButtonSize::Medium,
+                        busy,
+                        tokens,
+                    )
+                    .when(!busy, |button| {
+                        button.on_click(cx.listener(|this, _, window, cx| {
+                            this.change_storage_folder(None, window, cx);
+                        }))
+                    }),
+                )
+            })
+            .child(choose)
+    }
+
     pub(super) fn render_apple_storage_card(
         &self,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Option<Div> {
-        let stats = self.setup_ui.host_probe.disk_space?;
+        let controls =
+            (!self.launch.is_ephemeral_sandbox).then(|| self.storage_folder_controls(tokens, cx));
+        let Some(stats) = self.setup_ui.host_probe.disk_space else {
+            return controls;
+        };
         let tier = classify_apple_storage(Some(stats));
         let (pill_label, bar_color, guidance) =
             apple_storage_meta(tier, self.launch.is_ephemeral_sandbox, tokens);
@@ -2515,6 +2630,7 @@ impl AppShellWindow {
                     .gap_2()
                     .px_4()
                     .py(px(12.))
+                    .when_some(controls, ParentElement::child)
                     .child(self.render_apple_storage_header(
                         pill_label,
                         bar_color,

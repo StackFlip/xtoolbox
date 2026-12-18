@@ -313,7 +313,9 @@ pub fn resolve_launch(flags: &LaunchFlags, env: &LaunchEnv) -> Result<ResolvedLa
         sandbox_root = Some(dir);
     }
 
-    let paths = ToolboxPaths::resolve(&snapshot).map_err(|err| err.to_string())?;
+    let paths = ToolboxPaths::resolve(&snapshot)
+        .and_then(|paths| paths.with_configured_storage())
+        .map_err(|err| err.to_string())?;
     let socket_path = match &flags.socket_override {
         Some(path) => {
             if path.as_os_str().is_empty() {

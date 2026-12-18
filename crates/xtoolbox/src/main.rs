@@ -96,7 +96,9 @@ where
     };
 
     let env_snapshot = resolve_env();
-    let paths = match ToolboxPaths::resolve(&env_snapshot) {
+    let paths = match ToolboxPaths::resolve(&env_snapshot)
+        .and_then(|paths| paths.with_configured_storage())
+    {
         Ok(resolved) => resolved,
         Err(error) => {
             write_line(stderr, format_args!("{PRODUCT_NAME}: {error}"));

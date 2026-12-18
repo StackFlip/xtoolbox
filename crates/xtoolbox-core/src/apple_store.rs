@@ -2579,7 +2579,11 @@ pub fn disk_usage_report(paths: &ToolboxPaths) -> Result<DiskUsageReport, CoreEr
     let xsim = measure_xsim_usage(paths);
     let logs_bytes = dir_size_no_symlinks(&paths.logs_dir());
     let cache_total = dir_size_no_symlinks(paths.cache_dir());
-    let cache_other = cache_total.saturating_sub(downloads.total_bytes);
+    let cache_other = if paths.apple_downloads_dir().starts_with(paths.cache_dir()) {
+        cache_total.saturating_sub(downloads.total_bytes)
+    } else {
+        cache_total
+    };
     let logs_and_caches_bytes = logs_bytes.saturating_add(cache_other);
     let total_used_bytes = apple_store
         .total_bytes
@@ -2587,7 +2591,7 @@ pub fn disk_usage_report(paths: &ToolboxPaths) -> Result<DiskUsageReport, CoreEr
         .saturating_add(downloads.total_bytes)
         .saturating_add(xsim.total_bytes)
         .saturating_add(logs_and_caches_bytes);
-    let fs_stats = disk_space_stats_bytes(paths.data_dir())?;
+    let fs_stats = disk_space_stats_bytes(&paths.apple_store_dir())?;
     Ok(DiskUsageReport {
         apple_store,
         components_total_bytes,
@@ -2799,7 +2803,7 @@ fn count_component_version_dirs(dir: &Path) -> usize {
 }
 
 fn measure_downloads_usage(paths: &ToolboxPaths) -> DownloadsDiskUsage {
-    let dir = paths.downloads_dir();
+    let dir = paths.apple_downloads_dir();
     let total_bytes = dir_size_no_symlinks(&dir);
     let mut partial_bytes = 0u64;
     let mut partial_count = 0usize;
@@ -2956,7 +2960,7 @@ fn collect_and_prune_downloads(
     reclaimed_bytes: &mut u64,
     skipped_active: &mut usize,
 ) -> Result<(), CoreError> {
-    let dir = paths.downloads_dir();
+    let dir = paths.apple_downloads_dir();
     let Ok(read_dir) = fs::read_dir(&dir) else {
         return Ok(());
     };
@@ -3739,8 +3743,8 @@ mod tests {
         let (dir, paths) = make_paths();
         let locked_fp = "aaaa1111bbbb2222";
         let abandoned_fp = "cccc3333dddd4444";
-        let locked_dir = paths.downloads_dir().join(locked_fp);
-        let abandoned_dir = paths.downloads_dir().join(abandoned_fp);
+        let locked_dir = paths.apple_downloads_dir().join(locked_fp);
+        let abandoned_dir = paths.apple_downloads_dir().join(abandoned_fp);
         ensure_dir(&locked_dir).unwrap();
         ensure_dir(&abandoned_dir).unwrap();
         fs::write(locked_dir.join("Xcode.xip.part"), vec![1u8; 4_096]).unwrap();
