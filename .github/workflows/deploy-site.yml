@@ -40,7 +40,7 @@ concurrency:
 jobs:
   verify:
     name: Verify Docs & Edge Worker
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -83,7 +83,7 @@ jobs:
     if: >-
       github.event_name != 'pull_request' &&
       (github.event_name != 'workflow_dispatch' || inputs.deploy_pages)
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
       - name: Download built Pages bundle
         uses: actions/download-artifact@v4
@@ -121,7 +121,7 @@ jobs:
     if: >-
       github.event_name != 'pull_request' &&
       (github.event_name != 'workflow_dispatch' || inputs.deploy_worker)
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -160,7 +160,7 @@ jobs:
       (needs.deploy-worker.result == 'success' || needs.deploy-worker.result == 'skipped') &&
       github.event_name == 'workflow_dispatch' &&
       inputs.sync_install_sh
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

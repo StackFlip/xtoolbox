@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [blacksmith-8vcpu-ubuntu-2404, blacksmith-6vcpu-macos-latest]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -59,7 +59,7 @@ jobs:
           RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items --locked
 
       - name: Install Linux desktop dev libraries
-        if: matrix.os == 'ubuntu-latest'
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -72,7 +72,7 @@ jobs:
             libwayland-dev
 
       - name: Check apps/xtoolbox-app (Linux)
-        if: matrix.os == 'ubuntu-latest'
+        if: runner.os == 'Linux'
         working-directory: apps/xtoolbox-app
         run: |
           cargo fmt --check
@@ -82,7 +82,7 @@ jobs:
           RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items --locked
 
       - name: Check apps/xtoolbox-apple-auth (macOS)
-        if: matrix.os == 'macos-latest'
+        if: runner.os == 'macOS'
         working-directory: apps/xtoolbox-apple-auth
         run: |
           cargo fmt --check
@@ -108,7 +108,7 @@ jobs:
     # webkit2gtk 0.18 / soup2 0.2 bind webkit2gtk-4.0, which Ubuntu 24.04 dropped
     # in favor of webkit2gtk-4.1; check the Linux helper on Ubuntu 22.04 until upgraded.
     name: Check apps/xtoolbox-apple-auth (Linux)
-    runs-on: ubuntu-22.04
+    runs-on: blacksmith-4vcpu-ubuntu-2204
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -141,7 +141,7 @@ jobs:
 
   musl-static:
     name: Static Linux musl build
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

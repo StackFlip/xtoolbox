@@ -72,7 +72,7 @@ concurrency:
 jobs:
   publish-r2:
     name: Publish ${{ inputs.channel }} to R2 & Purge Cache
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

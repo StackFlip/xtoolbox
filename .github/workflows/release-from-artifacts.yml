@@ -49,7 +49,7 @@ env:
 jobs:
   sign-and-verify:
     name: Sign Manifest & Verify Release Artifacts
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
       contents: read
       actions: read
@@ -366,7 +366,7 @@ jobs:
     name: Publish GitHub Release
     needs: [sign-and-verify]
     if: inputs.publish_github_release == true
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
       contents: write
     steps:

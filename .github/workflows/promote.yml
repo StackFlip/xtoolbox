@@ -31,7 +31,7 @@ env:
 jobs:
   promote:
     name: Promote Nightly Release to Stable
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
       contents: read
       actions: read
