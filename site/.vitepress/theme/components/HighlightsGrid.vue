@@ -46,7 +46,7 @@ const highlights: HighlightItem[] = [
     icon: 'hub',
     title: 'Unified automation surface',
     description:
-      'One 48-command schema powers the CLI, local RPC daemon, stdio MCP server, Browser Hub, and GPUI app.',
+      'One 49-command schema powers the CLI, local RPC daemon, stdio MCP server, Browser Hub, and GPUI app.',
     link: '/guides/automation-and-interfaces',
   },
 ]
