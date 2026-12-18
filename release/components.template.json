@@ -1,5 +1,5 @@
 {
-  "version": "0.1.0-preview.2",
+  "version": "0.1.0-preview.3",
   "min_version_to_apply": "0.1.0-0",
   "published_at": null,
   "release_base_url": "https://xtoolbox.dev/releases",
@@ -43,49 +43,49 @@
       }
     },
     "xsim": {
-      "version": "0.1.0-preview.2",
+      "version": "0.1.0-preview.3",
       "status": "stable",
       "assets": {
         "linux-x86_64": {
-          "url": "https://github.com/StackFlip/xsim/releases/download/v0.1.0-preview.2/xsim-0.1.0-preview.2-linux-x86_64.tar.gz",
-          "sha256": "f56203875ee678cac253250ed8046876490999861d0f19a055863e41886e1bd6",
-          "bytes": 10834225
+          "url": "https://github.com/StackFlip/xsim/releases/download/v0.1.0-preview.3/xsim-0.1.0-preview.3-linux-x86_64.tar.gz",
+          "sha256": "98378c8b24dce68b85bcf02c5d7e4bc6ae43ad11e2be4484ff4a06328760d97a",
+          "bytes": 10908740
         }
       },
       "oci": {
         "repository": "ghcr.io/stackflip/xsim-runtime",
         "tag": "v1-dev",
-        "digest": "sha256:3efcc442935787a286f5a3bd55e50afb93ec65b58cd560c3436e141e78efd4a1",
-        "image_id": "416e71a0526a5e74a5223f6e33353da4a4376af31ac2b864754d299267bcd822",
+        "digest": "sha256:e940c8140d34451be19aa447e27713b90af956322f394fd79ec87e4776abe424",
+        "image_id": "9153bfa624b07611ba9af454face220f6aa4c1a346fe59daec95d9ffbab5a8e9",
         "platform": "linux/amd64",
-        "gpl_source_url": "https://github.com/StackFlip/xsim/releases/download/v0.1.0-preview.2/xsim-gpl-source-v1-dev.tar.zst",
-        "gpl_source_sha256": "205c0595148e60179945f8d2847cf519838491a3c910745c739adf494325ff37",
-        "gpl_source_bytes": 36757999
+        "gpl_source_url": "https://github.com/StackFlip/xsim/releases/download/v0.1.0-preview.3/xsim-gpl-source-v1-dev.tar.zst",
+        "gpl_source_sha256": "14bbba798cca87af57b296d0409f52d4c3bf6c5a958cf57729b89c347c44e3ab",
+        "gpl_source_bytes": 36804984
       }
     },
     "xdev": {
-      "version": "0.1.0-preview.2",
+      "version": "0.1.0-preview.3",
       "status": "stable",
       "assets": {
         "linux-x86_64": {
-          "url": "https://github.com/StackFlip/xdev/releases/download/v0.1.0-preview.2/xdev-linux-x86_64.tar.gz",
-          "sha256": "8f577453f91e0b71bab4b79234c5978dbce025f588e068e8f685e6ae4f2d6dfb",
-          "bytes": 3498734
+          "url": "https://github.com/StackFlip/xdev/releases/download/v0.1.0-preview.3/xdev-linux-x86_64.tar.gz",
+          "sha256": "c6fa0f0fb5c30d722609f39a82866a076aec6dcd186d586e4b430e2f26d02b64",
+          "bytes": 3566942
         },
         "linux-aarch64": {
-          "url": "https://github.com/StackFlip/xdev/releases/download/v0.1.0-preview.2/xdev-linux-aarch64.tar.gz",
-          "sha256": "4bcf03941489f25eda936956b0838968af899876947febafd5dfb81e59c552e6",
-          "bytes": 3198418
+          "url": "https://github.com/StackFlip/xdev/releases/download/v0.1.0-preview.3/xdev-linux-aarch64.tar.gz",
+          "sha256": "c597bde5bd6b1f34ecbc726b88056df5f8c0972a433c9aa2e48e1440a0f77336",
+          "bytes": 3258056
         },
         "macos-x86_64": {
-          "url": "https://github.com/StackFlip/xdev/releases/download/v0.1.0-preview.2/xdev-macos-x86_64.tar.gz",
-          "sha256": "b44adc6d1c66fb88fe8869cf2c54ee89e0bd1c3379c4c76e1e9ac4bd4c91df14",
-          "bytes": 3306757
+          "url": "https://github.com/StackFlip/xdev/releases/download/v0.1.0-preview.3/xdev-macos-x86_64.tar.gz",
+          "sha256": "f9b4f1fa8a742b3e3d5936efcb5026090182e02039200ab8c2cf674d2affb0d6",
+          "bytes": 3372908
         },
         "macos-aarch64": {
-          "url": "https://github.com/StackFlip/xdev/releases/download/v0.1.0-preview.2/xdev-macos-aarch64.tar.gz",
-          "sha256": "2cd6c6af88dcb5c3ca7e8ec706665482082c9718e60806d2ba839a6462e5b150",
-          "bytes": 2954290
+          "url": "https://github.com/StackFlip/xdev/releases/download/v0.1.0-preview.3/xdev-macos-aarch64.tar.gz",
+          "sha256": "4ca79b1882df20bce9af3c8c31bab412dd49b5283696b16d098f86647d0e5b1c",
+          "bytes": 3010407
         }
       }
     }
