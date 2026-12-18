@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 use xtoolbox_core::CoreError;
 use xtoolbox_core::paths::{EnvSnapshot, ToolboxPaths};
 
+/// Product name shared by the window and desktop entry.
+pub const DISPLAY_NAME: &str = "xtoolbox";
+
 /// Default Wayland/desktop application identifier when `GPUI_APP_ID` is unset.
 pub const DEFAULT_APP_ID: &str = "dev.stackflip.xtoolbox";
 
@@ -473,6 +476,18 @@ mod tests {
 
         let installer_flag = parse_args(&[String::from("--from-installer")]).unwrap();
         assert_eq!(installer_flag.entry_mode, EntryMode::FromInstaller);
+    }
+
+    #[test]
+    fn desktop_identity_matches_window_and_binary() {
+        let metadata = include_str!("../../../packaging/linux/dev.stackflip.xtoolbox.desktop");
+        for entry in [
+            format!("Name={DISPLAY_NAME}"),
+            format!("StartupWMClass={DEFAULT_APP_ID}"),
+            format!("Exec={}", env!("CARGO_PKG_NAME")),
+        ] {
+            assert!(metadata.lines().any(|line| line == entry));
+        }
     }
 
     #[test]

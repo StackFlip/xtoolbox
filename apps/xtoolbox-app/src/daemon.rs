@@ -567,11 +567,15 @@ pub enum DaemonConnectionState {
 }
 
 fn is_regular_file(path: &Path) -> bool {
+    path.is_file()
+}
+
+fn is_unlinked_helper(path: &Path) -> bool {
     path.symlink_metadata().is_ok_and(|meta| meta.is_file())
 }
 
 /// Resolves the `xtoolbox` CLI executable, checking sibling binary, `DATA/bin/xtoolbox`,
-/// and workspace ancestor `target/{debug,release}/xtoolbox` directories (non-symlinks only).
+/// and workspace ancestor `target/{debug,release}/xtoolbox` directories. Managed CLI Shims may be symlinks.
 #[must_use]
 pub fn resolve_xtoolbox_binary(
     current_exe: Option<&Path>,
@@ -630,7 +634,7 @@ pub fn resolve_apple_auth_helper(
     if let Some(exe) = current_exe {
         if let Some(parent) = exe.parent().filter(|dir| !dir.as_os_str().is_empty()) {
             let sibling = parent.join(APPLE_AUTH_HELPER_NAME);
-            if is_regular_file(&sibling) {
+            if is_unlinked_helper(&sibling) {
                 return sibling;
             }
         }
@@ -639,7 +643,7 @@ pub fn resolve_apple_auth_helper(
         }
     }
     if let Some(bin_path) = paths.map(|p| p.bin_dir().join(APPLE_AUTH_HELPER_NAME))
-        && is_regular_file(&bin_path)
+        && is_unlinked_helper(&bin_path)
     {
         return bin_path;
     }
@@ -665,7 +669,7 @@ fn find_workspace_apple_auth_helper(exe: &Path) -> Option<PathBuf> {
                 .join("target")
                 .join(profile)
                 .join(APPLE_AUTH_HELPER_NAME);
-            if is_regular_file(&candidate) {
+            if is_unlinked_helper(&candidate) {
                 return Some(candidate);
             }
         }
@@ -1675,11 +1679,12 @@ where
 ///
 /// Returns [`CoreError`] if spawning the reaper thread or `xtoolbox` fails.
 pub fn spawn_local_serve_daemon(
+    paths: &ToolboxPaths,
     socket_path: &Path,
     sandbox_home: Option<&Path>,
     current_exe: Option<&Path>,
 ) -> Result<u32, CoreError> {
-    let binary = resolve_xtoolbox_binary(current_exe, None);
+    let binary = resolve_xtoolbox_binary(current_exe, Some(paths));
     let mut command = build_serve_command(&binary, socket_path, sandbox_home);
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new()
@@ -1736,6 +1741,7 @@ fn is_private_unix_socket(socket_path: &Path) -> bool {
 /// Connects to `socket_path` if alive, or starts a detached local daemon when absent
 /// and fetches a full [`DaemonShellSnapshot`].
 pub fn connect_or_start_daemon(
+    paths: &ToolboxPaths,
     client: &DaemonClient,
     sandbox_home: Option<&Path>,
     current_exe: Option<&Path>,
@@ -1745,7 +1751,7 @@ pub fn connect_or_start_daemon(
     {
         return DaemonConnectionState::Connected(Box::new(snapshot));
     }
-    match spawn_local_serve_daemon(client.socket_path(), sandbox_home, current_exe) {
+    match spawn_local_serve_daemon(paths, client.socket_path(), sandbox_home, current_exe) {
         Ok(_pid) => {
             if !wait_for_socket_ready(client.socket_path(), DAEMON_START_TIMEOUT) {
                 return DaemonConnectionState::Offline(format!(
@@ -3613,8 +3619,30 @@ mod tests {
 
     use super::*;
 
+    #[cfg(unix)]
     #[test]
-    fn resolve_xtoolbox_binary_prefers_non_symlink_sibling() {
+    fn managed_cli_symlink_must_resolve_to_a_regular_file() {
+        use std::os::unix::fs::symlink;
+        let home = TempDir::new().unwrap();
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(home.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        fs::create_dir_all(paths.bin_dir()).unwrap();
+        let shim = paths.bin_dir().join("xtoolbox");
+        let target = home.path().join("installed");
+        symlink(&target, &shim).unwrap();
+        assert!(!is_regular_file(&shim));
+        fs::create_dir(&target).unwrap();
+        assert!(!is_regular_file(&shim));
+        fs::remove_dir(&target).unwrap();
+        fs::write(&target, b"cli").unwrap();
+        assert_eq!(resolve_xtoolbox_binary(None, Some(&paths)), shim);
+    }
+
+    #[test]
+    fn resolve_xtoolbox_binary_prefers_sibling() {
         let dir = TempDir::new().unwrap();
         let gui_exe = dir.path().join("xtoolbox-app");
         let sibling_cli = dir.path().join("xtoolbox");

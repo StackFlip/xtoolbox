@@ -1374,7 +1374,7 @@ pub fn resolve_initial_root_mode(
                 .steps
                 .get(&SetupStep::Verify)
                 .is_some_and(|rec| rec.status == StepStatus::Completed);
-            if prefs.setup_dismissed || verify_completed {
+            if prefs.setup_dismissed || verify_completed || is_build_tools_ready(snapshot, probe) {
                 return RootMode::Workspace;
             }
             let pane = if setup_state.steps.is_empty() && !setup_state.from_installer {
@@ -1488,17 +1488,20 @@ pub fn has_doctor_failure(snapshot: Option<&DaemonShellSnapshot>, probe: &SetupH
     effective_doctor(snapshot, probe).is_some_and(|report| !report.ok)
 }
 
-/// Returns `true` if `usbmuxd` is ready (always `true` on macOS, or `doctor` check `usbmuxd == Ok` on Linux).
+/// Returns `true` if `usbmuxd` is ready (always `true` on macOS, or installed for on-demand USB activation on Linux).
 #[must_use]
 pub fn is_usbmuxd_ready(snapshot: Option<&DaemonShellSnapshot>, probe: &SetupHostProbe) -> bool {
     if probe.is_macos {
         return true;
     }
     effective_doctor(snapshot, probe).is_some_and(|report| {
-        report
-            .checks
-            .iter()
-            .any(|check| check.id == "usbmuxd" && check.status == CheckStatus::Ok)
+        report.checks.iter().any(|check| {
+            check.id == "usbmuxd"
+                && (check.status == CheckStatus::Ok
+                    || (check.status == CheckStatus::Warn
+                        && check.summary.starts_with("usbmuxd installed at ")
+                        && check.summary.ends_with(" (socket inactive)")))
+        })
     })
 }
 
@@ -2966,8 +2969,7 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_startup_root_mode_moves_ready_to_apple_for_unconfigured_xip_and_respects_workspace()
-     {
+    fn reconcile_auto_skips_optional_apple_setup_for_healthy_cli_tools() {
         use xtoolbox_core::apple_store::AppleArtifactRecord;
 
         let mut linux_probe =
@@ -3014,13 +3016,7 @@ mod tests {
                 &linux_probe,
             )
         };
-        assert_eq!(
-            reconcile(initial_offline),
-            RootMode::Setup {
-                pane: SetupPane::Apple,
-                reentry: false,
-            }
-        );
+        assert_eq!(reconcile(initial_offline), RootMode::Workspace);
         assert_eq!(reconcile(RootMode::Workspace), RootMode::Workspace);
         let reentry = RootMode::Setup {
             pane: SetupPane::Greeting,
@@ -3135,6 +3131,23 @@ mod tests {
         assert!(should_show_resume_setup_banner(Some(&snap), &probe, false));
         assert!(!should_show_resume_setup_banner(Some(&snap), &probe, true));
 
+        let state = completed_apple_pending_verify_state();
+        let auto = |snap: &DaemonShellSnapshot| {
+            resolve_initial_root_mode(
+                EntryMode::Auto,
+                &DesktopPrefs::default(),
+                &state,
+                Some(snap),
+                &probe,
+            )
+        };
+        assert_ne!(auto(&snap), RootMode::Workspace);
+        snap.doctor.checks[0].summary =
+            String::from("usbmuxd installed at /usr/sbin/usbmuxd (socket inactive)");
+        assert!(is_usbmuxd_ready(Some(&snap), &probe));
+        assert_eq!(auto(&snap), RootMode::Workspace);
+        snap.doctor.checks[0].status = CheckStatus::Fail;
+        assert!(!is_usbmuxd_ready(Some(&snap), &probe));
         snap.doctor.checks[0].status = CheckStatus::Ok;
         assert!(is_build_tools_ready(Some(&snap), &probe));
         assert!(!should_show_resume_setup_banner(Some(&snap), &probe, false));

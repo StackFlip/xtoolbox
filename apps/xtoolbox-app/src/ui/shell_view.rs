@@ -622,6 +622,7 @@ impl AppShellWindow {
         let request_gen = self.daemon_connect_generation.wrapping_add(1);
         self.daemon_connect_generation = request_gen;
         let client = self.daemon_client.clone();
+        let toolbox_paths = self.launch.paths.clone();
         let sandbox_home = self.launch.sandbox_root.clone();
         let current_exe = self.launch.current_exe.clone();
         cx.spawn(async move |this, cx| {
@@ -630,6 +631,7 @@ impl AppShellWindow {
                 .spawn(async move {
                     if allow_autostart {
                         connect_or_start_daemon(
+                            &toolbox_paths,
                             &client,
                             sandbox_home.as_deref(),
                             current_exe.as_deref(),
@@ -1038,7 +1040,7 @@ pub fn build_window_options(app_id: String, cx: &App) -> WindowOptions {
     WindowOptions {
         app_id: Some(app_id),
         titlebar: Some(TitlebarOptions {
-            title: Some(SharedString::from("xtoolbox")),
+            title: Some(SharedString::from(crate::launch::DISPLAY_NAME)),
             ..Default::default()
         }),
         window_bounds: Some(WindowBounds::Windowed(bounds)),

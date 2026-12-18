@@ -681,6 +681,7 @@ impl AppShellWindow {
             prompt: Some(SharedString::from("Select Xcode.xip archive")),
         });
         let client = self.daemon_client.clone();
+        let toolbox_paths = self.launch.paths.clone();
         let sandbox_home = self.launch.sandbox_root.clone();
         let current_exe = self.launch.current_exe.clone();
         cx.spawn_in(window, async move |this, cx| {
@@ -707,6 +708,7 @@ impl AppShellWindow {
                 .spawn(async move {
                     if let crate::daemon::DaemonConnectionState::Offline(err) =
                         connect_or_start_daemon(
+                            &toolbox_paths,
                             &client,
                             sandbox_home.as_deref(),
                             current_exe.as_deref(),

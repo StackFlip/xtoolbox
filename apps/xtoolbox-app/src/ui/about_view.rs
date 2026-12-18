@@ -17,6 +17,11 @@ use crate::ui::cupertino_controls::{
 };
 use crate::ui::shell_view::AppShellWindow;
 
+// Enable Stable here when its signed Manifest is published.
+const fn channel_available(channel: Channel) -> bool {
+    matches!(channel, Channel::Nightly)
+}
+
 const PRIVACY_SUMMARY: &str = "\
 xtoolbox runs on your computer. It does not collect analytics, usage metrics, \
 or crash reports, and StackFlip does not receive information about you or your \
@@ -204,6 +209,16 @@ impl AppShellWindow {
             ("channel-stable", "Stable", Channel::Stable),
             ("channel-nightly", "Nightly", Channel::Nightly),
         ] {
+            if !channel_available(channel) {
+                control = control.child(
+                    div()
+                        .px_2()
+                        .text_size(px(12.))
+                        .text_color(tokens.label_tertiary)
+                        .child(label),
+                );
+                continue;
+            }
             let active = current == channel;
             control = control.child(cupertino_segment_button(id, label, active, tokens).when(
                 !active,
@@ -217,7 +232,7 @@ impl AppShellWindow {
 
         cupertino_settings_row(
             "Update channel",
-            "Release channel used for tool updates",
+            "Stable is not published yet. Use Nightly for preview updates.",
             control.into_any_element(),
             true,
             tokens,
@@ -512,4 +527,10 @@ mod tests {
         }
         assert!(THIRD_PARTY_LICENSES_NOTE.contains("Cargo manifests"));
     }
+}
+
+#[test]
+fn preview_offers_only_published_channels() {
+    assert!(!channel_available(Channel::Stable));
+    assert!(channel_available(Channel::Nightly));
 }
