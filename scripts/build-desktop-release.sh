@@ -203,7 +203,8 @@ installer=
 if [ "$tarball_only" -eq 0 ]; then
     installer="xtoolbox-app-$key.$(installer_ext_for_key "$key")"
 fi
-tmp=$(mktemp -d "$out/.desktop.XXXXXXXX")
+tmp_base=${TMPDIR:-/tmp}
+tmp=$(mktemp -d "${tmp_base%/}/xtoolbox-desktop.XXXXXXXX")
 locked=0
 cleanup() {
     if [ "$locked" -eq 1 ]; then rmdir "$out/.desktop.lock"; fi
