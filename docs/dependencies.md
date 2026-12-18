@@ -14,6 +14,7 @@ Rust TLS and crypto over OpenSSL/C toolchains).
 | `toml` `=1.1.2` | `xtoolbox-core` | Reading and atomically writing `CONFIG/config.toml` (channel, pins, retention, bare-shim toggle). |
 | `semver` `=1.0.28` | `xtoolbox-core` | Comparing `min_version_to_apply` and evaluating `compat` version requirements. |
 | `sha2` `=0.10.9` | `xtoolbox-core` | Pure-Rust streaming SHA-256 verification for downloads and staged files. |
+| `hmac` `=0.12.1` | `xtoolbox-core` | HKDF-SHA256 and constant-time AEA1 authentication. Already locked through `p256`. |
 | `minisign-verify` `=0.3.0` | `xtoolbox-core` | Zero-dependency pure-Rust Ed25519 minisign signature verification for signed manifests. |
 | `rustls` `=0.23.47` (no default features) | `xtoolbox-core` | Match typed certificate failures from `ureq` to retry only an unknown Pallas issuer with the pinned Apple root. Already locked through `ureq`. |
 | `ureq` `=3.4.0` (`rustls`, `gzip`, no default features) | `xtoolbox-core` | Synchronous, `#![forbid(unsafe_code)]` HTTP/HTTPS client using `rustls` + `ring` + `webpki-roots` for manifests and resumable HTTP Range downloads without an async runtime. |

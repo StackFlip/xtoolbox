@@ -1776,6 +1776,14 @@ pub fn commit_downloaded_artifact(
     let blobs_dir = paths.apple_blobs_dir();
     ensure_dir(&blobs_dir)?;
     let mut detected = inspect_artifact(staged_part_path)?;
+    if original_filename.to_ascii_lowercase().ends_with(".dmg")
+        && detected.kind != AppleArtifactKind::SimulatorRuntimeDmg
+    {
+        return Err(CoreError::ArtifactInvalid {
+            path: staged_part_path.to_path_buf(),
+            message: String::from("expected a simulator runtime DMG"),
+        });
+    }
     if detected.version_hint.is_none() {
         detected.version_hint = extract_version_from_filename(Path::new(original_filename));
     }

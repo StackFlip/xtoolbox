@@ -13,6 +13,7 @@ workspace = true
 base64.workspace = true
 der.workspace = true
 flate2.workspace = true
+hmac.workspace = true
 md-5.workspace = true
 minisign-verify.workspace = true
 p256.workspace = true

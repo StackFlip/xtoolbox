@@ -6,6 +6,7 @@
 //! `xsim` Stage 3 integration (`container_engine`, `xsim` manifest contract,
 //! and Linux `simctl` / `xsim` dispatch) alongside core store & artifact services.
 
+mod apple_archive;
 pub mod apple_auth;
 pub mod apple_catalog;
 pub mod apple_compat;

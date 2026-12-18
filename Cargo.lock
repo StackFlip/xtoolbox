@@ -1146,6 +1146,7 @@ dependencies = [
  "base64",
  "der",
  "flate2",
+ "hmac",
  "md-5",
  "minisign",
  "minisign-verify",

@@ -2904,6 +2904,146 @@ esac
         server.join().unwrap();
     }
 
+    const ARCHIVE_KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    fn archive_fixture(
+        key: &'static str,
+        corrupt_digest: bool,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        use sha2::{Digest as _, Sha256};
+
+        let archive = include_bytes!("../../xtoolbox-core/src/apple_archive/fixtures/nested.bin");
+        let sha = if corrupt_digest {
+            "f".repeat(64)
+        } else {
+            format!("{:x}", Sha256::digest(archive))
+        };
+        fixture_server(4, move |headers, _| {
+            if headers.starts_with("GET /index ") {
+                let body = pallas_simulator_plist().to_vec();
+                return (
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}", body.len()),
+                    body,
+                );
+            }
+            if headers.starts_with("POST /v2/assets ") {
+                let host = headers
+                    .lines()
+                    .find_map(|l| {
+                        l.strip_prefix("Host: ")
+                            .or_else(|| l.strip_prefix("host: "))
+                    })
+                    .unwrap();
+                let payload = serde_json::json!({"Assets": [{
+                    "url": format!("http://{host}/runtime.aar"),
+                    "AssetFormat": "AppleArchive",
+                    "ArchiveDecryptionKey": key,
+                    "SimulatorVersion": "26.2",
+                    "Build": "23C51",
+                    "Architectures": ["x86_64", "arm64"],
+                    "_DownloadSize": archive.len(),
+                    "_MeasurementAlgorithm": "SHA-1",
+                    "_Measurement-SHA256": sha,
+                    "_UnarchivedSize": 30_512
+                }]});
+                let body = serde_json::to_vec(&payload).unwrap();
+                return (
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {}", body.len()),
+                    body,
+                );
+            }
+            assert!(headers.contains("/runtime.aar "));
+            let hdr = format!("HTTP/1.1 200 OK\r\nContent-Length: {}", archive.len());
+            let body = if headers.starts_with("HEAD ") {
+                Vec::new()
+            } else {
+                archive.to_vec()
+            };
+            (hdr, body)
+        })
+    }
+
+    #[test]
+    fn cli_apple_download_archive_commits_only_the_dmg_and_redacts_the_key() {
+        use sha2::{Digest as _, Sha256};
+        let dir = TempDir::new().unwrap();
+        let paths = fixture_paths(&dir);
+        let keyring = keyring_for_fixture(&dir, None);
+        let (url, server) = archive_fixture(ARCHIVE_KEY, false);
+        let index_url = format!("{url}/index");
+        let pallas_url = format!("{url}/v2/assets");
+        let mut endpoints = loopback_endpoints(&index_url);
+        endpoints.pallas_assets = &pallas_url;
+        endpoints.mobile_asset_available_bytes_override = Some(25 * 1024 * 1024 * 1024);
+
+        let (dl, stderr) = run_fixture_online(
+            "download",
+            &["26.2", "--arch", "universal"],
+            &paths,
+            &keyring,
+            &endpoints,
+        );
+        assert!(!dl.to_string().contains(ARCHIVE_KEY));
+        assert!(!stderr.contains(ARCHIVE_KEY));
+        let mut expected = b"abc123".repeat(5000);
+        expected.extend(b"koly\0\0\0\x04\0\0\x02\0");
+        expected.extend([0; 500]);
+        assert_eq!(
+            dl["import"]["record"]["sha256"],
+            format!("{:x}", Sha256::digest(&expected))
+        );
+        assert_eq!(
+            fs::read(dl["import"]["blob_path"].as_str().unwrap()).unwrap(),
+            expected
+        );
+        assert_eq!(
+            fs::read_dir(paths.apple_downloads_dir()).unwrap().count(),
+            0
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn cli_archive_rejects_wrong_key_and_corrupt_measurement_before_commit() {
+        let wrong_key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+        for (key, bad_digest, reason) in [
+            (wrong_key, false, "authentication failed"),
+            (ARCHIVE_KEY, true, "SHA-256 mismatch"),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let paths = fixture_paths(&dir);
+            let keyring = keyring_for_fixture(&dir, None);
+            let (url, server) = archive_fixture(key, bad_digest);
+            let index_url = format!("{url}/index");
+            let pallas_url = format!("{url}/v2/assets");
+            let mut endpoints = loopback_endpoints(&index_url);
+            endpoints.pallas_assets = &pallas_url;
+            endpoints.mobile_asset_available_bytes_override = Some(25 * 1024 * 1024 * 1024);
+            let flags = parse_apple_online_flags(
+                "download",
+                &strings(&["26.2", "--arch", "universal", "--json"]),
+            )
+            .unwrap();
+            let mut stderr = Vec::new();
+            let mut stdout = Vec::new();
+            let status = run_apple_online(
+                "download",
+                &flags,
+                &paths,
+                &keyring,
+                &endpoints,
+                &mut stdout,
+                &mut stderr,
+            );
+            assert_ne!(status, ExitCode::SUCCESS);
+            assert_eq!(stdout.len(), 0);
+            let message = String::from_utf8(stderr).unwrap();
+            assert!(!message.contains(key));
+            assert!(message.contains(reason), "{message}");
+            assert_eq!(list_artifacts(&paths).unwrap().len(), 0);
+            server.join().unwrap();
+        }
+    }
+
     #[test]
     fn cli_apple_download_mobile_asset_jws_succeeds_without_apple_id() {
         use sha2::{Digest as _, Sha256};

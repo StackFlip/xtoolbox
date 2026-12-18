@@ -13,11 +13,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use sha2::{Digest as _, Sha256};
 use ureq::Agent;
 use ureq::tls::{Certificate, RootCerts, TlsConfig};
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::CoreError;
 use crate::apple_catalog::{
@@ -174,6 +176,10 @@ impl PallasQuery {
 /// Verified `MobileAsset` descriptor resolved from Pallas before downloading.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedMobileAsset {
+    #[serde(skip)]
+    archive_key: Option<Zeroizing<[u8; 32]>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unpacked_bytes: Option<u64>,
     /// `MobileAsset` type identifier.
     pub asset_type: String,
     /// Target Apple platform (`iOS`, `iPadOS`, `tvOS`, `watchOS`, `visionOS`).
@@ -376,7 +382,7 @@ pub fn decode_pallas_response(bytes: &[u8]) -> Result<Json, CoreError> {
     } else {
         text.to_owned()
     };
-    decode_jws_payload(&jws_token)
+    decode_jws_payload(&Zeroizing::new(jws_token))
 }
 
 fn decode_jws_payload(token: &str) -> Result<Json, CoreError> {
@@ -399,7 +405,7 @@ fn decode_jws_payload(token: &str) -> Result<Json, CoreError> {
         return Err(catalog_error("Pallas JWS header must be a JSON object"));
     }
     let _sig_bytes = decode_base64url(sig_b64, max_bytes)?;
-    let payload_bytes = decode_base64url(payload_b64, max_bytes)?;
+    let payload_bytes = Zeroizing::new(decode_base64url(payload_b64, max_bytes)?);
     let payload_json: Json = serde_json::from_slice(&payload_bytes)
         .map_err(|err| catalog_error(format!("invalid Pallas JWS payload JSON: {err}")))?;
     if !payload_json.is_object() {
@@ -458,7 +464,7 @@ pub fn query_pallas_assets(
             response.status().as_u16()
         )));
     }
-    let raw = read_pallas_body_bounded(response)?;
+    let raw = Zeroizing::new(read_pallas_body_bounded(response)?);
     decode_pallas_response(&raw)
 }
 
@@ -674,19 +680,22 @@ fn parse_single_pallas_asset(
     allow_loopback_http: bool,
 ) -> Result<ResolvedMobileAsset, CoreError> {
     let download_url = extract_pallas_asset_url(item, allow_loopback_http)?;
-    if item.get("AssetFormat").and_then(Json::as_str) == Some("AppleArchive")
-        || download_url.split(['?', '#']).next().is_some_and(|path| {
-            Path::new(path)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("aar"))
-        })
-    {
-        return Err(catalog_error(
-            "Apple offers this build as AppleArchive. Only simulator DMGs are supported. Import a matching DMG with 'xtoolbox apple import <path>'.",
-        ));
-    }
+    let archive_key = archive_key(item, &download_url)?;
     let mirror_urls = extract_pallas_mirror_urls(item, &download_url, allow_loopback_http);
     let bytes = extract_pallas_asset_bytes(item)?;
+    let unpacked_bytes = if archive_key.is_some() {
+        let unpacked = item
+            .get("_UnarchivedSize")
+            .map_or(Some(bytes), Json::as_u64)
+            .filter(|n| (1..=crate::apple_archive::MAX_BYTES).contains(n))
+            .ok_or_else(|| catalog_error("invalid AppleArchive unpacked size"))?;
+        if bytes > crate::apple_archive::MAX_BYTES {
+            return Err(catalog_error("AppleArchive exceeds size limit"));
+        }
+        Some(unpacked)
+    } else {
+        None
+    };
     let sha256 = extract_pallas_sha256(item)?;
     let platform = extract_pallas_platform(item, default_platform);
     let version = extract_pallas_version(item)?;
@@ -694,9 +703,22 @@ fn parse_single_pallas_asset(
     let asset_type = extract_str_any(item, &["AssetType", "__AssetType"])
         .unwrap_or_else(|| default_asset_type.to_owned());
     let architectures = extract_pallas_architectures(item);
-    let filename = derive_pallas_filename(&download_url, &platform, &version, build.as_deref())?;
+    let mut filename =
+        derive_pallas_filename(&download_url, &platform, &version, build.as_deref())?;
+    if archive_key.is_some() {
+        // Desktop resume and saved-runtime matching both read the architecture
+        // from the filename, since Pallas transport URLs only carry opaque IDs.
+        let arch = match architectures.as_slice() {
+            [only] if matches!(only.as_str(), "arm64" | "x86_64") => only.as_str(),
+            _ if matches_architectures(&architectures, ArchFilter::Universal) => "universal",
+            _ => "any",
+        };
+        filename = format!("{}_{arch}.dmg", filename.trim_end_matches(".dmg"));
+    }
 
     Ok(ResolvedMobileAsset {
+        archive_key,
+        unpacked_bytes,
         asset_type,
         platform,
         version,
@@ -708,6 +730,41 @@ fn parse_single_pallas_asset(
         bytes,
         sha256,
     })
+}
+
+fn archive_key(item: &Json, url: &str) -> Result<Option<Zeroizing<[u8; 32]>>, CoreError> {
+    let archive = item.get("AssetFormat").and_then(Json::as_str) == Some("AppleArchive")
+        || url
+            .split(['?', '#'])
+            .next()
+            .is_some_and(|path| path.to_ascii_lowercase().ends_with(".aar"));
+    if !archive {
+        return Ok(None);
+    }
+    let invalid = || catalog_error("AppleArchive requires a valid 32-byte base64 decryption key");
+    let encoded = item
+        .get("ArchiveDecryptionKey")
+        .and_then(Json::as_str)
+        .filter(|s| s.len() == 44)
+        .ok_or_else(invalid)?;
+    let mut key = Zeroizing::new([0; 32]);
+    let len = base64::engine::general_purpose::STANDARD
+        .decode_slice(encoded, key.as_mut())
+        .map_err(|_| invalid())?;
+    if len != 32 {
+        return Err(invalid());
+    }
+    Ok(Some(key))
+}
+
+impl ResolvedMobileAsset {
+    fn staging_name(&self) -> String {
+        if self.archive_key.is_some() {
+            format!("{}.aar", self.filename.trim_end_matches(".dmg"))
+        } else {
+            self.filename.clone()
+        }
+    }
 }
 
 fn extract_pallas_mirror_urls(
@@ -808,6 +865,13 @@ fn extract_pallas_asset_bytes(item: &Json) -> Result<u64, CoreError> {
 }
 
 fn extract_pallas_sha256(item: &Json) -> Result<String, CoreError> {
+    if let Some(value) = item.get("_Measurement-SHA256") {
+        return measurement_sha256(
+            value
+                .as_str()
+                .ok_or_else(|| catalog_error("invalid Pallas SHA-256 measurement"))?,
+        );
+    }
     for key in ["sha256", "SHA256", "_SHA256"] {
         if let Some(raw) = item.get(key).and_then(Json::as_str) {
             return parse_hex_sha256(raw);
@@ -826,6 +890,10 @@ fn extract_pallas_sha256(item: &Json) -> Result<String, CoreError> {
             "refusing MobileAsset without cryptographic SHA-256 digest",
         ));
     };
+    measurement_sha256(measurement)
+}
+
+fn measurement_sha256(measurement: &str) -> Result<String, CoreError> {
     let trimmed = measurement.trim();
     if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         return parse_hex_sha256(trimmed);
@@ -955,14 +1023,22 @@ pub fn resolve_mobile_assets_from_pallas(
     query: &PallasQuery,
     allow_loopback_http: bool,
 ) -> Result<Vec<ResolvedMobileAsset>, CoreError> {
-    let payload = query_pallas_assets(pallas_url, query, allow_loopback_http)?;
+    let mut payload = query_pallas_assets(pallas_url, query, allow_loopback_http)?;
     let default_platform = query.platform.as_deref().unwrap_or("iOS");
-    parse_pallas_assets(
+    let result = parse_pallas_assets(
         &payload,
         &query.asset_type,
         default_platform,
         allow_loopback_http,
-    )
+    );
+    if let Some(assets) = payload.get_mut("Assets").and_then(Json::as_array_mut) {
+        for item in assets {
+            if let Some(Json::String(encoded)) = item.get_mut("ArchiveDecryptionKey") {
+                encoded.zeroize();
+            }
+        }
+    }
+    result
 }
 
 /// Selects the best matching [`ResolvedMobileAsset`] for optional version/build and [`ArchFilter`].
@@ -1163,13 +1239,15 @@ where
         Sha256::digest(redact_url_for_diagnostics(&resolved.download_url).as_bytes())
     );
     let destination_dir = paths.apple_downloads_dir().join(&fingerprint);
-    let part_path = destination_dir.join(&resolved.filename);
+    let part_path = destination_dir.join(resolved.staging_name());
     let already_on_disk = fs::metadata(&part_path).map_or(0, |meta| meta.len().min(resolved.bytes));
     let blobs_dir = paths.apple_blobs_dir();
     ensure_mobile_asset_disk_space(
         &blobs_dir,
         resolved.bytes.saturating_sub(already_on_disk),
-        options.disk_space_floor_bytes,
+        options
+            .disk_space_floor_bytes
+            .saturating_add(resolved.unpacked_bytes.unwrap_or(0)),
         available_probe,
     )?;
 
@@ -1217,12 +1295,16 @@ fn execute_verified_mobile_asset_transfer(
     let request = ArtifactDownloadRequest {
         mirror_urls,
         destination_dir: destination_dir.to_path_buf(),
-        filename: resolved.filename.clone(),
+        filename: resolved.staging_name(),
         expected_sha256: Some(resolved.sha256.clone()),
         expected_bytes: resolved.bytes,
         connections: options.connections.unwrap_or(PARALLEL_CONNECTIONS_DEFAULT),
         min_chunk_bytes: CHUNK_BYTES_MIN,
-        disk_space_floor_bytes: inner_floor,
+        disk_space_floor_bytes: if inner_floor == 0 {
+            0
+        } else {
+            inner_floor.saturating_add(resolved.unpacked_bytes.unwrap_or(0))
+        },
         retries_max: CHUNK_RETRIES_MAX,
         allow_loopback_http: options.allow_loopback_http,
         cookies: None,
@@ -1237,29 +1319,80 @@ fn execute_verified_mobile_asset_transfer(
         )));
         return Err(err);
     }
-    let import = apple_store::commit_downloaded_artifact(
-        paths,
-        &download.part_path,
-        &resolved.filename,
-        inner_floor,
-    )?;
-    if import.record.sha256 != resolved.sha256 {
+    let import = if let Some(key) = &resolved.archive_key {
+        import_archive(paths, resolved, &download.part_path, key, inner_floor)?
+    } else {
+        apple_store::commit_downloaded_artifact(
+            paths,
+            &download.part_path,
+            &resolved.filename,
+            inner_floor,
+        )?
+    };
+    if resolved.archive_key.is_none() && import.record.sha256 != resolved.sha256 {
         return Err(CoreError::ChecksumMismatch {
             expected: resolved.sha256.clone(),
             actual: import.record.sha256,
         });
     }
-    let updated_entry = build_resolved_catalog_entry(resolved, entry_template);
+    let mut updated_entry = build_resolved_catalog_entry(resolved, entry_template);
+    if resolved.archive_key.is_some() {
+        updated_entry.bytes = import.record.bytes;
+        updated_entry.sha256 = Some(import.record.sha256.clone());
+        updated_entry.download_url = None;
+        updated_entry.mirror_urls.clear();
+    }
     Ok(crate::apple_catalog::CatalogDownloadOutcome {
         entry: updated_entry,
         import,
     })
 }
 
+fn import_archive(
+    paths: &ToolboxPaths,
+    resolved: &ResolvedMobileAsset,
+    archive: &Path,
+    key: &[u8; 32],
+    floor: u64,
+) -> Result<apple_store::ImportOutcome, CoreError> {
+    let staged = archive.with_file_name(&resolved.filename);
+    let available = available_disk_space_bytes(
+        archive
+            .parent()
+            .ok_or_else(|| catalog_error("missing archive directory"))?,
+    )?;
+    let limit = available
+        .saturating_sub(floor)
+        .min(crate::apple_archive::MAX_BYTES);
+    let input =
+        fs::File::open(archive).map_err(|e| CoreError::io("open AppleArchive", archive, &e))?;
+    // The per-download lock excludes other writers. Discard incomplete output
+    // after a crash, but preserve the verified transport for a retry.
+    remove_file_best_effort(&staged);
+    let mut output = fs::File::create_new(&staged)
+        .map_err(|e| CoreError::io("stage runtime DMG", &staged, &e))?;
+    let result = crate::apple_archive::extract(input, resolved.bytes, key, limit, &mut output)
+        .and_then(|()| output.sync_all())
+        .map_err(|e| catalog_error(format!("AppleArchive extraction failed: {e}")));
+    drop(output);
+    let import = result.and_then(|()| {
+        apple_store::commit_downloaded_artifact(paths, &staged, &resolved.filename, floor)
+    });
+    if import.is_err() {
+        remove_file_best_effort(&staged);
+    }
+    import
+}
+
 fn validate_resolved_asset_preconditions(
     resolved: &ResolvedMobileAsset,
     allow_loopback_http: bool,
 ) -> Result<(), CoreError> {
+    if resolved.unpacked_bytes.is_some() != resolved.archive_key.is_some() {
+        return Err(catalog_error(
+            "AppleArchive must be resolved again to obtain its key",
+        ));
+    }
     if !is_valid_sha256_hex(&resolved.sha256) {
         return Err(catalog_error(format!(
             "refusing MobileAsset without valid 64-hex SHA-256 digest (got len={})",
@@ -1603,7 +1736,7 @@ mod tests {
     }
 
     #[test]
-    fn pallas_requests_catalog_build_and_rejects_non_dmg_before_transfer() {
+    fn pallas_requests_catalog_build_and_rejects_invalid_archive_key() {
         let query = PallasQuery::for_simulator_runtime(
             "iOS",
             Some("26.5"),
@@ -1622,6 +1755,58 @@ mod tests {
             .to_string();
         assert!(err.contains("AppleArchive"));
         assert!(!err.contains("never-print-this"));
+    }
+
+    #[test]
+    fn archive_credentials_are_private_and_headroom_includes_both_files() {
+        let key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let mut payload = serde_json::json!({"Assets":[{
+            "AssetFormat":"AppleArchive","SimulatorVersion":"26.5",
+            "url":"https://updates.cdn-apple.com/runtime.aar",
+            "ArchiveDecryptionKey":key,"_DownloadSize":100,"_UnarchivedSize":105,
+            "Architectures":["arm64"],"_MeasurementAlgorithm":"SHA-1",
+            "_Measurement-SHA256":"ERERERERERERERERERERERERERERERERERERERERERE="
+        }]});
+        let asset = parse_pallas_assets(&payload, "test", "iOS", false)
+            .unwrap()
+            .remove(0);
+        assert_eq!(asset.sha256, "11".repeat(32));
+        assert_eq!(asset.filename, "iOS_26.5_arm64.dmg");
+        assert_eq!(asset.staging_name(), "iOS_26.5_arm64.aar");
+        assert!(!format!("{asset:?}").contains(key));
+        let public = serde_json::to_string(&asset).unwrap();
+        assert!(!public.contains(key));
+        assert!(!public.contains("ArchiveDecryptionKey"));
+        let dir = TempDir::new().unwrap();
+        let paths = fixture_paths(&dir);
+        let options = MobileAssetDownloadOptions {
+            disk_space_floor_bytes: 10,
+            ..Default::default()
+        };
+        let err = download_and_import_resolved_asset_with_probe(
+            &paths,
+            &asset,
+            &options,
+            |_| Ok(214),
+            false,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            CoreError::InsufficientDiskSpace {
+                required_bytes: 215,
+                ..
+            }
+        ));
+        for value in [
+            serde_json::Value::Null,
+            serde_json::json!("AQID"),
+            serde_json::json!("!".repeat(44)),
+        ] {
+            payload["Assets"][0]["ArchiveDecryptionKey"] = value;
+            assert!(parse_pallas_assets(&payload, "test", "iOS", false).is_err());
+        }
     }
 
     #[test]
@@ -1741,6 +1926,8 @@ mod tests {
         let (bad_url, bad_srv) =
             spawn_pallas_and_cdn_server(2, Vec::new(), b"tampered-bytes".to_vec());
         let bad_resolved = ResolvedMobileAsset {
+            archive_key: None,
+            unpacked_bytes: None,
             asset_type: String::from("com.apple.MobileAsset.iOSSimulatorRuntime"),
             platform: String::from("iOS"),
             version: String::from("27.1"),
@@ -1809,6 +1996,8 @@ mod tests {
         let paths = fixture_paths(&dir);
         let (download_url, addr, stop, handle) = spawn_failing_cdn_server();
         let resolved = ResolvedMobileAsset {
+            archive_key: None,
+            unpacked_bytes: None,
             asset_type: String::from("com.apple.MobileAsset.iOSSimulatorRuntime"),
             platform: String::from("iOS"),
             version: String::from("26.5"),
