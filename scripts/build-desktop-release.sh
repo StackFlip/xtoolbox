@@ -50,15 +50,10 @@ appimage_arch_for_key() {
 }
 
 # ADR-002: reject all .xip files and all non-canonical .dmg files (including symlinks/subdirs).
-check_out_dir_adr002() {
-    _dir="$1"
-    [ -d "$_dir" ] || return 0
-    if [ "$_dir" = "/" ]; then
-        _prefix=""
-    else
-        _prefix="$_dir"
-    fi
-    _bad=$(find "$_dir" \( -name '*.[Xx][Ii][Pp]' -o -name '*.[Dd][Mm][Gg]' \) -print | while IFS= read -r _entry; do
+# Keep the case statement in a top-level helper so macOS /bin/sh (Bash 3.2) parses $(...) cleanly.
+filter_non_canonical_adr002() {
+    _prefix="$1"
+    while IFS= read -r _entry; do
         case "$_entry" in
             "$_prefix/xtoolbox-app-macos-x86_64.dmg"|"$_prefix/xtoolbox-app-macos-aarch64.dmg")
                 if [ -L "$_entry" ] || [ ! -f "$_entry" ]; then
@@ -67,7 +62,18 @@ check_out_dir_adr002() {
                 ;;
             *) printf '%s\n' "$_entry" ;;
         esac
-    done)
+    done
+}
+
+check_out_dir_adr002() {
+    _dir="$1"
+    [ -d "$_dir" ] || return 0
+    if [ "$_dir" = "/" ]; then
+        _prefix=""
+    else
+        _prefix="$_dir"
+    fi
+    _bad=$(find "$_dir" \( -name '*.[Xx][Ii][Pp]' -o -name '*.[Dd][Mm][Gg]' \) -print | filter_non_canonical_adr002 "$_prefix")
     [ -z "$_bad" ] || die "refusing Apple artifact (.xip/.dmg) in desktop output"
 }
 
