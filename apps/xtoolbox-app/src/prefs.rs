@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use xtoolbox_core::apple_catalog::ArchFilter;
 use xtoolbox_core::atomic::{ensure_dir, read_bounded, remove_file_best_effort, write_atomic};
 use xtoolbox_core::config::ToolboxConfig;
 use xtoolbox_core::env_setup::{EnvSetupOptions, EnvSetupOutcome, set_bare_shims, setup_env};
@@ -296,7 +297,7 @@ pub fn set_preferred_container_engine(
     Ok(engine)
 }
 
-/// Normalizes and persists `preferred_ios_runtime` (`"26.5"` or `"27.0"`) in `CONFIG/config.toml`.
+/// Normalizes and persists the selected runtime version and architecture in `CONFIG/config.toml`.
 ///
 /// # Errors
 ///
@@ -304,9 +305,11 @@ pub fn set_preferred_container_engine(
 pub fn set_preferred_ios_runtime(
     paths: &ToolboxPaths,
     raw_runtime: &str,
+    arch: ArchFilter,
 ) -> Result<String, CoreError> {
     let normalized = normalize_ios_runtime_preference(raw_runtime)?;
     let mut config = ToolboxConfig::load(paths)?;
+    config.preferred_ios_runtime_arch = Some(arch);
     config.preferred_ios_runtime = Some(normalized.clone());
     config.save(paths)?;
     Ok(normalized)
@@ -499,11 +502,15 @@ mod tests {
             set_preferred_container_engine(&paths, ContainerEngine::Docker).unwrap(),
             ContainerEngine::Docker
         );
-        assert_eq!(set_preferred_ios_runtime(&paths, "27.x").unwrap(), "27.0");
-        assert!(set_preferred_ios_runtime(&paths, "../evil").is_err());
+        assert_eq!(
+            set_preferred_ios_runtime(&paths, "27.x", ArchFilter::Arm64).unwrap(),
+            "27.0"
+        );
+        assert!(set_preferred_ios_runtime(&paths, "../evil", ArchFilter::All).is_err());
 
         let loaded = ToolboxConfig::load(&paths).unwrap();
         assert_eq!(loaded.container_engine, Some(ContainerEngine::Docker));
+        assert_eq!(loaded.preferred_ios_runtime_arch, Some(ArchFilter::Arm64));
         assert_eq!(loaded.preferred_ios_runtime.as_deref(), Some("27.0"));
 
         let env_outcome = generate_shell_snippets(&paths, true).unwrap();

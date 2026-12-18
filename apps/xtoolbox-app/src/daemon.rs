@@ -829,6 +829,8 @@ pub fn build_ios_runtime_download_command(
             version,
             "--kind",
             "simulator",
+            "--platform",
+            "ios",
             "--arch",
             arch,
             "--json",
@@ -3764,6 +3766,8 @@ mod tests {
                 "26.5",
                 "--kind",
                 "simulator",
+                "--platform",
+                "ios",
                 "--arch",
                 "x86_64",
                 "--json"

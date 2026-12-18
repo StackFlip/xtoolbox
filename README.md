@@ -56,6 +56,14 @@ On Linux, `install.sh` starts `xtoolbox setup` for you, and `setup`, `doctor`, a
 [simulator guide](https://xtoolbox.dev/guides/simulator-and-simctl) walk through each step,
 including creating your first simulator device.
 
+### Simulator downloads
+
+In the desktop app, open **Xcode & Runtimes** and select **Choose Runtime…** to load
+Apple’s public iOS catalog. Choose a version and architecture. The picker recommends
+26.5 on x86_64 and 27.x on arm64. **Any** means the catalog omits architecture metadata.
+The Toolbox accepts simulator DMGs. If Apple supplies a build only as AppleArchive,
+import a matching DMG with `xtoolbox apple import <path>`.
+
 ## What's Included
 
 | Tool | What it does |

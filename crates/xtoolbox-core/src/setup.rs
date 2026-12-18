@@ -1393,6 +1393,7 @@ fn run_apple_step(
     let mut config = ToolboxConfig::load(paths)?;
     if let Some(raw_runtime) = &options.ios_runtime {
         let normalized = normalize_ios_runtime_preference(raw_runtime)?;
+        config.preferred_ios_runtime_arch = None;
         config.preferred_ios_runtime = Some(normalized);
         config.save(paths)?;
     }

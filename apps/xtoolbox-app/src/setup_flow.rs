@@ -12,6 +12,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde::Deserialize;
 use xtoolbox_core::CoreError;
 use xtoolbox_core::apple_auth::{KeyringBackend as _, KeyringProbeEnv, OsKeyring};
+use xtoolbox_core::apple_catalog::{
+    ArchFilter, DEFAULT_SIMULATOR_INDEX_URL, fetch_simulator_catalog, matches_architectures,
+};
 use xtoolbox_core::apple_store::{
     AppleArtifactKind, DEFAULT_DISK_SPACE_FLOOR_BYTES, DiskSpaceStats, disk_space_stats_bytes,
 };
@@ -479,6 +482,8 @@ pub struct SetupHostProbe {
     pub snippets_present: bool,
     /// Persisted container engine in `CONFIG/config.toml`, if any.
     pub configured_engine: Option<ContainerEngine>,
+    /// Architecture selected together with the saved version.
+    pub configured_arch: Option<ArchFilter>,
     /// Persisted iOS Simulator runtime preference in `CONFIG/config.toml`, if any.
     pub configured_runtime: Option<String>,
     /// Active Apple Account session state resolved from `desktop.toml` + OS keyring.
@@ -511,6 +516,7 @@ impl SetupHostProbe {
             local_doctor: None,
             snippets_present: paths.env_sh_path().is_file() && paths.env_fish_path().is_file(),
             configured_engine: cfg.as_ref().and_then(|c| c.container_engine),
+            configured_arch: cfg.as_ref().and_then(|cfg| cfg.preferred_ios_runtime_arch),
             configured_runtime: cfg.and_then(|c| c.preferred_ios_runtime),
             apple_status: AppleSignInStatus::SignedOut,
             detected_shell: detect_current_shell(&ShellDetectionEnv::from_process()),
@@ -771,9 +777,8 @@ impl ResumableAppleDownloads {
     pub fn simulator_partial(
         &self,
         selected_runtime: &str,
-        host_arch: &str,
+        target_arch: &str,
     ) -> Option<&ResumableAppleDownload> {
-        let target_arch = ios_download_arch_arg(selected_runtime, host_arch);
         self.by_key
             .iter()
             .filter(|(key, _)| {
@@ -1019,7 +1024,7 @@ fn normalize_download_arch(raw: &str) -> &str {
 fn download_arch_matches(partial_arch: &str, target_arch: &str) -> bool {
     let left = normalize_download_arch(partial_arch);
     let right = normalize_download_arch(target_arch);
-    left == "universal" || left == right
+    right == "all" || left == "universal" || left == right
 }
 
 /// Deletes a single validated staging subdirectory under `CACHE/downloads`.
@@ -1138,12 +1143,114 @@ fn check_apple_sign_in_status(paths: &ToolboxPaths) -> AppleSignInStatus {
     AppleSignInStatus::SignedOut
 }
 
+/// One exact version with its supported CLI filters, in Apple catalog order.
+#[derive(Debug, Clone)]
+pub struct RuntimeOption {
+    /// Numeric version advertised by Apple.
+    pub version: String,
+    /// Supported architectures. Legacy records may lack architecture metadata.
+    pub arches: Vec<ArchFilter>,
+}
+
+impl RuntimeOption {
+    /// Host recommendation for a specific architecture.
+    #[must_use]
+    pub fn recommended(&self, host: &str, arch: ArchFilter) -> bool {
+        if matches!(host, "arm64" | "aarch64") {
+            self.version.starts_with("27.") && arch == ArchFilter::Arm64
+        } else {
+            self.version == RECOMMENDED_IOS_RUNTIME_X86_64 && arch == ArchFilter::X86_64
+        }
+    }
+}
+
+/// Loads only public iOS metadata. Never retain transport URLs in desktop state.
+///
+/// # Errors
+///
+/// Returns a catalog transport or parsing failure.
+pub fn fetch_runtime_options() -> Result<Vec<RuntimeOption>, CoreError> {
+    let entries = fetch_simulator_catalog(DEFAULT_SIMULATOR_INDEX_URL, false)?;
+    let mut choices = Vec::new();
+    for entry in entries {
+        add_catalog_runtime(
+            &mut choices,
+            &entry.platform,
+            &entry.version,
+            &entry.architectures,
+        );
+    }
+    Ok(choices)
+}
+
+fn add_catalog_runtime(
+    choices: &mut Vec<RuntimeOption>,
+    platform: &str,
+    version: &str,
+    arches: &[String],
+) {
+    // The index is already sorted newest first. Collapse build variants per version.
+    if platform != "iOS"
+        || xtoolbox_core::validate_version_str(version).is_err()
+        || !version.split('.').all(|part| part.parse::<u16>().is_ok())
+    {
+        return;
+    }
+    let filters = [
+        ArchFilter::X86_64,
+        ArchFilter::Arm64,
+        ArchFilter::Universal,
+        ArchFilter::All,
+    ];
+    let mut supported = filters
+        .into_iter()
+        .filter(|filter| {
+            if arches.is_empty() {
+                *filter == ArchFilter::All
+            } else {
+                *filter != ArchFilter::All && matches_architectures(arches, *filter)
+            }
+        })
+        .peekable();
+    if supported.peek().is_none() {
+        return;
+    }
+    if choices.last().is_none_or(|row| row.version != version) {
+        choices.push(RuntimeOption {
+            version: version.to_owned(),
+            arches: Vec::new(),
+        });
+    }
+    if let Some(row) = choices.last_mut() {
+        for filter in supported {
+            if !row.arches.contains(&filter) {
+                row.arches.push(filter);
+            }
+        }
+    }
+}
+
+/// The picker only accepts a selection once catalog loading has finished.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimePicker {
+    /// Hidden, optionally retaining previous entries.
+    Closed,
+    /// One background request in flight.
+    Loading,
+    /// Showing version and architecture choices.
+    Open,
+}
+
 /// Complete mutable Setup Stepper & Components-banner state owned by `AppShellWindow`.
 #[derive(Debug, Clone)]
 pub struct SetupUiState {
     /// Active Linux container engine selection shown in Step 3.
     pub selected_engine: ContainerEngine,
-    /// Selected iOS Simulator runtime version (`"26.5"` or `"27.0"` — displayed as `"27.x"`).
+    /// Cached Apple catalog for the current window.
+    pub runtime_options: Vec<RuntimeOption>,
+    /// Whether to show the version and architecture picker.
+    pub runtime_picker: RuntimePicker,
+    /// Selected exact iOS Simulator runtime version.
     pub selected_ios_runtime: String,
     /// Selected shell target inside Step 3 Auto-Completions selector.
     pub selected_completion_shell: CompletionShell,
@@ -1196,6 +1303,8 @@ impl SetupUiState {
 
         Self {
             selected_engine,
+            runtime_options: Vec::new(),
+            runtime_picker: RuntimePicker::Closed,
             selected_ios_runtime,
             selected_completion_shell,
             snippets_enabled,
@@ -1213,6 +1322,15 @@ impl SetupUiState {
             active_apple_download: None,
             active_download_cancel: None,
         }
+    }
+
+    /// Explicit catalog choice or the host default for older configs.
+    #[must_use]
+    pub fn runtime_arch(&self) -> &'static str {
+        self.host_probe.configured_arch.map_or_else(
+            || ios_download_arch_arg(&self.selected_ios_runtime, &self.host_probe.host_arch),
+            ArchFilter::as_str,
+        )
     }
 
     /// Signals cancellation on any in-flight Apple `WebView` authentication child process.
@@ -1271,7 +1389,7 @@ impl SetupUiState {
     #[must_use]
     pub fn selected_simulator_partial(&self) -> Option<&ResumableAppleDownload> {
         self.resumable_downloads
-            .simulator_partial(&self.selected_ios_runtime, &self.host_probe.host_arch)
+            .simulator_partial(&self.selected_ios_runtime, self.runtime_arch())
     }
 
     /// Apply the same per-transfer budget to row actions and automatic downloads.
@@ -1591,8 +1709,6 @@ fn runtime_version_matches(candidate: &str, runtime_version: &str) -> bool {
             || candidate
                 .strip_prefix(family_prefix)
                 .is_some_and(|rest| rest.starts_with('.'))
-    } else if runtime_version.starts_with("27.") {
-        candidate == "27" || candidate.starts_with("27.")
     } else {
         false
     }
@@ -1604,6 +1720,17 @@ pub fn simulator_runtime_readiness(
     snapshot: Option<&DaemonShellSnapshot>,
     runtime_version: &str,
     is_macos: bool,
+) -> SimulatorRuntimeReadiness {
+    runtime_readiness_for_arch(snapshot, runtime_version, is_macos, "all")
+}
+
+/// Match explicit download architectures when a saved archive advertises one.
+#[must_use]
+pub fn runtime_readiness_for_arch(
+    snapshot: Option<&DaemonShellSnapshot>,
+    runtime_version: &str,
+    is_macos: bool,
+    arch: &str,
 ) -> SimulatorRuntimeReadiness {
     let Some(snap) = snapshot else {
         return SimulatorRuntimeReadiness::NotInstalled;
@@ -1628,6 +1755,10 @@ pub fn simulator_runtime_readiness(
                 .version
                 .as_deref()
                 .is_some_and(|ver| runtime_version_matches(ver, runtime_version))
+            && extract_tokens_version_and_arch(&artifact.original_filename)
+                .1
+                .as_deref()
+                .is_none_or(|saved| download_arch_matches(saved, arch))
     });
     if has_dmg {
         SimulatorRuntimeReadiness::SavedArchive
@@ -2082,7 +2213,11 @@ pub fn shell_source_command(
 /// Returns the `--arch` flag argument for `xtoolbox apple download` given runtime selection and host arch.
 #[must_use]
 pub fn ios_download_arch_arg(selected_runtime: &str, host_arch: &str) -> &'static str {
-    if selected_runtime.starts_with("27.") || matches!(host_arch, "aarch64" | "arm64") {
+    if host_arch == "universal" {
+        "universal"
+    } else if host_arch == "all" {
+        "all"
+    } else if selected_runtime.starts_with("27.") || matches!(host_arch, "aarch64" | "arm64") {
         "arm64"
     } else {
         "x86_64"
@@ -2098,17 +2233,7 @@ pub fn ios_runtime_cli_command(selected_runtime: &str, host_arch: &str) -> Strin
         selected_runtime.trim()
     };
     let arch = ios_download_arch_arg(version, host_arch);
-    format!("xtoolbox apple download {version} --kind simulator --arch {arch}")
-}
-
-/// Returns the human display pill label for `runtime_version` (`"27.x"` or `"26.5"`).
-#[must_use]
-pub fn display_ios_runtime_short(runtime_version: &str) -> &'static str {
-    if runtime_version.starts_with("27.") || runtime_version == "27.x" {
-        "27.x"
-    } else {
-        RECOMMENDED_IOS_RUNTIME_X86_64
-    }
+    format!("xtoolbox apple download {version} --kind simulator --platform ios --arch {arch}")
 }
 
 #[cfg(test)]
@@ -2326,18 +2451,63 @@ mod tests {
     }
 
     #[test]
+    fn catalog_preserves_order_and_filters_unrelated_or_duplicate_entries() {
+        let mut choices = Vec::new();
+        for (platform, version, arches) in [
+            ("tvOS", "27.3", vec!["arm64"]),
+            ("iOS", "../bad", vec![]),
+            ("iOS", "27.3", vec!["arm64"]),
+            ("iOS", "27.3", vec!["arm64"]),
+            ("iOS", "26.5", vec!["arm64", "x86_64"]),
+            ("iOS", "12.4", vec![]),
+        ] {
+            add_catalog_runtime(
+                &mut choices,
+                platform,
+                version,
+                &arches.into_iter().map(String::from).collect::<Vec<_>>(),
+            );
+        }
+        assert_eq!(choices.len(), 3);
+        assert_eq!(choices[0].version, "27.3");
+        assert_eq!(choices[0].arches, [ArchFilter::Arm64]);
+        assert_eq!(
+            choices[1].arches,
+            [ArchFilter::X86_64, ArchFilter::Arm64, ArchFilter::Universal]
+        );
+        assert_eq!(choices[2].arches, [ArchFilter::All]);
+        assert!(choices[0].recommended("aarch64", ArchFilter::Arm64));
+        assert!(!choices[0].recommended("x86_64", ArchFilter::Arm64));
+        assert!(choices[1].recommended("x86_64", ArchFilter::X86_64));
+        assert!(!runtime_version_matches("27.1", "27.3"));
+        assert!(!runtime_version_matches("27.1", "27.0"));
+        let snap = snapshot_with(
+            vec![test_dmg_artifact("iOS_26.5_arm64.dmg", "26.5")],
+            vec![],
+        );
+        assert_eq!(
+            runtime_readiness_for_arch(Some(&snap), "26.5", false, "x86_64"),
+            SimulatorRuntimeReadiness::NotInstalled
+        );
+        assert_eq!(
+            runtime_readiness_for_arch(Some(&snap), "26.5", false, "arm64"),
+            SimulatorRuntimeReadiness::SavedArchive
+        );
+    }
+
+    #[test]
     fn ios_runtime_commands_and_queue_progression_behave_deterministically() {
         assert_eq!(
             ios_runtime_cli_command("26.5", "x86_64"),
-            "xtoolbox apple download 26.5 --kind simulator --arch x86_64"
+            "xtoolbox apple download 26.5 --kind simulator --platform ios --arch x86_64"
         );
         assert_eq!(
             ios_runtime_cli_command("27.0", "x86_64"),
-            "xtoolbox apple download 27.0 --kind simulator --arch arm64"
+            "xtoolbox apple download 27.0 --kind simulator --platform ios --arch arm64"
         );
         assert_eq!(
             ios_runtime_cli_command("27.x", "aarch64"),
-            "xtoolbox apple download 27.0 --kind simulator --arch arm64"
+            "xtoolbox apple download 27.0 --kind simulator --platform ios --arch arm64"
         );
 
         let mut queue = CoreInstallQueueState::default();
@@ -3288,7 +3458,7 @@ mod tests {
             SimulatorRuntimeReadiness::NotInstalled
         );
 
-        // 27.x / 27.0 intentionally match the 27.* family, excluding 270.* lookalikes.
+        // Only explicit 27.x wildcards match the 27.* family, excluding 270.* lookalikes.
         snap.native_sim_runtimes.push(test_sim_runtime(
             "com.apple.CoreSimulator.SimRuntime.iOS-270-0",
             "iOS 270.0",
@@ -3303,7 +3473,7 @@ mod tests {
         snap.apple_artifacts
             .push(test_dmg_artifact("iOS_27.2_Simulator_Runtime.dmg", "27.2"));
         assert_eq!(
-            simulator_runtime_readiness(Some(&snap), RECOMMENDED_IOS_RUNTIME_ARM64, false),
+            simulator_runtime_readiness(Some(&snap), "27.2", false),
             SimulatorRuntimeReadiness::SavedArchive
         );
         snap.native_sim_runtimes.push(test_sim_runtime(
@@ -3314,7 +3484,7 @@ mod tests {
             true,
         ));
         assert_eq!(
-            simulator_runtime_readiness(Some(&snap), RECOMMENDED_IOS_RUNTIME_ARM64, true),
+            simulator_runtime_readiness(Some(&snap), "27.1", true),
             SimulatorRuntimeReadiness::Installed
         );
         assert_eq!(

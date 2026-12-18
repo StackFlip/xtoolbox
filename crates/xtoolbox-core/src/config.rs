@@ -73,6 +73,9 @@ pub struct ToolboxConfig {
     /// Persisted default iOS Simulator runtime preference (for example `"26.5"` or `"27.0"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_ios_runtime: Option<String>,
+    /// Explicit desktop architecture for the selected iOS runtime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_ios_runtime_arch: Option<crate::apple_catalog::ArchFilter>,
     /// Default signed-in Apple Account email persisted by `xtoolbox apple login`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub apple_account: Option<String>,
@@ -98,6 +101,7 @@ impl Default for ToolboxConfig {
             pins: BTreeMap::new(),
             container_engine: None,
             preferred_ios_runtime: None,
+            preferred_ios_runtime_arch: None,
             apple_account: None,
         }
     }

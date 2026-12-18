@@ -18,12 +18,12 @@ use gpui_kit::{
     AnyElement, ClipboardItem, Div, FontWeight, Hsla, KeyDownEvent, PathPromptOptions,
     SharedString, Stateful, Window, div, prelude::*, px, relative,
 };
+use xtoolbox_core::apple_catalog::ArchFilter;
 use xtoolbox_core::completions::CompletionShell;
 use xtoolbox_core::doctor::CheckStatus;
 use xtoolbox_core::setup::load_setup_state;
 use xtoolbox_core::xsim::{
-    ContainerEngine, RECOMMENDED_IOS_RUNTIME_ARM64, RECOMMENDED_IOS_RUNTIME_X86_64,
-    install_plan_for_distro,
+    ContainerEngine, RECOMMENDED_IOS_RUNTIME_X86_64, install_plan_for_distro,
 };
 
 use crate::daemon::{
@@ -41,17 +41,18 @@ use crate::setup_flow::{
     ActiveAppleDownloadKind, AppleSignInIntent, AppleSignInStatus, AppleStorageTier,
     CMD_COMPLETIONS, CMD_CORE, CMD_ENGINE, CMD_SHELL, CMD_SIMULATOR, CMD_XCODE, CoreInstallItem,
     IOS_RUNTIME_DOWNLOAD_REQUIRED_BYTES, PendingAppleDelete, ResumableAppleDownload,
-    ResumableAppleDownloads, RootMode, SetupHostProbe, SetupPane, SimulatorRuntimeReadiness,
-    TaskStatus, XCODE_DOWNLOAD_REQUIRED_BYTES, XcodeReadiness, all_completions_installed,
-    apple_storage_headroom_fraction, can_continue_core_components, classify_apple_storage,
-    completion_cli_command, component_active_version, discard_resumable_apple_download,
-    display_ios_runtime_short, effective_doctor, engine_cli_command, format_gigabytes,
-    format_resumable_progress, format_signed_in_label, has_doctor_failure, has_enough_disk_space,
-    install_all_setup_completions, ios_download_arch_arg, ios_runtime_cli_command,
-    is_build_tools_ready, is_usbmuxd_ready, keyring_cli_command, missing_core_install_items,
-    pkexec_keyring_argv, pkexec_usbmuxd_argv, poll_component_download_progress,
-    resumable_download_fraction, resume_pane_for_state, scan_resumable_apple_downloads,
-    shell_source_command, simulator_runtime_readiness, usbmuxd_cli_command, xcode_readiness_state,
+    ResumableAppleDownloads, RootMode, RuntimePicker, SetupHostProbe, SetupPane,
+    SimulatorRuntimeReadiness, TaskStatus, XCODE_DOWNLOAD_REQUIRED_BYTES, XcodeReadiness,
+    all_completions_installed, apple_storage_headroom_fraction, can_continue_core_components,
+    classify_apple_storage, completion_cli_command, component_active_version,
+    discard_resumable_apple_download, effective_doctor, engine_cli_command, fetch_runtime_options,
+    format_gigabytes, format_resumable_progress, format_signed_in_label, has_doctor_failure,
+    has_enough_disk_space, install_all_setup_completions, ios_download_arch_arg,
+    ios_runtime_cli_command, is_build_tools_ready, is_usbmuxd_ready, keyring_cli_command,
+    missing_core_install_items, pkexec_keyring_argv, pkexec_usbmuxd_argv,
+    poll_component_download_progress, resumable_download_fraction, resume_pane_for_state,
+    runtime_readiness_for_arch, scan_resumable_apple_downloads, shell_source_command,
+    usbmuxd_cli_command, xcode_readiness_state,
 };
 use crate::theme::cupertino::CupertinoTokens;
 use crate::theme::icons::AppIcon;
@@ -123,7 +124,7 @@ struct IosRuntimeRowView<'a> {
     short_label: &'a str,
     readiness: SimulatorRuntimeReadiness,
     has_space: bool,
-    is_27: bool,
+    arch: &'static str,
     phase: DownloadRowPhase<'a>,
 }
 /// Maximum width of the centered stepper column (responsive below this).
@@ -159,6 +160,10 @@ impl AppShellWindow {
         self.setup_ui.pending_confirm_delete = None;
         let paths = self.launch.paths.clone();
         let is_sandboxed = self.launch.is_ephemeral_sandbox;
+        let selection = (
+            self.setup_ui.selected_ios_runtime.clone(),
+            self.setup_ui.runtime_arch(),
+        );
         cx.spawn(async move |this, cx| {
             let (probe, partials) = cx
                 .background_executor()
@@ -169,6 +174,15 @@ impl AppShellWindow {
                 })
                 .await;
             drop(this.update(cx, |shell, cx| {
+                let mut probe = probe;
+                if shell.setup_ui.selected_ios_runtime != selection.0
+                    || shell.setup_ui.runtime_arch() != selection.1
+                {
+                    probe
+                        .configured_runtime
+                        .clone_from(&shell.setup_ui.host_probe.configured_runtime);
+                    probe.configured_arch = shell.setup_ui.host_probe.configured_arch;
+                }
                 shell.setup_ui.apply_host_probe(probe);
                 shell.setup_ui.resumable_downloads = partials;
                 shell.try_reconcile_startup(StartupSyncSignal::HostProbeArrived);
@@ -389,9 +403,55 @@ impl AppShellWindow {
         cx.notify();
     }
 
+    fn toggle_runtime_picker(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.is_apple_action_locked() || self.setup_ui.runtime_picker == RuntimePicker::Loading {
+            return;
+        }
+        self.setup_ui.runtime_picker = if self.setup_ui.runtime_picker == RuntimePicker::Open {
+            RuntimePicker::Closed
+        } else {
+            RuntimePicker::Open
+        };
+        cx.notify();
+        if self.setup_ui.runtime_picker == RuntimePicker::Closed
+            || !self.setup_ui.runtime_options.is_empty()
+        {
+            return;
+        }
+        self.setup_ui.runtime_picker = RuntimePicker::Loading;
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async { fetch_runtime_options() })
+                .await;
+            drop(this.update_in(cx, |shell, window, cx| {
+                shell.setup_ui.runtime_picker = RuntimePicker::Open;
+                if let Ok(options) = result
+                    && !options.is_empty()
+                {
+                    shell.setup_ui.runtime_options = options;
+                } else {
+                    shell.setup_ui.runtime_picker = RuntimePicker::Closed;
+                    Self::push_status_toast(
+                        window,
+                        cx,
+                        false,
+                        "iOS Runtime",
+                        String::from(
+                            "Apple’s catalog is unavailable. Check your connection and try again.",
+                        ),
+                    );
+                }
+                cx.notify();
+            }));
+        })
+        .detach();
+    }
+
     pub(super) fn select_ios_runtime(
         &mut self,
         version: &str,
+        arch: ArchFilter,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
@@ -399,8 +459,10 @@ impl AppShellWindow {
             return;
         }
         self.setup_ui.pending_confirm_delete = None;
-        match set_preferred_ios_runtime(&self.launch.paths, version) {
+        match set_preferred_ios_runtime(&self.launch.paths, version, arch) {
             Ok(normalized) => {
+                self.setup_ui.runtime_picker = RuntimePicker::Closed;
+                self.setup_ui.host_probe.configured_arch = Some(arch);
                 self.setup_ui.selected_ios_runtime.clone_from(&normalized);
                 self.setup_ui.host_probe.configured_runtime = Some(normalized);
                 self.setup_ui.resumable_downloads =
@@ -763,7 +825,7 @@ impl AppShellWindow {
             return;
         }
         let version = self.setup_ui.selected_ios_runtime.clone();
-        let arch = ios_download_arch_arg(&version, &self.setup_ui.host_probe.host_arch);
+        let arch = self.setup_ui.runtime_arch();
         let cancel = Arc::new(AtomicBool::new(false));
         self.setup_ui.active_apple_download = Some(ActiveAppleDownloadKind::IosRuntime);
         self.setup_ui.active_download_cancel = Some(Arc::clone(&cancel));
@@ -2878,17 +2940,22 @@ impl AppShellWindow {
             partial,
         );
         let view = IosRuntimeRowView {
-            short_label: display_ios_runtime_short(selected),
-            readiness: simulator_runtime_readiness(self.daemon_snapshot(), selected, is_macos),
+            short_label: selected,
+            readiness: runtime_readiness_for_arch(
+                self.daemon_snapshot(),
+                selected,
+                is_macos,
+                self.setup_ui.runtime_arch(),
+            ),
             has_space: self
                 .setup_ui
                 .download_has_space(ActiveAppleDownloadKind::IosRuntime),
-            is_27: selected.starts_with("27."),
+            arch: self.setup_ui.runtime_arch(),
             phase,
         };
 
         let label_col = self.render_ios_runtime_label_col(&view, drawer_open, tokens, cx);
-        let controls = Self::render_ios_runtime_controls(&view, is_macos, busy, tokens, cx);
+        let controls = self.render_ios_runtime_controls(&view, busy, tokens, cx);
 
         div()
             .flex()
@@ -2905,12 +2972,16 @@ impl AppShellWindow {
                     .child(label_col)
                     .child(controls),
             )
+            .when(
+                self.setup_ui.runtime_picker == RuntimePicker::Open && !busy,
+                |row| row.child(self.render_runtime_picker(tokens, cx)),
+            )
             .when_some(
                 self.render_partial_confirmation(ActiveAppleDownloadKind::IosRuntime, tokens, cx),
                 ParentElement::child,
             )
             .when(drawer_open, |this| {
-                let cmd = ios_runtime_cli_command(selected, &self.setup_ui.host_probe.host_arch);
+                let cmd = ios_runtime_cli_command(selected, view.arch);
                 this.child(div().pl(px(25.)).child(self.render_drawer_box(
                     CMD_SIMULATOR,
                     cmd,
@@ -2957,7 +3028,7 @@ impl AppShellWindow {
             format!(
                 "iOS {} · {}",
                 view.short_label,
-                ios_runtime_subcopy(probe.is_macos, &probe.host_arch, selected)
+                ios_runtime_subcopy(probe.is_macos, view.arch, selected)
             )
         };
         let (glyph_icon, glyph_color, icon_active) = match view.readiness {
@@ -3030,29 +3101,81 @@ impl AppShellWindow {
             )
     }
 
+    fn render_runtime_picker(
+        &self,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> impl IntoElement {
+        let mut list = div().flex().flex_col().gap_1();
+        for (index, option) in self.setup_ui.runtime_options.iter().enumerate() {
+            let mut row = div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_between()
+                .py_1()
+                .child(row_detail(format!("iOS {}", option.version), tokens));
+            let mut buttons = cupertino_segmented_bar(tokens);
+            for &arch in &option.arches {
+                let version = option.version.clone();
+                let active = version == self.setup_ui.selected_ios_runtime
+                    && arch.as_str() == self.setup_ui.runtime_arch();
+                let name = if arch == ArchFilter::All {
+                    "Any"
+                } else {
+                    arch.as_str()
+                };
+                let label = if option.recommended(&self.setup_ui.host_probe.host_arch, arch) {
+                    format!("{name} · Recommended")
+                } else {
+                    name.to_owned()
+                };
+                buttons = buttons.child(
+                    cupertino_segment_button((arch.as_str(), index), &label, active, tokens)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.select_ios_runtime(&version, arch, window, cx);
+                        })),
+                );
+            }
+            row = row.child(buttons);
+            list = list.child(row);
+        }
+        div()
+            .id("runtime-catalog")
+            .h(px(192.))
+            .overflow_y_scrollbar()
+            .child(list)
+    }
+
     fn render_ios_runtime_controls(
+        &self,
         view: &IosRuntimeRowView<'_>,
-        is_macos: bool,
         busy: bool,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
-        let switcher = cupertino_segmented_bar(tokens)
-            .child(
-                cupertino_segment_button("setup-ios-26", "26.5", !view.is_27, tokens).on_click(
-                    cx.listener(|this, _, window, cx| {
-                        this.select_ios_runtime(RECOMMENDED_IOS_RUNTIME_X86_64, window, cx);
-                    }),
-                ),
-            )
-            .child(
-                cupertino_segment_button("setup-ios-27", "27.x", view.is_27, tokens).on_click(
-                    cx.listener(|this, _, window, cx| {
-                        this.select_ios_runtime(RECOMMENDED_IOS_RUNTIME_ARM64, window, cx);
-                    }),
-                ),
-            );
-        let action_el = Self::render_ios_runtime_action_el(view, is_macos, busy, tokens, cx);
+        let loading = self.setup_ui.runtime_picker == RuntimePicker::Loading;
+        let label = if loading {
+            "Loading…"
+        } else if self.setup_ui.runtime_picker == RuntimePicker::Open {
+            "Close Catalog"
+        } else {
+            "Choose Runtime…"
+        };
+        let switcher = cupertino_button(
+            "runtime-picker",
+            CupertinoButtonLabel::Text(label),
+            CupertinoButtonVariant::Bordered,
+            CupertinoButtonSize::Medium,
+            busy || loading,
+            tokens,
+        )
+        .when(!busy && !loading, |button| {
+            button.on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_runtime_picker(window, cx);
+            }))
+        });
+        let action_el = Self::render_ios_runtime_action_el(view, busy, tokens, cx);
         div()
             .flex()
             .flex_none()
@@ -3064,19 +3187,17 @@ impl AppShellWindow {
 
     fn render_ios_runtime_action_el(
         view: &IosRuntimeRowView<'_>,
-        is_macos: bool,
         busy: bool,
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let can_download = view.has_space;
         if view.readiness != SimulatorRuntimeReadiness::NotInstalled {
-            let (label, color) =
-                if view.readiness == SimulatorRuntimeReadiness::Installed && is_macos {
-                    ("Ready", tokens.ok)
-                } else {
-                    ("Saved", tokens.accent)
-                };
+            let (label, color) = if view.readiness == SimulatorRuntimeReadiness::Installed {
+                ("Ready", tokens.ok)
+            } else {
+                ("Saved", tokens.accent)
+            };
             cupertino_pill(label, color, tokens).into_any_element()
         } else if view.phase.is_active() {
             cupertino_button(
@@ -3204,7 +3325,12 @@ impl AppShellWindow {
             tokens,
         )
         .on_click(cx.listener(|this, _, window, cx| {
-            this.select_ios_runtime(RECOMMENDED_IOS_RUNTIME_X86_64, window, cx);
+            this.select_ios_runtime(
+                RECOMMENDED_IOS_RUNTIME_X86_64,
+                ArchFilter::X86_64,
+                window,
+                cx,
+            );
         }))
         .into_any_element();
         let message = if self.setup_ui.host_probe.is_macos {
@@ -3231,8 +3357,12 @@ impl AppShellWindow {
             probe.snippets_present && (probe.is_macos || probe.configured_engine.is_some());
         let xcode_state = xcode_readiness_state(snap, probe.is_macos);
         let xcode_ok = xcode_state == XcodeReadiness::Configured;
-        let sim_readiness =
-            simulator_runtime_readiness(snap, &self.setup_ui.selected_ios_runtime, probe.is_macos);
+        let sim_readiness = runtime_readiness_for_arch(
+            snap,
+            &self.setup_ui.selected_ios_runtime,
+            probe.is_macos,
+            self.setup_ui.runtime_arch(),
+        );
 
         let core_detail = ready_core_detail(
             core_ok,
@@ -3701,6 +3831,12 @@ fn partial_delete_target(partial: &ResumableAppleDownload, selected: &str) -> Pe
 
 /// Platform-honest iOS runtime row subtitle avoiding Stage 3 execution claims on Linux.
 fn ios_runtime_subcopy(is_macos: bool, host_arch: &str, selected_runtime: &str) -> &'static str {
+    if host_arch == "all" {
+        return "Any architecture · Apple catalog";
+    }
+    if host_arch == "universal" {
+        return "Universal archive · Apple catalog";
+    }
     if !is_macos {
         return if ios_download_arch_arg(selected_runtime, host_arch) == "arm64" {
             "ARM64 archive · direct Apple CDN"

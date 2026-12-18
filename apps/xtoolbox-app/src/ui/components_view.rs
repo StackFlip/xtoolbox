@@ -1880,6 +1880,7 @@ mod tests {
             local_doctor: None,
             snippets_present: true,
             configured_engine: None,
+            configured_arch: None,
             configured_runtime: None,
             apple_status: crate::setup_flow::AppleSignInStatus::SignedOut,
             detected_shell: None,
