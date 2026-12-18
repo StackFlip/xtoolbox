@@ -43,13 +43,13 @@
       }
     },
     "xsim": {
-      "version": "0.1.0-preview.1",
+      "version": "0.1.0-preview.2",
       "status": "stable",
       "assets": {
         "linux-x86_64": {
-          "url": "https://github.com/StackFlip/xsim/releases/download/v0.1.0-preview.1/xsim-0.1.0-preview.1-linux-x86_64.tar.gz",
-          "sha256": "ea77479d28075de1e9fc73f82c374e91edcdc32865b5244cadb0476dec61c8c8",
-          "bytes": 10668134
+          "url": "https://github.com/StackFlip/xsim/releases/download/v0.1.0-preview.2/xsim-0.1.0-preview.2-linux-x86_64.tar.gz",
+          "sha256": "f56203875ee678cac253250ed8046876490999861d0f19a055863e41886e1bd6",
+          "bytes": 10834225
         }
       },
       "oci": {
@@ -58,34 +58,34 @@
         "digest": "sha256:3efcc442935787a286f5a3bd55e50afb93ec65b58cd560c3436e141e78efd4a1",
         "image_id": "416e71a0526a5e74a5223f6e33353da4a4376af31ac2b864754d299267bcd822",
         "platform": "linux/amd64",
-        "gpl_source_url": "https://github.com/StackFlip/xsim/releases/download/v0.1.0-preview.1/xsim-gpl-source-v1-dev.tar.zst",
+        "gpl_source_url": "https://github.com/StackFlip/xsim/releases/download/v0.1.0-preview.2/xsim-gpl-source-v1-dev.tar.zst",
         "gpl_source_sha256": "205c0595148e60179945f8d2847cf519838491a3c910745c739adf494325ff37",
         "gpl_source_bytes": 36757999
       }
     },
     "xdev": {
-      "version": "0.1.0-preview.1",
+      "version": "0.1.0-preview.2",
       "status": "stable",
       "assets": {
         "linux-x86_64": {
-          "url": "https://github.com/StackFlip/xdev/releases/download/v0.1.0-preview.1/xdev-linux-x86_64.tar.gz",
-          "sha256": "7110b49665bb9aa4afe47cc2da999e06ae7e25b7093f3026b1f407d0ae478565",
-          "bytes": 3346770
+          "url": "https://github.com/StackFlip/xdev/releases/download/v0.1.0-preview.2/xdev-linux-x86_64.tar.gz",
+          "sha256": "8f577453f91e0b71bab4b79234c5978dbce025f588e068e8f685e6ae4f2d6dfb",
+          "bytes": 3498734
         },
         "linux-aarch64": {
-          "url": "https://github.com/StackFlip/xdev/releases/download/v0.1.0-preview.1/xdev-linux-aarch64.tar.gz",
-          "sha256": "f9bba867a814dbf4e65d53a62b443f3c12e389fdd4c7e0336926f2bee583ab50",
-          "bytes": 3060274
+          "url": "https://github.com/StackFlip/xdev/releases/download/v0.1.0-preview.2/xdev-linux-aarch64.tar.gz",
+          "sha256": "4bcf03941489f25eda936956b0838968af899876947febafd5dfb81e59c552e6",
+          "bytes": 3198418
         },
         "macos-x86_64": {
-          "url": "https://github.com/StackFlip/xdev/releases/download/v0.1.0-preview.1/xdev-macos-x86_64.tar.gz",
-          "sha256": "22cc972329a7991c9f71a0ce7babcf8a32bba5ff1baa9a1a82544e9b8c0764ee",
-          "bytes": 3164445
+          "url": "https://github.com/StackFlip/xdev/releases/download/v0.1.0-preview.2/xdev-macos-x86_64.tar.gz",
+          "sha256": "b44adc6d1c66fb88fe8869cf2c54ee89e0bd1c3379c4c76e1e9ac4bd4c91df14",
+          "bytes": 3306757
         },
         "macos-aarch64": {
-          "url": "https://github.com/StackFlip/xdev/releases/download/v0.1.0-preview.1/xdev-macos-aarch64.tar.gz",
-          "sha256": "bc66143f1ac79ac36d8aae4a557580d22fa9ed642962e88814d1ce90f08c7876",
-          "bytes": 2826317
+          "url": "https://github.com/StackFlip/xdev/releases/download/v0.1.0-preview.2/xdev-macos-aarch64.tar.gz",
+          "sha256": "2cd6c6af88dcb5c3ca7e8ec706665482082c9718e60806d2ba839a6462e5b150",
+          "bytes": 2954290
         }
       }
     }
