@@ -75,9 +75,9 @@ const DOWNLOAD_DIR_SCAN_MAX: usize = 64;
 /// Minimum free space required before enabling the `Xcode.xip` download
 /// (archive + `2 GiB` safety floor).
 pub const XCODE_DOWNLOAD_REQUIRED_BYTES: u64 = 5 * 1024 * 1024 * 1024;
-/// Minimum free space required before enabling the iOS Simulator Runtime
-/// download (`MOBILE_ASSET_DISK_FLOOR_BYTES`).
-pub const IOS_RUNTIME_DOWNLOAD_REQUIRED_BYTES: u64 = MOBILE_ASSET_DISK_FLOOR_BYTES;
+/// Before Pallas resolution, estimate 10 GiB each for transport and DMG.
+/// The CLI checks the actual selected sizes and remaining space again.
+pub const IOS_RUNTIME_DOWNLOAD_REQUIRED_BYTES: u64 = MOBILE_ASSET_DISK_FLOOR_BYTES + 20 * GIB_BYTES;
 const COMBINED_DOWNLOAD_REQUIRED_BYTES: u64 =
     XCODE_DOWNLOAD_REQUIRED_BYTES.saturating_add(IOS_RUNTIME_DOWNLOAD_REQUIRED_BYTES);
 /// Maximum number of sanitized terminal lines retained for the collapsible Install Output drawer.
@@ -579,7 +579,7 @@ impl SetupHostProbe {
 /// Disk headroom tier for Apple downloads on `Setup -> Apple Development`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppleStorageTier {
-    /// Enough free space for both `Xcode.xip` (`>= 5 GiB`) and iOS runtimes (`>= 20 GiB`).
+    /// Enough free space for both `Xcode.xip` (`>= 5 GiB`) and iOS runtimes (`>= 40 GiB`).
     Ready,
     /// Enough free space for `Xcode.xip` (`>= 5 GiB`) but below the combined budget.
     XcodeOnly,
@@ -614,7 +614,7 @@ pub const fn has_enough_disk_space(stats: Option<DiskSpaceStats>, required_bytes
     }
 }
 
-/// Classifies disk headroom against the Xcode (`5 GiB`) and iOS Simulator (`20 GiB`) floors.
+/// Classifies disk headroom against the Xcode (`5 GiB`) and iOS Simulator (`40 GiB`) floors.
 #[must_use]
 pub const fn classify_apple_storage(stats: Option<DiskSpaceStats>) -> AppleStorageTier {
     let Some(value) = stats else {
@@ -878,7 +878,7 @@ fn parse_resumable_chunk_file(dir_name: &str, state_path: &Path) -> Option<Resum
         ResumableDownloadKind::XcodeXip
     } else if Path::new(&lower_name)
         .extension()
-        .is_some_and(|ext| ext == "dmg")
+        .is_some_and(|ext| ext == "dmg" || ext == "aar")
     {
         ResumableDownloadKind::IosSimulatorDmg
     } else {
@@ -957,7 +957,9 @@ fn infer_download_version_and_arch(
 fn extract_tokens_version_and_arch(raw_name: &str) -> (Option<String>, Option<String>) {
     let stem = raw_name
         .strip_suffix(".dmg")
+        .or_else(|| raw_name.strip_suffix(".aar"))
         .or_else(|| raw_name.strip_suffix(".xip"))
+        .or_else(|| raw_name.strip_suffix(".AAR"))
         .or_else(|| raw_name.strip_suffix(".DMG"))
         .or_else(|| raw_name.strip_suffix(".XIP"))
         .unwrap_or(raw_name);
@@ -1401,11 +1403,21 @@ impl SetupUiState {
                 DEFAULT_DISK_SPACE_FLOOR_BYTES,
                 self.resumable_downloads.xcode_partial(),
             ),
-            ActiveAppleDownloadKind::IosRuntime => (
-                IOS_RUNTIME_DOWNLOAD_REQUIRED_BYTES,
-                IOS_RUNTIME_DOWNLOAD_REQUIRED_BYTES,
-                self.selected_simulator_partial(),
-            ),
+            ActiveAppleDownloadKind::IosRuntime => {
+                let partial = self.selected_simulator_partial();
+                let unpacked = partial
+                    .filter(|item| {
+                        Path::new(&item.filename)
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("aar"))
+                    })
+                    .map_or(0, |item| item.total_bytes);
+                (
+                    IOS_RUNTIME_DOWNLOAD_REQUIRED_BYTES,
+                    MOBILE_ASSET_DISK_FLOOR_BYTES.saturating_add(unpacked),
+                    partial,
+                )
+            }
         };
         apple_download_has_enough_space(self.host_probe.disk_space, required, floor, partial)
     }
@@ -2709,46 +2721,27 @@ mod tests {
 
     #[test]
     fn apple_storage_thresholds_fraction_and_formatting_behave_deterministically() {
+        use AppleStorageTier::{Low, Ready, XcodeOnly};
         assert!(has_enough_disk_space(
             None,
             IOS_RUNTIME_DOWNLOAD_REQUIRED_BYTES
         ));
-        assert_eq!(classify_apple_storage(None), AppleStorageTier::Ready);
+        assert_eq!(classify_apple_storage(None), Ready);
         assert_eq!(
             format_gigabytes(XCODE_DOWNLOAD_REQUIRED_BYTES - 1),
             "4.9 GB"
         );
 
         let cases = [
-            (
-                0_u64,
-                AppleStorageTier::Low,
-                false,
-                false,
-                "0.0 GB",
-                0.0_f32,
-            ),
-            (31, AppleStorageTier::Low, false, false, "3.1 GB", 0.124),
-            (50, AppleStorageTier::XcodeOnly, true, false, "5.0 GB", 0.2),
-            (
-                120,
-                AppleStorageTier::XcodeOnly,
-                true,
-                false,
-                "12.0 GB",
-                0.48,
-            ),
-            (200, AppleStorageTier::XcodeOnly, true, true, "20.0 GB", 0.8),
-            (
-                249,
-                AppleStorageTier::XcodeOnly,
-                true,
-                true,
-                "24.9 GB",
-                0.996,
-            ),
-            (250, AppleStorageTier::Ready, true, true, "25.0 GB", 1.0),
-            (5_000, AppleStorageTier::Ready, true, true, "500.0 GB", 1.0),
+            (0_u64, Low, false, false, "0.0 GB", 0.0_f32),
+            (31, Low, false, false, "3.1 GB", 3.1 / 45.0),
+            (50, XcodeOnly, true, false, "5.0 GB", 5.0 / 45.0),
+            (120, XcodeOnly, true, false, "12.0 GB", 12.0 / 45.0),
+            (200, XcodeOnly, true, false, "20.0 GB", 20.0 / 45.0),
+            (399, XcodeOnly, true, false, "39.9 GB", 39.9 / 45.0),
+            (400, XcodeOnly, true, true, "40.0 GB", 40.0 / 45.0),
+            (450, Ready, true, true, "45.0 GB", 1.0),
+            (5_000, Ready, true, true, "500.0 GB", 1.0),
         ];
         for (tenths, tier, xcode_ok, sim_ok, text, frac) in cases {
             let stats = DiskSpaceStats {
@@ -2852,11 +2845,11 @@ mod tests {
         for (fp, name, expected_bytes, completed_bytes) in [
             (
                 fp_26_5,
-                "iOS_26.5_x86_64.dmg",
+                "iOS_26.5_x86_64.aar",
                 10 * GIB_BYTES,
                 8 * GIB_BYTES,
             ),
-            (fp_27_0, "iOS_27.0_arm64.dmg", 12 * GIB_BYTES, GIB_BYTES),
+            (fp_27_0, "iOS_27.0_arm64.dmg", 14 * GIB_BYTES, GIB_BYTES),
         ] {
             let dir = paths.downloads_dir().join(fp);
             fs::create_dir_all(&dir).unwrap();
@@ -2889,7 +2882,7 @@ mod tests {
                 }
             });
         state.host_probe.disk_space = Some(DiskSpaceStats {
-            available_bytes: 5 * GIB_BYTES + IOS_RUNTIME_DOWNLOAD_REQUIRED_BYTES,
+            available_bytes: 12 * GIB_BYTES + MOBILE_ASSET_DISK_FLOOR_BYTES,
             total_bytes: 100 * GIB_BYTES,
         });
 
@@ -2907,7 +2900,7 @@ mod tests {
         assert_eq!(selected_27_0.fingerprint, fp_27_0);
         assert!(!state.download_has_space(ActiveAppleDownloadKind::IosRuntime));
 
-        // Unstarted runtime version (26.4) must show NO partial and require full 20 GiB headroom.
+        // Unstarted runtime version (26.4) must show NO partial and require full 40 GiB headroom.
         state.selected_ios_runtime = String::from("26.4");
         assert!(state.selected_simulator_partial().is_none());
         state.host_probe.disk_space = Some(DiskSpaceStats {

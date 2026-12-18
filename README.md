@@ -61,7 +61,9 @@ including creating your first simulator device.
 In the desktop app, open **Xcode & Runtimes** and select **Choose Runtime…** to load
 Apple’s public iOS catalog. Choose a version and architecture. The picker recommends
 26.5 on x86_64 and 27.x on arm64. **Any** means the catalog omits architecture metadata.
-The Toolbox accepts simulator DMGs. If Apple supplies a build only as AppleArchive,
+The Toolbox accepts direct DMGs and extracts a single runtime DMG from supported
+Pallas AppleArchives. Allow about 40 GiB free for the archive, extracted DMG and
+20 GiB reserve. For other formats,
 import a matching DMG with `xtoolbox apple import <path>`.
 
 **Choose Storage Folder…** selects an existing directory. The Toolbox creates an

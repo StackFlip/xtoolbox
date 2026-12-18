@@ -4241,7 +4241,7 @@ const fn apple_storage_meta(
         AppleStorageTier::Low => (
             "Low Space",
             tokens.err,
-            "Xcode needs 5.0 GB free and iOS Simulator needs 20.0 GB free. Free space, then click Refresh.",
+            "Xcode needs 5.0 GB free and iOS Simulator needs about 40.0 GB free. Free space, then click Refresh.",
         ),
     }
 }
