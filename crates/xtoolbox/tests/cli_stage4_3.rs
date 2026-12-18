@@ -75,7 +75,11 @@ mod stage4_3_cli_tests {
                exit 2\n\
              fi\n\
              printf '%s\\n' \"$*\" >> '{}'\n\
-             if [ \"$1\" = simctl ] && [ \"$2\" = list ]; then\n\
+             if [ \"$*\" = 'simctl list devicetypes --json' ]; then\n\
+               printf '{{\"devicetypes\":[{{\"identifier\":\"com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro\",\"name\":\"iPhone 16 Pro\"}},{{\"identifier\":\"com.apple.CoreSimulator.SimDeviceType.iPad-mini-A17-Pro\",\"name\":\"iPad mini\"}}]}}\\n'\n\
+             elif [ \"$1\" = simctl ] && [ \"$2\" = create ]; then\n\
+               printf 'U-NEW\\n'\n\
+             elif [ \"$1\" = simctl ] && [ \"$2\" = list ]; then\n\
                printf '{{\"devices\":{{\"iOS\":[{{\"udid\":\"U1\",\"name\":\"Phone\",\"state\":\"Booted\",\"isAvailable\":true}}]}}}}\\n'\n\
              elif [ \"$1\" = \"simctl\" ] && [ \"$2\" = \"clone\" ]; then\n\
                printf 'U-CLONE-99\\n'\n\
@@ -155,14 +159,29 @@ mod stage4_3_cli_tests {
             String::from_utf8_lossy(&all.stderr)
         );
         let all_json: serde_json::Value = serde_json::from_slice(&all.stdout).unwrap();
-        assert_eq!(all_json["count"], 48);
-        assert_eq!(all_json["commands"].as_array().unwrap().len(), 48);
+        assert_eq!(all_json["count"], 49);
+        assert_eq!(all_json["commands"].as_array().unwrap().len(), 49);
 
         let mcp = run_cli(&home, &["schema", "--format", "mcp", "--json"]);
         assert!(mcp.status.success());
         let mcp_json: serde_json::Value = serde_json::from_slice(&mcp.stdout).unwrap();
         assert_eq!(mcp_json["format"], "mcp");
-        assert_eq!(mcp_json["tools"].as_array().unwrap().len(), 48);
+        assert_eq!(mcp_json["tools"].as_array().unwrap().len(), 49);
+
+        let tools = mcp_json["tools"].as_array().unwrap();
+        let discovery = tools
+            .iter()
+            .find(|t| t["name"] == "xtoolbox_sim_list_devicetypes")
+            .unwrap();
+        assert_eq!(discovery["annotations"]["readOnlyHint"], true);
+        let create = tools
+            .iter()
+            .find(|t| t["name"] == "xtoolbox_sim_create")
+            .unwrap();
+        assert_eq!(
+            create["inputSchema"]["required"],
+            serde_json::json!(["name"])
+        );
 
         let plan = mcp_json["tools"]
             .as_array()
@@ -253,6 +272,70 @@ mod stage4_3_cli_tests {
 
     #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
+    fn mcp_discovers_models_and_creates_with_optional_operands() {
+        use serde_json::{Value, json};
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("tb");
+        let log = dir.path().join("sim.log");
+        seed_mock_xsim(&resolve_home_paths(&home), &log);
+        let mut child = isolated_bin(&home)
+            .args(["mcp", "--max-requests", "5"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let tablet = "com.apple.CoreSimulator.SimDeviceType.iPad-mini-A17-Pro";
+        let default = "com.apple.CoreSimulator.SimDeviceType.iPhone-17e";
+        let runtime = "com.apple.CoreSimulator.SimRuntime.iOS-26-5";
+        let mut stdin = child.stdin.take().unwrap();
+        for (id, (name, arguments)) in [
+            ("xtoolbox_sim_list_devicetypes", json!({})),
+            (
+                "xtoolbox_sim_create",
+                json!({"name":"Test Tablet","device_type":tablet,"runtime":runtime}),
+            ),
+            ("xtoolbox_sim_create", json!({"name":"Phone"})),
+            (
+                "xtoolbox_sim_create",
+                json!({"name":"Tablet","device_type":tablet}),
+            ),
+            (
+                "xtoolbox_sim_create",
+                json!({"name":"Pinned","runtime":runtime}),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let request = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+            writeln!(stdin, "{request}").unwrap();
+        }
+        drop(stdin);
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let frames: Vec<Value> = std::str::from_utf8(&output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<Value>(line).unwrap()["result"]["structuredContent"].clone()
+            })
+            .collect();
+        assert_eq!(frames.len(), 5);
+        assert_eq!(frames[0]["devicetypes"][1]["identifier"], tablet);
+        assert_eq!(frames[1]["udid"], "U-NEW");
+        assert_eq!(frames[1]["runtime"], runtime);
+        assert_eq!(frames[2]["device_type"], default);
+        assert!(frames[2]["runtime"].is_null());
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            format!(
+                "simctl list devicetypes --json\nsimctl create Test Tablet {tablet} {runtime}\nsimctl create Phone {default}\nsimctl create Tablet {tablet}\nsimctl create Pinned {default} {runtime}\n"
+            )
+        );
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
     fn cli_stage4_3_mcp_serves_stdio_ndjson_with_mock_xsim() {
         let dir = TempDir::new().unwrap();
         let home = dir.path().join("tb");
@@ -302,7 +385,7 @@ mod stage4_3_cli_tests {
             .collect();
         assert_eq!(frames.len(), 5);
         let tools = frames[1]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 48);
+        assert_eq!(tools.len(), 49);
         for tool in tools {
             for hint in [
                 "readOnlyHint",
@@ -392,7 +475,7 @@ mod stage4_3_cli_tests {
                 "GET /api/schema?format=rpc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n"
             ),
         );
-        assert!(schema.contains("\"count\":48"));
+        assert!(schema.contains("\"count\":49"));
 
         let rpc_body =
             r#"{"id":1,"method":"sim.getenv","params":{"device":"U1","variable":"APP_ENV"}}"#;

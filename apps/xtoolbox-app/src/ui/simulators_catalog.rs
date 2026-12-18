@@ -28,9 +28,7 @@ use crate::ui::simulators_view::{
 /// Maximum UTF-8 byte length accepted for a newly created simulator name.
 pub(crate) const SIM_NAME_LEN_MAX: usize = 128;
 
-/// Default `CoreSimulator` device type identifier selected in the creator form.
-pub(crate) const DEFAULT_SIM_DEVICE_TYPE_ID: &str =
-    "com.apple.CoreSimulator.SimDeviceType.iPhone-17e";
+pub(crate) use xtoolbox_core::rpc::DEFAULT_SIM_DEVICE_TYPE_ID;
 
 /// Maximum standby pool slot rows rendered before displaying a truncation note.
 pub(crate) const POOL_SLOTS_DISPLAY_MAX: usize = 20;
@@ -339,7 +337,10 @@ impl CreatorDeviceFamily {
     }
 }
 
-fn curated_fallback_device_models() -> Vec<SimDeviceTypeInfo> {
+fn fallback_device_models(discovered: &[SimDeviceTypeInfo]) -> Vec<SimDeviceTypeInfo> {
+    if !discovered.is_empty() {
+        return discovered.to_vec();
+    }
     CURATED_FALLBACK_DEVICE_TYPE_IDS
         .iter()
         .map(|id| SimDeviceTypeInfo::from_identifier(id))
@@ -363,6 +364,7 @@ fn deduplicate_device_models<'a>(
 #[must_use]
 pub(crate) fn resolve_creator_device_models(
     runtimes: &[SimRuntimeSummary],
+    discovered: &[SimDeviceTypeInfo],
     selected_runtime_id: Option<&str>,
 ) -> Vec<SimDeviceTypeInfo> {
     let ios = creator_ios_runtimes(runtimes);
@@ -371,16 +373,19 @@ pub(crate) fn resolve_creator_device_models(
             return Vec::new();
         };
         if rt.supported_device_types.is_empty() {
-            return curated_fallback_device_models();
+            return fallback_device_models(discovered);
         }
         return deduplicate_device_models(rt.supported_device_types.iter());
+    }
+    if !discovered.is_empty() && ios.iter().any(|rt| rt.supported_device_types.is_empty()) {
+        return discovered.to_vec();
     }
     let union = deduplicate_device_models(
         ios.into_iter()
             .flat_map(|rt| rt.supported_device_types.iter()),
     );
     if union.is_empty() {
-        curated_fallback_device_models()
+        fallback_device_models(discovered)
     } else {
         union
     }
@@ -396,8 +401,12 @@ pub(crate) const CREATOR_MODELS_FALLBACK_CAPTION: &str = "Showing standard iPhon
 #[must_use]
 pub(crate) fn uses_curated_fallback_models(
     runtimes: &[SimRuntimeSummary],
+    discovered: &[SimDeviceTypeInfo],
     selected_runtime_id: Option<&str>,
 ) -> bool {
+    if !discovered.is_empty() {
+        return false;
+    }
     let ios = creator_ios_runtimes(runtimes);
     if let Some(rt_id) = selected_runtime_id {
         return ios
@@ -413,9 +422,10 @@ pub(crate) fn uses_curated_fallback_models(
 #[must_use]
 pub(crate) fn creator_device_models_caption(
     runtimes: &[SimRuntimeSummary],
+    discovered: &[SimDeviceTypeInfo],
     selected_runtime_id: Option<&str>,
 ) -> &'static str {
-    if uses_curated_fallback_models(runtimes, selected_runtime_id) {
+    if uses_curated_fallback_models(runtimes, discovered, selected_runtime_id) {
         CREATOR_MODELS_FALLBACK_CAPTION
     } else {
         CREATOR_MODELS_CAPTION
@@ -1099,31 +1109,32 @@ mod tests {
             true,
         )];
         assert_eq!(
-            creator_device_models_caption(&reported, None),
+            creator_device_models_caption(&reported, &[], None),
             "Device models"
         );
         assert_eq!(
-            creator_device_models_caption(&bare, None),
+            creator_device_models_caption(&bare, &[], None),
             "Showing standard iPhone and iPad models"
         );
         assert_eq!(
-            creator_device_models_caption(&[], None),
+            creator_device_models_caption(&[], &[], None),
             CREATOR_MODELS_FALLBACK_CAPTION
         );
         assert_eq!(
             creator_device_models_caption(
                 &bare,
+                &[],
                 Some("com.apple.CoreSimulator.SimRuntime.iOS-18-4")
             ),
             CREATOR_MODELS_FALLBACK_CAPTION
         );
         assert_eq!(
-            creator_device_models_caption(&bare, Some("missing")),
+            creator_device_models_caption(&bare, &[], Some("missing")),
             CREATOR_MODELS_CAPTION,
             "a missing runtime yields no models, not the standard set"
         );
-        assert!(uses_curated_fallback_models(&[], None));
-        assert!(!uses_curated_fallback_models(&reported, None));
+        assert!(uses_curated_fallback_models(&[], &[], None));
+        assert!(!uses_curated_fallback_models(&reported, &[], None));
         for caption in [CREATOR_MODELS_CAPTION, CREATOR_MODELS_FALLBACK_CAPTION] {
             assert!(!caption.contains("CoreSimulator"));
         }
@@ -1256,6 +1267,7 @@ mod tests {
         ];
         let explicit = resolve_creator_device_models(
             &runtimes,
+            &[],
             Some("com.apple.CoreSimulator.SimRuntime.iOS-26-5"),
         );
         assert_eq!(explicit.len(), 1);
@@ -1263,6 +1275,7 @@ mod tests {
 
         let fallback = resolve_creator_device_models(
             &runtimes,
+            &[],
             Some("com.apple.CoreSimulator.SimRuntime.iOS-18-4"),
         );
         assert_eq!(fallback.len(), 3);
@@ -1271,12 +1284,13 @@ mod tests {
         assert_eq!(
             resolve_creator_device_models(
                 &runtimes,
+                &[],
                 Some("com.apple.CoreSimulator.SimRuntime.iOS-17-5"),
             ),
             Vec::new()
         );
         assert_eq!(
-            resolve_creator_device_models(&runtimes, Some("unknown-runtime")),
+            resolve_creator_device_models(&runtimes, &[], Some("unknown-runtime")),
             Vec::new()
         );
     }
@@ -1303,7 +1317,7 @@ mod tests {
                 true,
             ),
         ];
-        let union = resolve_creator_device_models(&runtimes, None);
+        let union = resolve_creator_device_models(&runtimes, &[], None);
         let ids: Vec<&str> = union.iter().map(|m| m.identifier.as_str()).collect();
         assert_eq!(
             ids,
@@ -1320,8 +1334,39 @@ mod tests {
             &[],
             true,
         )];
-        let fallback = resolve_creator_device_models(&empty_types, None);
+        let fallback = resolve_creator_device_models(&empty_types, &[], None);
         assert_eq!(fallback.len(), 3);
+    }
+
+    #[test]
+    fn discovered_models_replace_presets_but_respect_runtime_restrictions() {
+        let phone =
+            SimDeviceTypeInfo::from_identifier("com.apple.CoreSimulator.SimDeviceType.iPhone-15");
+        let tablet = SimDeviceTypeInfo::from_identifier(
+            "com.apple.CoreSimulator.SimDeviceType.iPad-mini-A17-Pro",
+        );
+        let models = vec![phone.clone(), tablet];
+        let runtimes = vec![
+            ios_rt("limited", "18.4", &[&phone.identifier], true),
+            ios_rt("open", "26.5", &[], true),
+        ];
+        assert_eq!(resolve_creator_device_models(&[], &models, None), models);
+        assert_eq!(
+            resolve_creator_device_models(&runtimes, &models, Some("open")),
+            models
+        );
+        assert_eq!(
+            resolve_creator_device_models(&runtimes, &models, Some("limited")),
+            [phone]
+        );
+        assert_eq!(
+            resolve_creator_device_models(&runtimes, &models, Some("missing")),
+            Vec::new()
+        );
+        assert_eq!(
+            creator_device_models_caption(&runtimes, &models, Some("open")),
+            CREATOR_MODELS_CAPTION
+        );
     }
 
     #[test]
@@ -1492,7 +1537,7 @@ mod tests {
             Vec::<&SimDeviceSummary>::new()
         );
 
-        let fallback = resolve_creator_device_models(&[], None);
+        let fallback = resolve_creator_device_models(&[], &[], None);
         assert_eq!(fallback.len(), 3);
         assert_eq!(fallback[0].identifier, DEFAULT_SIM_DEVICE_TYPE_ID);
         assert_eq!(CreatorDeviceFamily::All.label(), "All");

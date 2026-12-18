@@ -36,6 +36,9 @@ use crate::{CoreError, PRODUCT_NAME, TOOLBOX_VERSION};
 /// Line-delimited JSON RPC wire protocol version.
 pub const RPC_PROTOCOL_VERSION: u32 = 1;
 
+/// Device type used by the desktop creator and by name-only RPC requests.
+pub const DEFAULT_SIM_DEVICE_TYPE_ID: &str = "com.apple.CoreSimulator.SimDeviceType.iPhone-17e";
+
 /// Maximum accepted single-line JSON request size (64 KiB).
 pub const RPC_REQUEST_BYTES_MAX: usize = 65_536;
 
@@ -947,6 +950,22 @@ fn optional_u64_range_param(
         ));
     }
     Ok(Some(num))
+}
+
+pub(crate) fn list_device_types(
+    paths: &ToolboxPaths,
+) -> Result<serde_json::Value, (&'static str, String)> {
+    let value = run_simctl_json(paths, &["list", "devicetypes", "--json"])?;
+    if !value
+        .get("devicetypes")
+        .is_some_and(serde_json::Value::is_array)
+    {
+        return Err((
+            "internal_error",
+            String::from("simctl returned no device type list"),
+        ));
+    }
+    Ok(value)
 }
 
 fn run_simctl_json(
@@ -2555,6 +2574,10 @@ mod tests {
             ("components.update", json!({"component":null})),
             ("components.update_check", json!([])),
             ("sim.create", json!({"name":"-n","device_type":"Phone"})),
+            ("sim.create", json!({"name":"Phone","device_type":"--help"})),
+            ("sim.create", json!({"name":"Phone","device_type":null})),
+            ("sim.create", json!({"name":"Phone","runtime":"-v"})),
+            ("sim.list_devicetypes", json!({"unexpected":true})),
             ("sim.delete", json!({"device":" --all"})),
             ("sim.erase", json!({"device":"U1\t"})),
             (

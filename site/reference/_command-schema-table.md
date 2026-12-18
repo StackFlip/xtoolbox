@@ -1,7 +1,7 @@
 <!-- Auto-generated from `xtoolbox schema --format all --json`. Do not edit by hand. -->
 <!-- Regenerate with: `pnpm --dir site run sync:schema` -->
 
-The unified `COMMAND_TABLE` (schema version `1`) currently defines **48 typed commands** shared identically across `xtoolbox schema`, `STATE/rpc.sock`, `xtoolbox mcp`, `xtoolbox hub`, and `xtoolbox-app`. Required parameters are marked with `*`.
+The unified `COMMAND_TABLE` (schema version `1`) currently defines **49 typed commands** shared identically across `xtoolbox schema`, `STATE/rpc.sock`, `xtoolbox mcp`, `xtoolbox hub`, and `xtoolbox-app`. Required parameters are marked with `*`.
 
 ### Toolbox (8)
 
@@ -47,13 +47,14 @@ The unified `COMMAND_TABLE` (schema version `1`) currently defines **48 typed co
 | `apple.import` | `xtoolbox_apple_import` | `xtoolbox apple import <path> --json` | Mutating | `kind` (xcode_xip\|simulator_runtime_dmg), `move_source` (boolean), `path*` (string), `version` (string) | Import a local Apple Artifact by copy or explicit move. |
 | `apple.remove` | `xtoolbox_apple_remove` | `xtoolbox apple remove <sha256> --json` | Destructive | `sha256*` (string) | Remove an unreferenced Apple Artifact by full SHA-256. |
 
-### Simulator (21)
+### Simulator (22)
 
 | ID / RPC Method | MCP Tool | CLI Equivalent | Mode | Parameters | Summary |
 | --- | --- | --- | --- | --- | --- |
 | `runtimes.list` | `xtoolbox_runtimes_list` | `xtoolbox rpc runtimes.list --json` | Read-only | - | Discover prepared iOS simulator runtimes under DATA/runtimes. |
 | `sim.devices` | `xtoolbox_sim_devices` | `xtoolbox simctl list devices --json` | Read-only | `available_only` (boolean) | List simulator devices via managed simctl in Apple list --json format. |
 | `sim.runtimes` | `xtoolbox_sim_runtimes` | `xtoolbox simctl list runtimes --json` | Read-only | - | List simulator runtimes via managed simctl in Apple list --json format. |
+| `sim.list_devicetypes` | `xtoolbox_sim_list_devicetypes` | `xtoolbox simctl list devicetypes --json` | Read-only | - | List simulator device types and identifiers for sim.create. |
 | `sim.boot` | `xtoolbox_sim_boot` | `xtoolbox simctl boot <device>` | Mutating | `device*` (string), `fresh` (boolean) | Boot a simulator device via managed simctl. |
 | `sim.standby` | `xtoolbox_sim_standby` | `xtoolbox simctl standby <device>` | Mutating | `device*` (string) | Freeze a booted simulator into warm standby. |
 | `sim.prewarm` | `xtoolbox_sim_prewarm` | `xtoolbox simctl prewarm <device>` | Mutating | `device*` (string) | Boot and freeze a simulator directly into warm standby. |
@@ -66,7 +67,7 @@ The unified `COMMAND_TABLE` (schema version `1`) currently defines **48 typed co
 | `sim.listapps` | `xtoolbox_sim_listapps` | `xtoolbox simctl listapps <device>` | Read-only | `device*` (string) | List installed applications on a simulator device. |
 | `sim.getenv` | `xtoolbox_sim_getenv` | `xtoolbox simctl getenv <device> <variable>` | Read-only | `device*` (string), `variable*` (string) | Read an environment variable from a simulator device. |
 | `sim.keychain` | `xtoolbox_sim_keychain` | `xtoolbox simctl keychain <device> <action> [<cert_path>]` | Destructive | `action*` (add-root-cert\|add-cert\|reset), `cert_path` (string), `device*` (string) | Add a public certificate or reset the simulator device keychain. |
-| `sim.create` | `xtoolbox_sim_create` | `xtoolbox simctl create <name> <device_type> [runtime]` | Mutating | `device_type*` (string), `name*` (string), `runtime` (string) | Create a simulator device. |
+| `sim.create` | `xtoolbox_sim_create` | `xtoolbox simctl create <name> <device_type> [runtime]` | Mutating | `device_type` (string), `name*` (string), `runtime` (string) | Create a simulator device. |
 | `sim.delete` | `xtoolbox_sim_delete` | `xtoolbox simctl delete <device>` | Destructive | `device*` (string) | Delete a simulator device and its data. |
 | `sim.erase` | `xtoolbox_sim_erase` | `xtoolbox simctl erase <device>` | Destructive | `device*` (string) | Erase all contents and settings on a simulator device. |
 | `sim.run` | `xtoolbox_sim_run` | `xtoolbox run --app <app_path> [--device <sel>] --json` | Mutating | `app_path*` (string), `device` (string), `dry_run` (boolean), `open_url` (string), `screenshot_path` (string), `terminate_existing` (boolean) | Install and launch an app on a simulator or preview the steps. |

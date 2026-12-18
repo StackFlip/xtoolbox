@@ -117,7 +117,7 @@ pub struct DaemonShellSnapshot {
     pub native_sim_runtimes_error: Option<String>,
 }
 
-/// Supported `CoreSimulator` device type descriptor parsed from `sim.runtimes`.
+/// Supported `CoreSimulator` device type descriptor from the runtime or device type list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SimDeviceTypeInfo {
     /// Apple `CoreSimulator` device type identifier (for example `com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro`).
@@ -349,6 +349,8 @@ pub struct SimSnapshotPayload {
     pub devices: Vec<SimDeviceSummary>,
     /// Available/installed simulator runtimes from `sim.runtimes`.
     pub runtimes: Vec<SimRuntimeSummary>,
+    /// Discovered iPhone and iPad models for runtimes without a support list.
+    pub device_types: Vec<SimDeviceTypeInfo>,
     /// Non-fatal error when `sim.runtimes` failed while `sim.devices` succeeded.
     pub runtimes_error: Option<String>,
     /// Standby pool summary or unavailability status (`None` on macOS).
@@ -1999,7 +2001,23 @@ impl DaemonClient {
         self.call_typed("sim.pool.status", json!({}))
     }
 
-    /// Fetches devices, runtimes, and (on non-macOS hosts) standby pool status over `STATE/rpc.sock`.
+    /// Lists iPhone and iPad models from `simctl list devicetypes --json`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates socket and RPC failures.
+    pub fn sim_list_devicetypes(&self) -> Result<Vec<SimDeviceTypeInfo>, CoreError> {
+        let value = self.call_json("sim.list_devicetypes", json!({}))?;
+        let mut models = parse_device_types(value.get("devicetypes"));
+        models.retain(|model| {
+            model.product_family.as_deref().is_some_and(|family| {
+                family.eq_ignore_ascii_case("iPhone") || family.eq_ignore_ascii_case("iPad")
+            })
+        });
+        Ok(models)
+    }
+
+    /// Fetches devices, runtimes, models, and (on non-macOS hosts) standby pool status over `STATE/rpc.sock`.
     ///
     /// # Errors
     ///
@@ -2016,6 +2034,8 @@ impl DaemonClient {
                 Some(format_sim_error_for_user(&SimErrorContext::Runtimes, &err)),
             ),
         };
+        // Older daemons can still populate the picker from runtime support lists.
+        let device_types = self.sim_list_devicetypes().unwrap_or_default();
         let pool = if is_macos {
             None
         } else {
@@ -2030,6 +2050,7 @@ impl DaemonClient {
         Ok(SimSnapshotPayload {
             devices,
             runtimes,
+            device_types,
             runtimes_error,
             pool,
         })
@@ -2747,11 +2768,8 @@ pub fn parse_simctl_runtimes_json(value: &serde_json::Value) -> Vec<SimRuntimeSu
     out
 }
 
-fn parse_supported_device_types(item: &serde_json::Value) -> Vec<SimDeviceTypeInfo> {
-    let Some(items) = item
-        .get("supportedDeviceTypes")
-        .and_then(serde_json::Value::as_array)
-    else {
+fn parse_device_types(value: Option<&serde_json::Value>) -> Vec<SimDeviceTypeInfo> {
+    let Some(items) = value.and_then(serde_json::Value::as_array) else {
         return Vec::new();
     };
     let mut out = Vec::with_capacity(items.len());
@@ -2760,7 +2778,9 @@ fn parse_supported_device_types(item: &serde_json::Value) -> Vec<SimDeviceTypeIn
         let Some(identifier) = non_empty_str(dt.get("identifier")) else {
             continue;
         };
-        if !seen.insert(identifier.to_owned()) {
+        if validate_sim_operand(identifier, "device_type").is_err()
+            || !seen.insert(identifier.to_owned())
+        {
             continue;
         }
         let name = non_empty_str(dt.get("name"))
@@ -2788,7 +2808,7 @@ fn parse_runtime_item(item: &serde_json::Value) -> Option<SimRuntimeSummary> {
     )
     .map(str::to_owned);
     let platform = non_empty_str(item.get("platform")).map(str::to_owned);
-    let supported_device_types = parse_supported_device_types(item);
+    let supported_device_types = parse_device_types(item.get("supportedDeviceTypes"));
     let available = item
         .get("isAvailable")
         .and_then(serde_json::Value::as_bool)
@@ -5093,6 +5113,51 @@ mod tests {
             }
             recorded
         })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_discovers_distinct_ios_models_for_creation_over_rpc() {
+        let dir = TempDir::new().unwrap();
+        let sock = dir.path().join("rpc.sock");
+        let tablet = "com.apple.CoreSimulator.SimDeviceType.iPad-mini-A17-Pro";
+        let phone = "com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro";
+        let runtime = "com.apple.CoreSimulator.SimRuntime.iOS-26-5";
+        let server = spawn_mock_sim_rpc_server(
+            &sock,
+            vec![
+                json!({"devices":{}}),
+                json!({"runtimes":[{"identifier":runtime, "name":"iOS 26.5"}]}),
+                json!({"devicetypes":[
+                    {"identifier":phone},
+                    {"identifier":tablet,"name":"iPad mini","productFamily":"iPad"},
+                    {"identifier":tablet},
+                    {"identifier":"--invalid","productFamily":"iPhone"},
+                    {"identifier":"com.apple.CoreSimulator.SimDeviceType.Apple-TV-4K"},
+                    {"name":"No identifier"}
+                ]}),
+                json!({"name":"Tablet","device_type":tablet,"runtime":runtime,"udid":"U1"}),
+            ],
+        );
+        let client = DaemonClient::new(sock);
+        let snapshot = client.fetch_simulators_snapshot(true).unwrap();
+        assert_eq!(snapshot.device_types.len(), 2);
+        assert_eq!(snapshot.device_types[0].name, "iPhone 16 Pro");
+        let model = &snapshot.device_types[1];
+        assert_eq!(model.name, "iPad mini");
+        let created = client
+            .sim_create("Tablet", &model.identifier, Some(runtime))
+            .unwrap();
+        assert_eq!(created.udid, "U1");
+        let calls = server.join().unwrap();
+        assert_eq!(calls[2], (String::from("sim.list_devicetypes"), json!({})));
+        assert_eq!(
+            calls[3],
+            (
+                String::from("sim.create"),
+                json!({"name":"Tablet","device_type":tablet,"runtime":runtime})
+            )
+        );
     }
 
     #[cfg(unix)]

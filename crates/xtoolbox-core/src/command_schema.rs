@@ -939,6 +939,27 @@ pub const COMMAND_TABLE: &[CommandDescriptor] = &[
         ),
     },
     CommandDescriptor {
+        id: "sim.list_devicetypes",
+        cli_command: "xtoolbox simctl list devicetypes --json",
+        rpc_method: "sim.list_devicetypes",
+        mcp_tool: "xtoolbox_sim_list_devicetypes",
+        category: CommandCategory::Simulator,
+        summary: "List simulator device types and identifiers for sim.create.",
+        read_only: true,
+        destructive: false,
+        params_schema: empty_params("No input parameters required."),
+        returns_schema: open_return(
+            "Apple simctl list devicetypes --json payload.",
+            &[SchemaProperty {
+                name: "devicetypes",
+                field_type: SchemaFieldType::Array,
+                description: "Available simulator device types.",
+                required: true,
+                enum_values: &[],
+            }],
+        ),
+    },
+    CommandDescriptor {
         id: "sim.boot",
         cli_command: "xtoolbox simctl boot <device>",
         rpc_method: "sim.boot",
@@ -1379,8 +1400,14 @@ pub const COMMAND_TABLE: &[CommandDescriptor] = &[
             "Create a simulator device.",
             &[
                 req_str("name", "Device name."),
-                req_str("device_type", "Simulator device type."),
-                opt_str("runtime", "Simulator runtime."),
+                opt_str(
+                    "device_type",
+                    "Identifier from sim.list_devicetypes. Defaults to iPhone 17e.",
+                ),
+                opt_str(
+                    "runtime",
+                    "Identifier from sim.runtimes. Omit to let simctl choose.",
+                ),
             ],
         ),
         returns_schema: open_return(
@@ -1765,7 +1792,7 @@ mod tests {
 
     use super::*;
 
-    const REQUIRED_IDS: [&str; 48] = [
+    const REQUIRED_IDS: [&str; 49] = [
         "ping",
         "schema.list",
         "status",
@@ -1780,6 +1807,7 @@ mod tests {
         "apple.list",
         "sim.devices",
         "sim.runtimes",
+        "sim.list_devicetypes",
         "sim.boot",
         "sim.standby",
         "sim.prewarm",

@@ -93,9 +93,9 @@ pnpm --dir site run build
 pnpm --dir site run preview
 ```
 
-### Keeping the 48-Command Schema Table in Sync
+### Keeping the 49-Command Schema Table in Sync
 
-The unified 48-command table in `site/reference/_command-schema-table.md` is generated directly from `xtoolbox schema --format all --json` and committed so Cloudflare Pages builds without Cargo. After editing `crates/xtoolbox-core/src/command_schema.rs`, refresh or verify it locally:
+The unified 49-command table in `site/reference/_command-schema-table.md` is generated directly from `xtoolbox schema --format all --json` and committed so Cloudflare Pages builds without Cargo. After editing `crates/xtoolbox-core/src/command_schema.rs`, refresh or verify it locally:
 
 ```sh
 # Regenerate site/reference/_command-schema-table.md

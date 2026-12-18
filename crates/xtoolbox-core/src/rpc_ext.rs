@@ -197,6 +197,7 @@ pub(crate) fn dispatch(paths: &ToolboxPaths, method: &str, params: &Value) -> Re
         "components.install" | "components.update" | "sim.run" => {
             run_toolbox(&mut toolbox_command(paths, method, params)?)
         }
+        "sim.list_devicetypes" => crate::rpc::list_device_types(paths),
         "sim.create" => create(paths, params),
         "sim.delete" | "sim.erase" | "sim.screenshot" => sim_action(paths, method, params),
         "sim.viewer" => viewer(paths, require_str_param(params, "device")?),
@@ -363,7 +364,8 @@ fn run_args(params: &Value) -> Result<Vec<&str>, Failure> {
 
 fn create(paths: &ToolboxPaths, params: &Value) -> Reply {
     let name = require_str_param(params, "name")?;
-    let device_type = require_str_param(params, "device_type")?;
+    let device_type =
+        string(params, "device_type").unwrap_or(crate::rpc::DEFAULT_SIM_DEVICE_TYPE_ID);
     let runtime = string(params, "runtime");
     let mut args = vec!["create", name, device_type];
     args.extend(runtime);

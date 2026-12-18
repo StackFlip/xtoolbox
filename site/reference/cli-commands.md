@@ -1,6 +1,6 @@
 ---
 title: CLI & Schema Reference
-description: Complete command reference for xtoolbox wrapped tools, all 25 management commands, and the unified 48-command RPC/MCP/Hub schema.
+description: Complete command reference for xtoolbox wrapped tools, all 25 management commands, and the unified 49-command RPC/MCP/Hub schema.
 ---
 
 # CLI & Schema Reference
@@ -99,7 +99,7 @@ Prefixed by default (`xtoolbox <tool> [ARGS...]`). `xtoolbox`, `xdev`, and `xsim
 
 ---
 
-## Unified 48-Command Schema (RPC, MCP & Hub) {#unified-48-command-schema-rpc-mcp-hub}
+## Unified 49-Command Schema (RPC, MCP & Hub) {#unified-49-command-schema-rpc-mcp-hub}
 
 This table is generated directly from `xtoolbox schema --format all --json` (verify sync with `pnpm --dir site run check:schema`).
 

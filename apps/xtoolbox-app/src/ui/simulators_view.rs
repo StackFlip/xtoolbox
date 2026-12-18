@@ -20,8 +20,8 @@ use xtoolbox_core::runner::SimDeviceSummary;
 use xtoolbox_core::xsim::ContainerEngine;
 
 use crate::daemon::{
-    DaemonClient, DaemonConnectionState, DaemonShellSnapshot, SimErrorContext, SimKeychainAction,
-    SimPoolState, SimRuntimeSummary, format_sim_error_for_user, is_ios_runtime,
+    DaemonClient, DaemonConnectionState, DaemonShellSnapshot, SimDeviceTypeInfo, SimErrorContext,
+    SimKeychainAction, SimPoolState, SimRuntimeSummary, format_sim_error_for_user, is_ios_runtime,
     validate_artifact_path, validate_cert_path,
 };
 use crate::setup_flow::should_show_resume_setup_banner;
@@ -162,6 +162,7 @@ pub(crate) struct SimulatorsUiState {
     pub(super) refreshing: bool,
     pub(super) devices: Vec<SimDeviceSummary>,
     pub(super) runtimes: Vec<SimRuntimeSummary>,
+    pub(super) device_types: Vec<SimDeviceTypeInfo>,
     pub(super) runtimes_error: Option<String>,
     pub(super) pool: Option<SimPoolState>,
     pub(super) busy_action: Option<ActiveSimAction>,
@@ -184,6 +185,14 @@ pub(crate) struct SimulatorsUiState {
 }
 
 impl SimulatorsUiState {
+    fn creator_models(&self) -> Vec<SimDeviceTypeInfo> {
+        resolve_creator_device_models(
+            &self.runtimes,
+            &self.device_types,
+            self.selected_runtime_id.as_deref(),
+        )
+    }
+
     /// Initializes simulator inputs and idle list state inside `AppShellWindow`.
     pub(super) fn new(window: &mut Window, cx: &mut Context<'_, AppShellWindow>) -> Self {
         let search_input = cx
@@ -201,6 +210,7 @@ impl SimulatorsUiState {
             refreshing: false,
             devices: Vec::new(),
             runtimes: Vec::new(),
+            device_types: Vec::new(),
             runtimes_error: None,
             pool: None,
             busy_action: None,
@@ -230,6 +240,7 @@ impl SimulatorsUiState {
         self.load_state = SimulatorsLoadState::Idle;
         self.devices.clear();
         self.runtimes.clear();
+        self.device_types.clear();
         self.runtimes_error = None;
         self.pool = None;
         self.pending_confirm = None;
@@ -331,6 +342,7 @@ impl AppShellWindow {
             Ok(snapshot) => {
                 self.sim_ui.devices = snapshot.devices;
                 self.sim_ui.runtimes = snapshot.runtimes;
+                self.sim_ui.device_types = snapshot.device_types;
                 self.sim_ui.runtimes_error = snapshot.runtimes_error;
                 self.sim_ui.pool = snapshot.pool;
                 self.sim_ui.load_state = SimulatorsLoadState::Ready;
@@ -351,6 +363,7 @@ impl AppShellWindow {
                 let _ = self.reconcile_sim_interactions_with_filter(search_query);
                 reconcile_creator_after_refresh(
                     &self.sim_ui.runtimes,
+                    &self.sim_ui.device_types,
                     self.sim_ui.create_open,
                     &mut self.sim_ui.selected_runtime_id,
                     &mut self.sim_ui.creator_family,
@@ -360,6 +373,7 @@ impl AppShellWindow {
             Err(err) => {
                 self.sim_ui.devices.clear();
                 self.sim_ui.runtimes.clear();
+                self.sim_ui.device_types.clear();
                 self.sim_ui.runtimes_error = None;
                 self.sim_ui.pool = None;
                 self.sim_ui.pending_confirm = None;
@@ -557,10 +571,7 @@ impl AppShellWindow {
         if !self.sim_ui.create_open || self.sim_ui.is_locked() {
             return;
         }
-        let models = resolve_creator_device_models(
-            &self.sim_ui.runtimes,
-            self.sim_ui.selected_runtime_id.as_deref(),
-        );
+        let models = self.sim_ui.creator_models();
         let Some(selected_model) =
             resolve_selected_creator_model(&models, &self.sim_ui.selected_device_type_id).cloned()
         else {
@@ -1404,6 +1415,7 @@ impl AppShellWindow {
     fn sync_creator_preset_to_runtime(&mut self) {
         sync_creator_selection(
             &self.sim_ui.runtimes,
+            &self.sim_ui.device_types,
             self.sim_ui.selected_runtime_id.as_deref(),
             &mut self.sim_ui.creator_family,
             &mut self.sim_ui.selected_device_type_id,
@@ -1727,7 +1739,7 @@ impl AppShellWindow {
         let available_ios = creator_ios_runtimes(&self.sim_ui.runtimes);
         let selected_runtime_missing =
             selected_rt.is_some_and(|id| !available_ios.iter().any(|rt| rt.identifier == id));
-        let models = resolve_creator_device_models(&self.sim_ui.runtimes, selected_rt);
+        let models = self.sim_ui.creator_models();
         let can_create =
             resolve_selected_creator_model(&models, &self.sim_ui.selected_device_type_id).is_some();
         let device_bar = render_dynamic_device_model_picker(
@@ -1754,7 +1766,11 @@ impl AppShellWindow {
             ))
             .child(cupertino_settings_row(
                 "Device model",
-                creator_device_models_caption(&self.sim_ui.runtimes, selected_rt),
+                creator_device_models_caption(
+                    &self.sim_ui.runtimes,
+                    &self.sim_ui.device_types,
+                    selected_rt,
+                ),
                 device_bar.into_any_element(),
                 true,
                 tokens,
@@ -3362,6 +3378,7 @@ pub(crate) fn creator_ios_runtimes(runtimes: &[SimRuntimeSummary]) -> Vec<&SimRu
 /// creation remains safely disabled with a recovery notice instead of silently switching OS.
 pub(crate) fn reconcile_creator_after_refresh(
     runtimes: &[SimRuntimeSummary],
+    discovered: &[SimDeviceTypeInfo],
     create_open: bool,
     selected_runtime_id: &mut Option<String>,
     creator_family: &mut CreatorDeviceFamily,
@@ -3377,6 +3394,7 @@ pub(crate) fn reconcile_creator_after_refresh(
     }
     sync_creator_selection(
         runtimes,
+        discovered,
         selected_runtime_id.as_deref(),
         creator_family,
         selected_device_type_id,
@@ -3386,11 +3404,12 @@ pub(crate) fn reconcile_creator_after_refresh(
 /// Synchronizes creator family and selected device model against available runtime models.
 pub(crate) fn sync_creator_selection(
     runtimes: &[SimRuntimeSummary],
+    discovered: &[SimDeviceTypeInfo],
     selected_runtime_id: Option<&str>,
     creator_family: &mut CreatorDeviceFamily,
     selected_device_type_id: &mut String,
 ) {
-    let models = resolve_creator_device_models(runtimes, selected_runtime_id);
+    let models = resolve_creator_device_models(runtimes, discovered, selected_runtime_id);
     let families = available_creator_families(&models);
     if !families.contains(creator_family) {
         *creator_family = CreatorDeviceFamily::All;
@@ -3917,7 +3936,7 @@ mod tests {
             version: String::from("17.5"),
             build_version: None,
             platform: Some(String::from("iOS")),
-            supported_device_types: vec![crate::daemon::SimDeviceTypeInfo::from_identifier(
+            supported_device_types: vec![SimDeviceTypeInfo::from_identifier(
                 "com.apple.CoreSimulator.SimDeviceType.iPhone-15",
             )],
             available: true,
@@ -3926,6 +3945,7 @@ mod tests {
         let mut selected = String::from(DEFAULT_SIM_DEVICE_TYPE_ID);
         sync_creator_selection(
             &runtimes,
+            &[],
             Some("com.apple.CoreSimulator.SimRuntime.iOS-17-5"),
             &mut family,
             &mut selected,
@@ -3933,7 +3953,7 @@ mod tests {
         assert_eq!(family, CreatorDeviceFamily::All);
         assert_eq!(selected, "com.apple.CoreSimulator.SimDeviceType.iPhone-15");
 
-        let unknown_models = resolve_creator_device_models(&runtimes, Some("unknown-rt"));
+        let unknown_models = resolve_creator_device_models(&runtimes, &[], Some("unknown-rt"));
         assert_eq!(unknown_models, Vec::new());
         assert!(resolve_selected_creator_model(&unknown_models, &selected).is_none());
     }
@@ -3946,7 +3966,7 @@ mod tests {
             version: String::from("26.5"),
             build_version: None,
             platform: Some(String::from("iOS")),
-            supported_device_types: vec![crate::daemon::SimDeviceTypeInfo::from_identifier(
+            supported_device_types: vec![SimDeviceTypeInfo::from_identifier(
                 DEFAULT_SIM_DEVICE_TYPE_ID,
             )],
             available: true,
@@ -3957,6 +3977,7 @@ mod tests {
 
         reconcile_creator_after_refresh(
             &runtimes,
+            &[],
             true,
             &mut selected_rt,
             &mut family,
@@ -3967,12 +3988,13 @@ mod tests {
             Some("com.apple.CoreSimulator.SimRuntime.iOS-17-5")
         );
         assert_eq!(
-            resolve_creator_device_models(&runtimes, selected_rt.as_deref()),
+            resolve_creator_device_models(&runtimes, &[], selected_rt.as_deref()),
             Vec::new()
         );
 
         reconcile_creator_after_refresh(
             &runtimes,
+            &[],
             false,
             &mut selected_rt,
             &mut family,
@@ -3980,7 +4002,7 @@ mod tests {
         );
         assert_eq!(selected_rt, None);
         assert_ne!(
-            resolve_creator_device_models(&runtimes, selected_rt.as_deref()),
+            resolve_creator_device_models(&runtimes, &[], selected_rt.as_deref()),
             Vec::new()
         );
     }

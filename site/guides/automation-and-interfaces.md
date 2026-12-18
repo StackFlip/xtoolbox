@@ -1,18 +1,18 @@
 ---
 title: Automation & Interfaces
-description: Automate xtoolbox via its unified 48-command schema, local 0600 RPC daemon, stdio MCP server, loopback Browser Hub, GPUI Desktop client, and PearCode.
+description: Automate xtoolbox via its unified 49-command schema, local 0600 RPC daemon, stdio MCP server, loopback Browser Hub, GPUI Desktop client, and PearCode.
 ---
 
 # Automation & Interfaces
 
-`xtoolbox` exposes one declarative 48-command schema across five surfaces (CLI, local Unix socket RPC, stdio MCP, loopback Browser Hub, and the GPUI Desktop client) with zero duplicated business logic.
+`xtoolbox` exposes one declarative 49-command schema across five surfaces (CLI, local Unix socket RPC, stdio MCP, loopback Browser Hub, and the GPUI Desktop client) with zero duplicated business logic.
 
 ## Schema Discovery (`xtoolbox schema`)
 
 Export the complete typed command catalog (names, CLI equivalents, RPC methods, MCP tool names, JSON Schema inputs/outputs, and safety annotations):
 
 ```sh
-# Human-readable summary of all 48 commands
+# Human-readable summary of all 49 commands
 xtoolbox schema
 
 # Project for specific surfaces as JSON
@@ -25,7 +25,7 @@ xtoolbox schema --format all --json
 xtoolbox schema --category simulator --format mcp --json
 ```
 
-See the full auto-synced 48-command table in the [CLI & Schema Reference](/reference/cli-commands#unified-48-command-schema-rpc-mcp-hub).
+See the full auto-synced 49-command table in the [CLI & Schema Reference](/reference/cli-commands#unified-49-command-schema-rpc-mcp-hub).
 
 ## Local RPC Daemon (`xtoolbox serve` & `xtoolbox rpc`)
 
@@ -39,7 +39,7 @@ xtoolbox serve
 xtoolbox serve --socket /tmp/xtoolbox.sock --max-requests 10 --json
 ```
 
-Call any of the 48 RPC methods from the CLI with `xtoolbox rpc`:
+Call any of the 49 RPC methods from the CLI with `xtoolbox rpc`:
 
 ```sh
 xtoolbox rpc ping
@@ -49,9 +49,19 @@ xtoolbox rpc sim.boot --params '{"device":"iPhone 16 Pro"}'
 xtoolbox rpc shutdown
 ```
 
+To choose a simulator model, use the identifiers returned by these calls.
+
+```sh
+xtoolbox rpc sim.list_devicetypes --json
+xtoolbox rpc sim.runtimes --json
+xtoolbox rpc sim.create --params '{"name":"QA Phone","device_type":"com.apple.CoreSimulator.SimDeviceType.iPhone-16-Pro","runtime":"com.apple.CoreSimulator.SimRuntime.iOS-26-5"}'
+```
+
+Only `name` is required. Omitting `device_type` selects iPhone 17e. Omitting `runtime` lets `simctl` choose a compatible runtime. The same parameters work with the `xtoolbox_sim_create` MCP tool.
+
 ## Model Context Protocol (`xtoolbox mcp`)
 
-Run `xtoolbox mcp` to expose all 48 typed tools over stdio JSON-RPC 2.0 using **MCP `2025-03-26`** annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`):
+Run `xtoolbox mcp` to expose all 49 typed tools over stdio JSON-RPC 2.0 using **MCP `2025-03-26`** annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`):
 
 ```sh
 # Print ready-to-paste MCP client configuration
@@ -89,7 +99,7 @@ xtoolbox hub
 2. **Onboarding & USB:** Linux container engine selection, PolicyKit plan preview, and USB/`usbmuxd` readiness.
 3. **Apple Store & Upload Preflight:** Keyring availability, Apple Artifact Store inventory, and local IPA preflight checks.
 4. **Simulators & Pool:** Prepared iOS runtimes, device lifecycle controls, warm standby, and Stage G pool leases.
-5. **RPC & MCP Explorer:** Search all 48 commands and invoke them live through `POST /api/rpc` or Streamable HTTP `POST /mcp` (`tools/call`).
+5. **RPC & MCP Explorer:** Search all 49 commands and invoke them live through `POST /api/rpc` or Streamable HTTP `POST /mcp` (`tools/call`).
 
 ### HTTP Routes & Security Controls
 

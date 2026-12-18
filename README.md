@@ -84,7 +84,7 @@ line from the configuration.
 | **`xtool` and Swift** | The managed build toolchain. Swift is installed in isolation, and each version is pinned by the signed Manifest. |
 | **`xtoolbox-app`** (optional) | A GPUI desktop app over the same local RPC as the CLI. Distributed separately, so GUI dependencies stay out of the static binary. |
 
-Beyond the CLI, one 48-command schema also drives a local RPC daemon, an MCP server
+Beyond the CLI, one 49-command schema also drives a local RPC daemon, an MCP server
 (`xtoolbox mcp`), and the loopback Browser Hub (`xtoolbox hub`).
 
 ## Key Principles
