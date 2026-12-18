@@ -714,6 +714,8 @@ fn parse_single_pallas_asset(
             _ => "any",
         };
         filename = format!("{}_{arch}.dmg", filename.trim_end_matches(".dmg"));
+        safe_filename(&filename, ".dmg")
+            .ok_or_else(|| catalog_error("invalid architecture-qualified runtime filename"))?;
     }
 
     Ok(ResolvedMobileAsset {
@@ -1755,6 +1757,23 @@ mod tests {
             .to_string();
         assert!(err.contains("AppleArchive"));
         assert!(!err.contains("never-print-this"));
+    }
+
+    #[test]
+    fn archive_filename_checks_the_final_architecture_suffix() {
+        let mut item = serde_json::json!({
+            "SimulatorVersion":"26.5", "url":"https://updates.cdn-apple.com/runtime.aar",
+            "ArchiveDecryptionKey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "_DownloadSize":100, "Architectures":["arm64"],
+            "_Measurement-SHA256":"ERERERERERERERERERERERERERERERERERERERERERE="
+        });
+        let build_len = 240 - "iOS_26.5__arm64.dmg".len();
+        item["Build"] = Json::String("A".repeat(build_len));
+        let asset = parse_single_pallas_asset(&item, "test", "iOS", false).unwrap();
+        assert_eq!(asset.filename.len(), 240);
+        assert!(asset.filename.ends_with("_arm64.dmg"));
+        item["Build"] = Json::String("A".repeat(build_len + 1));
+        assert!(parse_single_pallas_asset(&item, "test", "iOS", false).is_err());
     }
 
     #[test]

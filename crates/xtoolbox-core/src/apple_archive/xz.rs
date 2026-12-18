@@ -94,7 +94,9 @@ fn chunks(input: &mut &[u8], size: usize, out: &mut Vec<u8>) -> io::Result<()> {
             check((control == 1) == out.is_empty())?;
             check(count <= size.saturating_sub(out.len()))?;
             out.extend_from_slice(take(input, count)?);
-            reset = true;
+            if control == 1 {
+                reset = true;
+            }
             continue;
         }
         // Each PBZX chunk starts a fresh dictionary. Mid-block dictionary
@@ -315,4 +317,35 @@ fn reference(out: &[u8], distance: usize) -> io::Result<u8> {
     out.get(out.len().checked_sub(distance).ok_or_else(invalid)?)
         .copied()
         .ok_or_else(invalid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uncompressed_continuation_preserves_literal_probabilities() {
+        // The first zero literal trains the high bit in context zero. The
+        // second range code encodes 0x80 only with that trained probability.
+        let stream = [
+            0xe0, 0, 0, 0, 5, 0x5d, 0, 0, 0, 0, 0, 0, 2, 0, 0, 1, 0x80, 0, 0, 0, 5, 0, 0x41, 0xff,
+            0xfb, 0xe0, 0, 0,
+        ];
+        let mut out = Vec::new();
+        chunks(&mut stream.as_slice(), 3, &mut out).unwrap();
+        assert_eq!(out, [0, 1, 0x80]);
+    }
+
+    #[test]
+    fn dictionary_reset_requires_new_properties_and_model() {
+        let reset = [1, 0, 0, 42];
+        let continuation = [0x80, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0];
+        let fresh = [0xc0, 0, 0, 0, 5, 0x5d, 0, 0, 0, 0, 0, 0, 0];
+        let bad = [reset.as_slice(), &continuation].concat();
+        assert!(chunks(&mut bad.as_slice(), 2, &mut Vec::new()).is_err());
+        let good = [reset.as_slice(), &fresh].concat();
+        let mut out = Vec::new();
+        chunks(&mut good.as_slice(), 2, &mut out).unwrap();
+        assert_eq!(out, [42, 0]);
+    }
 }

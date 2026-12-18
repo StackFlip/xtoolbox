@@ -122,7 +122,7 @@ fn unpack(planes: Planes, bytes: &mut [u8]) {
 fn schedule(key: &[u8; 32]) -> Zeroizing<[Planes; 15]> {
     let mut rounds = Zeroizing::new([[0; 8]; 15]);
     let mut halves = Zeroizing::new(*key);
-    let mut previous = [0u8; 4];
+    let mut previous = Zeroizing::new([0u8; 4]);
     let mut rcon = 1u8;
     for (round, planes) in rounds.iter_mut().enumerate() {
         let (left, right) = halves.split_at_mut(16);
@@ -131,22 +131,23 @@ fn schedule(key: &[u8; 32]) -> Zeroizing<[Planes; 15]> {
             if round % 2 == 0 {
                 previous.rotate_left(1);
             }
-            let sub = substitute(pack(&previous));
+            let sub = substitute(pack(previous.as_slice()));
             previous.fill(0);
-            unpack(sub, &mut previous);
+            unpack(sub, previous.as_mut_slice());
             if round % 2 == 0 {
-                previous[0] ^= rcon;
+                let [first, ..] = &mut *previous;
+                *first ^= rcon;
                 rcon <<= 1;
             }
             for word in half.as_chunks_mut::<4>().0 {
-                for (dst, src) in word.iter_mut().zip(previous) {
+                for (dst, src) in word.iter_mut().zip(previous.iter()) {
                     *dst ^= src;
                 }
-                previous = *word;
+                *previous = *word;
             }
         }
         if let Some(last) = half.last_chunk::<4>() {
-            previous = *last;
+            *previous = *last;
         }
         *planes = pack(half).map(|word| word * 0x0001_0001_0001_0001);
     }

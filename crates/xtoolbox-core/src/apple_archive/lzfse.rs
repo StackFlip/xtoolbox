@@ -93,6 +93,12 @@ struct Header {
     frequencies: [u16; 360],
 }
 
+fn padding(input: &mut &[u8]) -> io::Result<usize> {
+    let bits = i32::from_le_bytes(read(input)?);
+    check((-7..=0).contains(&bits))?;
+    Ok(bits.unsigned_abs() as usize)
+}
+
 fn unpacked(input: &mut &[u8]) -> io::Result<Header> {
     let total = number(input)?;
     let literals = number(input)? as usize;
@@ -100,12 +106,12 @@ fn unpacked(input: &mut &[u8]) -> io::Result<Header> {
     let literal_bytes = number(input)?;
     let match_bytes = number(input)?;
     check(literal_bytes.checked_add(match_bytes) == Some(total))?;
-    let literal_pad = i32::from_le_bytes(read(&mut *input)?).unsigned_abs() as usize;
+    let literal_pad = padding(input)?;
     let mut lanes = [0; 4];
     for state in &mut lanes {
         *state = usize::from(u16::from_le_bytes(read(&mut *input)?));
     }
-    let match_pad = i32::from_le_bytes(read(&mut *input)?).unsigned_abs() as usize;
+    let match_pad = padding(input)?;
     let mut states = [0; 3];
     for state in &mut states {
         *state = usize::from(u16::from_le_bytes(read(&mut *input)?));
@@ -281,4 +287,23 @@ fn fse(input: &mut &[u8], out: &mut Vec<u8>, end: usize, v2: bool) -> io::Result
         emit(out, end, take(&mut bytes, num)?, distance, count)?;
     }
     check(bytes.len() < 4)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unpacked_bit_counts_are_signed_padding_in_both_streams() {
+        for offset in [20, 32] {
+            for bits in [i32::MIN, -8, -7, 0, 1, 7, i32::MAX] {
+                let mut header = [0; 764];
+                header[offset..offset + 4].copy_from_slice(&bits.to_le_bytes());
+                assert_eq!(
+                    unpacked(&mut header.as_slice()).is_ok(),
+                    (-7..=0).contains(&bits)
+                );
+            }
+        }
+    }
 }
