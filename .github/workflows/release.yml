@@ -163,6 +163,7 @@ jobs:
     name: Build (${{ matrix.target }})
     needs: prepare
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -171,7 +172,7 @@ jobs:
             os: blacksmith-8vcpu-ubuntu-2404
             asset_key: linux-x86_64
           - target: aarch64-unknown-linux-musl
-            os: blacksmith-4vcpu-ubuntu-2404-arm
+            os: blacksmith-8vcpu-ubuntu-2404-arm
             asset_key: linux-aarch64
           - target: x86_64-apple-darwin
             os: blacksmith-6vcpu-macos-latest
@@ -196,6 +197,11 @@ jobs:
         with:
           toolchain: "1.100.1"
           targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-cli-${{ matrix.asset_key }}
 
       - name: Ensure Rosetta 2 for x86_64 macOS verification
         if: matrix.target == 'x86_64-apple-darwin'
@@ -230,19 +236,20 @@ jobs:
     name: Build desktop (${{ matrix.target }})
     needs: prepare
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
           # webkit2gtk 0.18 / soup2 0.2 bind webkit2gtk-4.0 (dropped in Ubuntu 24.04).
           - target: x86_64-unknown-linux-gnu
-            os: blacksmith-4vcpu-ubuntu-2204
+            os: blacksmith-8vcpu-ubuntu-2204
             asset_key: linux-x86_64
             installer_ext: AppImage
             appimagetool_arch: x86_64
             appimagetool_sha256: ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
           - target: aarch64-unknown-linux-gnu
-            os: blacksmith-4vcpu-ubuntu-2204-arm
+            os: blacksmith-8vcpu-ubuntu-2204-arm
             asset_key: linux-aarch64
             installer_ext: AppImage
             appimagetool_arch: aarch64
@@ -312,6 +319,12 @@ jobs:
         with:
           toolchain: "1.100.1"
           targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-desktop-${{ matrix.asset_key }}-${{ hashFiles('apps/xtoolbox-apple-auth/Cargo.lock') }}
+          workspaces: apps/xtoolbox-app -> target
 
       - name: Ensure Rosetta 2 for x86_64 macOS verification
         if: matrix.target == 'x86_64-apple-darwin'

@@ -15,6 +15,7 @@ jobs:
   check:
     name: Check & Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -30,6 +31,17 @@ jobs:
         with:
           toolchain: "1.100.1"
           components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-${{ runner.os }}
+          workspaces: |
+            . -> target
+            spikes/asc-upload-spike -> target
+            tools/xtoolbox-release -> target
+            apps/xtoolbox-app -> target
+            apps/xtoolbox-apple-auth -> target
 
       - name: Workspace fmt, check, clippy, test, and rustdoc
         run: |
@@ -109,6 +121,7 @@ jobs:
     # in favor of webkit2gtk-4.1; check the Linux helper on Ubuntu 22.04 until upgraded.
     name: Check apps/xtoolbox-apple-auth (Linux)
     runs-on: blacksmith-4vcpu-ubuntu-2204
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -130,6 +143,12 @@ jobs:
           toolchain: "1.100.1"
           components: rustfmt, clippy
 
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-apple-auth-linux
+          workspaces: apps/xtoolbox-apple-auth -> target
+
       - name: Check apps/xtoolbox-apple-auth
         working-directory: apps/xtoolbox-apple-auth
         run: |
@@ -142,6 +161,7 @@ jobs:
   musl-static:
     name: Static Linux musl build
     runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -158,6 +178,11 @@ jobs:
         with:
           toolchain: "1.100.1"
           targets: x86_64-unknown-linux-musl
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-musl-static
 
       - name: Build and package static musl binary
         env:

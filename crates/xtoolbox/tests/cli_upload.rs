@@ -7,9 +7,31 @@ mod tests {
     use std::net::{TcpListener, TcpStream};
     use std::process::{Command, Output};
     use std::thread;
+    use std::time::{Duration, Instant};
 
     use serde_json::{Value, json};
     use tempfile::TempDir;
+
+    fn accept_with_timeout(listener: &TcpListener, timeout: Duration) -> TcpStream {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + timeout;
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    return stream;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for HTTP client connection"
+                    );
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => panic!("accept failed: {err}"),
+            }
+        }
+    }
 
     const COOKIE: &str = "synthetic_session_secret";
     const CONTEXT: &str = "synthetic_context_secret";
@@ -342,7 +364,7 @@ mod tests {
                     json!({"data":{"attributes":{"state":state,"errors":errors}}}),
                 ),
             ] {
-                let (mut stream, _) = listener.accept().unwrap();
+                let mut stream = accept_with_timeout(&listener, Duration::from_secs(15));
                 let put = prefix.starts_with("PUT");
                 let (request, body) = read_request(&stream, put);
                 assert!(request.starts_with(prefix));
@@ -466,10 +488,12 @@ mod tests {
                     "#!/bin/sh\ncd -- '{}'\ncase \"$1\" in\n\
                      show-keychain-info) exit 0 ;;\n\
                      -i) read -r line\n\
-                         acc=$(printf '%s' \"$line\" | sed -n 's/.*-a \"\\([^\"]*\\)\".*/\\1/p')\n\
+                         q='\"'\n\
+                         rest=${{line#*-a $q}}\n\
+                         acc=${{rest%%$q*}}\n\
                          printf '%s\\n' \"${{line##* }}\" > \"sessions/$acc\" ;;\n\
-                     find-generic-password) test -f \"sessions/$5\" && /bin/cat \"sessions/$5\" || exit 44 ;;\n\
-                     delete-generic-password) /bin/rm -f \"sessions/$4\" ;;\n\
+                     find-generic-password) test -f \"sessions/$6\" && /bin/cat \"sessions/$6\" || exit 44 ;;\n\
+                     delete-generic-password) /bin/rm -f \"sessions/$5\" ;;\n\
                      esac\n",
                     home.path().display()
                 )
@@ -731,7 +755,7 @@ mod tests {
                     json!({"data":{"attributes":{"state":"COMPLETE","errors":[]}}}),
                 ),
             ] {
-                let (mut stream, _) = listener.accept().unwrap();
+                let mut stream = accept_with_timeout(&listener, Duration::from_secs(15));
                 let put = prefix.starts_with("PUT");
                 let (request, body) = read_iris_request(&stream, put, &expected_cookie);
                 assert!(request.starts_with(prefix), "{request}");
@@ -816,7 +840,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
+            let mut stream = accept_with_timeout(&listener, Duration::from_secs(15));
             drain_http_headers(&stream);
             write!(
                 stream,
