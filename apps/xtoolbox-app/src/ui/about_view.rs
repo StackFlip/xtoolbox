@@ -527,10 +527,10 @@ mod tests {
         }
         assert!(THIRD_PARTY_LICENSES_NOTE.contains("Cargo manifests"));
     }
-}
 
-#[test]
-fn preview_offers_only_published_channels() {
-    assert!(!channel_available(Channel::Stable));
-    assert!(channel_available(Channel::Nightly));
+    #[test]
+    fn preview_offers_only_published_channels() {
+        assert!(!channel_available(Channel::Stable));
+        assert!(channel_available(Channel::Nightly));
+    }
 }

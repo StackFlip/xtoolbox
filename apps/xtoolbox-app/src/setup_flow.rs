@@ -2227,12 +2227,25 @@ pub fn ios_download_arch_arg(selected_runtime: &str, host_arch: &str) -> &'stati
 /// Returns the user-copyable CLI command for downloading the selected iOS Simulator runtime.
 #[must_use]
 pub fn ios_runtime_cli_command(selected_runtime: &str, host_arch: &str) -> String {
+    ios_runtime_cli_command_for_arch(selected_runtime, None, host_arch)
+}
+
+/// Returns the CLI command honoring an explicit catalog architecture when selected.
+#[must_use]
+pub fn ios_runtime_cli_command_for_arch(
+    selected_runtime: &str,
+    configured_arch: Option<ArchFilter>,
+    host_arch: &str,
+) -> String {
     let version = if selected_runtime.trim() == "27.x" {
         RECOMMENDED_IOS_RUNTIME_ARM64
     } else {
         selected_runtime.trim()
     };
-    let arch = ios_download_arch_arg(version, host_arch);
+    let arch = configured_arch.map_or_else(
+        || ios_download_arch_arg(version, host_arch),
+        ArchFilter::as_str,
+    );
     format!("xtoolbox apple download {version} --kind simulator --platform ios --arch {arch}")
 }
 
@@ -2492,6 +2505,18 @@ mod tests {
         assert_eq!(
             runtime_readiness_for_arch(Some(&snap), "26.5", false, "arm64"),
             SimulatorRuntimeReadiness::SavedArchive
+        );
+    }
+
+    #[test]
+    fn ios_runtime_cli_command_for_arch_honors_explicit_arch() {
+        assert_eq!(
+            ios_runtime_cli_command_for_arch("27.0", Some(ArchFilter::X86_64), "aarch64"),
+            "xtoolbox apple download 27.0 --kind simulator --platform ios --arch x86_64"
+        );
+        assert_eq!(
+            ios_runtime_cli_command_for_arch("26.5", Some(ArchFilter::All), "x86_64"),
+            "xtoolbox apple download 26.5 --kind simulator --platform ios --arch all"
         );
     }
 

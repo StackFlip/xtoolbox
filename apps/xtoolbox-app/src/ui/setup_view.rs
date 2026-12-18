@@ -48,7 +48,7 @@ use crate::setup_flow::{
     discard_resumable_apple_download, effective_doctor, engine_cli_command, fetch_runtime_options,
     format_gigabytes, format_resumable_progress, format_signed_in_label, has_doctor_failure,
     has_enough_disk_space, install_all_setup_completions, ios_download_arch_arg,
-    ios_runtime_cli_command, is_build_tools_ready, is_usbmuxd_ready, keyring_cli_command,
+    ios_runtime_cli_command_for_arch, is_build_tools_ready, is_usbmuxd_ready, keyring_cli_command,
     missing_core_install_items, pkexec_keyring_argv, pkexec_usbmuxd_argv,
     poll_component_download_progress, resumable_download_fraction, resume_pane_for_state,
     runtime_readiness_for_arch, scan_resumable_apple_downloads, shell_source_command,
@@ -2615,7 +2615,17 @@ impl AppShellWindow {
         let controls =
             (!self.launch.is_ephemeral_sandbox).then(|| self.storage_folder_controls(tokens, cx));
         let Some(stats) = self.setup_ui.host_probe.disk_space else {
-            return controls;
+            return controls.map(|row| {
+                cupertino_settings_group(tokens).child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .px_4()
+                        .py(px(12.))
+                        .child(row),
+                )
+            });
         };
         let tier = classify_apple_storage(Some(stats));
         let (pill_label, bar_color, guidance) =
@@ -3097,7 +3107,11 @@ impl AppShellWindow {
                 ParentElement::child,
             )
             .when(drawer_open, |this| {
-                let cmd = ios_runtime_cli_command(selected, view.arch);
+                let cmd = ios_runtime_cli_command_for_arch(
+                    selected,
+                    self.setup_ui.host_probe.configured_arch,
+                    &self.setup_ui.host_probe.host_arch,
+                );
                 this.child(div().pl(px(25.)).child(self.render_drawer_box(
                     CMD_SIMULATOR,
                     cmd,
@@ -3144,7 +3158,7 @@ impl AppShellWindow {
             format!(
                 "iOS {} · {}",
                 view.short_label,
-                ios_runtime_subcopy(probe.is_macos, view.arch, selected)
+                ios_runtime_subcopy(probe.is_macos, &probe.host_arch, Some(view.arch), selected)
             )
         };
         let (glyph_icon, glyph_color, icon_active) = match view.readiness {
@@ -3945,28 +3959,35 @@ fn partial_delete_target(partial: &ResumableAppleDownload, selected: &str) -> Pe
     PendingAppleDelete::PartialDownload { kind, label }
 }
 
-/// Platform-honest iOS runtime row subtitle avoiding Stage 3 execution claims on Linux.
-fn ios_runtime_subcopy(is_macos: bool, host_arch: &str, selected_runtime: &str) -> &'static str {
-    if host_arch == "all" {
+/// Platform-honest iOS runtime row subtitle using both host architecture and chosen target arch.
+fn ios_runtime_subcopy(
+    is_macos: bool,
+    host_arch: &str,
+    target_arch: Option<&str>,
+    selected_runtime: &str,
+) -> &'static str {
+    let arch = target_arch.unwrap_or_else(|| ios_download_arch_arg(selected_runtime, host_arch));
+    if arch == "all" {
         return "Any architecture · Apple catalog";
     }
-    if host_arch == "universal" {
+    if arch == "universal" {
         return "Universal archive · Apple catalog";
     }
     if !is_macos {
-        return if ios_download_arch_arg(selected_runtime, host_arch) == "arm64" {
+        return if arch == "arm64" {
             "ARM64 archive · direct Apple CDN"
         } else {
             "x86_64 archive · direct Apple CDN"
         };
     }
-    let is_arm64 = matches!(host_arch, "aarch64" | "arm64");
+    let host_is_arm64 = matches!(host_arch, "aarch64" | "arm64");
     let is_27 = selected_runtime.starts_with("27.");
-    match (is_arm64, is_27) {
-        (false, false) => "native x86_64 · direct Apple CDN",
-        (true, true) => "native ARM64 · direct Apple CDN",
-        (false, true) => "ARM64 archive · direct Apple CDN",
-        (true, false) => "legacy runtime · direct Apple CDN",
+    match (host_is_arm64, arch, is_27) {
+        (false, "x86_64", _) => "native x86_64 · direct Apple CDN",
+        (true, "arm64", true) => "native ARM64 · direct Apple CDN",
+        (true, "arm64", false) => "legacy runtime · direct Apple CDN",
+        (_, "arm64", _) => "ARM64 archive · direct Apple CDN",
+        _ => "x86_64 archive · direct Apple CDN",
     }
 }
 
@@ -4373,18 +4394,34 @@ mod tests {
     #[test]
     fn ios_runtime_subcopy_and_xcode_presentation_respect_platform_and_xtool() {
         assert_eq!(
-            ios_runtime_subcopy(false, "aarch64", "26.5"),
+            ios_runtime_subcopy(false, "aarch64", None, "26.5"),
             "ARM64 archive · direct Apple CDN"
         );
         assert_eq!(
-            ios_runtime_subcopy(false, "x86_64", "26.5"),
+            ios_runtime_subcopy(false, "x86_64", None, "26.5"),
             "x86_64 archive · direct Apple CDN"
         );
-        assert!(!ios_runtime_subcopy(false, "x86_64", "27.0").contains("emulation"));
-        assert!(!ios_runtime_subcopy(false, "x86_64", "26.5").contains("native"));
+        assert!(!ios_runtime_subcopy(false, "x86_64", None, "27.0").contains("emulation"));
+        assert!(!ios_runtime_subcopy(false, "x86_64", None, "26.5").contains("native"));
         assert_eq!(
-            ios_runtime_subcopy(true, "x86_64", "27.0"),
+            ios_runtime_subcopy(true, "x86_64", None, "27.0"),
             "ARM64 archive · direct Apple CDN"
+        );
+        assert_eq!(
+            ios_runtime_subcopy(true, "x86_64", Some("arm64"), "26.5"),
+            "ARM64 archive · direct Apple CDN"
+        );
+        assert_eq!(
+            ios_runtime_subcopy(true, "aarch64", Some("x86_64"), "26.5"),
+            "x86_64 archive · direct Apple CDN"
+        );
+        assert_eq!(
+            ios_runtime_subcopy(true, "aarch64", Some("arm64"), "26.5"),
+            "legacy runtime · direct Apple CDN"
+        );
+        assert_eq!(
+            ios_runtime_subcopy(false, "x86_64", Some("all"), "16.4"),
+            "Any architecture · Apple catalog"
         );
 
         let tokens = CupertinoTokens::dark(crate::theme::cupertino::AccentColor::Blue);
