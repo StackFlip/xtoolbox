@@ -1725,6 +1725,7 @@ dependencies = [
  "pem-rfc7468",
  "plist",
  "rustix",
+ "rustls",
  "semver",
  "serde",
  "serde_json",

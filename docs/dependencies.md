@@ -15,6 +15,7 @@ Rust TLS and crypto over OpenSSL/C toolchains).
 | `semver` `=1.0.28` | `xtoolbox-core` | Comparing `min_version_to_apply` and evaluating `compat` version requirements. |
 | `sha2` `=0.10.9` | `xtoolbox-core` | Pure-Rust streaming SHA-256 verification for downloads and staged files. |
 | `minisign-verify` `=0.3.0` | `xtoolbox-core` | Zero-dependency pure-Rust Ed25519 minisign signature verification for signed manifests. |
+| `rustls` `=0.23.47` (no default features) | `xtoolbox-core` | Match typed certificate failures from `ureq` to retry only an unknown Pallas issuer with the pinned Apple root. Already locked through `ureq`. |
 | `ureq` `=3.4.0` (`rustls`, `gzip`, no default features) | `xtoolbox-core` | Synchronous, `#![forbid(unsafe_code)]` HTTP/HTTPS client using `rustls` + `ring` + `webpki-roots` for manifests and resumable HTTP Range downloads without an async runtime. |
 | `flate2` `=1.1.11` (`rust_backend`, no default features) | `xtoolbox-core` | Pure-Rust gzip decompression (`miniz_oxide`) for `.tar.gz` component archives and zlib XIP TOC inspection. |
 | `plist` `=1.10.5` (`serde`, no default features) | `xtoolbox-core` | XML/binary `dvtdownloadableindex` parsing for Apple simulator catalogs and `Info.plist` parsing for IPA preflight. |

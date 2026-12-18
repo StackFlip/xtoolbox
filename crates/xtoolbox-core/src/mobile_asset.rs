@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use sha2::{Digest as _, Sha256};
 use ureq::Agent;
+use ureq::tls::{Certificate, RootCerts, TlsConfig};
 
 use crate::CoreError;
 use crate::apple_catalog::{
@@ -75,7 +76,7 @@ pub struct PallasQuery {
     #[serde(rename = "Platform", skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
     /// Optional Apple build identifier filter (for example `24A434`).
-    #[serde(rename = "BuildVersion", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "RequestedBuild", skip_serializing_if = "Option::is_none")]
     pub build_version: Option<String>,
     /// Optional simulator runtime version filter (for example `27.0`).
     #[serde(rename = "SimulatorVersion", skip_serializing_if = "Option::is_none")]
@@ -431,19 +432,26 @@ pub fn query_pallas_assets(
         context: "encode Pallas query",
         message: err.to_string(),
     })?;
-    let agent = Agent::new_with_config(
-        Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(PALLAS_TIMEOUT_SECS)))
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .build(),
-    );
-    let response = agent
-        .post(pallas_url)
-        .header("Content-Type", "application/json")
-        .header("Accept", "application/json")
-        .send(body.as_slice())
-        .map_err(|_| catalog_error("Pallas MobileAsset request failed"))?;
+    let send = |agent: &Agent| {
+        agent
+            .post(pallas_url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
+            .send(body.as_slice())
+    };
+    // An unknown issuer fails the handshake before any request body is sent.
+    let response = match send(&pallas_agent(RootCerts::WebPki)) {
+        Err(err) if pallas_unknown_issuer(&err) && is_allowed_pallas_url(pallas_url, false) => {
+            send(&pallas_agent(apple_root_certs()?))
+        }
+        result => result,
+    }
+    .map_err(|err| pallas_transport_error(&err))?;
+    if response.status().as_u16() == 400 && query.build_version.is_none() {
+        return Err(catalog_error(
+            "Pallas HTTP 400: missing catalog build. Choose an exact version from 'xtoolbox apple catalog --kind simulator --platform ios'.",
+        ));
+    }
     if !response.status().is_success() {
         return Err(catalog_error(format!(
             "Pallas request returned HTTP {}",
@@ -452,6 +460,112 @@ pub fn query_pallas_assets(
     }
     let raw = read_pallas_body_bounded(response)?;
     decode_pallas_response(&raw)
+}
+
+fn pallas_agent(roots: RootCerts) -> Agent {
+    Agent::new_with_config(
+        Agent::config_builder()
+            .tls_config(TlsConfig::builder().root_certs(roots).build())
+            .timeout_global(Some(Duration::from_secs(PALLAS_TIMEOUT_SECS)))
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .build(),
+    )
+}
+
+fn pallas_tls_error(err: &ureq::Error) -> Option<&rustls::Error> {
+    match err {
+        ureq::Error::Rustls(tls) => Some(tls),
+        ureq::Error::Io(io) => io.get_ref()?.downcast_ref(),
+        _ => None,
+    }
+}
+
+fn pallas_unknown_issuer(err: &ureq::Error) -> bool {
+    matches!(
+        pallas_tls_error(err),
+        Some(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::UnknownIssuer
+        ))
+    )
+}
+
+// Never interpolate arbitrary transport messages, URLs or proxy credentials.
+fn pallas_transport_error(err: &ureq::Error) -> CoreError {
+    use rustls::CertificateError as Cert;
+    let cause = match pallas_tls_error(err) {
+        Some(rustls::Error::InvalidCertificate(cert)) => match cert {
+            Cert::UnknownIssuer => "TLS unknown issuer. Check for HTTPS interception",
+            Cert::Expired | Cert::ExpiredContext { .. } => {
+                "TLS certificate expired. Check the system clock"
+            }
+            Cert::NotValidYet | Cert::NotValidYetContext { .. } => {
+                "TLS certificate not valid yet. Check the system clock"
+            }
+            Cert::NotValidForName | Cert::NotValidForNameContext { .. } => {
+                "TLS hostname mismatch. Check DNS and proxy settings"
+            }
+            _ => "TLS certificate verification failed. Check the certificate chain",
+        },
+        Some(_) => "TLS handshake failed. Check proxy settings",
+        None => match err {
+            ureq::Error::Timeout(_) => "request timed out",
+            ureq::Error::HostNotFound => "DNS lookup failed",
+            ureq::Error::Tls(_) => "TLS negotiation failed",
+            ureq::Error::Io(io) => {
+                return catalog_error(format!("Pallas network error: {}", io.kind()));
+            }
+            _ => "connection failed. Check network and proxy settings",
+        },
+    };
+    catalog_error(format!("Pallas MobileAsset request failed: {cause}"))
+}
+
+// Fetch Apple's public trust anchor via standard WebPKI without redistributing it.
+// Only cache a verified root in memory, and never extend trust for other services.
+fn apple_root_certs() -> Result<RootCerts, CoreError> {
+    use std::io::Read as _;
+    static ROOT: std::sync::OnceLock<RootCerts> = std::sync::OnceLock::new();
+    const URL: &str = "https://www.apple.com/appleca/AppleIncRootCertificate.cer";
+    // The DER certificate is under 2 KiB. Bound even chunked responses.
+    const ROOT_BYTES_MAX: u64 = 4096;
+    if let Some(roots) = ROOT.get() {
+        return Ok(roots.clone());
+    }
+    let response = pallas_agent(RootCerts::WebPki)
+        .get(URL)
+        .call()
+        .map_err(|err| {
+            catalog_error(format!(
+                "Cannot fetch Apple Root CA: {}",
+                pallas_transport_error(&err)
+            ))
+        })?;
+    if !response.status().is_success() {
+        return Err(catalog_error(format!(
+            "Apple Root CA returned HTTP {}",
+            response.status().as_u16()
+        )));
+    }
+    let mut der = Vec::new();
+    response
+        .into_body()
+        .into_reader()
+        .take(ROOT_BYTES_MAX.saturating_add(1))
+        .read_to_end(&mut der)
+        .map_err(|_| catalog_error("Cannot read Apple Root CA"))?;
+    let roots = verified_apple_root(&der)?;
+    Ok(ROOT.get_or_init(|| roots).clone())
+}
+
+fn verified_apple_root(der: &[u8]) -> Result<RootCerts, CoreError> {
+    const SHA256: &str = "b0b1730ecbc7ff4505142c49f1295e6eda6bcaed7e2c68c5be91b5a11001f024";
+    if format!("{:x}", Sha256::digest(der)) != SHA256 {
+        return Err(catalog_error(
+            "Apple Root CA fingerprint mismatch. Check for HTTPS interception",
+        ));
+    }
+    Ok(RootCerts::from([Certificate::from_der(der).to_owned()]))
 }
 
 fn read_pallas_body_bounded(
@@ -560,6 +674,17 @@ fn parse_single_pallas_asset(
     allow_loopback_http: bool,
 ) -> Result<ResolvedMobileAsset, CoreError> {
     let download_url = extract_pallas_asset_url(item, allow_loopback_http)?;
+    if item.get("AssetFormat").and_then(Json::as_str) == Some("AppleArchive")
+        || download_url.split(['?', '#']).next().is_some_and(|path| {
+            Path::new(path)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("aar"))
+        })
+    {
+        return Err(catalog_error(
+            "Apple offers this build as AppleArchive. Only simulator DMGs are supported. Import a matching DMG with 'xtoolbox apple import <path>'.",
+        ));
+    }
     let mirror_urls = extract_pallas_mirror_urls(item, &download_url, allow_loopback_http);
     let bytes = extract_pallas_asset_bytes(item)?;
     let sha256 = extract_pallas_sha256(item)?;
@@ -1475,6 +1600,57 @@ mod tests {
         assert!(decode_pallas_response(b"not-jws-or-json").is_err());
         assert!(decode_pallas_response(b"").is_err());
         assert!(decode_base64url("abc+", 64).is_err());
+    }
+
+    #[test]
+    fn pallas_requests_catalog_build_and_rejects_non_dmg_before_transfer() {
+        let query = PallasQuery::for_simulator_runtime(
+            "iOS",
+            Some("26.5"),
+            Some("23F77"),
+            ArchFilter::X86_64,
+        )
+        .unwrap();
+        let body = serde_json::to_value(query).unwrap();
+        assert_eq!(body["RequestedBuild"], "23F77");
+        assert!(body.get("BuildVersion").is_none());
+        let archive = serde_json::json!({"Assets":[{"AssetFormat":"AppleArchive",
+            "__BaseURL":"https://updates.cdn-apple.com/", "__RelativePath":"runtime.aar",
+            "ArchiveDecryptionKey":"never-print-this"}]});
+        let err = parse_pallas_assets(&archive, "test", "iOS", false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("AppleArchive"));
+        assert!(!err.contains("never-print-this"));
+    }
+
+    #[test]
+    fn pallas_trust_fallback_is_narrow_and_errors_are_redacted() {
+        let issuer = rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer);
+        let wrapped = ureq::Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, issuer));
+        assert!(pallas_unknown_issuer(&wrapped));
+        assert!(
+            pallas_transport_error(&wrapped)
+                .to_string()
+                .contains("unknown issuer")
+        );
+        let expired = ureq::Error::Rustls(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::Expired,
+        ));
+        assert!(!pallas_unknown_issuer(&expired));
+        assert!(
+            pallas_transport_error(&expired)
+                .to_string()
+                .contains("expired")
+        );
+        let secret = ureq::Error::BadUri(String::from("https://example.invalid/?token=secret"));
+        assert!(!pallas_unknown_issuer(&secret));
+        assert!(
+            !pallas_transport_error(&secret)
+                .to_string()
+                .contains("secret")
+        );
+        assert!(verified_apple_root(b"untrusted").is_err());
     }
 
     #[test]

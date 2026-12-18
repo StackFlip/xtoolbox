@@ -27,6 +27,7 @@ sha2.workspace = true
 spki.workspace = true
 tar.workspace = true
 toml.workspace = true
+rustls.workspace = true
 ureq.workspace = true
 zeroize.workspace = true
 zip.workspace = true
