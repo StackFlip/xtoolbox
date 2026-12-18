@@ -157,6 +157,11 @@ impl Default for SetupState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum SetupEvent {
+    /// Transient progress for long operations, excluded from durable setup state.
+    Progress {
+        /// Operation currently in progress.
+        detail: String,
+    },
     /// Step execution began.
     StepStarted {
         /// Step identifier.
@@ -641,7 +646,7 @@ where
         on_event(&start_event);
         events.push(start_event);
 
-        let (status, detail) = execute_step(paths, options, &state, step)?;
+        let (status, detail) = execute_step(paths, options, &state, step, &mut on_event)?;
         state.steps.insert(
             step,
             StepRecord {
@@ -699,7 +704,9 @@ fn should_skip_completed_step(
     }
     if step == SetupStep::Components {
         // A cached signature or the configured channel can change between runs.
-        return run_components_step(paths, options).0 == StepStatus::Completed;
+        // Never install or pull while deciding whether to skip a completed step.
+        return options.install_mode == SetupInstallMode::VerifyOnly
+            && run_components_step(paths, options, &mut |_| {}).0 == StepStatus::Completed;
     }
     if step == SetupStep::Verify {
         return !any_executed && run_verify_step(paths, state).0 == StepStatus::Completed;
@@ -730,10 +737,11 @@ fn execute_step(
     options: &SetupOptions,
     state: &SetupState,
     step: SetupStep,
+    on_event: &mut dyn FnMut(&SetupEvent),
 ) -> Result<(StepStatus, String), CoreError> {
     match step {
         SetupStep::Doctor => Ok(run_doctor_step(paths, options)),
-        SetupStep::Components => Ok(run_components_step(paths, options)),
+        SetupStep::Components => Ok(run_components_step(paths, options, on_event)),
         SetupStep::ContainerEngine => run_container_engine_step(paths, options),
         SetupStep::Shell => run_shell_step(paths, options),
         SetupStep::Apple => run_apple_step(paths, options),
@@ -768,7 +776,8 @@ fn run_container_engine_step(
         .as_ref()
         .map_or_else(|| std::env::var_os("PATH"), |ctx| ctx.path_env.clone());
     let probe = probe_host_engines(path_env.as_deref());
-    let plan = install_plan_for_distro(detect_host_distro());
+    let distro = detect_host_distro();
+    let plan = install_plan_for_distro(distro);
     match resolve_engine(options.engine, None, config.container_engine, probe) {
         EngineSelection::UseEngine(eng) => {
             let doctor_ctx = options
@@ -778,7 +787,7 @@ fn run_container_engine_step(
             let detail = if usbmuxd_available(&doctor_ctx) {
                 format!("configured OCI container engine: {}", eng.as_str())
             } else {
-                let usbmuxd_argv = usbmuxd_install_argv_for_distro(detect_host_distro());
+                let usbmuxd_argv = usbmuxd_install_argv_for_distro(distro);
                 if usbmuxd_argv.is_empty() {
                     format!(
                         "configured OCI container engine: {} (usbmuxd missing; install usbmuxd for USB iOS devices)",
@@ -810,7 +819,12 @@ fn run_container_engine_step(
                     plan.gpui_pkexec_argv.join(" ")
                 )
             };
-            Ok((StepStatus::ActionRequired, cmd_hint))
+            Ok((
+                StepStatus::ActionRequired,
+                format!(
+                    "{cmd_hint}. On WSL2, enable Docker Desktop integration for this distribution, then run 'xtoolbox setup --engine docker'."
+                ),
+            ))
         }
     }
 }
@@ -822,10 +836,23 @@ fn run_doctor_step(paths: &ToolboxPaths, options: &SetupOptions) -> (StepStatus,
         .unwrap_or_else(|| DoctorContext::from_process(paths.clone()));
     let report = run_doctor(&ctx);
     if report.ok {
-        return (
-            StepStatus::Completed,
-            format!("all {} host checks passed", report.checks.len()),
+        let warnings = report
+            .checks
+            .iter()
+            .filter(|check| check.status == crate::doctor::CheckStatus::Warn);
+        let mut detail = format!(
+            "{} checks, {} warnings",
+            report.checks.len(),
+            warnings.clone().count()
         );
+        if let Some(fuse) = warnings
+            .into_iter()
+            .find(|check| check.id == "fuse_appimage")
+        {
+            detail.push_str(". ");
+            detail.push_str(&fuse.summary);
+        }
+        return (StepStatus::Completed, detail);
     }
     let failed_ids: Vec<&str> = report
         .checks
@@ -839,7 +866,11 @@ fn run_doctor_step(paths: &ToolboxPaths, options: &SetupOptions) -> (StepStatus,
     )
 }
 
-fn run_components_step(paths: &ToolboxPaths, options: &SetupOptions) -> (StepStatus, String) {
+fn run_components_step(
+    paths: &ToolboxPaths,
+    options: &SetupOptions,
+    on_event: &mut dyn FnMut(&SetupEvent),
+) -> (StepStatus, String) {
     let pubkey = options
         .manifest_pubkey
         .as_deref()
@@ -861,13 +892,18 @@ fn run_components_step(paths: &ToolboxPaths, options: &SetupOptions) -> (StepSta
     }
 
     if options.install_mode != SetupInstallMode::VerifyOnly
-        && let Err(msg) =
-            install_missing_components_during_setup(paths, options, pubkey, allow_loopback)
+        && let Err(msg) = install_missing_components_during_setup(
+            paths,
+            options,
+            pubkey,
+            allow_loopback,
+            on_event,
+        )
     {
         return (StepStatus::Failed, msg);
     }
 
-    summarize_components_after_setup(paths, options)
+    summarize_components_after_setup(paths, options, on_event)
 }
 
 fn verify_cached_channel_match(
@@ -892,6 +928,7 @@ fn verify_cached_channel_match(
 fn summarize_components_after_setup(
     paths: &ToolboxPaths,
     options: &SetupOptions,
+    on_event: &mut dyn FnMut(&SetupEvent),
 ) -> (StepStatus, String) {
     let store = ComponentStore::new(paths);
     let (xtool_ver, swift_ver, xdev_ver, xsim_ver) = match (
@@ -937,9 +974,13 @@ fn summarize_components_after_setup(
     if options.install_mode == SetupInstallMode::InstallAndPull
         && let Ok(Some(xsim_bin)) =
             store.active_executable_path(ComponentId::Xsim, &IsolatedSwiftlyProvider)
-        && let Err(pull_msg) = run_xsim_setup_pull(paths, &xsim_bin)
     {
-        return (StepStatus::ActionRequired, pull_msg);
+        on_event(&SetupEvent::Progress {
+            detail: String::from("Running xsim setup --pull"),
+        });
+        if let Err(pull_msg) = run_xsim_setup_pull(paths, &xsim_bin, options.engine) {
+            return (StepStatus::ActionRequired, pull_msg);
+        }
     }
     if options.install_mode == SetupInstallMode::InstallAndPull
         && (xdev_ver.is_none() || xsim_ver.is_none())
@@ -963,6 +1004,7 @@ fn install_missing_components_during_setup(
     options: &SetupOptions,
     pubkey: &str,
     allow_loopback: bool,
+    on_event: &mut dyn FnMut(&SetupEvent),
 ) -> Result<(), String> {
     let config = ToolboxConfig::load(paths).map_err(|err| err.to_string())?;
     let store = ComponentStore::new(paths);
@@ -983,6 +1025,9 @@ fn install_missing_components_during_setup(
     if missing.is_empty() {
         return Ok(());
     }
+    on_event(&SetupEvent::Progress {
+        detail: String::from("Fetching and verifying the signed Manifest"),
+    });
     let manifest = resolve_setup_manifest(paths, &config, options, pubkey, allow_loopback)?;
     let client = DownloadClient::new(DownloadConfig {
         allow_loopback_http: allow_loopback,
@@ -994,7 +1039,15 @@ fn install_missing_components_during_setup(
         verify_smoke: true,
         ..InstallOptions::default()
     };
-    for component in missing {
+    let count = missing.len();
+    for (index, component) in missing.into_iter().enumerate() {
+        on_event(&SetupEvent::Progress {
+            detail: format!(
+                "Installing {} ({} of {count})",
+                component.as_str(),
+                index.saturating_add(1)
+            ),
+        });
         install_from_manifest(
             paths,
             &config,
@@ -1033,7 +1086,11 @@ fn resolve_setup_manifest(
         .map_err(|err| format!("failed fetching signed manifest: {err}"))
 }
 
-fn run_xsim_setup_pull(paths: &ToolboxPaths, xsim_bin: &Path) -> Result<(), String> {
+fn run_xsim_setup_pull(
+    paths: &ToolboxPaths,
+    xsim_bin: &Path,
+    requested: Option<ContainerEngine>,
+) -> Result<(), String> {
     const XSIM_PULL_TIMEOUT_SECS: u64 = 1_800;
     let mut command = Command::new(xsim_bin);
     command.args(["setup", "--pull"]);
@@ -1041,6 +1098,10 @@ fn run_xsim_setup_pull(paths: &ToolboxPaths, xsim_bin: &Path) -> Result<(), Stri
         .ok()
         .and_then(|cfg| cfg.container_engine);
     apply_xsim_command_env(&mut command, paths, engine);
+    // The pull runs before the container step persists an explicit CLI choice.
+    if let Some(selected) = requested {
+        command.env(crate::xsim::ENV_XSIM_ENGINE, selected.as_str());
+    }
     let mut stderr = std::io::stderr();
     let out = run_command_bounded_streaming(
         &mut command,
@@ -1141,7 +1202,7 @@ fn run_shell_step(
         )
     } else {
         format!(
-            "wrote {} and {}; wired PATH + completions in {}",
+            "wrote {} and {}; wired PATH + completions in {}. Open a new terminal to use them",
             outcome.snippets.posix_env.display(),
             outcome.snippets.fish_env.display(),
             wired.join(", ")
@@ -1397,7 +1458,7 @@ fn run_apple_login_step(paths: &ToolboxPaths, options: &SetupOptions) -> (StepSt
         return (
             StepStatus::ActionRequired,
             format!(
-                "{}; use 'xtoolbox apple import <path>' for offline onboarding",
+                "{}. On headless Linux or WSL2, enable a D-Bus Secret Service or use 'xtoolbox apple import <path>' for offline onboarding",
                 availability.reason
             ),
         );
@@ -1645,9 +1706,15 @@ mod tests {
         let ctx = options.doctor_context.as_mut().ok_or("missing context")?;
         ctx.manifest_pubkey = crate::manifest::tests::write_signed_cache(&paths)?;
         fs::write(paths.manifest_cache_path(), b"tampered")?;
-        assert_eq!(run_components_step(&paths, &options).0, StepStatus::Failed);
+        assert_eq!(
+            run_components_step(&paths, &options, &mut |_| {}).0,
+            StepStatus::Failed
+        );
         fs::remove_file(paths.manifest_sig_cache_path())?;
-        assert_eq!(run_components_step(&paths, &options).0, StepStatus::Failed);
+        assert_eq!(
+            run_components_step(&paths, &options, &mut |_| {}).0,
+            StepStatus::Failed
+        );
         Ok(())
     }
 
@@ -1810,6 +1877,29 @@ mod tests {
                 }
             )
         }));
+    }
+
+    #[test]
+    fn setup_surfaces_headless_and_fuse_hints_without_claiming_every_check_passed() {
+        let dir = TempDir::new().unwrap();
+        let (paths, options) = make_isolated_setup_options(&dir);
+        let report = run_setup(&paths, &options, |_| {}).unwrap();
+        let doctor = &report.state.steps[&SetupStep::Doctor].detail;
+        assert!(doctor.contains("APPIMAGE_EXTRACT_AND_RUN=1"));
+        assert!(!doctor.contains("all host checks passed"));
+        let login = &report.state.steps[&SetupStep::AppleLogin].detail;
+        assert!(login.contains("WSL2"));
+        assert!(login.contains("apple import"));
+        assert!(
+            report.state.steps[&SetupStep::ContainerEngine]
+                .detail
+                .contains("Docker Desktop")
+        );
+        assert!(
+            report.state.steps[&SetupStep::Shell]
+                .detail
+                .contains("new terminal")
+        );
     }
 
     #[test]
@@ -2234,7 +2324,7 @@ mod tests {
         write_atomic(
             &xsim_bin,
             format!(
-                "#!/bin/sh\nprintf '%s|%s\\n' \"$*\" \"$XSIM_RUNTIMES_DIR\" > '{}'\necho 'pulling pinned runtime image'\n",
+                "#!/bin/sh\nprintf '%s|%s|%s\\n' \"$*\" \"$XSIM_RUNTIMES_DIR\" \"$XSIM_ENGINE\" > '{}'\necho 'pulling pinned runtime image'\n",
                 pull_log.display()
             )
             .as_bytes(),
@@ -2242,10 +2332,15 @@ mod tests {
         .unwrap();
         set_exec(&xsim_bin);
         options.install_mode = SetupInstallMode::InstallAndPull;
-        let (status, detail) = run_components_step(&paths, &options);
+        options.engine = Some(ContainerEngine::Docker);
+        let mut progress = Vec::new();
+        let (status, detail) =
+            run_components_step(&paths, &options, &mut |event| progress.push(event.clone()));
+        assert!(progress.iter().any(|event| matches!(event, SetupEvent::Progress { detail } if detail.contains("xsim setup --pull"))));
         assert_eq!(status, StepStatus::Completed, "{detail}");
         let log = fs::read_to_string(&pull_log).unwrap();
         assert!(log.contains("setup --pull"));
+        assert!(log.contains("|docker"));
         assert!(log.contains(&paths.runtimes_dir().display().to_string()));
     }
 }

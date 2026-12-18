@@ -1746,14 +1746,14 @@ pub fn cmd_setup(
         ..SetupOptions::default()
     };
 
-    let result = run_setup(paths, &options, |event| {
-        if !flags.json {
-            print_setup_event(event, stderr);
-        }
-    });
+    let result = if flags.json {
+        run_setup(paths, &options, |_| {}).map_err(|err| err.to_string())
+    } else {
+        run_setup_with_progress(paths, &options, stderr)
+    };
     match result {
         Ok(report) => emit_setup(&report, flags.json, stdout, stderr),
-        Err(err) => fail_msg(stderr, &err.to_string()),
+        Err(err) => fail_msg(stderr, &err),
     }
 }
 
@@ -2259,8 +2259,60 @@ fn emit_setup_dry_run(
     status
 }
 
+fn run_setup_with_progress(
+    paths: &ToolboxPaths,
+    options: &SetupOptions,
+    stderr: &mut dyn Write,
+) -> Result<SetupReport, String> {
+    use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+    // Bound queued events and heartbeat work even if a child stops producing output.
+    const INTERVAL: Duration = Duration::from_secs(10);
+    const UPDATES_MAX: usize = 8_640; // One day at ten-second intervals.
+    std::thread::scope(|scope| {
+        let (send, receive) = sync_channel(1);
+        let worker = std::thread::Builder::new()
+            .spawn_scoped(scope, move || {
+                run_setup(paths, options, |event| drop(send.send(event.clone())))
+            })
+            .map_err(|err| err.to_string())?;
+        let mut current = None;
+        for _ in 0..UPDATES_MAX {
+            match receive.recv_timeout(INTERVAL) {
+                Ok(event) => {
+                    print_setup_event(&event, stderr);
+                    current = Some((event, Instant::now()));
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Some((task, since)) = &current {
+                        print_setup_wait(task, since.elapsed(), stderr);
+                    }
+                }
+            }
+        }
+        drop(receive);
+        worker
+            .join()
+            .map_err(|_| String::from("Setup worker stopped unexpectedly"))?
+            .map_err(|err| err.to_string())
+    })
+}
+
+fn print_setup_wait(task: &SetupEvent, elapsed: Duration, stderr: &mut dyn Write) {
+    let label = match task {
+        SetupEvent::StepStarted { step } => step.as_str(),
+        SetupEvent::Progress { detail } => detail,
+        _ => "Checking setup state",
+    };
+    write_line(
+        stderr,
+        format_args!("[setup] {label} · {}s elapsed", elapsed.as_secs()),
+    );
+}
+
 fn print_setup_event(event: &SetupEvent, stderr: &mut dyn Write) {
     match event {
+        SetupEvent::Progress { detail } => write_line(stderr, format_args!("[setup] {detail}")),
         SetupEvent::StepStarted { step } => {
             write_line(stderr, format_args!("[setup] running {}", step.as_str()));
         }
@@ -2977,6 +3029,20 @@ esac
         );
         assert_eq!(list_artifacts(&paths).unwrap().len(), 0);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn setup_progress_names_the_task_and_elapsed_time() {
+        let mut stderr = Vec::new();
+        let task = SetupEvent::Progress {
+            detail: String::from("Installing swift"),
+        };
+        print_setup_event(&task, &mut stderr);
+        print_setup_wait(&task, Duration::from_secs(30), &mut stderr);
+        let text = String::from_utf8(stderr).unwrap();
+        assert!(text.contains("Installing swift"));
+        assert!(text.contains("30s"));
+        assert!(!text.contains("completed"));
     }
 
     #[test]
