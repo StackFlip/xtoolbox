@@ -939,6 +939,7 @@ where
     let _lock = AppleStoreLock::acquire_with_wait(paths, wait, None)?;
     let blobs_dir = paths.apple_blobs_dir();
     ensure_dir(&blobs_dir)?;
+    remove_abandoned_parts(&blobs_dir);
     let (source_id, is_symlink) = capture_source_identity(source_path)?;
     let (kind, version_hint, file_len) = inspect_artifact_metadata(source_path)?;
     if file_len != source_id.bytes {
@@ -994,6 +995,21 @@ where
         confirm_delete,
         &mut on_progress,
     )
+}
+
+/// Removes copies that a killed import left behind. Only the holder of the store lock writes
+/// `.part` files here, so every one found under the lock is abandoned.
+fn remove_abandoned_parts(blobs_dir: &Path) {
+    let Ok(entries) = fs::read_dir(blobs_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let bytes = name.as_encoded_bytes();
+        if bytes.starts_with(b".") && bytes.ends_with(b".part") {
+            remove_file_best_effort(&entry.path());
+        }
+    }
 }
 
 struct PrehashSpec<'a> {
@@ -1178,11 +1194,13 @@ where
         PlacementResult {
             mode: ImportMode::Copy,
             cross_fs_copied: false,
+            source_linked: false,
         }
     } else {
         PlacementResult {
             mode: ImportMode::CrossFsCopy,
             cross_fs_copied: true,
+            source_linked: false,
         }
     };
     commit_imported_record(
@@ -1221,12 +1239,15 @@ where
     let record = match upsert_index_record(paths, index, detected, filename) {
         Ok(rec) => rec,
         Err(err) => {
-            if placement.mode != ImportMode::SameFsMove {
+            if placement.mode != ImportMode::SameFsMove || placement.source_linked {
                 remove_file_best_effort(blob_path);
             }
             return Err(err);
         }
     };
+    if placement.source_linked {
+        remove_confirmed_source(source_path, source_id)?;
+    }
     let (source_deleted, source_deletion_pending) = finalize_cross_fs_source(
         source_path,
         source_id,
@@ -1337,6 +1358,8 @@ fn ensure_index_capacity_for(
 struct PlacementResult {
     mode: ImportMode,
     cross_fs_copied: bool,
+    /// The source is a second name of the blob until the index is saved.
+    source_linked: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1370,11 +1393,20 @@ fn place_blob_for_import(
         return Ok(PlacementResult {
             mode: ImportMode::Copy,
             cross_fs_copied: false,
+            source_linked: false,
         });
     }
     if !options.force_cross_fs {
         ensure_disk_space(blobs_dir, 0, options.disk_space_floor_bytes)?;
-        match fs::rename(source_path, blob_path) {
+        // With a second name instead of a rename, an import that is killed before the index
+        // is saved leaves the user's file in place. Not every filesystem has hard links.
+        let linked = fs::hard_link(source_path, blob_path).is_ok();
+        let placed = if linked {
+            Ok(())
+        } else {
+            fs::rename(source_path, blob_path)
+        };
+        match placed {
             Ok(()) => {
                 let moved_meta = fs::metadata(blob_path)
                     .map_err(|err| CoreError::io("verify moved blob identity", blob_path, &err))?;
@@ -1388,6 +1420,7 @@ fn place_blob_for_import(
                 return Ok(PlacementResult {
                     mode: ImportMode::SameFsMove,
                     cross_fs_copied: false,
+                    source_linked: linked,
                 });
             }
             Err(err) if is_exdev_error(&err) => {}
@@ -1408,6 +1441,7 @@ fn place_blob_for_import(
     Ok(PlacementResult {
         mode: ImportMode::CrossFsCopy,
         cross_fs_copied: true,
+        source_linked: false,
     })
 }
 
@@ -3412,6 +3446,78 @@ mod tests {
         assert_eq!(moved.mode, ImportMode::SameFsMove);
         assert!(!unique_dmg.exists());
         assert_eq!(list_artifacts(&paths).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn import_removes_the_partial_copies_of_killed_imports() {
+        let (dir, paths) = make_paths();
+        let blobs_dir = paths.apple_blobs_dir();
+        ensure_dir(&blobs_dir).unwrap();
+        let sha = "a".repeat(64);
+        let abandoned = [
+            blobs_dir.join(".importing.1.0.part"),
+            blobs_dir.join(format!(".{sha}.1.0.part")),
+        ];
+        for part in &abandoned {
+            fs::write(part, b"partial").unwrap();
+        }
+        let blob = blobs_dir.join(&sha);
+        fs::write(&blob, b"blob").unwrap();
+        let source = dir.path().join("Xcode_16.1.xip");
+        fs::write(&source, build_synthetic_xip("16.1", b"xip")).unwrap();
+        let options = ImportOptions {
+            copy: true,
+            disk_space_floor_bytes: 1_024,
+            ..ImportOptions::default()
+        };
+        import_artifact(&paths, &source, &options).unwrap();
+        for part in &abandoned {
+            assert!(!part.exists());
+        }
+        assert!(blob.exists());
+    }
+
+    #[test]
+    fn move_import_keeps_the_source_until_the_index_is_saved() {
+        let (dir, paths) = make_paths();
+        let source = dir.path().join("iOS_18.0_Simulator_Runtime.dmg");
+        let bytes = build_synthetic_dmg("18.0", b"move-crash");
+        fs::write(&source, &bytes).unwrap();
+        let options = ImportOptions {
+            disk_space_floor_bytes: 1_024,
+            ..ImportOptions::default()
+        };
+        let (source_id, _) = capture_source_identity(&source).unwrap();
+        let blobs_dir = paths.apple_blobs_dir();
+        ensure_dir(&blobs_dir).unwrap();
+        let detected = DetectedArtifact {
+            kind: AppleArtifactKind::SimulatorRuntimeDmg,
+            version_hint: None,
+            sha256: encode_lower_hex(&Sha256::digest(&bytes)),
+            bytes: source_id.bytes,
+        };
+        let blob = blob_path_for(&paths, &detected.sha256);
+        let spec = PlacementSpec {
+            source_id,
+            is_symlink: false,
+            options: &options,
+        };
+        let placed = place_blob_for_import(
+            &source,
+            &blob,
+            &blobs_dir,
+            &detected,
+            spec,
+            &mut |_, _, _| {},
+        )
+        .unwrap();
+        assert!(placed.source_linked);
+        // Killed here: the file is still where the user left it, and a new import finishes.
+        assert_eq!(fs::read(&source).unwrap(), bytes);
+        let again = import_artifact(&paths, &source, &options).unwrap();
+        assert!(again.deduplicated);
+        assert_eq!(fs::read(&blob).unwrap(), bytes);
+        assert_eq!(list_artifacts(&paths).unwrap().len(), 1);
     }
 
     #[test]
