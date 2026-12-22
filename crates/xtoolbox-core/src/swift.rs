@@ -126,7 +126,7 @@ pub fn run_command_bounded_streaming_with_heartbeat(
     timeout_secs: u64,
     log_prefix: &str,
     heartbeat_interval: Option<Duration>,
-    stderr_sink: Option<&mut dyn Write>,
+    mut stderr_sink: Option<&mut dyn Write>,
 ) -> Result<BoundedProcessOutput, CoreError> {
     assert!(timeout_secs >= 1);
     let program = command.get_program().to_string_lossy().into_owned();
@@ -155,12 +155,16 @@ pub fn run_command_bounded_streaming_with_heartbeat(
         log_prefix,
         heartbeat_interval,
         &line_rx,
-        stderr_sink,
+        &mut stderr_sink,
     )?;
 
     let drain_wait = Duration::from_secs(STREAM_DRAIN_JOIN_TIMEOUT_SECS);
     let stdout_bytes = collect_drained_stream(stdout_pipe, drain_wait);
     let stderr_bytes = collect_drained_stream(stderr_pipe, drain_wait);
+    // The child can exit before its last lines are read, and those often carry the error.
+    if let Some(sink) = stderr_sink {
+        let _ = drain_live_lines(&line_rx, log_prefix, sink);
+    }
 
     let exit_code = final_status.and_then(|status| status.code());
     let success = !timed_out && final_status.is_some_and(|status| status.success());
@@ -736,7 +740,7 @@ fn wait_child_bounded(
     log_prefix: &str,
     heartbeat_interval: Option<Duration>,
     line_rx: &mpsc::Receiver<String>,
-    mut stderr_sink: Option<&mut dyn Write>,
+    stderr_sink: &mut Option<&mut dyn Write>,
 ) -> Result<(Option<ExitStatus>, bool), CoreError> {
     let started = Instant::now();
     let deadline = started + Duration::from_secs(timeout_secs);
@@ -1333,6 +1337,18 @@ exit 1
         ));
         let log_other = fs::read_to_string(paths.swiftly_home_dir().join("calls.log")).unwrap();
         assert_eq!(log_other.lines().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn streaming_subprocess_forwards_lines_read_after_the_child_exits() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "(sleep 0.2; echo 'last words' >&2) & exit 1"]);
+        let mut streamed = Vec::new();
+        let out = run_command_bounded_streaming(&mut cmd, 3, "xtool", Some(&mut streamed)).unwrap();
+        assert_eq!(out.exit_code, Some(1));
+        assert_eq!(out.stderr, "last words\n");
+        assert_eq!(String::from_utf8(streamed).unwrap(), "[xtool] last words\n");
     }
 
     #[cfg(unix)]
