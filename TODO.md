@@ -14,8 +14,10 @@
 
 ## xsim
 
-- [ ] Integrate Linux onboarding with the latest boot changes
+- [x] Integrate Linux onboarding with the latest boot changes
+- [ ] Rebuild the runtime image so Docker can prepare runtimes from the DMG
 - [ ] Retest fresh installs on Docker and Podman after integration
+- [ ] Fix the intermittent `xsim-simctl` unit test failures
 - [ ] Verify upgrades and rollback to preview.3 with existing runtimes
 - [ ] Bring cold boot below 30 seconds
 - [ ] Boot iOS 27 on native ARM64 Linux
