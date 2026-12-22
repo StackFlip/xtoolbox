@@ -18,8 +18,13 @@
 - [x] Rebuild the runtime image so Docker can prepare runtimes from the DMG
 - [x] Retest fresh installs on Docker and Podman after integration
 - [x] Fix the intermittent `xsim-simctl` unit test failures
-- [ ] Publish the rebuilt runtime image and update its pin
-- [ ] Find out why `simctl launch` does not bring an app to the front on slow machines
+- [x] Fix `simctl launch` in runtimes prepared from the DMG (missing `appctl` bridge)
+- [ ] Preview 4: publish the rebuilt runtime image and update its pin
+- [ ] Preview 4: decide whether to trim the compilers in the runtime image (about 480 MB unpacked) or move them to a second image
+- [ ] Preview 4: offer to delete the DMG once a runtime is prepared, with deletion as the recommended choice (saves about 10 GB)
+- [ ] Measure disk use and boot time for a compressed read-only runtime (EROFS, SquashFS) and for booting from the DMG, against today's 23 GB copy
+- [x] Keep `simctl openurl` and `simctl launch` from restarting an app that is slow to start
+- [ ] Fix the cause of the false "has since exited" report on an app's first start: SpringBoard records the process before its final exec, and Darling then replaces the task (`simctl openurl` works around it in about 6 s)
 - [ ] Verify upgrades and rollback to preview.3 with existing runtimes
 - [ ] Bring cold boot below 30 seconds
 - [ ] Boot iOS 27 on native ARM64 Linux
