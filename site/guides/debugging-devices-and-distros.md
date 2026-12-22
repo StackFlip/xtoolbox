@@ -20,10 +20,13 @@ By default, `lldb-setup` discovers the active Swift toolchain and Darwin SDK (`X
 
 ## Pure-Rust `.ips` Crash Symbolication (`xtoolbox symbolicate`)
 
-Symbolicate Apple JSON `.ips` crash reports directly on Linux or macOS without Xcode or `atos`. In v1, `xtoolbox symbolicate` takes thin and fat 64-bit Mach-O binaries directly (`LC_SYMTAB` symbol lookup) with optional `swift-demangle`:
+Symbolicate Apple JSON `.ips` crash reports directly on Linux or macOS without Xcode or `atos`. It reads function names from 64-bit Mach-O binaries, and source files, lines and inlined functions from `.dSYM` bundles. `swift-demangle` is optional:
 
 ```sh
 xtoolbox symbolicate ./MyApp-2026-12-14.ips --binary ./build/MyApp.app/MyApp
+
+# A .dSYM next to the binary or its .app is found automatically. You can also name it.
+xtoolbox symbolicate ./crash.ips --binary ./archive/dSYMs/MyApp.app.dSYM
 
 # Supply multiple 64-bit Mach-O binaries and an explicit Swift demangler
 xtoolbox symbolicate ./crash.ips \
@@ -33,9 +36,10 @@ xtoolbox symbolicate ./crash.ips \
   --json
 ```
 
-- Supports bounded inputs (`16 MiB` max `.ips` report, `256 MiB` max Mach-O binary).
+- Supports bounded inputs (`16 MiB` max `.ips` report, `256 MiB` max Mach-O binary, `2 GiB` max `.dSYM` debug file).
 - Outputs app metadata, OS version, incident ID, exception type, symbolicated faulting thread frames, and `lastExceptionBacktrace` in text or `--json` mode.
-- **Post-v1 roadmap:** `.dSYM` bundle traversal and DWARF `file:line` symbolication are planned for after v1. In v1, pass 64-bit Mach-O binaries directly via `--binary`.
+- With a `.dSYM`, a frame reads `MyApp  load()+0x20 at Store.swift:12 > checked(_:) at Limits.swift:6`: line 12 of `load()` calls `checked(_:)`, which the compiler inlined, and the crash is on its line 6. In `--json` these positions are in `source_frames`, innermost first.
+- The binary, the `.dSYM` and the crash report must come from the same build. They are matched by `LC_UUID`.
 
 ## Physical Devices (`xtoolbox device`)
 

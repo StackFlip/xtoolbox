@@ -202,9 +202,10 @@ usage: xtoolbox lldb-setup [--toolchain <dir>] [--sdk <dir>] [--python-home <dir
 
 const SYMBOLICATE_HELP: &str = "\
 usage: xtoolbox symbolicate <report.ips> [--binary <path>]... [--demangler <path>] [--all-threads] [--json]
-Symbolicates modern JSON .ips crash reports against local Mach-O LC_SYMTAB symbols.
+Symbolicates modern JSON .ips crash reports with local Mach-O binaries and .dSYM bundles.
+Pass either or both to --binary. A .dSYM next to the binary or its .app is found automatically
+and adds source files, lines and inlined functions.
 Defaults to faulting thread and lastExceptionBacktrace; pass --all-threads for every thread.
-Note: .dSYM bundle traversal and DWARF source file:line resolution are post-v1.
 ";
 
 const DEVICE_HELP: &str = "\

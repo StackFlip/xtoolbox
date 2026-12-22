@@ -8644,6 +8644,7 @@ dependencies = [
 name = "xtoolbox-core"
 version = "0.1.0-preview.3"
 dependencies = [
+ "addr2line",
  "base64 0.23.1",
  "der",
  "flate2",

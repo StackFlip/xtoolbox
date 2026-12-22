@@ -9,7 +9,7 @@
 - [ ] Support App Store uploads without a `.p8` key
 - [ ] Automate signing certificates and provisioning profiles
 - [ ] Verify distribution signing with a real App Store build
-- [ ] Resolve crash reports to source lines with `.dSYM` and DWARF
+- [x] Resolve crash reports to source lines with `.dSYM` and DWARF
 - [ ] Add privacy controls and PostHog error reporting to the desktop app
 
 ## xsim

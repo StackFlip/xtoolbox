@@ -766,7 +766,7 @@ impl AppShellWindow {
             ))
             .child(cupertino_settings_row(
                 "Local symbolication",
-                "Resolves symbols from Mach-O binaries locally; dSYM source-line mapping is not supported yet",
+                "Finds function names in the binaries. A .dSYM next to a binary or its .app adds source lines.",
                 render_symbolicate_cta(running, busy || !has_ips, tokens, cx).into_any_element(),
                 true,
                 tokens,
@@ -2274,6 +2274,7 @@ mod tests {
                     image_offset: Some(16),
                     symbol: Some(String::from("main")),
                     symbol_offset: Some(0),
+                    source_frames: Vec::new(),
                     source: FrameSymbolSource::ResolvedLocally,
                     rendered: String::from("Sample  main+0x0 [resolved locally]"),
                 },
@@ -2284,6 +2285,7 @@ mod tests {
                     image_offset: Some(32),
                     symbol: None,
                     symbol_offset: None,
+                    source_frames: Vec::new(),
                     source: FrameSymbolSource::MissingBinary,
                     rendered: String::from("UIKitCore  +0x20 [missing binary]"),
                 },

@@ -9,6 +9,7 @@ Rust TLS and crypto over OpenSSL/C toolchains).
 
 | Crate | Pulled in by | Why |
 | --- | --- | --- |
+| `addr2line` `=0.27.1` (no default features) | `xtoolbox-core` | Source files, lines and inlined functions from the DWARF sections of `.dSYM` bundles in `xtoolbox symbolicate`. Pure Rust; its only dependency is `gimli`. |
 | `serde` `=1.0.229` (`derive`) | `xtoolbox-core`, `xtoolbox` | Structured serialization for `manifest.json`, `config.toml`, install sentinels, and `--json` CLI output. |
 | `serde_json` `=1.0.154` | `xtoolbox-core`, `xtoolbox` | Parsing and writing signed manifests, pointers, sentinels, and machine-readable `--json` CLI output. |
 | `toml` `=1.1.2` | `xtoolbox-core` | Reading and atomically writing `CONFIG/config.toml` (channel, pins, retention, bare-shim toggle). |

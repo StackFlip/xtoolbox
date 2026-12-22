@@ -1616,7 +1616,7 @@ pub const COMMAND_TABLE: &[CommandDescriptor] = &[
                 req_str("report_path", "Local .ips crash report."),
                 SchemaProperty {
                     field_type: SchemaFieldType::StringArray,
-                    ..opt_str("binaries", "Paths to Mach-O binaries.")
+                    ..opt_str("binaries", "Paths to Mach-O binaries and .dSYM bundles.")
                 },
             ],
         ),

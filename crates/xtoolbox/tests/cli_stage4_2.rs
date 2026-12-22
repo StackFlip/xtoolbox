@@ -534,32 +534,49 @@ mod stage4_2_cli_tests {
     }
 
     #[test]
-    fn cli_symbolicate_help_and_dsym_diagnostic_scope_post_v1() {
+    fn cli_symbolicate_prints_source_lines_from_a_dsym_and_refuses_an_empty_one() {
         let dir = TempDir::new().unwrap();
         let home = dir.path().join("home");
         let help = String::from_utf8(run_cli(&home, &["symbolicate", "--help"]).stdout).unwrap();
         assert!(help.contains("--all-threads"));
-        assert!(help.contains("post-v1"));
+        assert!(help.contains(".dSYM"));
 
         let ips = dir.path().join("sample.ips");
         fs::write(
             &ips,
-            "{\"app_name\":\"Demo\"}\n{\"usedImages\":[],\"threads\":[]}",
+            concat!(
+                "{\"app_name\":\"Crash\"}\n",
+                "{\"faultingThread\":0,\"usedImages\":[{\"name\":\"Crash\",",
+                "\"uuid\":\"4C4C4479-5555-3144-A19D-239E114F2602\"}],",
+                "\"threads\":[{\"frames\":[{\"imageIndex\":0,\"imageOffset\":16432}]}]}"
+            ),
         )
         .unwrap();
-        let dsym = dir.path().join("Demo.app.dSYM");
-        fs::create_dir_all(&dsym).unwrap();
-        let dsym_out = run_cli(
+        let dsym = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../xtoolbox-core/tests/fixtures/dsym/Crash.app.dSYM"
+        );
+        let args = ["symbolicate", ips.to_str().unwrap(), "--binary", dsym];
+        let text = String::from_utf8(run_cli(&home, &args).stdout).unwrap();
+        assert!(text.contains("stop+0x4 at crash.c:21"), "{text}");
+        let json = assert_json_ok(&home, &[&args[..], &["--json"]].concat());
+        let source = &json["faulting_thread_frames"][0]["source_frames"][0];
+        assert_eq!(source["file"], "/src/crash.c");
+        assert_eq!(source["line"], 21);
+
+        let empty = dir.path().join("Demo.app.dSYM");
+        fs::create_dir_all(&empty).unwrap();
+        let refused = run_cli(
             &home,
             &[
                 "symbolicate",
                 ips.to_str().unwrap(),
                 "--binary",
-                dsym.to_str().unwrap(),
+                empty.to_str().unwrap(),
             ],
         );
-        assert!(!dsym_out.status.success());
-        assert!(String::from_utf8_lossy(&dsym_out.stderr).contains("post-v1"));
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("no debug files"));
     }
 
     #[test]

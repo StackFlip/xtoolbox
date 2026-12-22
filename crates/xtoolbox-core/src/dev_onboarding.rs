@@ -18,6 +18,8 @@ use crate::atomic::{ensure_dir, read_bounded, remove_dir_best_effort, write_atom
 use crate::doctor::{DEFAULT_USBMUXD_SOCKETS, find_executable_in_os_path};
 use crate::manifest::ComponentId;
 use crate::paths::ToolboxPaths;
+pub use crate::source_lines::SourceFrame;
+use crate::source_lines::{DwarfSections, SourceLines};
 use crate::store::ComponentStore;
 use crate::swift::{IsolatedSwiftlyProvider, SwiftProvider as _, run_command_bounded};
 use crate::xsim::{
@@ -37,6 +39,11 @@ pub const IPS_REPORT_BYTES_MAX: u64 = 16 * 1024 * 1024;
 
 /// Maximum Mach-O binary size read into memory for symbolication (256 MiB).
 pub const MACHO_BINARY_BYTES_MAX: u64 = 256 * 1024 * 1024;
+
+/// Maximum size of one debug file in a `.dSYM` bundle read into memory (2 GiB).
+pub const DSYM_BYTES_MAX: u64 = 2 * 1024 * 1024 * 1024;
+
+const DSYM_FILES_MAX: usize = 64;
 
 /// Maximum `/etc/os-release` bytes read into memory (64 KiB).
 pub const OS_RELEASE_BYTES_MAX: u64 = 65_536;
@@ -1044,7 +1051,9 @@ pub struct MachOSliceSymbols {
     pub uuid: String,
     /// `__TEXT` segment virtual memory size (`vmsize`) used to bound executable symbol offsets.
     pub text_vmsize: u64,
+    text_vm: u64,
     symbols: Vec<MachOSymbol>,
+    dwarf: DwarfSections,
 }
 
 /// Source explaining how a crash frame was symbolicated.
@@ -1082,6 +1091,10 @@ pub struct SymbolicatedFrame {
     /// Offset past the resolved symbol start.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symbol_offset: Option<u64>,
+    /// Source positions from a `.dSYM`: the innermost inlined function first, the function that
+    /// contains the frame last.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_frames: Vec<SourceFrame>,
     /// Resolution source classification.
     pub source: FrameSymbolSource,
     /// Formatted single-line backtrace rendering.
@@ -1148,8 +1161,8 @@ fn default_thread_scope() -> String {
 
 /// Structured output emitted by [`symbolicate_ips_report`] and [`symbolicate_ips_report_with_options`].
 ///
-/// v1 resolves frames against Mach-O `LC_SYMTAB` executable symbols; `.dSYM` bundle traversal
-/// and DWARF source `file:line` resolution are explicitly scoped to post-v1.
+/// Frames resolve against Mach-O `LC_SYMTAB` executable symbols, and against the DWARF line tables
+/// of a `.dSYM` bundle when one matches the image `LC_UUID`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IpsSymbolicationReport {
     /// App executable name from `.ips` header.
@@ -1190,38 +1203,81 @@ pub struct IpsSymbolicationReport {
     pub warnings: Vec<String>,
 }
 
-/// Parses one thin (`MH_MAGIC_64`) or fat (`FAT_MAGIC`) Mach-O binary in pure safe Rust.
+/// Parses one thin (`MH_MAGIC_64`) or fat (`FAT_MAGIC`) Mach-O binary, or every debug file of a
+/// `.dSYM` bundle, in pure safe Rust.
 ///
-/// Extracts `LC_UUID` and `__TEXT`-bounded `LC_SYMTAB` symbols. `.dSYM` bundle traversal and
-/// DWARF `file:line` resolution are post-v1; passing a `.dSYM` directory fails with an explicit
-/// diagnostic.
+/// Extracts `LC_UUID`, `__TEXT`-bounded `LC_SYMTAB` symbols and DWARF sections.
 ///
 /// # Errors
 ///
 /// Returns [`CoreError::ConfigInvalid`], [`CoreError::Io`], [`CoreError::FileTooLarge`], or
-/// [`CoreError::ArtifactInvalid`] if the path is a directory/`.dSYM` bundle, truncated, exceeds
-/// bounds, has an unknown magic header, or lacks `LC_UUID`.
+/// [`CoreError::ArtifactInvalid`] if the path is another kind of directory or a bundle without
+/// debug files, or a file is truncated, exceeds bounds, has an unknown magic header, or lacks
+/// `LC_UUID`.
 pub fn parse_macho_file(path: &Path) -> Result<Vec<MachOSliceSymbols>, CoreError> {
-    if path.is_dir() {
-        let is_dsym = path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("dsym"));
-        let message = if is_dsym {
-            format!(
-                "'{}': .dSYM bundle traversal and DWARF file:line resolution are post-v1; pass the Mach-O binary file directly to --binary",
-                path.display()
-            )
-        } else {
-            format!(
-                "'{}' is a directory; pass a Mach-O binary file to --binary (.dSYM bundle traversal and DWARF file:line resolution are post-v1)",
-                path.display()
-            )
-        };
-        return Err(CoreError::ConfigInvalid { message });
+    if !path.is_dir() {
+        let data = read_bounded(path, MACHO_BINARY_BYTES_MAX)?;
+        return parse_macho_bytes(&data, path);
     }
-    let data = read_bounded(path, MACHO_BINARY_BYTES_MAX)?;
-    parse_macho_bytes(&data, path)
+    let is_dsym = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("dsym"));
+    if !is_dsym {
+        return Err(CoreError::ConfigInvalid {
+            message: format!(
+                "'{}' is a directory; pass a Mach-O binary file or a .dSYM bundle to --binary",
+                path.display()
+            ),
+        });
+    }
+    let mut slices = Vec::new();
+    for file in dsym_debug_files(path)? {
+        let data = read_bounded(&file, DSYM_BYTES_MAX)?;
+        slices.extend(parse_macho_bytes(&data, &file)?);
+    }
+    Ok(slices)
+}
+
+fn dsym_debug_files(bundle: &Path) -> Result<Vec<PathBuf>, CoreError> {
+    // macOS leaves `._name` metadata files on other filesystems.
+    let is_metadata = |entry: &fs::DirEntry| {
+        let name = entry.file_name();
+        name.as_encoded_bytes().starts_with(b"._")
+    };
+    let dir = bundle.join("Contents/Resources/DWARF");
+    let mut files: Vec<PathBuf> = fs::read_dir(&dir).map_or_default(|entries| {
+        entries
+            .filter_map(Result::ok)
+            .filter(|entry| !is_metadata(entry))
+            .map(|entry| entry.path())
+            .filter(|file| file.is_file())
+            .take(DSYM_FILES_MAX)
+            .collect()
+    });
+    if files.is_empty() {
+        return Err(CoreError::ConfigInvalid {
+            message: format!(
+                "'{}' has no debug files in Contents/Resources/DWARF",
+                bundle.display()
+            ),
+        });
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// The `.dSYM` bundle that Xcode and `dsymutil` write next to `binary` or its `.app` directory.
+fn neighboring_dsym(binary: &Path) -> Option<PathBuf> {
+    let bundle = binary.parent().filter(|dir| dir.extension().is_some());
+    [Some(binary), bundle]
+        .into_iter()
+        .flatten()
+        .filter_map(|base| {
+            let mut name = base.file_name()?.to_os_string();
+            name.push(".dSYM");
+            Some(base.with_file_name(name))
+        })
+        .find(|dsym| dsym.is_dir())
 }
 
 /// Parses Mach-O bytes (`MH_MAGIC_64` thin or `FAT_MAGIC` universal) in pure safe Rust.
@@ -1290,6 +1346,7 @@ struct ThinMachoCommands {
     text_vmsize: Option<u64>,
     symtab: Option<(u32, u32, u32, u32)>,
     section_flags: Vec<u32>,
+    dwarf: DwarfSections,
 }
 
 struct MachoSymtabSpec<'a> {
@@ -1347,7 +1404,9 @@ fn parse_thin_macho_64(data: &[u8], path: &Path) -> Result<MachOSliceSymbols, Co
     Ok(MachOSliceSymbols {
         uuid,
         text_vmsize,
+        text_vm: parsed.text_vm.unwrap_or(0),
         symbols,
+        dwarf: parsed.dwarf,
     })
 }
 
@@ -1447,7 +1506,37 @@ fn parse_segment_64(
         let flags = read_le_u32(data, sec_off.saturating_add(64))
             .ok_or_else(|| macho_invalid(path, "truncated section_64 header"))?;
         state.section_flags.push(flags);
+        read_dwarf_section(data, path, sec_off, &mut state.dwarf)?;
     }
+    Ok(())
+}
+
+fn read_dwarf_section(
+    data: &[u8],
+    path: &Path,
+    header: usize,
+    dwarf: &mut DwarfSections,
+) -> Result<(), CoreError> {
+    let name_at = |start: usize| {
+        let raw = data
+            .get(header.saturating_add(start)..header.saturating_add(start).saturating_add(16))
+            .unwrap_or(&[]);
+        let len = raw.iter().position(|b| *b == 0).unwrap_or(raw.len());
+        raw.get(..len).unwrap_or(&[])
+    };
+    if name_at(16) != b"__DWARF" {
+        return Ok(());
+    }
+    let size = read_le_u64(data, header.saturating_add(40)).and_then(|n| usize::try_from(n).ok());
+    let start = read_le_u32(data, header.saturating_add(48)).and_then(|n| usize::try_from(n).ok());
+    let bytes = start
+        .zip(size)
+        .and_then(|(start, size)| data.get(start..start.checked_add(size)?))
+        .ok_or_else(|| macho_invalid(path, "truncated DWARF section"))?;
+    dwarf.insert(
+        String::from_utf8_lossy(name_at(0)).into_owned(),
+        bytes.to_vec(),
+    );
     Ok(())
 }
 
@@ -1548,7 +1637,7 @@ fn decode_macho_nlist_entry(
 ///
 /// Rejects legacy plain-text `.crash` reports whose first line is not a JSON object.
 /// Defaults to faulting-thread + `lastExceptionBacktrace` symbolication using Mach-O `LC_SYMTAB`
-/// symbols (`.dSYM` bundle traversal and DWARF `file:line` resolution are post-v1).
+/// symbols and the source lines of matching `.dSYM` bundles.
 ///
 /// # Errors
 ///
@@ -1575,8 +1664,8 @@ pub fn symbolicate_ips_report(
 /// Symbolicates a modern JSON `.ips` crash report with full [`SymbolicateOptions`] control
 /// (managed `swift-demangle` discovery under `XTOOLBOX_HOME` and optional `--all-threads`).
 ///
-/// v1 resolves frames against Mach-O `LC_SYMTAB` executable symbols bounded by `__TEXT` `vmsize`;
-/// `.dSYM` bundle traversal and DWARF source `file:line` resolution are post-v1.
+/// Frames resolve against Mach-O `LC_SYMTAB` executable symbols bounded by `__TEXT` `vmsize`. A
+/// `.dSYM` bundle in `binary_paths`, or next to one of them, adds source files and lines.
 ///
 /// # Errors
 ///
@@ -1593,7 +1682,8 @@ pub fn symbolicate_ips_report_with_options(
     })?;
     let (hdr, body) = parse_ips_header_and_body(report_path, &text)?;
 
-    let (bins, loaded_binary_uuids, mut warnings) = load_macho_lookup_map(binary_paths)?;
+    let (slices, loaded_binary_uuids, mut warnings) = load_macho_lookup_map(binary_paths)?;
+    let bins = local_images(&slices, &mut warnings);
     let demangler =
         resolve_swift_demangle_bin(options.demangler_bin, options.paths, options.path_env);
 
@@ -1739,21 +1829,97 @@ fn load_macho_lookup_map(binary_paths: &[PathBuf]) -> Result<MachoLookupResult, 
     let mut uuids = Vec::new();
     let mut warnings = Vec::new();
     for path in binary_paths {
-        let slices = parse_macho_file(path)?;
-        for slice in slices {
-            if bins.contains_key(&slice.uuid) {
+        for slice in parse_macho_file(path)? {
+            let uuid = slice.uuid.clone();
+            if !bins.contains_key(&uuid) {
+                uuids.push(uuid);
+                bins.insert(slice.uuid.clone(), slice);
+            } else if !add_missing_parts(&mut bins, slice) {
                 warnings.push(format!(
-                    "{}: LC_UUID {} already covered by an earlier --binary; keeping first",
-                    path.display(),
-                    slice.uuid
+                    "{}: LC_UUID {uuid} already covered by an earlier --binary; keeping first",
+                    path.display()
                 ));
-                continue;
             }
-            uuids.push(slice.uuid.clone());
-            bins.insert(slice.uuid.clone(), slice);
+        }
+    }
+    for path in binary_paths {
+        let Some(dsym) = neighboring_dsym(path).filter(|dsym| !binary_paths.contains(dsym)) else {
+            continue;
+        };
+        match parse_macho_file(&dsym) {
+            Ok(slices) if slices.iter().any(|slice| bins.contains_key(&slice.uuid)) => {
+                for slice in slices {
+                    add_missing_parts(&mut bins, slice);
+                }
+            }
+            Ok(_) => warnings.push(format!(
+                "{} belongs to another build of {}, so source lines are missing",
+                dsym.display(),
+                path.display()
+            )),
+            Err(err) => warnings.push(format!("cannot use {}: {err}", dsym.display())),
         }
     }
     Ok((bins, uuids, warnings))
+}
+
+/// Complete a loaded image with the symbols or debug information of its other file.
+fn add_missing_parts(
+    bins: &mut BTreeMap<String, MachOSliceSymbols>,
+    slice: MachOSliceSymbols,
+) -> bool {
+    let Some(known) = bins.get_mut(&slice.uuid) else {
+        return false;
+    };
+    let takes_lines = !known.dwarf.has_lines() && slice.dwarf.has_lines();
+    if takes_lines {
+        known.dwarf = slice.dwarf;
+    }
+    let takes_symbols = known.symbols.is_empty() && !slice.symbols.is_empty();
+    if takes_symbols {
+        known.symbols = slice.symbols;
+    }
+    takes_lines || takes_symbols
+}
+
+struct LocalImage<'a> {
+    slice: &'a MachOSliceSymbols,
+    lines: Option<SourceLines<'a>>,
+}
+
+type LocalImages<'a> = BTreeMap<&'a str, LocalImage<'a>>;
+
+fn local_images<'a>(
+    slices: &'a BTreeMap<String, MachOSliceSymbols>,
+    warnings: &mut Vec<String>,
+) -> LocalImages<'a> {
+    let mut images = BTreeMap::new();
+    for (uuid, slice) in slices {
+        let lines = if slice.dwarf.has_lines() {
+            SourceLines::new(&slice.dwarf)
+                .inspect_err(|err| {
+                    warnings.push(format!(
+                        "cannot read the debug information of {uuid}: {err}"
+                    ));
+                })
+                .ok()
+        } else {
+            None
+        };
+        images.insert(uuid.as_str(), LocalImage { slice, lines });
+    }
+    images
+}
+
+impl LocalImage<'_> {
+    /// Unreadable debug information only costs the source lines, never the symbol.
+    fn source_frames(&self, offset: u64) -> Vec<SourceFrame> {
+        self.lines
+            .as_ref()
+            .zip(self.slice.text_vm.checked_add(offset))
+            .and_then(|(lines, address)| lines.find(address).ok())
+            .unwrap_or_default()
+    }
 }
 
 fn find_faulting_thread_index(
@@ -1787,7 +1953,7 @@ fn resolve_thread_frames_raw(
     faulting_idx: Option<usize>,
     raw_threads: &[serde_json::Value],
     images: &[&serde_json::Map<String, serde_json::Value>],
-    bins: &BTreeMap<String, MachOSliceSymbols>,
+    bins: &LocalImages<'_>,
     warnings: &mut Vec<String>,
 ) -> (Vec<SymbolicatedFrame>, Vec<SymbolicatedThread>) {
     if !all_threads {
@@ -1848,7 +2014,7 @@ fn resolve_thread_frames_raw(
 fn resolve_backtrace_array_raw(
     frames: &[serde_json::Value],
     images: &[&serde_json::Map<String, serde_json::Value>],
-    bins: &BTreeMap<String, MachOSliceSymbols>,
+    bins: &LocalImages<'_>,
 ) -> Vec<SymbolicatedFrame> {
     frames
         .iter()
@@ -1861,7 +2027,7 @@ fn resolve_single_frame_raw(
     frame_index: usize,
     frame: &serde_json::Value,
     images: &[&serde_json::Map<String, serde_json::Value>],
-    bins: &BTreeMap<String, MachOSliceSymbols>,
+    bins: &LocalImages<'_>,
 ) -> SymbolicatedFrame {
     let Some(obj) = frame.as_object() else {
         return unreadable_frame(frame_index, "?", None);
@@ -1880,67 +2046,116 @@ fn resolve_single_frame_raw(
         .map(str::to_owned);
     let image_offset = obj.get("imageOffset").and_then(serde_json::Value::as_u64);
 
+    let image = image_uuid
+        .as_deref()
+        .and_then(|uuid| bins.get(normalize_uuid_hex(uuid).as_str()));
+    // Every frame but the first holds the address after a call. That can already belong to the
+    // next line or, after a call that never returns, to the next function.
+    let code_offset = image_offset.map(|off| off.saturating_sub(u64::from(frame_index > 0)));
+
     if let Some(existing_sym) = obj.get("symbol").and_then(serde_json::Value::as_str) {
-        let sym_loc = obj
-            .get("symbolLocation")
-            .and_then(serde_json::Value::as_u64);
-        let loc_str = sym_loc.map_or_else(|| String::from("?"), |n| n.to_string());
-        return SymbolicatedFrame {
+        return rendered_frame(SymbolicatedFrame {
             frame_index,
-            image_name: image_name.clone(),
+            image_name,
             image_uuid,
             image_offset,
             symbol: Some(existing_sym.to_owned()),
-            symbol_offset: sym_loc,
+            symbol_offset: obj
+                .get("symbolLocation")
+                .and_then(serde_json::Value::as_u64),
+            source_frames: image
+                .zip(code_offset)
+                .map_or_else(Vec::new, |(image, off)| image.source_frames(off)),
             source: FrameSymbolSource::AlreadySymbolicated,
-            rendered: format!("{image_name}  {existing_sym}+{loc_str}"),
-        };
+            rendered: String::new(),
+        });
     }
-    resolve_local_frame_raw(frame_index, &image_name, image_uuid, image_offset, bins)
+    let Some((off, code_offset)) = image_offset.zip(code_offset) else {
+        return unreadable_frame(frame_index, &image_name, image_uuid);
+    };
+    let Some(image) = image else {
+        return missing_binary_frame(frame_index, &image_name, image_uuid, off);
+    };
+    let slice = image.slice;
+    if slice.text_vmsize == 0 || code_offset >= slice.text_vmsize {
+        return no_local_symbol_frame(frame_index, &image_name, image_uuid, off);
+    }
+    let source_frames = image.source_frames(code_offset);
+    let pos = slice
+        .symbols
+        .partition_point(|sym| sym.offset <= code_offset);
+    let best = pos.checked_sub(1).and_then(|idx| slice.symbols.get(idx));
+    let symbol = best
+        .map(|sym| sym.name.clone())
+        .or_else(|| source_frames.last()?.function.clone());
+    if symbol.is_none() {
+        return no_local_symbol_frame(frame_index, &image_name, image_uuid, off);
+    }
+    rendered_frame(SymbolicatedFrame {
+        frame_index,
+        image_name,
+        image_uuid,
+        image_offset: Some(off),
+        symbol,
+        symbol_offset: best.map(|sym| off.saturating_sub(sym.offset)),
+        source_frames,
+        source: FrameSymbolSource::ResolvedLocally,
+        rendered: String::new(),
+    })
 }
 
-fn resolve_local_frame_raw(
+fn rendered_frame(mut frame: SymbolicatedFrame) -> SymbolicatedFrame {
+    let is_local = frame.source == FrameSymbolSource::ResolvedLocally;
+    let offset = match frame.symbol_offset {
+        Some(offset) if is_local => format!("+{offset:#x}"),
+        Some(offset) => format!("+{offset}"),
+        None if is_local => String::new(),
+        None => String::from("+?"),
+    };
+    let positions: Vec<String> = frame
+        .source_frames
+        .iter()
+        .rev()
+        .enumerate()
+        .map(|(depth, source)| {
+            let file = source.file.rsplit('/').next().unwrap_or(&source.file);
+            let line = source.line.map_or_else(String::new, |n| format!(":{n}"));
+            // The symbol already names the containing function.
+            if depth == 0 {
+                return format!(" at {file}{line}");
+            }
+            let function = source.function.as_deref().unwrap_or("?");
+            format!(" > {function} at {file}{line}")
+        })
+        .collect();
+    let suffix = if is_local { " [resolved locally]" } else { "" };
+    let symbol = frame.symbol.as_deref().unwrap_or("?");
+    frame.rendered = format!(
+        "{}  {symbol}{offset}{}{suffix}",
+        frame.image_name,
+        positions.concat()
+    );
+    frame
+}
+
+fn missing_binary_frame(
     frame_index: usize,
     image_name: &str,
     image_uuid: Option<String>,
-    image_offset: Option<u64>,
-    bins: &BTreeMap<String, MachOSliceSymbols>,
+    off: u64,
 ) -> SymbolicatedFrame {
-    let Some(off) = image_offset else {
-        return unreadable_frame(frame_index, image_name, image_uuid);
-    };
-    let norm_uuid = image_uuid.as_deref().map_or_default(normalize_uuid_hex);
-    let Some(slice) = bins.get(&norm_uuid) else {
-        let uuid_label = image_uuid.as_deref().unwrap_or("?");
-        return SymbolicatedFrame {
-            frame_index,
-            image_name: image_name.to_owned(),
-            image_uuid: image_uuid.clone(),
-            image_offset: Some(off),
-            symbol: None,
-            symbol_offset: None,
-            source: FrameSymbolSource::MissingBinary,
-            rendered: format!("{image_name}  [no local binary for {image_name} {uuid_label}]"),
-        };
-    };
-    if slice.text_vmsize == 0 || off >= slice.text_vmsize {
-        return no_local_symbol_frame(frame_index, image_name, image_uuid, off);
-    }
-    let pos = slice.symbols.partition_point(|sym| sym.offset <= off);
-    let Some(best) = pos.checked_sub(1).and_then(|idx| slice.symbols.get(idx)) else {
-        return no_local_symbol_frame(frame_index, image_name, image_uuid, off);
-    };
-    let delta = off.saturating_sub(best.offset);
-    let display_sym = best.name.clone();
+    let uuid_label = image_uuid.as_deref().unwrap_or("?");
+    let rendered = format!("{image_name}  [no local binary for {image_name} {uuid_label}]");
     SymbolicatedFrame {
         frame_index,
         image_name: image_name.to_owned(),
         image_uuid,
         image_offset: Some(off),
-        symbol: Some(display_sym.clone()),
-        symbol_offset: Some(delta),
-        source: FrameSymbolSource::ResolvedLocally,
-        rendered: format!("{image_name}  {display_sym}+{delta:#x} [resolved locally]"),
+        symbol: None,
+        symbol_offset: None,
+        source_frames: Vec::new(),
+        source: FrameSymbolSource::MissingBinary,
+        rendered,
     }
 }
 
@@ -1957,6 +2172,7 @@ fn no_local_symbol_frame(
         image_offset: Some(off),
         symbol: None,
         symbol_offset: None,
+        source_frames: Vec::new(),
         source: FrameSymbolSource::NoLocalSymbol,
         rendered: format!("{image_name}  {off:#x} [no local symbol]"),
     }
@@ -1974,6 +2190,7 @@ fn unreadable_frame(
         image_offset: None,
         symbol: None,
         symbol_offset: None,
+        source_frames: Vec::new(),
         source: FrameSymbolSource::Unreadable,
         rendered: format!("{image_name}  [unreadable frame]"),
     }
@@ -2022,12 +2239,18 @@ fn collect_mangled_symbols(
         if queue.len() >= DEMANGLE_SYMBOLS_MAX {
             break;
         }
-        if frame.source == FrameSymbolSource::ResolvedLocally
-            && let Some(sym) = frame.symbol.as_deref()
-            && is_swift_mangled_symbol(sym)
-            && seen.insert(sym.to_owned())
-        {
-            queue.push(sym.to_owned());
+        let symbol = frame
+            .symbol
+            .as_ref()
+            .filter(|_| frame.source == FrameSymbolSource::ResolvedLocally);
+        let inlined = frame
+            .source_frames
+            .iter()
+            .filter_map(|f| f.function.as_ref());
+        for name in symbol.into_iter().chain(inlined) {
+            if is_swift_mangled_symbol(name) && seen.insert(name.clone()) {
+                queue.push(name.clone());
+            }
         }
     }
 }
@@ -2061,21 +2284,21 @@ fn batch_demangle_symbols(bin: &Path, symbols: &[String]) -> BTreeMap<String, St
 
 fn apply_demangled_symbols(frames: &mut [SymbolicatedFrame], cache: &BTreeMap<String, String>) {
     for frame in frames {
-        if frame.source != FrameSymbolSource::ResolvedLocally {
+        let is_local = frame.source == FrameSymbolSource::ResolvedLocally;
+        if !is_local && frame.source_frames.is_empty() {
             continue;
         }
-        let Some(raw) = frame.symbol.as_deref() else {
-            continue;
-        };
-        let Some(demangled) = cache.get(raw) else {
-            continue;
-        };
-        let delta = frame.symbol_offset.unwrap_or(0);
-        frame.symbol = Some(demangled.clone());
-        frame.rendered = format!(
-            "{}  {demangled}+{delta:#x} [resolved locally]",
-            frame.image_name
-        );
+        let symbol = frame.symbol.as_mut().filter(|_| is_local);
+        let inlined = frame
+            .source_frames
+            .iter_mut()
+            .filter_map(|f| f.function.as_mut());
+        for name in symbol.into_iter().chain(inlined) {
+            if let Some(demangled) = cache.get(name) {
+                name.clone_from(demangled);
+            }
+        }
+        *frame = rendered_frame(frame.clone());
     }
 }
 
@@ -3755,7 +3978,7 @@ mod tests {
     }
 
     #[test]
-    fn symbolicate_bounds_symtab_and_frame_offsets_by_text_vmsize_and_rejects_dsym() {
+    fn symbolicate_bounds_symtab_and_frame_offsets_by_text_vmsize_and_rejects_other_directories() {
         let dir = TempDir::new().unwrap();
         let uuid = [0x33u8; 16];
         let macho = build_synthetic_macho_64_with_vmsize(
@@ -3789,8 +4012,9 @@ mod tests {
             "usedImages": [{ "name": "App", "uuid": "33333333-3333-3333-3333-333333333333" }],
             "threads": [{ "triggered": true, "frames": [
                 { "imageIndex": 0, "imageOffset": 0x1040 },
-                { "imageIndex": 0, "imageOffset": 0x2000 },
-                { "imageIndex": 0, "imageOffset": 0x5040 }
+                { "imageIndex": 0, "imageOffset": 0x2001 },
+                { "imageIndex": 0, "imageOffset": 0x5040 },
+                { "imageIndex": 0, "imageOffset": 0x2000 }
             ]}]
         });
         fs::write(&ips, format!("{{\"app_name\":\"App\"}}\n{body}")).unwrap();
@@ -3807,11 +4031,141 @@ mod tests {
             rep.faulting_thread_frames[2].source,
             FrameSymbolSource::NoLocalSymbol
         );
+        // The return address of a call that ends the code lies just past it.
+        assert_eq!(
+            rep.faulting_thread_frames[3].symbol.as_deref(),
+            Some("inBounds")
+        );
 
-        let dsym = dir.path().join("App.app.dSYM");
-        fs::create_dir_all(&dsym).unwrap();
-        let err = parse_macho_file(&dsym).unwrap_err().to_string();
-        assert!(err.contains("post-v1"), "unexpected dSYM error: {err}");
+        for (name, expected) in [
+            ("App.app.dSYM", "no debug files"),
+            ("App.app", ".dSYM bundle"),
+        ] {
+            let bundle = dir.path().join(name);
+            fs::create_dir_all(&bundle).unwrap();
+            let err = parse_macho_file(&bundle).unwrap_err().to_string();
+            assert!(err.contains(expected), "unexpected error for {name}: {err}");
+        }
+    }
+
+    // The expected lines come from `llvm-symbolizer` for the same addresses.
+    const TEST_DSYM: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/dsym/Crash.app.dSYM"
+    );
+    const TEST_DSYM_UUID: &str = "4C4C4479-5555-3144-A19D-239E114F2602";
+
+    fn test_dsym_bytes() -> Vec<u8> {
+        fs::read(Path::new(TEST_DSYM).join("Contents/Resources/DWARF/Crash")).unwrap()
+    }
+
+    fn crash_report(dir: &TempDir) -> PathBuf {
+        let path = dir.path().join("crash.ips");
+        let body = serde_json::json!({
+            "faultingThread": 0,
+            "usedImages": [{ "name": "Crash", "uuid": TEST_DSYM_UUID }],
+            "threads": [{ "frames": [
+                { "imageIndex": 0, "imageOffset": 0x4030 },
+                { "imageIndex": 0, "imageOffset": 0x4020 },
+                { "imageIndex": 0, "imageOffset": 0x402c },
+                { "imageIndex": 0, "imageOffset": 0x4050, "symbol": "main", "symbolLocation": 24 },
+                { "imageIndex": 0, "imageOffset": 0xffff_ffff_ffff_ffff_u64 },
+            ]}],
+        });
+        fs::write(&path, format!("{{\"app_name\":\"Crash\"}}\n{body}")).unwrap();
+        path
+    }
+
+    fn rendered_lines(report: &IpsSymbolicationReport) -> Vec<&str> {
+        report
+            .faulting_thread_frames
+            .iter()
+            .map(|frame| frame.rendered.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn dsym_adds_source_lines_and_inlined_functions() {
+        let dir = TempDir::new().unwrap();
+        let ips = crash_report(&dir);
+        let report = symbolicate_ips_report(&ips, &[TEST_DSYM.into()], None, None).unwrap();
+        assert_eq!(report.warnings, Vec::<String>::new());
+        assert_eq!(
+            rendered_lines(&report),
+            [
+                "Crash  stop+0x4 at crash.c:21 [resolved locally]",
+                // The address after the call is the first one of the next function, `fail`.
+                "Crash  load+0x20 at crash.c:12 > checked at crash.c:6 [resolved locally]",
+                "Crash  fail+0xc at crash.c:16 [resolved locally]",
+                "Crash  main+24 at crash.c:28",
+                "Crash  0xffffffffffffffff [no local symbol]",
+            ]
+        );
+        let source = |function: &str, line, column| SourceFrame {
+            function: Some(function.to_owned()),
+            file: String::from("/src/crash.c"),
+            line: Some(line),
+            column: Some(column),
+        };
+        assert_eq!(
+            report.faulting_thread_frames[1].source_frames,
+            [source("checked", 6, 9), source("load", 12, 12)]
+        );
+    }
+
+    #[test]
+    fn dsym_next_to_the_app_is_found_and_must_match_the_build() {
+        let dir = TempDir::new().unwrap();
+        let ips = crash_report(&dir);
+        let app = dir.path().join("Crash.app");
+        let debug = dir.path().join("Crash.app.dSYM/Contents/Resources/DWARF");
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(&debug).unwrap();
+        fs::write(debug.join("Crash"), test_dsym_bytes()).unwrap();
+        fs::write(debug.join("._Crash"), b"metadata").unwrap();
+        let binary = app.join("Crash");
+        let uuid = 0x4C4C_4479_5555_3144_A19D_239E_114F_2602_u128.to_be_bytes();
+        for (uuid, warnings) in [(uuid, 0), ([9; 16], 1)] {
+            // A stripped binary has no symbols of its own.
+            fs::write(&binary, build_synthetic_macho_64(uuid, &[])).unwrap();
+            let report =
+                symbolicate_ips_report(&ips, std::slice::from_ref(&binary), None, None).unwrap();
+            assert_eq!(report.warnings.len(), warnings, "{:?}", report.warnings);
+            assert_eq!(report.loaded_binary_uuids.len(), 1);
+            let top = &report.faulting_thread_frames[0];
+            assert_eq!(top.source_frames.len(), 1 - warnings, "{}", top.rendered);
+        }
+        // Naming both files of one build is not a duplicate. Naming one twice is.
+        fs::write(&binary, build_synthetic_macho_64(uuid, &[])).unwrap();
+        let pair = [binary, dir.path().join("Crash.app.dSYM")];
+        let report = symbolicate_ips_report(&ips, &pair, None, None).unwrap();
+        assert_eq!(report.warnings, Vec::<String>::new());
+        let twice = [TEST_DSYM.into(), TEST_DSYM.into()];
+        let report = symbolicate_ips_report(&ips, &twice, None, None).unwrap();
+        assert_eq!(report.warnings.len(), 1);
+    }
+
+    #[test]
+    fn damaged_debug_information_never_panics() {
+        let dir = TempDir::new().unwrap();
+        let ips = crash_report(&dir);
+        let file = dir.path().join("Crash");
+        let good = test_dsym_bytes();
+        for step in 0..600 {
+            let mut bytes = good.clone();
+            let at = step * 7919 % bytes.len();
+            let end = (at + 1 + step % 16).min(bytes.len());
+            bytes[at..end].fill(if step % 2 == 0 { 0xff } else { 0 });
+            fs::write(&file, bytes).unwrap();
+            // Damage may be refused or cost lines, but every accepted report keeps its frames.
+            if let Ok(report) =
+                symbolicate_ips_report(&ips, std::slice::from_ref(&file), None, None)
+            {
+                assert_eq!(report.faulting_thread_frames.len(), 5);
+            }
+        }
+        fs::write(&file, &good[..good.len() - 1]).unwrap();
+        assert!(parse_macho_file(&file).is_err());
     }
 
     #[cfg(unix)]

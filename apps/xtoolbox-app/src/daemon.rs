@@ -2400,11 +2400,11 @@ impl DaemonClient {
         parse_schema_list_json(&reply)
     }
 
-    /// Symbolicates a modern JSON `.ips` crash report against local Mach-O executables via `symbolicate`.
+    /// Symbolicates a modern JSON `.ips` crash report against local Mach-O executables and `.dSYM` bundles via `symbolicate`.
     ///
     /// # Errors
     ///
-    /// Returns [`CoreError`] if any path is invalid, `.dSYM` is passed, > 64 binaries are supplied, or the RPC fails.
+    /// Returns [`CoreError`] if any path is invalid, an `.app` directory is passed, > 64 binaries are supplied, or the RPC fails.
     pub fn symbolicate(
         &self,
         report_path: &Path,
@@ -3591,21 +3591,15 @@ pub(crate) fn validate_ips_report_path(path: &Path) -> Result<&str, CoreError> {
 
 pub(crate) fn validate_macho_binary_path(path: &Path) -> Result<&str, CoreError> {
     let clean = validate_safe_absolute_path(path)?;
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        if ext.eq_ignore_ascii_case("dsym") {
-            return Err(CoreError::ConfigInvalid {
-                message: String::from(
-                    "dSYM bundles are not supported yet; choose the Mach-O executable file inside the bundle",
-                ),
-            });
-        }
-        if ext.eq_ignore_ascii_case("app") {
-            return Err(CoreError::ConfigInvalid {
-                message: String::from(
-                    "choose the Mach-O executable file inside the .app bundle (not the .app directory)",
-                ),
-            });
-        }
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+    {
+        return Err(CoreError::ConfigInvalid {
+            message: String::from(
+                "choose the Mach-O executable file inside the .app bundle (not the .app directory)",
+            ),
+        });
     }
     Ok(clean)
 }
@@ -4487,7 +4481,7 @@ mod tests {
     }
 
     #[test]
-    fn symbolicate_client_rejects_dsym_unsafe_paths_and_excess_binaries() {
+    fn symbolicate_client_accepts_dsym_and_rejects_unsafe_paths_and_excess_binaries() {
         let client = DaemonClient::new(PathBuf::from("/nonexistent/rpc.sock"));
         let report_err = client
             .symbolicate(Path::new("relative.ips"), &[])
@@ -4497,16 +4491,7 @@ mod tests {
             CoreError::ConfigInvalid { ref message } if message.contains("invalid artifact path")
         ));
 
-        let dsym_err = client
-            .symbolicate(
-                Path::new("/tmp/Crash.ips"),
-                &[PathBuf::from("/tmp/App.app.dSYM")],
-            )
-            .unwrap_err();
-        assert!(matches!(
-            dsym_err,
-            CoreError::ConfigInvalid { ref message } if message.contains("dSYM bundles are not supported yet")
-        ));
+        assert!(validate_macho_binary_path(Path::new("/tmp/App.app.dSYM")).is_ok());
 
         let app_err = client
             .symbolicate(

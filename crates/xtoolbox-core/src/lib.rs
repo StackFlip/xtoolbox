@@ -36,6 +36,7 @@ mod rpc_ext;
 pub mod runner;
 pub mod setup;
 pub mod shim;
+mod source_lines;
 pub mod store;
 pub mod swift;
 pub mod update_check;
