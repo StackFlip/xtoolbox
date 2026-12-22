@@ -168,6 +168,54 @@ mod stage2_cli_tests {
     }
 
     #[test]
+    fn cli_apple_list_recommends_deleting_the_dmg_of_a_prepared_runtime() {
+        let dir = TempDir::new().unwrap();
+        let tb_home = dir.path().join("tb");
+        let fake_home = dir.path().join("home");
+        fs::create_dir_all(&fake_home).unwrap();
+        let dmg = dir.path().join("iOS_18.2_Simulator_Runtime.dmg");
+        fs::write(&dmg, synthetic_dmg("18.2", b"prepared")).unwrap();
+        let run = |args: &[&str]| run_cli_isolated(&tb_home, &fake_home, args);
+        let imported = run(&["apple", "import", dmg.to_str().unwrap(), "--json"]);
+        assert!(imported.status.success());
+        let json: serde_json::Value = serde_json::from_slice(&imported.stdout).unwrap();
+        let prefix = json["record"]["sha256"]
+            .as_str()
+            .unwrap()
+            .get(..12)
+            .unwrap();
+        assert!(
+            run(&["apple", "stage-runtime", prefix, "18.2"])
+                .status
+                .success()
+        );
+
+        let list = || String::from_utf8(run(&["apple", "list"]).stdout).unwrap();
+        assert!(!list().contains("Recommended"));
+        assert!(!run(&["apple", "remove", prefix]).status.success());
+
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(tb_home.clone()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        let runtime = paths.runtimes_dir().join("ios/18.2");
+        let system = runtime.join("RuntimeRoot/System/Library/CoreServices");
+        fs::create_dir_all(&system).unwrap();
+        fs::write(system.join("SystemVersion.plist"), "plist").unwrap();
+        fs::write(
+            runtime.join("prepared-manifest.json"),
+            r#"{"runtime_version":"18.2","runtime_build":"22C150"}"#,
+        )
+        .unwrap();
+
+        assert!(list().contains(&format!("xtoolbox apple remove {prefix}")));
+        assert!(run(&["apple", "remove", prefix]).status.success());
+        assert!(system.join("SystemVersion.plist").is_file());
+        assert!(!list().contains("Recommended"));
+    }
+
+    #[test]
     fn cli_doctor_json_enforces_hard_boundary_and_stays_read_only() {
         let dir = TempDir::new().unwrap();
         let tb_home = dir.path().join("tb");

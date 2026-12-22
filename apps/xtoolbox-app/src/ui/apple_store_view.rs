@@ -5,6 +5,7 @@
 
 use gpui_kit::{Div, FontWeight, Window, div, prelude::*, px};
 use xtoolbox_core::apple_store::{AppleArtifactKind, AppleArtifactRecord};
+use xtoolbox_core::xsim::is_unneeded_runtime_dmg;
 
 use crate::daemon::{DaemonConnectionState, format_service_error_for_user};
 use crate::setup_flow::{
@@ -409,11 +410,17 @@ impl AppShellWindow {
     ) -> Div {
         let task_busy = self.is_apple_action_locked();
         let this_removing = self.busy_artifact_sha.as_deref() == Some(record.sha256.as_str());
-        let removable = artifact_can_remove(record, self.busy_artifact_sha.as_deref(), task_busy);
-        let btn_label = if this_removing {
-            "Removing…"
-        } else {
-            "Remove"
+        let unneeded = self.is_unneeded_artifact(record);
+        let removable = artifact_can_remove(
+            record,
+            unneeded,
+            self.busy_artifact_sha.as_deref(),
+            task_busy,
+        );
+        let (btn_label, btn_variant) = match (this_removing, unneeded) {
+            (true, _) => ("Removing…", CupertinoButtonVariant::Bordered),
+            (false, true) => ("Delete File", CupertinoButtonVariant::Filled),
+            (false, false) => ("Remove", CupertinoButtonVariant::Bordered),
         };
         let pending = PendingAppleDelete::Artifact {
             sha256: record.sha256.clone(),
@@ -442,12 +449,12 @@ impl AppShellWindow {
             .when(show_divider, |this| {
                 this.border_b_1().border_color(tokens.separator)
             })
-            .child(self.render_artifact_details_col(record, tokens))
+            .child(self.render_artifact_details_col(record, unneeded, tokens))
             .child(
                 cupertino_button(
                     format!("apple-artifact-remove-{idx}"),
                     CupertinoButtonLabel::Text(btn_label),
-                    CupertinoButtonVariant::Bordered,
+                    btn_variant,
                     CupertinoButtonSize::Medium,
                     !removable,
                     tokens,
@@ -461,9 +468,15 @@ impl AppShellWindow {
             )
     }
 
+    fn is_unneeded_artifact(&self, record: &AppleArtifactRecord) -> bool {
+        self.daemon_snapshot()
+            .is_some_and(|snap| is_unneeded_runtime_dmg(record, &snap.prepared_runtimes))
+    }
+
     fn render_artifact_details_col(
         &self,
         record: &AppleArtifactRecord,
+        unneeded: bool,
         tokens: &CupertinoTokens,
     ) -> Div {
         let mono = tabular_font(self.typography.mono_family.clone(), FontWeight::NORMAL);
@@ -523,8 +536,18 @@ impl AppShellWindow {
             .flex_1()
             .child(heading)
             .child(meta_line)
+            .when(unneeded, |this| {
+                this.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(tokens.label_secondary)
+                        .child(unneeded_dmg_text(record.bytes)),
+                )
+            })
             .when_some(
-                render_artifact_refs(&record.references, tokens),
+                (!unneeded)
+                    .then(|| render_artifact_refs(&record.references, tokens))
+                    .flatten(),
                 ParentElement::child,
             )
     }
@@ -608,6 +631,7 @@ impl AppShellWindow {
         };
         if !artifact_can_remove(
             record,
+            self.is_unneeded_artifact(record),
             self.busy_artifact_sha.as_deref(),
             self.is_apple_action_locked(),
         ) {
@@ -744,12 +768,20 @@ fn artifact_total_bytes(artifacts: &[AppleArtifactRecord]) -> u64 {
         .fold(0_u64, |acc, item| acc.saturating_add(item.bytes))
 }
 
+fn unneeded_dmg_text(bytes: u64) -> String {
+    format!(
+        "Recommended: delete this file to free {}. The simulator works without it. If an xsim update needs it again, you can download it again.",
+        format_gigabytes(bytes)
+    )
+}
+
 fn artifact_can_remove(
     record: &AppleArtifactRecord,
+    unneeded: bool,
     busy_sha: Option<&str>,
     task_busy: bool,
 ) -> bool {
-    record.references.is_empty() && busy_sha.is_none() && !task_busy
+    (unneeded || record.references.is_empty()) && busy_sha.is_none() && !task_busy
 }
 
 #[cfg(test)]
@@ -805,9 +837,12 @@ mod tests {
         let b = sample_record(vec!["sdk:16.3"], u64::MAX);
         assert_eq!(artifact_total_bytes(&[a.clone(), b.clone()]), u64::MAX);
 
-        assert!(artifact_can_remove(&a, None, false));
-        assert!(!artifact_can_remove(&b, None, false));
-        assert!(!artifact_can_remove(&a, Some(&a.sha256), false));
-        assert!(!artifact_can_remove(&a, None, true));
+        assert!(artifact_can_remove(&a, false, None, false));
+        assert!(!artifact_can_remove(&b, false, None, false));
+        assert!(!artifact_can_remove(&a, false, Some(&a.sha256), false));
+        assert!(!artifact_can_remove(&a, false, None, true));
+        assert!(artifact_can_remove(&b, true, None, false));
+        assert!(!artifact_can_remove(&b, true, Some(&a.sha256), false));
+        assert!(!artifact_can_remove(&b, true, None, true));
     }
 }

@@ -3413,6 +3413,7 @@ mod tests {
             id: String::from("ios-26.5"),
             version: String::from("26.5"),
             build_version: String::from("23A1"),
+            extracted: true,
             path: PathBuf::new(),
             prefix_dir: PathBuf::new(),
         });
@@ -3458,6 +3459,7 @@ mod tests {
             id: String::from("ios-26.0"),
             version: String::from("26.0"),
             build_version: String::from("23A0"),
+            extracted: true,
             path: PathBuf::new(),
             prefix_dir: PathBuf::new(),
         });

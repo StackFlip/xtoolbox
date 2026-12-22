@@ -11,7 +11,9 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 
 use crate::apple_catalog::ArchFilter;
-use crate::apple_store::{AppleArtifactKind, add_reference, list_artifacts, resolve_artifact_hash};
+use crate::apple_store::{
+    AppleArtifactKind, AppleArtifactRecord, add_reference, list_artifacts, resolve_artifact_hash,
+};
 use crate::atomic::{ensure_dir, read_bounded};
 #[cfg(not(target_os = "macos"))]
 use crate::config::ToolboxConfig;
@@ -49,6 +51,8 @@ pub const ENGINE_PROBE_TIMEOUT_SECS: u64 = 5;
 
 /// Maximum directories scanned per runtimes root during `xsim` runtime discovery.
 pub const RUNTIME_SCAN_MAX: usize = 64;
+/// Present in every fully extracted iOS runtime.
+const RUNTIME_VERSION_FILE: &str = "RuntimeRoot/System/Library/CoreServices/SystemVersion.plist";
 
 /// Default recommended iOS Simulator runtime version on `x86_64` hosts (native speed).
 pub const RECOMMENDED_IOS_RUNTIME_X86_64: &str = "26.5";
@@ -521,6 +525,56 @@ pub struct PreparedRuntimeInfo {
     pub path: PathBuf,
     /// Reserved per-runtime prefix storage directory under `STATE/xsim/prefixes`.
     pub prefix_dir: PathBuf,
+    /// Whether the iOS files are on disk outside the DMG, so the runtime works without it.
+    #[serde(default)]
+    pub extracted: bool,
+}
+
+/// Returns whether a prepared runtime has made the stored simulator DMG `record` unnecessary.
+///
+/// The iOS version must match, and so must the build when the DMG's name carries one. A DMG that
+/// anything other than that runtime refers to is still needed.
+#[must_use]
+pub fn is_unneeded_runtime_dmg(
+    record: &AppleArtifactRecord,
+    prepared: &[PreparedRuntimeInfo],
+) -> bool {
+    let Some(label) = record.version.as_deref() else {
+        return false;
+    };
+    if record.kind != AppleArtifactKind::SimulatorRuntimeDmg {
+        return false;
+    }
+    let stem = record.original_filename.trim_end_matches(".dmg");
+    let builds: Vec<&str> = name_parts(label)
+        .chain(name_parts(stem))
+        .filter(|part| is_build_id(part))
+        .collect();
+    let version = name_parts(label).next().unwrap_or_default();
+    prepared.iter().any(|runtime| {
+        let reference = runtime_reference_id(&runtime.version);
+        runtime.extracted
+            && runtime.version == version
+            && builds.iter().all(|build| *build == runtime.build_version)
+            && record.references.iter().all(|held| *held == reference)
+    })
+}
+
+fn runtime_reference_id(version: &str) -> String {
+    format!("xsim-runtime-{version}")
+}
+
+fn name_parts(name: &str) -> impl Iterator<Item = &str> {
+    name.split(['_', '-', ' ']).filter(|part| !part.is_empty())
+}
+
+/// Matches Apple build identifiers such as `23F77` or `24A5279h`.
+fn is_build_id(part: &str) -> bool {
+    let rest = part.trim_start_matches(|c: char| c.is_ascii_digit());
+    let mut chars = rest.chars();
+    rest.len() < part.len()
+        && chars.next().is_some_and(|c| c.is_ascii_uppercase())
+        && chars.next().is_some_and(|c| c.is_ascii_digit())
 }
 
 #[derive(Deserialize)]
@@ -599,12 +653,14 @@ fn scan_runtimes_dir(
             .to_str()
             .map_or_else(|| format!("ios-{}", stub.runtime_version), str::to_owned);
         let prefix_dir = prefixes_root.join(&id);
+        let extracted = path.join(RUNTIME_VERSION_FILE).is_file();
         out.push(PreparedRuntimeInfo {
             id,
             version: stub.runtime_version,
             build_version: stub.runtime_build,
             path,
             prefix_dir,
+            extracted,
         });
     }
     Ok(platforms)
@@ -659,7 +715,7 @@ pub fn stage_runtime_from_apple_store(
     ensure_dir(&runtime_dir)?;
     ensure_dir(&prefix_dir)?;
 
-    let reference_id = format!("xsim-runtime-{runtime_version}");
+    let reference_id = runtime_reference_id(runtime_version);
     let _ = add_reference(paths, &full_hash, &reference_id)?;
     Ok(StagedRuntimeReference {
         runtime_version: runtime_version.to_owned(),
@@ -1129,31 +1185,18 @@ mod tests {
             paths.xsim_prefixes_dir().join("ios-26.5")
         );
 
+        let options = ImportOptions {
+            copy: true,
+            yes: true,
+            ..ImportOptions::default()
+        };
         let dmg_path = dir.path().join("iOS_26.5_Simulator_Runtime.dmg");
         fs::write(&dmg_path, synthetic_dmg("26.5", b"dmg-payload")).unwrap();
-        let dmg_res = import_artifact(
-            &paths,
-            &dmg_path,
-            &ImportOptions {
-                copy: true,
-                yes: true,
-                ..ImportOptions::default()
-            },
-        )
-        .unwrap();
+        let dmg_res = import_artifact(&paths, &dmg_path, &options).unwrap();
 
         let xip_path = dir.path().join("Xcode_16.3.xip");
         fs::write(&xip_path, synthetic_xip("16.3", b"xip-payload")).unwrap();
-        let xip_res = import_artifact(
-            &paths,
-            &xip_path,
-            &ImportOptions {
-                copy: true,
-                yes: true,
-                ..ImportOptions::default()
-            },
-        )
-        .unwrap();
+        let xip_res = import_artifact(&paths, &xip_path, &options).unwrap();
 
         assert!(
             stage_runtime_from_apple_store(&paths, &xip_res.record.sha256, "16.3").is_err(),
@@ -1173,6 +1216,74 @@ mod tests {
             remove_artifact(&paths, &dmg_res.record.sha256),
             Err(CoreError::ArtifactReferenced { .. })
         ));
+
+        let version_file = direct_rt.join(RUNTIME_VERSION_FILE);
+        fs::create_dir_all(version_file.parent().unwrap()).unwrap();
+        fs::write(&version_file, "plist").unwrap();
+        assert!(!found[1].extracted);
+        assert!(discover_ios_runtimes(&paths).unwrap()[1].extracted);
+        remove_artifact(&paths, &dmg_res.record.sha256).unwrap();
+        assert!(version_file.is_file());
+    }
+
+    fn runtime_dmg(version: &str, filename: &str, references: &[&str]) -> AppleArtifactRecord {
+        AppleArtifactRecord {
+            sha256: "a".repeat(64),
+            kind: AppleArtifactKind::SimulatorRuntimeDmg,
+            version: Some(version.to_owned()),
+            original_filename: filename.to_owned(),
+            bytes: 1,
+            imported_at_unix: 0,
+            references: references.iter().map(|r| (*r).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_prepared_runtime_makes_only_its_own_dmg_unneeded() {
+        let runtime = PreparedRuntimeInfo {
+            id: String::from("ios-26.5"),
+            version: String::from("26.5"),
+            build_version: String::from("23F77"),
+            path: PathBuf::from("/runtimes/ios-26.5"),
+            prefix_dir: PathBuf::from("/prefixes/ios-26.5"),
+            extracted: true,
+        };
+        let prepared = std::slice::from_ref(&runtime);
+        for (version, filename, references, unneeded) in [
+            ("26.5", "iOS_26.5_Simulator_Runtime.dmg", &[][..], true),
+            ("26.5", "runtime.dmg", &["xsim-runtime-26.5"], true),
+            ("26.5_Universal_Simulator_23F77", "x.dmg", &[], true),
+            ("26.5", "iOS_26.5_Simulator_23F79.dmg", &[], false),
+            ("26.5_Universal_Simulator_23F79", "x.dmg", &[], false),
+            ("26.4", "iOS_26.4.dmg", &[], false),
+            ("26.5.1", "iOS_26.5.1.dmg", &[], false),
+            ("26.5", "x.dmg", &["xsim-runtime-26.4"], false),
+            ("26.5", "x.dmg", &["xsim-runtime-26.5", "pending"], false),
+        ] {
+            let record = runtime_dmg(version, filename, references);
+            assert_eq!(
+                is_unneeded_runtime_dmg(&record, prepared),
+                unneeded,
+                "{version} {filename} {references:?}"
+            );
+        }
+        let record = runtime_dmg("26.5", "x.dmg", &[]);
+        assert!(!is_unneeded_runtime_dmg(&record, &[]));
+        let unfinished = PreparedRuntimeInfo {
+            extracted: false,
+            ..runtime.clone()
+        };
+        assert!(!is_unneeded_runtime_dmg(&record, &[unfinished]));
+        let xcode = AppleArtifactRecord {
+            kind: AppleArtifactKind::XcodeXip,
+            ..record.clone()
+        };
+        assert!(!is_unneeded_runtime_dmg(&xcode, prepared));
+        let unversioned = AppleArtifactRecord {
+            version: None,
+            ..record
+        };
+        assert!(!is_unneeded_runtime_dmg(&unversioned, prepared));
     }
 
     #[test]

@@ -26,7 +26,7 @@ use crate::downloader::{
 use crate::manifest::{ComponentId, is_valid_sha256_hex};
 use crate::paths::ToolboxPaths;
 use crate::store::ComponentStore;
-use crate::xsim::discover_ios_runtimes;
+use crate::xsim::{discover_ios_runtimes, is_unneeded_runtime_dmg};
 use crate::{CoreError, unix_timestamp_secs};
 
 /// Exclusive advisory file lock guarding mutations to `DATA/apple/index.json` and `blobs/`.
@@ -2326,7 +2326,8 @@ pub fn remove_artifact(
 /// # Errors
 ///
 /// Refuses deletion with [`CoreError::ArtifactReferenced`] if any committed or live pending
-/// reference exists, or returns lock/lookup/IO errors.
+/// reference exists, or returns lock/lookup/IO errors. The reference of a simulator runtime does
+/// not protect its DMG any more once that runtime is fully prepared.
 pub fn remove_artifact_with_wait(
     paths: &ToolboxPaths,
     hash_or_prefix: &str,
@@ -2341,7 +2342,9 @@ pub fn remove_artifact_with_wait(
             query: hash_or_prefix.to_owned(),
         });
     };
-    if !record.references.is_empty() {
+    if !record.references.is_empty()
+        && !is_unneeded_runtime_dmg(&record, &discover_ios_runtimes(paths)?)
+    {
         return Err(CoreError::ArtifactReferenced {
             sha256: full_hash,
             references: record.references,

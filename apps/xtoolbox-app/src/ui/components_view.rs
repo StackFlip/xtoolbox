@@ -2200,6 +2200,7 @@ mod tests {
             id: id.to_owned(),
             version: String::from("26.5"),
             build_version: String::from("23F1"),
+            extracted: true,
             path: PathBuf::from("/tmp/rt"),
             prefix_dir: PathBuf::from("/tmp/prefix"),
         }

@@ -102,7 +102,12 @@ clean process boundary defined in ADR-001.
   content-addressed Apple Artifact Store, creates `DATA/runtimes/ios/<version>`
   and `STATE/xsim/prefixes/ios-<version>`, and records reference
   `xsim-runtime-<version>` on the backing blob so `xtoolbox apple remove`
-  refuses deletion while the staged runtime depends on it.
+  refuses deletion while the staged runtime depends on it. Preparation copies
+  every iOS file out of the DMG, so the reference stops protecting the blob once
+  the same version and build is fully prepared. `xtoolbox apple list` and the
+  desktop app then recommend deleting the DMG. Nothing deletes it by itself.
+  Preparing the runtime again, for example after an `xsim` update that changes
+  its bridges, still needs the DMG.
 
 ## Consequences
 

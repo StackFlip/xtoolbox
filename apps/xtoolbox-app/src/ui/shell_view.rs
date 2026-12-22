@@ -1249,6 +1249,7 @@ mod tests {
             id: String::from("ios-26.5"),
             version: String::from("26.5"),
             build_version: String::from("22F77"),
+            extracted: true,
             path: PathBuf::from("/tmp/rt"),
             prefix_dir: PathBuf::from("/tmp/prefix"),
         });

@@ -54,8 +54,9 @@ use xtoolbox_core::{PRODUCT_NAME, validate_version_str};
 
 use xtoolbox_core::swift::{BoundedProcessOutput, run_command_bounded};
 use xtoolbox_core::xsim::{
-    ContainerEngine, ios_runtime_choices_for_arch, normalize_ios_runtime_preference,
-    recommended_ios_runtime_for_arch, stage_runtime_from_apple_store,
+    ContainerEngine, PreparedRuntimeInfo, discover_ios_runtimes, ios_runtime_choices_for_arch,
+    is_unneeded_runtime_dmg, normalize_ios_runtime_preference, recommended_ios_runtime_for_arch,
+    stage_runtime_from_apple_store,
 };
 
 use crate::dispatch::EXIT_UNAVAILABLE;
@@ -1586,7 +1587,11 @@ fn cmd_apple_list(
         Err(msg) => return fail_msg(stderr, &msg),
     };
     match list_artifacts(paths) {
-        Ok(artifacts) => emit_apple_list(&artifacts, json, stdout, stderr),
+        Ok(artifacts) => {
+            // Only a hint: the list itself must not fail when a runtime directory is unreadable.
+            let prepared = discover_ios_runtimes(paths).unwrap_or_default();
+            emit_apple_list(&artifacts, &prepared, json, stdout, stderr)
+        }
         Err(err) => fail_msg(stderr, &err.to_string()),
     }
 }
@@ -2149,6 +2154,7 @@ fn emit_apple_import(
 
 fn emit_apple_list(
     artifacts: &[AppleArtifactRecord],
+    prepared: &[PreparedRuntimeInfo],
     json: bool,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
@@ -2179,6 +2185,19 @@ fn emit_apple_list(
                 rec.original_filename
             ),
         );
+    }
+    for rec in artifacts {
+        if is_unneeded_runtime_dmg(rec, prepared) {
+            write_line(
+                stdout,
+                format_args!(
+                    "Recommended: delete {} to free {} with '{PRODUCT_NAME} apple remove {}'. The simulator works without it. If an xsim update needs it again, you can download it again.",
+                    rec.original_filename,
+                    format_bytes_human(rec.bytes),
+                    rec.sha256.get(..12).unwrap_or(&rec.sha256)
+                ),
+            );
+        }
     }
     ExitCode::SUCCESS
 }

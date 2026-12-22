@@ -21,7 +21,8 @@
 - [x] Fix `simctl launch` in runtimes prepared from the DMG (missing `appctl` bridge)
 - [ ] Preview 4: publish the rebuilt runtime image and update its pin
 - [ ] Preview 4: decide whether to trim the compilers in the runtime image (about 480 MB unpacked) or move them to a second image
-- [ ] Preview 4: offer to delete the DMG once a runtime is prepared, with deletion as the recommended choice (saves about 10 GB)
+- [x] Preview 4: offer to delete the DMG once a runtime is prepared, with deletion as the recommended choice (saves about 10 GB)
+- [ ] Refresh a prepared runtime from its own files after an `xsim` update, so the deleted DMG is not needed again
 - [ ] Measure disk use and boot time for a compressed read-only runtime (EROFS, SquashFS) and for booting from the DMG, against today's 23 GB copy
 - [x] Keep `simctl openurl` and `simctl launch` from restarting an app that is slow to start
 - [ ] Fix the cause of the false "has since exited" report on an app's first start: SpringBoard records the process before its final exec, and Darling then replaces the task (`simctl openurl` works around it in about 6 s)
