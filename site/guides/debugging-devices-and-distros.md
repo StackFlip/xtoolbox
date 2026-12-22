@@ -28,6 +28,10 @@ xtoolbox symbolicate ./MyApp-2026-12-14.ips --binary ./build/MyApp.app/MyApp
 # A .dSYM next to the binary or its .app is found automatically. You can also name it.
 xtoolbox symbolicate ./crash.ips --binary ./archive/dSYMs/MyApp.app.dSYM
 
+# A folder of .dSYM bundles covers the app and its frameworks, for example the one that
+# `xdev build --release` writes beside the .ipa.
+xtoolbox symbolicate ./crash.ips --binary ./dist/MyApp-1.2.dSYMs
+
 # Supply multiple 64-bit Mach-O binaries and an explicit Swift demangler
 xtoolbox symbolicate ./crash.ips \
   --binary ./MyApp \

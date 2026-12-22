@@ -1204,7 +1204,7 @@ pub struct IpsSymbolicationReport {
 }
 
 /// Parses one thin (`MH_MAGIC_64`) or fat (`FAT_MAGIC`) Mach-O binary, or every debug file of a
-/// `.dSYM` bundle, in pure safe Rust.
+/// `.dSYM` bundle or of a folder of `.dSYM` bundles, in pure safe Rust.
 ///
 /// Extracts `LC_UUID`, `__TEXT`-bounded `LC_SYMTAB` symbols and DWARF sections.
 ///
@@ -1219,23 +1219,44 @@ pub fn parse_macho_file(path: &Path) -> Result<Vec<MachOSliceSymbols>, CoreError
         let data = read_bounded(path, MACHO_BINARY_BYTES_MAX)?;
         return parse_macho_bytes(&data, path);
     }
-    let is_dsym = path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("dsym"));
-    if !is_dsym {
+    let mut slices = Vec::new();
+    for bundle in dsym_bundles(path)? {
+        for file in dsym_debug_files(&bundle)? {
+            let data = read_bounded(&file, DSYM_BYTES_MAX)?;
+            slices.extend(parse_macho_bytes(&data, &file)?);
+        }
+    }
+    Ok(slices)
+}
+
+fn is_dsym(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("dsym"))
+}
+
+/// `dir` itself when it is a `.dSYM` bundle, otherwise the bundles directly inside it, as in the
+/// `dSYMs` folder of an Xcode archive or beside an `.ipa` from `xdev build --release`.
+fn dsym_bundles(dir: &Path) -> Result<Vec<PathBuf>, CoreError> {
+    if is_dsym(dir) {
+        return Ok(vec![dir.to_path_buf()]);
+    }
+    let mut bundles: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(|err| CoreError::io("read directory", dir, &err))?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| is_dsym(path) && path.is_dir())
+        .take(DSYM_FILES_MAX)
+        .collect();
+    if bundles.is_empty() {
         return Err(CoreError::ConfigInvalid {
             message: format!(
-                "'{}' is a directory; pass a Mach-O binary file or a .dSYM bundle to --binary",
-                path.display()
+                "'{}' is a directory without .dSYM bundles; pass a Mach-O binary, a .dSYM bundle or a folder of them to --binary",
+                dir.display()
             ),
         });
     }
-    let mut slices = Vec::new();
-    for file in dsym_debug_files(path)? {
-        let data = read_bounded(&file, DSYM_BYTES_MAX)?;
-        slices.extend(parse_macho_bytes(&data, &file)?);
-    }
-    Ok(slices)
+    bundles.sort();
+    Ok(bundles)
 }
 
 fn dsym_debug_files(bundle: &Path) -> Result<Vec<PathBuf>, CoreError> {
@@ -4143,6 +4164,30 @@ mod tests {
         let twice = [TEST_DSYM.into(), TEST_DSYM.into()];
         let report = symbolicate_ips_report(&ips, &twice, None, None).unwrap();
         assert_eq!(report.warnings.len(), 1);
+    }
+
+    #[test]
+    fn a_folder_of_dsym_bundles_is_read_as_a_whole() {
+        let dir = TempDir::new().unwrap();
+        let ips = crash_report(&dir);
+        let folder = dir.path().join("Crash-1.dSYMs");
+        let debug = folder.join("Crash.app.dSYM/Contents/Resources/DWARF");
+        let other = folder.join("Kit.framework.dSYM/Contents/Resources/DWARF");
+        for (path, name) in [(&debug, "Crash"), (&other, "Kit")] {
+            fs::create_dir_all(path).unwrap();
+            fs::write(path.join(name), build_synthetic_macho_64([7; 16], &[])).unwrap();
+        }
+        fs::write(debug.join("Crash"), test_dsym_bytes()).unwrap();
+        fs::write(folder.join("notes.txt"), b"ignored").unwrap();
+        let input = std::slice::from_ref(&folder);
+        let report = symbolicate_ips_report(&ips, input, None, None).unwrap();
+        assert_eq!(report.loaded_binary_uuids.len(), 2);
+        assert_eq!(report.faulting_thread_frames[1].source_frames.len(), 2);
+
+        let empty = dir.path().join("empty");
+        fs::create_dir(&empty).unwrap();
+        let message = parse_macho_file(&empty).unwrap_err().to_string();
+        assert!(message.contains("without .dSYM bundles"), "{message}");
     }
 
     #[test]
