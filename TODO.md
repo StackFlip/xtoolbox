@@ -4,8 +4,8 @@
 
 - [ ] Manage `swbuild` and expose it to `xdev`
 - [ ] Test first-run setup on Windows with WSL2 and WSLg
-- [ ] Verify Xcode imports still work after disconnecting the source drive
-- [ ] Test recovery from interrupted downloads and imports
+- [x] Verify Xcode imports still work after disconnecting the source drive
+- [x] Test recovery from interrupted downloads and imports
 - [ ] Support App Store uploads without a `.p8` key
 - [ ] Automate signing certificates and provisioning profiles
 - [ ] Verify distribution signing with a real App Store build

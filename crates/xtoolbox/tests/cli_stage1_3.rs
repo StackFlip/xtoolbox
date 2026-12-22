@@ -278,6 +278,142 @@ mod stage1_3_tests {
         assert!(dir.path().join("config/env.fish").is_file());
     }
 
+    /// Serves half of `archive` to the first request, waits until that client is gone and serves
+    /// the rest to the next one. Returns the `Range` header of that request.
+    fn serve_interrupted_archive(
+        listener: &TcpListener,
+        manifest: &[u8],
+        signature: &[u8],
+        archive: &[u8],
+        half_sent: &std::sync::mpsc::Sender<()>,
+    ) -> String {
+        let mut archive_requests = 0;
+        loop {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            let mut range = String::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                if line.to_ascii_lowercase().starts_with("range:") {
+                    line.trim().clone_into(&mut range);
+                }
+            }
+            if request.contains("/m.json.minisig") {
+                write_route_response(&mut stream, Some(signature));
+            } else if request.contains("/m.json") {
+                write_route_response(&mut stream, Some(manifest));
+            } else if archive_requests == 0 {
+                archive_requests += 1;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    archive.len()
+                );
+                stream.write_all(header.as_bytes()).unwrap();
+                stream.write_all(&archive[..archive.len() / 2]).unwrap();
+                half_sent.send(()).unwrap();
+                // Returns once the client is gone.
+                let mut rest = String::new();
+                if reader.read_line(&mut rest).is_err() {}
+            } else {
+                let start: usize = range
+                    .rsplit('=')
+                    .next()
+                    .and_then(|value| value.trim_end_matches('-').parse().ok())
+                    .unwrap();
+                let header = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{}/{}\r\nConnection: close\r\n\r\n",
+                    archive.len() - start,
+                    archive.len() - 1,
+                    archive.len()
+                );
+                stream.write_all(header.as_bytes()).unwrap();
+                stream.write_all(&archive[start..]).unwrap();
+                return range;
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_killed_during_the_download_resumes_and_finishes() {
+        let dir = TempDir::new().unwrap();
+        let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        // Hashes do not compress, so the archive is large enough to be cut in the middle.
+        let padding: String = (0..20_000)
+            .map(|i: u32| sha256_hex(&i.to_le_bytes()))
+            .collect();
+        let archive = build_tar_gz_script(
+            "xtool.AppImage",
+            &format!("#!/bin/sh\necho 'xtool 1.22.2'\nexit 0\n# {padding}\n"),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (manifest, signature) =
+            build_swift_and_xtool_manifest(&kp, &url, "6.3.0", b"unused", "/s.tgz", &archive);
+        let (half_sent, wait_for_half) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            serve_interrupted_archive(&listener, &manifest, &signature, &archive, &half_sent)
+        });
+
+        let manifest_url = format!("{url}/m.json");
+        let pubkey = kp.pk.to_base64();
+        let args = [
+            "install",
+            "xtool",
+            "--channel",
+            "stable",
+            "--manifest-url",
+            &manifest_url,
+            "--manifest-pubkey",
+            &pubkey,
+            "--allow-loopback-http",
+        ];
+        let mut first = Command::new(bin_path())
+            .env("XTOOLBOX_HOME", dir.path())
+            .env("HOME", dir.path().join(".test-home"))
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_for_half
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
+        let part = dir.path().join("cache/downloads/xtool-1.22.2.part");
+        let written = || fs::metadata(&part).map_or(0, |meta| meta.len());
+        for _ in 0..1_000 {
+            if written() > 0 {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        first.kill().unwrap();
+        first.wait().unwrap();
+        let kept = written();
+        assert!(kept > 0);
+
+        let second = run_cli(dir.path(), &args);
+        assert!(
+            second.status.success(),
+            "{}",
+            String::from_utf8_lossy(&second.stderr)
+        );
+        let range = server.join().unwrap().to_ascii_lowercase();
+        assert_eq!(range, format!("range: bytes={kept}-"));
+        let version = run_cli(dir.path(), &["xtool", "--version"]);
+        assert!(
+            String::from_utf8_lossy(&version.stdout).contains("1.22.2"),
+            "{}",
+            String::from_utf8_lossy(&version.stderr)
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn env_setup_refresh_and_on_off_cli_commands() {

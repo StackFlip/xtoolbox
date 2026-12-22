@@ -631,7 +631,8 @@ fn cache_manifest_pair(paths: &ToolboxPaths, manifest: &[u8], sig: &[u8]) -> Res
 
     // Readers of the public links see only complete generations. The lock also
     // prevents a CLI read from straddling the exchange on two separate opens.
-    let stage = downloads.join(format!(".manifest-{}", std::process::id()));
+    remove_abandoned_manifest_stages(&downloads);
+    let stage = downloads.join(format!("{MANIFEST_STAGE_PREFIX}{}", std::process::id()));
     fs::create_dir(&stage).map_err(|err| CoreError::io("stage manifest pair", &stage, &err))?;
     let result = (|| {
         write_atomic(&stage.join("manifest.json"), manifest)?;
@@ -643,10 +644,34 @@ fn cache_manifest_pair(paths: &ToolboxPaths, manifest: &[u8], sig: &[u8]) -> Res
         {}
         Ok(())
     })();
+    remove_manifest_stage(&stage);
+    result
+}
+
+const MANIFEST_STAGE_PREFIX: &str = ".manifest-";
+
+/// Removes stages that a killed process left. Call this only with the manifest lock held. A later
+/// process can get the same ID, common in containers, and could then not create its own stage.
+fn remove_abandoned_manifest_stages(downloads: &Path) {
+    let Ok(entries) = fs::read_dir(downloads) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name
+            .as_encoded_bytes()
+            .starts_with(MANIFEST_STAGE_PREFIX.as_bytes())
+            && entry.file_type().is_ok_and(|kind| kind.is_dir())
+        {
+            remove_manifest_stage(&entry.path());
+        }
+    }
+}
+
+fn remove_manifest_stage(stage: &Path) {
     remove_file_best_effort(&stage.join("manifest.json"));
     remove_file_best_effort(&stage.join("manifest.json.minisig"));
-    let _cleanup = fs::remove_dir(&stage);
-    result
+    let _cleanup = fs::remove_dir(stage);
 }
 
 fn handle_download_response(
@@ -2021,6 +2046,7 @@ mod tests {
             .downloads_dir()
             .join(format!(".manifest-{}", std::process::id()));
         fs::create_dir_all(&collision).unwrap();
+        fs::write(collision.join("not ours"), b"").unwrap();
         fs::write(paths.manifest_cache_path(), b"legacy").unwrap();
         fs::write(paths.manifest_sig_cache_path(), b"old signature").unwrap();
         assert!(cache_manifest_pair(&paths, b"new", b"new signature").is_err());
@@ -2029,7 +2055,12 @@ mod tests {
             fs::read(paths.manifest_sig_cache_path()).unwrap(),
             b"old signature"
         );
-        fs::remove_dir(&collision).unwrap();
+        // A stage of a killed process with this ID does not block the next update.
+        fs::remove_file(collision.join("not ours")).unwrap();
+        fs::write(collision.join("manifest.json"), b"partial").unwrap();
+        cache_manifest_pair(&paths, b"newer", b"newer signature").unwrap();
+        assert!(!collision.exists());
+        assert_eq!(fs::read(paths.manifest_cache_path()).unwrap(), b"newer");
 
         let start = std::sync::Barrier::new(2);
         thread::scope(|scope| {
