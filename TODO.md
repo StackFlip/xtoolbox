@@ -1,30 +1,32 @@
 # TODO
 
+Finished work is marked **to be reviewed**. Only the owner checks an item off.
+
 ## xtoolbox
 
 - [ ] Manage `swbuild` and expose it to `xdev`
 - [ ] Test first-run setup on Windows with WSL2 and WSLg
-- [x] Verify Xcode imports still work after disconnecting the source drive
-- [x] Test recovery from interrupted downloads and imports
+- [ ] Verify Xcode imports still work after disconnecting the source drive — **to be reviewed** (`85e3f3d`)
+- [ ] Test recovery from interrupted downloads and imports — **to be reviewed** (`4e4d17d`, `85e3f3d`)
 - [ ] Support App Store uploads without a `.p8` key
 - [ ] Automate signing certificates and provisioning profiles
 - [ ] Verify distribution signing with a real App Store build
-- [x] Resolve crash reports to source lines with `.dSYM` and DWARF
+- [ ] Resolve crash reports to source lines with `.dSYM` and DWARF — **to be reviewed** (`8478bda`, `28f0264`)
 - [ ] Add privacy controls and PostHog error reporting to the desktop app
 
 ## xsim
 
-- [x] Integrate Linux onboarding with the latest boot changes
-- [x] Rebuild the runtime image so Docker can prepare runtimes from the DMG
-- [x] Retest fresh installs on Docker and Podman after integration
-- [x] Fix the intermittent `xsim-simctl` unit test failures
-- [x] Fix `simctl launch` in runtimes prepared from the DMG (missing `appctl` bridge)
+- [ ] Integrate Linux onboarding with the latest boot changes — **to be reviewed**
+- [ ] Rebuild the runtime image so Docker can prepare runtimes from the DMG — **to be reviewed**
+- [ ] Retest fresh installs on Docker and Podman after integration — **to be reviewed**
+- [ ] Fix the intermittent `xsim-simctl` unit test failures — **to be reviewed**
+- [ ] Fix `simctl launch` in runtimes prepared from the DMG (missing `appctl` bridge) — **to be reviewed**
 - [ ] Preview 4: publish the rebuilt runtime image and update its pin
 - [ ] Preview 4: decide whether to trim the compilers in the runtime image (about 480 MB unpacked) or move them to a second image
-- [x] Preview 4: offer to delete the DMG once a runtime is prepared, with deletion as the recommended choice (saves about 10 GB)
+- [ ] Preview 4: offer to delete the DMG once a runtime is prepared, with deletion as the recommended choice (saves about 10 GB) — **to be reviewed** (`dd5e810`)
 - [ ] Refresh a prepared runtime from its own files after an `xsim` update, so the deleted DMG is not needed again
 - [ ] Measure disk use and boot time for a compressed read-only runtime (EROFS, SquashFS) and for booting from the DMG, against today's 23 GB copy
-- [x] Keep `simctl openurl` and `simctl launch` from restarting an app that is slow to start
+- [ ] Keep `simctl openurl` and `simctl launch` from restarting an app that is slow to start — **to be reviewed**
 - [ ] Fix the cause of the false "has since exited" report on an app's first start: SpringBoard records the process before its final exec, and Darling then replaces the task (`simctl openurl` works around it in about 6 s)
 - [ ] Verify upgrades and rollback to preview.3 with existing runtimes
 - [ ] Bring cold boot below 30 seconds
