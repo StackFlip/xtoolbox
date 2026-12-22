@@ -47,7 +47,7 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 
 ## xdev
 
-- [ ] Add a device picker to `run:ios -d` with simulator selected by default
+- [ ] Add a device picker to `run:ios -d` with simulator selected by default — **to be reviewed** (xdev `c03cd31`)
 - [ ] Verify Expo connects to Metro on first launch without a reload
 - [ ] Check Expo error overlays and button taps in the simulator
 - [ ] Finish the 72-app compatibility checklist
