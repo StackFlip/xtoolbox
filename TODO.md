@@ -125,6 +125,14 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
   - Use each client's supported registration interface. For T3 Code, use `t3_mcp_servers_read` and `t3_mcp_server_update` in a connected agent session and explain how to finish when that connection is unavailable.
   - Verify each registration, report any required session restart, and test repeat runs and failures with isolated profiles.
 
+### Simlock compatibility
+
+- [ ] Add an opt-in Simlock-compatible gateway to xsim's Rust server so stock T3 Code can use xsim without the PearCode fork or a separate gateway process.
+  - Support authenticated discovery, exclusive device leases, renewal, expiry and release. Preserve existing simulators and their data when a lease ends.
+  - Verify H.264 video, touch input, agent screenshots and taps on the same live simulator from T3 Code desktop and Mobile using T3's pinned `agent-device` client.
+  - Let users keep a separate Simlock pool alongside xsim. Give each source its own label, endpoint and credentials. Test identical model names, concurrent sessions and independent disconnects without changing existing Simlock settings.
+  - Coordinate ownership with direct xsim and MCP clients so a second controller cannot take over a leased simulator. Use the PearCode Frontend gateway prototype as a protocol reference.
+
 ### Simulator streams and session events
 
 - [ ] Let an authorized client find and connect to the `serve-sim` stream for a running simulator by UDID. Keep socket paths and session files private to xsim.
