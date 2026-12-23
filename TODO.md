@@ -38,7 +38,7 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Files written by apps under Podman belong to a sub-user ID on the host, so the user cannot delete them directly
 - [ ] Update the darlingserver host tests that no longer match the code (10 fail with and without our changes)
 - [ ] Make the ways to map memory twice work that audio apps use for ring buffers (`vm_remap`, memory entries), and `minherit`, `vm_map`, and purgeable memory; they failed before — **to be reviewed** (darling xnu `c20e14ca`)
-- [ ] Make common system calls of apps work (process and network queries, file attributes, spawn, signals, memory figures); 12 of 74 checks failed before, 0 of 76 now — **to be reviewed** (darling `77448ec39`)
+- [ ] Make common system calls of apps work (process and network queries, file attributes, spawn, signals, memory figures); 12 of 74 checks failed before, 0 of 77 now — **to be reviewed** (darling `77448ec39`)
 - [ ] Play and record sound in apps through the host's audio; before, apps had no audio device — **to be reviewed** (xsim branch `cfb8563`, darling `77448ec39`)
 - [ ] Show the output of `simctl spawn` while the program runs, without a time limit; Ctrl-C ends the program — **to be reviewed** (xsim branch `0655941`)
 - [ ] Let apps write to the system log, so `simctl spawn booted log stream` shows their messages — **to be reviewed** (xsim branch `191689e`)
@@ -46,7 +46,7 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Let Metal and WebKit issue file tokens inside apps — **to be reviewed** (darling `9989ab065`)
 - [ ] Support standard input and the options `-w`, `-s` and `-a` in `simctl spawn`
 - [ ] Format the messages of apps in `log show`; some print "compose failure"
-- [ ] Fix the app crash when `AVAssetWriter` writes H.264 video
+- [ ] Fix the app crash when `AVAssetWriter` writes H.264 video — **to be reviewed** (darling `b1a121a49`)
 - [ ] Offer speech voices (`AVSpeechSynthesizer` lists none)
 - [ ] Support Bonjour in apps (`NWBrowser` fails at start)
 - [ ] Find out why Apple's Live Activities service stops at start
