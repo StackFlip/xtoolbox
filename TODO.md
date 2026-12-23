@@ -25,7 +25,7 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Preview 4: decide whether to trim the compilers in the runtime image (about 480 MB unpacked) or move them to a second image
 - [ ] Preview 4: offer to delete the DMG once a runtime is prepared, with deletion as the recommended choice (saves about 10 GB) — **to be reviewed** (`dd5e810`)
 - [ ] Refresh a prepared runtime from its own files after an `xsim` update, so the deleted DMG is not needed again
-- [ ] Measure disk use and boot time for a compressed read-only runtime (EROFS, SquashFS) and for booting from the DMG, against today's 23 GB copy
+- [ ] Measure disk use and boot time for a compressed read-only runtime (EROFS, SquashFS) and for booting from the DMG, against today's 23 GB copy — **to be reviewed**: only SquashFS is measured. With zstd it needs 9.3 GiB, against 23 GB for the copy. Mounted through FUSE, the Home screen did not appear within 120 s in 2 of 2 boots; with the copy it took 44 s and 98 s on the same busy machine. A kernel mount needs root and was not tried. EROFS, Docker, and booting from the DMG are not measured. Recommendation for now: keep the copy and offer to delete the DMG
 - [ ] Keep `simctl openurl` and `simctl launch` from restarting an app that is slow to start — **to be reviewed**
 - [ ] Fix the cause of the false "has since exited" report on an app's first start: SpringBoard records the process before its final exec, and Darling then replaces the task (`simctl openurl` works around it in about 6 s) — **to be reviewed** (darling `16ec5c2b1`)
 - [ ] Keep the simulator running when a guest program makes invalid or unsupported kernel calls, or when memory runs short; before, any program could end the whole simulator — **to be reviewed** (darling `fcd696405`)
@@ -37,6 +37,7 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Return app group containers from `simctl get_app_container <app> groups`
 - [ ] Files written by apps under Podman belong to a sub-user ID on the host, so the user cannot delete them directly
 - [ ] Update the darlingserver host tests that no longer match the code (10 fail with and without our changes)
+- [ ] Make the ways to map memory twice work that audio apps use for ring buffers (`vm_remap`, memory entries), and `minherit`, `vm_map`, and purgeable memory; they failed before — **to be reviewed** (darling xnu `c20e14ca`)
 - [ ] Verify upgrades and rollback to preview.3 with existing runtimes
 - [ ] Bring cold boot below 30 seconds
 - [ ] Boot iOS 27 on native ARM64 Linux
