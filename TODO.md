@@ -56,7 +56,7 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Support Bonjour in apps: find services on the network and announce their own; before, both failed — **to be reviewed** (xsim branch `c0ea466`, `4a7d2c2`)
 - [ ] Isolate apps by default, on Podman and Docker: a hostile test app must fail to read the user's home folder, reach a service on the host's loopback, see another device's processes, and write outside its own data. Keep a simple, documented way to allow a port (Expo needs one), and check Expo, debugging and the viewer afterwards — **to be reviewed** (xsim branch `0880dd1`, `44e06c8`; zero escapes on Podman and Docker, `XSIM_ALLOW_HOST_PORTS` forwards only allowed ports, DNS/debugserver/screenshots verified; Darling `Mode::Root` startup still needs container `SYS_ADMIN`/`SYS_PTRACE` and Docker `apparmor=unconfined` until upstream Darling's rootless/nonroot server is merged, after which guest apps already run as UID 1000 with `CapEff=0`)
 - [ ] Make `XSIM_CONTAINER_NETWORK=host-raw` reach the Home screen on Podman; Apple's app database stays empty there and SpringBoard restarts in a loop (also in preview.3)
-- [ ] Merge upstream Darling into our fork once cells 2 and 4 are merged, and before the Preview 4 image; compare the boot, system call and framework checks and the boot time before and after
+- [ ] Merge upstream Darling into our fork once cells 2 and 4 are merged (cells 2 and 4 are now merged in darling `f5535e981` and xsim branch `a7d0054`..`2884491`), and before the Preview 4 image; compare the boot, system call and framework checks and the boot time before and after
 - [ ] Find out why Apple's Live Activities service stops at start
 - [ ] Run the simulator without Xcode or an Apple ID: first list every file taken from Xcode (host CoreSimulator parts, device profiles, etc.) and what each is used for, then replace each with our own implementation, source it from the runtime DMG, or make it optional with a clear note on what is lost — never copying or hosting Apple files, including device profiles
 - [ ] Simulate virtual camera hardware (currently refused with `ENOTSUP`): define the test app and expected behaviour before building anything
@@ -71,8 +71,9 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Verify upgrades and rollback to preview.3 with existing runtimes
 - [ ] Bring cold boot below 30 seconds. Starting a process takes about 0.25 s, and that part is Apple's: its loader uses no prebuilt start data for simulator programs, so the time has to come from starting fewer programs or from more work in parallel
 - [ ] Boot iOS 27 on native ARM64 Linux
-- [ ] Boot iOS 27 on x86_64 Linux
-- [ ] Unblock x86_64 runtimes on Ubuntu and Fedora ARM64
+- [ ] Boot arm64 iOS 26.5 on x86_64 Linux via Dynarmic (Cell 4): reaches Home Screen and renders Settings, Safari, and Maps; experimental (needs ~24 GiB host RAM, slow, app install untested) — **to be reviewed** (darling `f5535e981`, xsim branch `a7d0054`, `64af5d6`, `348727c`, `839c688`, `ff35893`, `2884491`)
+- [ ] Boot iOS 27 on x86_64 Linux (single arm64 programs and `launchd_sim` with 4 daemons start; full boot still open)
+- [ ] Unblock x86_64 runtimes on Ubuntu and Fedora ARM64 (Cell 2): native ARM64 `darlingserver` + FEXCore linked into `mldr` passes 9/9 test programs and draws SpringBoard/PosterBoard 1170x2532 frames under QEMU TCG; Home Screen, apps, and real ARM64 hardware remain open — **to be reviewed** (darling `f5535e981`, xsim branch `839c688`)
 - [ ] Verify app launches on real ARM64 hardware
 - [ ] Test iPad apps in portrait, landscape, and Split View
 - [ ] Test Apple TV (tvOS) app launch and remote navigation
