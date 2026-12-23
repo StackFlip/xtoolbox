@@ -47,7 +47,7 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Support standard input and the options `-w`, `-s` and `-a` in `simctl spawn`
 - [ ] Format the messages of apps in `log show`; some print "compose failure"
 - [ ] Fix the app crash when `AVAssetWriter` writes H.264 video — **to be reviewed** (darling `b1a121a49`)
-- [ ] Offer speech voices (`AVSpeechSynthesizer` lists none)
+- [ ] Offer speech voices: `AVSpeechSynthesizer` lists none, although the runtime has voices such as Fred and their extension starts when an app asks
 - [ ] Support Bonjour in apps (`NWBrowser` fails at start)
 - [ ] Find out why Apple's Live Activities service stops at start
 - [ ] Fill smaller gaps in system calls: `fchflags` is not stored, `getpeereid` reports root for other processes, `confstr` cannot give the user's cache directory, and IPv6 addresses are not listed
