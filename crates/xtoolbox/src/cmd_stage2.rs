@@ -2191,7 +2191,7 @@ fn emit_apple_list(
             write_line(
                 stdout,
                 format_args!(
-                    "Recommended: delete {} to free {} with '{PRODUCT_NAME} apple remove {}'. The simulator works without it. If an xsim update needs it again, you can download it again.",
+                    "Recommended: delete {} to free {} with '{PRODUCT_NAME} apple remove {}'. The simulator and later xsim updates work without it.",
                     rec.original_filename,
                     format_bytes_human(rec.bytes),
                     rec.sha256.get(..12).unwrap_or(&rec.sha256)

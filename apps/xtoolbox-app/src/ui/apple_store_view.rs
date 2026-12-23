@@ -770,7 +770,7 @@ fn artifact_total_bytes(artifacts: &[AppleArtifactRecord]) -> u64 {
 
 fn unneeded_dmg_text(bytes: u64) -> String {
     format!(
-        "Recommended: delete this file to free {}. The simulator works without it. If an xsim update needs it again, you can download it again.",
+        "Recommended: delete this file to free {}. The simulator and later xsim updates work without it.",
         format_gigabytes(bytes)
     )
 }
