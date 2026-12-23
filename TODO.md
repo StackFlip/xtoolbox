@@ -39,7 +39,7 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Support the options of `simctl launch` (console, output files, `--terminate-running-process`, `--arch`) — **to be reviewed** (xsim branch `e14fd16`)
 - [ ] Support `simctl launch --wait-for-debugger` (a debugger also needs to change the memory protection of another process, which the simulator refuses today)
 - [ ] Return app group containers from `simctl get_app_container <app> groups`
-- [ ] Files written by apps under Podman belong to a sub-user ID on the host, so the user cannot delete them directly
+- [ ] Files written by apps under Podman belong to a sub-user ID on the host, so the user cannot delete them directly — **to be reviewed** (xsim branch `44e06c8`)
 - [ ] Update the darlingserver host tests that no longer match the code (10 fail with and without our changes)
 - [ ] Make the ways to map memory twice work that audio apps use for ring buffers (`vm_remap`, memory entries), and `minherit`, `vm_map`, and purgeable memory; they failed before — **to be reviewed** (darling xnu `c20e14ca`)
 - [ ] Make common system calls of apps work (process and network queries, file attributes, spawn, signals, memory figures); 12 of 74 checks failed before, 0 of 77 now — **to be reviewed** (darling `77448ec39`)
@@ -54,7 +54,7 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Offer speech voices to apps; before, `AVSpeechSynthesizer` listed none, now it has the 68 of the runtime — **to be reviewed** (xsim branch `e714ecf`)
 - [ ] Let `darling shell` start for users other than root in images without zsh — **to be reviewed** (darling `747f2a16f`)
 - [ ] Support Bonjour in apps: find services on the network and announce their own; before, both failed — **to be reviewed** (xsim branch `c0ea466`, `4a7d2c2`)
-- [ ] Isolate apps by default, on Podman and Docker: a hostile test app must fail to read the user's home folder, reach a service on the host's loopback, see another device's processes, and write outside its own data. Keep a simple, documented way to allow a port (Expo needs one), and check Expo, debugging and the viewer afterwards
+- [ ] Isolate apps by default, on Podman and Docker: a hostile test app must fail to read the user's home folder, reach a service on the host's loopback, see another device's processes, and write outside its own data. Keep a simple, documented way to allow a port (Expo needs one), and check Expo, debugging and the viewer afterwards — **to be reviewed** (xsim branch `0880dd1`, `44e06c8`; zero escapes on Podman and Docker, `XSIM_ALLOW_HOST_PORTS` forwards only allowed ports, DNS/debugserver/screenshots verified; Darling `Mode::Root` startup still needs container `SYS_ADMIN`/`SYS_PTRACE` and Docker `apparmor=unconfined` until upstream Darling's rootless/nonroot server is merged, after which guest apps already run as UID 1000 with `CapEff=0`)
 - [ ] Make `XSIM_CONTAINER_NETWORK=host-raw` reach the Home screen on Podman; Apple's app database stays empty there and SpringBoard restarts in a loop (also in preview.3)
 - [ ] Merge upstream Darling into our fork once cells 2 and 4 are merged, and before the Preview 4 image; compare the boot, system call and framework checks and the boot time before and after
 - [ ] Find out why Apple's Live Activities service stops at start
