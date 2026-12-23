@@ -168,6 +168,12 @@ Keep the mapping between T3 Code threads and simulator UDIDs in PearCode Fronten
 
 - [ ] Let `xdev build <relative path>` work; before, only absolute paths did — **to be reviewed** (xdev `dcd1780`)
 - [ ] Add a device picker to `run:ios -d` with simulator selected by default — **to be reviewed** (xdev `c03cd31`)
+- [ ] Find the project root from a subdirectory in `run:ios`, `start`, `detect`, `plan` and `fingerprint`, as `git` and `pnpm run` do; today only the current directory or `[dir]` is checked.
+  - An explicit `[dir]` is used exactly as given, without searching.
+  - Otherwise walk up to the nearest `package.json` that declares `expo`, `react-native` or `nitro-ui`, skipping those that do not. If there is none, use the nearest native project (`Package.swift`, `.xcodeproj`, etc.).
+  - Stop after checking the git root; outside a git repository, stop before `$HOME`. Never search downward, so a monorepo root without an app stays an error.
+  - Print the chosen root to stderr when it is not the current directory.
+  - Test `app/src/deep`, `app/ios` (today detected as a plain `XcodeProject` instead of the Expo app) and `app/modules/foo/ios` (its own `package.json` is not an app). Known limit: a library that lists `react-native` can be picked when run from inside it; passing `[dir]` avoids that.
 
 ### Expo and Metro
 
