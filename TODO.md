@@ -158,6 +158,10 @@ T3 Code keeps the mapping between its threads and leased simulators through the 
 
 ### Framework and simctl compatibility
 
+- [ ] Test Metal reflection, first with a SceneKit scene (light, shadow, floor) that must not come out empty, then by reading the bindings of `MTLRenderPipelineReflection` and `MTLComputePipelineReflection`. SceneKit binds nothing when a driver returns no reflection. Suspicion only: our pipeline replies seem to carry just the pipeline reference, but Apple's simulator driver may build reflection in the guest
+- [ ] Test function stitching: a Core Image kernel made of `[[stitchable]]` functions, and SwiftUI `colorEffect` and `layerEffect` if practical. Check the state of the "function stitching" group in metal2vulkan's coverage list first. The present Core Image check covers a Gaussian blur only
+- [ ] Add our own Metal checks to the framework tests: reflection, mipmaps, multisampling, tile shaders and texture copies
+- [ ] Test HEVC playback: decode a short clip through AVFoundation and VideoToolbox and check the frames
 - [ ] Build a clean-room framework test suite using a two-agent split (one agent writes plain behavioral checklists with zero code; a second agent implements our own tests from those checklists and Apple's documentation), starting with the frameworks used by the 72-app checklist
 - [ ] Capture Apple's ground-truth framework and `simctl` parity outputs per iOS version on a rented Mac once the first batch of clean-room parity tests is ready
 - [ ] Drop-in `xcrun simctl` parity proved against a Mac: add a general Linux `xcrun` shim (outside `xdev`'s build folder) and implement the 9 missing `simctl` verbs (`rename`, `upgrade`, `diagnose`, `appinfo`, `monitor`, `icloud_sync`, `logverbose`, `install_app_data`, `darwinup`, alongside `simctl launch --wait-for-debugger`); done when ~200 `xcrun simctl` calls match the rented Mac's exit codes and JSON shape at >= 95% (differences documented) and unmodified Expo, Maestro, and T3 Code flows pass
