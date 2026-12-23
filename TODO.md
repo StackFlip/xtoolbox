@@ -57,6 +57,7 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Show a simulator as shut down when its server dies, and keep the crash report in the session's `dserver.log` — **to be reviewed** (xsim branch `6bb3dd7`)
 - [ ] Keep a simulator running when its display server is slow to answer — **to be reviewed** (xsim branch `53a69d2`)
 - [ ] Make `XSIM_CONTAINER_NETWORK=host-raw` reach the Home screen on Podman; Apple's app database stays empty there and SpringBoard restarts in a loop (also in preview.3)
+- [ ] Wait in `simctl bootstatus` until contacts, location, the pasteboard and other late services are registered; before, an app launched right after it was told for about 2 s that they do not exist — **to be reviewed** (xsim branch `85de860`)
 
 ### App launch and debugging
 
@@ -72,6 +73,9 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Return app group containers from `simctl get_app_container <app> groups`
 - [ ] Files written by apps under Podman belong to a sub-user ID on the host, so the user cannot delete them directly — **to be reviewed** (xsim branch `44e06c8`)
 - [ ] Isolate apps by default, on Podman and Docker: a hostile test app must fail to read the user's home folder, reach a service on the host's loopback, see another device's processes, and write outside its own data. Keep a simple, documented way to allow a port (Expo needs one), and check Expo, debugging and the viewer afterwards — **to be reviewed** (xsim branch `0880dd1`, `44e06c8`; zero escapes on Podman and Docker, `XSIM_ALLOW_HOST_PORTS` forwards only allowed ports, DNS/debugserver/screenshots verified; Darling `Mode::Root` startup still needs container `SYS_ADMIN`/`SYS_PTRACE` and Docker `apparmor=unconfined` until upstream Darling's rootless/nonroot server is merged, after which guest apps already run as UID 1000 with `CapEff=0`)
+- [ ] Reach an allowed port such as Expo's also through the computer's own network address under Podman — **to be reviewed** (xsim branch `a722095`)
+- [ ] Boot on Podman for users whose ID is not 1000 — **to be reviewed** (xsim branch `ad111a5`; not yet tried as another user)
+- [ ] Boot on Docker for users whose ID is not 1000, as on GitHub's runners (1001); the image's launcher accepts only 1000
 - [ ] Let Metal and WebKit issue file tokens inside apps — **to be reviewed** (darling `9989ab065`)
 
 ### Process output and logging
@@ -87,6 +91,10 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Make the ways to map memory twice work that audio apps use for ring buffers (`vm_remap`, memory entries), and `minherit`, `vm_map`, and purgeable memory; they failed before — **to be reviewed** (darling xnu `c20e14ca`)
 - [ ] Make common system calls of apps work (process and network queries, file attributes, spawn, signals, memory figures); 12 of 74 checks failed before, 0 of 77 now — **to be reviewed** (darling `77448ec39`)
 - [ ] Fill smaller gaps in system calls: `fchflags` is not stored, `getpeereid` reports root for other processes, `confstr` cannot give the user's cache directory, and IPv6 addresses are not listed
+- [ ] Let apps replace a file safely (`replaceItemAtURL`); before, it failed with "Permission denied" — **to be reviewed** (darling `9fd270a09`)
+- [ ] Report file and socket events to every part of a program that watches the same file; before, the second watch was refused or silenced the first — **to be reviewed** (darling `d067a4a8a`)
+- [ ] Use far fewer of the computer's file watches (`inotify` instances). One simulator used about 460, two reached the limit of 1024 on the test machine and broke file watching in other programs. Now it is about 180 — **to be reviewed** (darling `d067a4a8a`)
+- [ ] Bring the file watches of a simulator well below 128, the default limit of Linux: let `darlingserver` hold one instance for all processes. 141 of the 177 left watch only the file for simulated memory warnings. Until then, let `xsim doctor` report a low `fs.inotify.max_user_instances`
 - [ ] Let `darling shell` start for users other than root in images without zsh — **to be reviewed** (darling `747f2a16f`)
 
 ### Networking and background services
@@ -94,6 +102,7 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Support Bonjour in apps: find services on the network and announce their own; before, both failed — **to be reviewed** (xsim branch `c0ea466`, `4a7d2c2`)
 - [ ] Support background `URLSession` downloads, and register the services that calendars, reminders, Now Playing, sharing and StoreKit ask for; adds about 450 MB of memory once most of them run — **to be reviewed** (xsim branch `162b390`, darling `9989ab065`)
 - [ ] Find out why Apple's Live Activities service stops at start
+- [ ] Answer the first address lookup (`CLGeocoder`) on a new device. It never returns while Apple's map service downloads its settings; later lookups take 0.3 s
 
 ### Audio, speech and video
 
@@ -136,6 +145,7 @@ Keep the mapping between T3 Code threads and simulator UDIDs in PearCode Fronten
 ### CPU architectures and iOS versions
 
 - [ ] Boot iOS 27 on native ARM64 Linux
+- [ ] Build the runtime image for ARM64 Linux on an x86_64 machine, and prepare and boot arm64 iOS 26.5 with it (Cell 3): starts SpringBoard and backboardd in an emulated ARM64 machine; the Home screen and real ARM64 hardware remain open — **to be reviewed** (darling `4a5db45b9`, xsim branch `955cecc`, `a51ce41`)
 - [ ] Boot iOS 27 on x86_64 Linux (single arm64 programs and `launchd_sim` with 4 daemons start; full boot still open)
 - [ ] Boot arm64 iOS 26.5 on x86_64 Linux via Dynarmic (Cell 4): reaches Home Screen and renders Settings, Safari, and Maps; experimental (needs ~24 GiB host RAM, slow, app install untested) — **to be reviewed** (darling `f5535e981`, xsim branch `a7d0054`, `64af5d6`, `348727c`, `839c688`, `ff35893`, `2884491`)
 - [ ] Unblock x86_64 runtimes on Ubuntu and Fedora ARM64 (Cell 2): native ARM64 `darlingserver` + FEXCore linked into `mldr` passes 9/9 test programs and draws SpringBoard/PosterBoard 1170x2532 frames under QEMU TCG; Home Screen, apps, and real ARM64 hardware remain open — **to be reviewed** (darling `f5535e981`, xsim branch `839c688`)
@@ -168,6 +178,9 @@ Keep the mapping between T3 Code threads and simulator UDIDs in PearCode Fronten
 
 - [ ] Let `xdev build <relative path>` work; before, only absolute paths did — **to be reviewed** (xdev `dcd1780`)
 - [ ] Add a device picker to `run:ios -d` with simulator selected by default — **to be reviewed** (xdev `c03cd31`)
+- [ ] Allow the Metro port when starting a simulator, since simulators are isolated now — **to be reviewed** (xdev `f270386`)
+- [ ] Stop the first `run:ios` from hanging while it downloads React Native; preview.3 has this bug — **to be reviewed** (xdev `743359d`)
+- [ ] Run a real Expo app from build to live reload on Podman and Docker — **to be reviewed** (built with `xdev`, loaded from Metro on both; an edit shows after about a second)
 - [ ] Find the project root from a subdirectory in `run:ios`, `start`, `detect`, `plan` and `fingerprint`, as `git` and `pnpm run` do; today only the current directory or `[dir]` is checked.
   - An explicit `[dir]` is used exactly as given, without searching.
   - Otherwise walk up to the nearest `package.json` that declares `expo`, `react-native` or `nitro-ui`, skipping those that do not. If there is none, use the nearest native project (`Package.swift`, `.xcodeproj`, etc.).
