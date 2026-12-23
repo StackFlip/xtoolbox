@@ -27,7 +27,16 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Refresh a prepared runtime from its own files after an `xsim` update, so the deleted DMG is not needed again
 - [ ] Measure disk use and boot time for a compressed read-only runtime (EROFS, SquashFS) and for booting from the DMG, against today's 23 GB copy
 - [ ] Keep `simctl openurl` and `simctl launch` from restarting an app that is slow to start — **to be reviewed**
-- [ ] Fix the cause of the false "has since exited" report on an app's first start: SpringBoard records the process before its final exec, and Darling then replaces the task (`simctl openurl` works around it in about 6 s)
+- [ ] Fix the cause of the false "has since exited" report on an app's first start: SpringBoard records the process before its final exec, and Darling then replaces the task (`simctl openurl` works around it in about 6 s) — **to be reviewed** (darling `16ec5c2b1`)
+- [ ] Keep the simulator running when a guest program makes invalid or unsupported kernel calls, or when memory runs short; before, any program could end the whole simulator — **to be reviewed** (darling `fcd696405`)
+- [ ] Show a simulator as shut down when its server dies, and keep the crash report in the session's `dserver.log` — **to be reviewed** (xsim branch `6bb3dd7`)
+- [ ] Keep a simulator running when its display server is slow to answer — **to be reviewed** (xsim branch `53a69d2`)
+- [ ] Give every app its own container as home directory; before, apps wrote to the device's home — **to be reviewed** (xsim branch `17e1e40`)
+- [ ] Support the options of `simctl launch` (console, output files, `--terminate-running-process`, `--arch`) — **to be reviewed** (xsim branch `e14fd16`)
+- [ ] Support `simctl launch --wait-for-debugger` (a debugger also needs to change the memory protection of another process, which the simulator refuses today)
+- [ ] Return app group containers from `simctl get_app_container <app> groups`
+- [ ] Files written by apps under Podman belong to a sub-user ID on the host, so the user cannot delete them directly
+- [ ] Update the darlingserver host tests that no longer match the code (10 fail with and without our changes)
 - [ ] Verify upgrades and rollback to preview.3 with existing runtimes
 - [ ] Bring cold boot below 30 seconds
 - [ ] Boot iOS 27 on native ARM64 Linux
@@ -47,6 +56,7 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 
 ## xdev
 
+- [ ] Let `xdev build <relative path>` work; before, only absolute paths did — **to be reviewed** (xdev `dcd1780`)
 - [ ] Add a device picker to `run:ios -d` with simulator selected by default — **to be reviewed** (xdev `c03cd31`)
 - [ ] Verify Expo connects to Metro on first launch without a reload
 - [ ] Check Expo error overlays and button taps in the simulator
@@ -60,5 +70,5 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Retest the Bare Expo Worklets debug crash
 - [ ] Recheck Bare Expo file permissions, uploads, and linking
 - [ ] Compile Hermes bytecode for release builds
-- [ ] Strip release binaries and generate `.dSYM` bundles
+- [ ] Strip release binaries and generate `.dSYM` bundles — **to be reviewed** (xdev `76271c0`)
 - [ ] Automate build numbers and Expo Updates channel selection
