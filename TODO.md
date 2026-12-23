@@ -132,6 +132,10 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
   - Verify H.264 video, touch input, agent screenshots and taps on the same live simulator from T3 Code desktop and Mobile using T3's pinned `agent-device` client.
   - Let users keep a separate Simlock pool alongside xsim. Give each source its own label, endpoint and credentials. Test identical model names, concurrent sessions and independent disconnects without changing existing Simlock settings.
   - Coordinate ownership with direct xsim and MCP clients so a second controller cannot take over a leased simulator. Use the PearCode Frontend gateway prototype as a protocol reference.
+- [ ] Support the remaining `agent-device` commands through the Simlock-compatible gateway. The prototype handles session `open` and `close`, `screenshot`, and coordinate `press` only.
+  - Match the PearCode fork first: `apps`, `open <app>`, `snapshot -i` with `@eN` refs, `press` on a ref, `fill`, `type`, `home`, `lock-screen`, `app-switcher`, `orientation`, `clipboard`, and `shake`.
+  - Then cover what the client's own agent guide relies on: selectors, `--settle`, `scroll`, `swipe`, `longpress`, `back`, `find`, `wait`, `alert`, `keyboard`, and `install`.
+  - Return a clear unsupported-command error for everything else. Test each command with T3's pinned `agent-device` client against a live simulator, including stale refs and expired leases.
 
 ### Simulator streams and session events
 
