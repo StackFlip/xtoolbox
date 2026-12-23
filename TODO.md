@@ -1,106 +1,181 @@
 # TODO
 
+[xtoolbox](#xtoolbox) · [xsim](#xsim) · [xdev](#xdev)
+
 Finished work is marked **to be reviewed**. Only the owner checks an item off.
 
 ## xtoolbox
 
-- [ ] Manage `swbuild` and expose it to `xdev`
+### First run and toolchain setup
+
+- [ ] Ask for the user's goal first during setup (simulator only, build only, or build and simulate) and require only what that goal needs, instead of requiring Xcode for everyone: support adding the other half later without starting over, add a flag for scripts, and make `doctor` report only what the chosen goal needs. Write a short proposal of the flow (with our own screens, layout, wording, and artwork) for the owner to review before replacing the current setup, then record it in an ADR if agreed
 - [ ] Test first-run setup on Windows with WSL2 and WSLg
+- [ ] Manage `swbuild` and expose it to `xdev`
+
+### Downloads and Xcode imports
+
 - [ ] Verify Xcode imports still work after disconnecting the source drive — **to be reviewed** (`85e3f3d`)
 - [ ] Test recovery from interrupted downloads and imports — **to be reviewed** (`4e4d17d`, `85e3f3d`)
-- [ ] Support App Store uploads without a `.p8` key
+
+### Signing and App Store uploads
+
 - [ ] Automate signing certificates and provisioning profiles
 - [ ] Verify distribution signing with a real App Store build
+- [ ] Support App Store uploads without a `.p8` key
+
+### Crash reports and privacy
+
 - [ ] Resolve crash reports to source lines with `.dSYM` and DWARF — **to be reviewed** (`8478bda`, `28f0264`)
 - [ ] Add privacy controls and PostHog error reporting to the desktop app
-- [ ] Ask for the user's goal first during setup (simulator only, build only, or build and simulate) and require only what that goal needs, instead of requiring Xcode for everyone: support adding the other half later without starting over, add a flag for scripts, and make `doctor` report only what the chosen goal needs. Write a short proposal of the flow (with our own screens, layout, wording, and artwork) for the owner to review before replacing the current setup, then record it in an ADR if agreed
 
 ## xsim
+
+### Installation and Preview 4 releases
 
 - [ ] Integrate Linux onboarding with the latest boot changes — **to be reviewed**
 - [ ] Rebuild the runtime image so Docker can prepare runtimes from the DMG — **to be reviewed**
 - [ ] Retest fresh installs on Docker and Podman after integration — **to be reviewed**
-- [ ] Fix the intermittent `xsim-simctl` unit test failures — **to be reviewed**
-- [ ] Fix `simctl launch` in runtimes prepared from the DMG (missing `appctl` bridge) — **to be reviewed**
+- [ ] Merge upstream Darling into our fork once cells 2 and 4 are merged (cells 2 and 4 are now merged in darling `f5535e981` and xsim branch `a7d0054`..`2884491`), and before the Preview 4 image; compare the boot, system call and framework checks and the boot time before and after
 - [ ] Preview 4: publish the rebuilt runtime image and update its pin
 - [ ] Preview 4: decide whether to trim the compilers in the runtime image (about 480 MB unpacked) or move them to a second image
+- [ ] Verify upgrades and rollback to preview.3 with existing runtimes
+
+### Runtime preparation, updates and disk space
+
+- [ ] Prepare runtimes with the image from `XSIM_OCI_IMAGE`, as simulators already do — **to be reviewed** (xsim branch `637283a`)
+- [ ] Build the shared library cache while preparing a runtime (4.4 GiB, about 10 minutes on a hard disk) — **to be reviewed** (xsim branch `e6f2c47`)
 - [ ] Preview 4: offer to delete the DMG once a runtime is prepared, with deletion as the recommended choice (saves about 10 GB) — **to be reviewed** (`dd5e810`)
 - [ ] Refresh a prepared runtime from its own files after an `xsim` update, so the deleted DMG is not needed again — **to be reviewed** (xsim branch `e6f2c47`)
-- [ ] Build the shared library cache while preparing a runtime (4.4 GiB, about 10 minutes on a hard disk) — **to be reviewed** (xsim branch `e6f2c47`)
-- [ ] Prepare runtimes with the image from `XSIM_OCI_IMAGE`, as simulators already do — **to be reviewed** (xsim branch `637283a`)
 - [ ] Offer the runtime refresh in the desktop app after an `xsim` update; today `xsim setup --pull` and `xsim doctor` name the command
 - [ ] Measure disk use and boot time for a compressed read-only runtime (EROFS, SquashFS) and for booting from the DMG, against today's 23 GB copy — **to be reviewed**: only SquashFS is measured. With zstd it needs 9.3 GiB, against 23 GB for the copy. Mounted through FUSE, the Home screen did not appear within 120 s in 2 of 2 boots; with the copy it took 44 s and 98 s on the same busy machine. A kernel mount needs root and was not tried. EROFS, Docker, and booting from the DMG are not measured. Recommendation for now: keep the copy and offer to delete the DMG
-- [ ] Keep `simctl openurl` and `simctl launch` from restarting an app that is slow to start — **to be reviewed**
-- [ ] Fix the cause of the false "has since exited" report on an app's first start: SpringBoard records the process before its final exec, and Darling then replaces the task (`simctl openurl` works around it in about 6 s) — **to be reviewed** (darling `16ec5c2b1`)
+- [ ] Run the simulator without Xcode or an Apple ID: first list every file taken from Xcode (host CoreSimulator parts, device profiles, etc.) and what each is used for, then replace each with our own implementation, source it from the runtime DMG, or make it optional with a clear note on what is lost — never copying or hosting Apple files, including device profiles
+
+### Boot time and simulator recovery
+
+- [ ] Bring cold boot below 30 seconds. Starting a process takes about 0.25 s, and that part is Apple's: its loader uses no prebuilt start data for simulator programs, so the time has to come from starting fewer programs or from more work in parallel
 - [ ] Keep the simulator running when a guest program makes invalid or unsupported kernel calls, or when memory runs short; before, any program could end the whole simulator — **to be reviewed** (darling `fcd696405`)
 - [ ] Show a simulator as shut down when its server dies, and keep the crash report in the session's `dserver.log` — **to be reviewed** (xsim branch `6bb3dd7`)
 - [ ] Keep a simulator running when its display server is slow to answer — **to be reviewed** (xsim branch `53a69d2`)
-- [ ] Give every app its own container as home directory; before, apps wrote to the device's home — **to be reviewed** (xsim branch `17e1e40`)
+- [ ] Make `XSIM_CONTAINER_NETWORK=host-raw` reach the Home screen on Podman; Apple's app database stays empty there and SpringBoard restarts in a loop (also in preview.3)
+
+### App launch and debugging
+
+- [ ] Fix `simctl launch` in runtimes prepared from the DMG (missing `appctl` bridge) — **to be reviewed**
+- [ ] Keep `simctl openurl` and `simctl launch` from restarting an app that is slow to start — **to be reviewed**
+- [ ] Fix the cause of the false "has since exited" report on an app's first start: SpringBoard records the process before its final exec, and Darling then replaces the task (`simctl openurl` works around it in about 6 s) — **to be reviewed** (darling `16ec5c2b1`)
 - [ ] Support the options of `simctl launch` (console, output files, `--terminate-running-process`, `--arch`) — **to be reviewed** (xsim branch `e14fd16`)
 - [ ] Support `simctl launch --wait-for-debugger` (a debugger also needs to change the memory protection of another process, which the simulator refuses today)
+
+### App containers, permissions and isolation
+
+- [ ] Give every app its own container as home directory; before, apps wrote to the device's home — **to be reviewed** (xsim branch `17e1e40`)
 - [ ] Return app group containers from `simctl get_app_container <app> groups`
 - [ ] Files written by apps under Podman belong to a sub-user ID on the host, so the user cannot delete them directly — **to be reviewed** (xsim branch `44e06c8`)
+- [ ] Isolate apps by default, on Podman and Docker: a hostile test app must fail to read the user's home folder, reach a service on the host's loopback, see another device's processes, and write outside its own data. Keep a simple, documented way to allow a port (Expo needs one), and check Expo, debugging and the viewer afterwards — **to be reviewed** (xsim branch `0880dd1`, `44e06c8`; zero escapes on Podman and Docker, `XSIM_ALLOW_HOST_PORTS` forwards only allowed ports, DNS/debugserver/screenshots verified; Darling `Mode::Root` startup still needs container `SYS_ADMIN`/`SYS_PTRACE` and Docker `apparmor=unconfined` until upstream Darling's rootless/nonroot server is merged, after which guest apps already run as UID 1000 with `CapEff=0`)
+- [ ] Let Metal and WebKit issue file tokens inside apps — **to be reviewed** (darling `9989ab065`)
+
+### Process output and logging
+
+- [ ] Show the output of `simctl spawn` while the program runs, without a time limit; Ctrl-C ends the program — **to be reviewed** (xsim branch `0655941`)
+- [ ] Support standard input and the options `-w`, `-s` and `-a` in `simctl spawn`
+- [ ] Let apps write to the system log, so `simctl spawn booted log stream` shows their messages — **to be reviewed** (xsim branch `191689e`)
+- [ ] Format the messages of apps in `log show`; some print "compose failure"
+
+### Darling and system calls
+
 - [ ] Update the darlingserver host tests that no longer match the code (10 fail with and without our changes)
 - [ ] Make the ways to map memory twice work that audio apps use for ring buffers (`vm_remap`, memory entries), and `minherit`, `vm_map`, and purgeable memory; they failed before — **to be reviewed** (darling xnu `c20e14ca`)
 - [ ] Make common system calls of apps work (process and network queries, file attributes, spawn, signals, memory figures); 12 of 74 checks failed before, 0 of 77 now — **to be reviewed** (darling `77448ec39`)
-- [ ] Play and record sound in apps through the host's audio; before, apps had no audio device — **to be reviewed** (xsim branch `cfb8563`, darling `77448ec39`)
-- [ ] Show the output of `simctl spawn` while the program runs, without a time limit; Ctrl-C ends the program — **to be reviewed** (xsim branch `0655941`)
-- [ ] Let apps write to the system log, so `simctl spawn booted log stream` shows their messages — **to be reviewed** (xsim branch `191689e`)
-- [ ] Support background `URLSession` downloads, and register the services that calendars, reminders, Now Playing, sharing and StoreKit ask for; adds about 450 MB of memory once most of them run — **to be reviewed** (xsim branch `162b390`, darling `9989ab065`)
-- [ ] Let Metal and WebKit issue file tokens inside apps — **to be reviewed** (darling `9989ab065`)
-- [ ] Support standard input and the options `-w`, `-s` and `-a` in `simctl spawn`
-- [ ] Format the messages of apps in `log show`; some print "compose failure"
-- [ ] Fix the app crash when `AVAssetWriter` writes H.264 video — **to be reviewed** (darling `b1a121a49`)
-- [ ] Offer speech voices to apps; before, `AVSpeechSynthesizer` listed none, now it has the 68 of the runtime — **to be reviewed** (xsim branch `e714ecf`)
+- [ ] Fill smaller gaps in system calls: `fchflags` is not stored, `getpeereid` reports root for other processes, `confstr` cannot give the user's cache directory, and IPv6 addresses are not listed
 - [ ] Let `darling shell` start for users other than root in images without zsh — **to be reviewed** (darling `747f2a16f`)
+
+### Networking and background services
+
 - [ ] Support Bonjour in apps: find services on the network and announce their own; before, both failed — **to be reviewed** (xsim branch `c0ea466`, `4a7d2c2`)
-- [ ] Isolate apps by default, on Podman and Docker: a hostile test app must fail to read the user's home folder, reach a service on the host's loopback, see another device's processes, and write outside its own data. Keep a simple, documented way to allow a port (Expo needs one), and check Expo, debugging and the viewer afterwards — **to be reviewed** (xsim branch `0880dd1`, `44e06c8`; zero escapes on Podman and Docker, `XSIM_ALLOW_HOST_PORTS` forwards only allowed ports, DNS/debugserver/screenshots verified; Darling `Mode::Root` startup still needs container `SYS_ADMIN`/`SYS_PTRACE` and Docker `apparmor=unconfined` until upstream Darling's rootless/nonroot server is merged, after which guest apps already run as UID 1000 with `CapEff=0`)
-- [ ] Make `XSIM_CONTAINER_NETWORK=host-raw` reach the Home screen on Podman; Apple's app database stays empty there and SpringBoard restarts in a loop (also in preview.3)
-- [ ] Merge upstream Darling into our fork once cells 2 and 4 are merged (cells 2 and 4 are now merged in darling `f5535e981` and xsim branch `a7d0054`..`2884491`), and before the Preview 4 image; compare the boot, system call and framework checks and the boot time before and after
+- [ ] Support background `URLSession` downloads, and register the services that calendars, reminders, Now Playing, sharing and StoreKit ask for; adds about 450 MB of memory once most of them run — **to be reviewed** (xsim branch `162b390`, darling `9989ab065`)
 - [ ] Find out why Apple's Live Activities service stops at start
-- [ ] Run the simulator without Xcode or an Apple ID: first list every file taken from Xcode (host CoreSimulator parts, device profiles, etc.) and what each is used for, then replace each with our own implementation, source it from the runtime DMG, or make it optional with a clear note on what is lost — never copying or hosting Apple files, including device profiles
+
+### Audio, speech and video
+
+- [ ] Play and record sound in apps through the host's audio; before, apps had no audio device — **to be reviewed** (xsim branch `cfb8563`, darling `77448ec39`)
+- [ ] Offer speech voices to apps; before, `AVSpeechSynthesizer` listed none, now it has the 68 of the runtime — **to be reviewed** (xsim branch `e714ecf`)
+- [ ] Fix the app crash when `AVAssetWriter` writes H.264 video — **to be reviewed** (darling `b1a121a49`)
+
+### Virtual hardware and sensors
+
 - [ ] Simulate virtual camera hardware (currently refused with `ENOTSUP`): define the test app and expected behaviour before building anything
 - [ ] Simulate virtual Bluetooth hardware (currently refused with `ENOTSUP`): define the test app and expected behaviour before building anything
 - [ ] Simulate virtual NFC hardware (no current support record): define the test app and expected behaviour before building anything
 - [ ] Simulate virtual ARKit sensors (currently refused with `ENOTSUP`): define the test app and expected behaviour before building anything
+
+### Agent access and simulator sessions
+
+The xsim repository tracks the MCP setup wizard, authenticated stream discovery, session events and device ownership in its `TODO.md`.
+
+### Framework and simctl compatibility
+
 - [ ] Build a clean-room framework test suite using a two-agent split (one agent writes plain behavioral checklists with zero code; a second agent implements our own tests from those checklists and Apple's documentation), starting with the frameworks used by the 72-app checklist
 - [ ] Capture Apple's ground-truth framework and `simctl` parity outputs per iOS version on a rented Mac once the first batch of clean-room parity tests is ready
 - [ ] Drop-in `xcrun simctl` parity proved against a Mac: add a general Linux `xcrun` shim (outside `xdev`'s build folder) and implement the 9 missing `simctl` verbs (`rename`, `upgrade`, `diagnose`, `appinfo`, `monitor`, `icloud_sync`, `logverbose`, `install_app_data`, `darwinup`, alongside `simctl launch --wait-for-debugger`); done when ~200 `xcrun simctl` calls match the rented Mac's exit codes and JSON shape at >= 95% (differences documented) and unmodified Expo, Maestro, and T3 Code flows pass
-- [ ] Run real device boots in CI (`actions/setup-xsim`): fix `actions/setup-xsim` defaults (unpublished `stable` channel default and README accuracy) and add a release CI workflow that boots a real headless simulator, launches an app, and records pass rates
-- [ ] Fill smaller gaps in system calls: `fchflags` is not stored, `getpeereid` reports root for other processes, `confstr` cannot give the user's cache directory, and IPv6 addresses are not listed
-- [ ] Verify upgrades and rollback to preview.3 with existing runtimes
-- [ ] Bring cold boot below 30 seconds. Starting a process takes about 0.25 s, and that part is Apple's: its loader uses no prebuilt start data for simulator programs, so the time has to come from starting fewer programs or from more work in parallel
+
+### CPU architectures and iOS versions
+
 - [ ] Boot iOS 27 on native ARM64 Linux
-- [ ] Boot arm64 iOS 26.5 on x86_64 Linux via Dynarmic (Cell 4): reaches Home Screen and renders Settings, Safari, and Maps; experimental (needs ~24 GiB host RAM, slow, app install untested) — **to be reviewed** (darling `f5535e981`, xsim branch `a7d0054`, `64af5d6`, `348727c`, `839c688`, `ff35893`, `2884491`)
 - [ ] Boot iOS 27 on x86_64 Linux (single arm64 programs and `launchd_sim` with 4 daemons start; full boot still open)
+- [ ] Boot arm64 iOS 26.5 on x86_64 Linux via Dynarmic (Cell 4): reaches Home Screen and renders Settings, Safari, and Maps; experimental (needs ~24 GiB host RAM, slow, app install untested) — **to be reviewed** (darling `f5535e981`, xsim branch `a7d0054`, `64af5d6`, `348727c`, `839c688`, `ff35893`, `2884491`)
 - [ ] Unblock x86_64 runtimes on Ubuntu and Fedora ARM64 (Cell 2): native ARM64 `darlingserver` + FEXCore linked into `mldr` passes 9/9 test programs and draws SpringBoard/PosterBoard 1170x2532 frames under QEMU TCG; Home Screen, apps, and real ARM64 hardware remain open — **to be reviewed** (darling `f5535e981`, xsim branch `839c688`)
 - [ ] Verify app launches on real ARM64 hardware
+
+### iPad and other Apple platforms
+
 - [ ] Test iPad apps in portrait, landscape, and Split View
 - [ ] Test Apple TV (tvOS) app launch and remote navigation
 - [ ] Test Apple Watch (watchOS) pairing and companion apps
 - [ ] Test Apple Vision Pro (visionOS) boot and app launch
+
+### Graphics and Home screen tests
+
 - [ ] Test AMD and Intel GPUs on real hardware
 - [ ] Compare WSL2 graphics performance with and without GPU acceleration
 - [ ] Check Calendar icon flicker when swiping between Home screens
 - [ ] Retest Maps globe tiles and widgets after a device reset
+
+### Continuous integration and load tests
+
+- [ ] Fix the intermittent `xsim-simctl` unit test failures — **to be reviewed**
+- [ ] Run real device boots in CI (`actions/setup-xsim`): fix `actions/setup-xsim` defaults (unpublished `stable` channel default and README accuracy) and add a release CI workflow that boots a real headless simulator, launches an app, and records pass rates
 - [ ] Verify sharded XCTest runs and device recovery under load
 - [ ] Measure memory and frame rates with 3–6 simulators
 
 ## xdev
 
+### Build and device selection
+
 - [ ] Let `xdev build <relative path>` work; before, only absolute paths did — **to be reviewed** (xdev `dcd1780`)
 - [ ] Add a device picker to `run:ios -d` with simulator selected by default — **to be reviewed** (xdev `c03cd31`)
+
+### Expo and Metro
+
 - [ ] Verify Expo connects to Metro on first launch without a reload
 - [ ] Check Expo error overlays and button taps in the simulator
+- [ ] Retest the Bare Expo Worklets debug crash
+- [ ] Recheck Bare Expo file permissions, uploads, and linking
+
+### App compatibility by framework
+
 - [ ] Finish the 72-app compatibility checklist
 - [ ] Test Flutter apps (C46–C53)
 - [ ] Test Kotlin Multiplatform apps (C54–C61)
 - [ ] Test Rust iOS apps (C62–C66)
 - [ ] Test .NET and MAUI apps (C67–C69)
+
+### Signing and entitlements
+
 - [ ] Recheck Bare Expo binary `Info.plist` after USB signing
 - [ ] Verify Push and Keychain entitlements on iPad
-- [ ] Retest the Bare Expo Worklets debug crash
-- [ ] Recheck Bare Expo file permissions, uploads, and linking
+
+### Release builds and updates
+
 - [ ] Compile Hermes bytecode for release builds — **to be reviewed** (xdev `f4cf9d1`)
 - [ ] Define `NDEBUG` in the native code of release builds — **to be reviewed** (xdev `3e65cf6`)
 - [ ] Strip release binaries and generate `.dSYM` bundles — **to be reviewed** (xdev `76271c0`)
