@@ -154,7 +154,7 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 
 - [ ] Prevent two agents from controlling the same simulator at the same time. Require release, expiry or an explicit transfer before another agent can send input. Test recovery after an agent disconnects without shutting down the simulator.
 
-Keep the mapping between T3 Code threads and simulator UDIDs in PearCode Frontend.
+T3 Code keeps the mapping between its threads and leased simulators through the Simlock-compatible gateway. The PearCode custom frontend is parked, so xsim should not depend on it.
 
 ### Framework and simctl compatibility
 
