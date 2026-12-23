@@ -13,6 +13,7 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Verify distribution signing with a real App Store build
 - [ ] Resolve crash reports to source lines with `.dSYM` and DWARF — **to be reviewed** (`8478bda`, `28f0264`)
 - [ ] Add privacy controls and PostHog error reporting to the desktop app
+- [ ] Ask for the user's goal first during setup (simulator only, build only, or build and simulate) and require only what that goal needs, instead of requiring Xcode for everyone: support adding the other half later without starting over, add a flag for scripts, and make `doctor` report only what the chosen goal needs. Write a short proposal of the flow (with our own screens, layout, wording, and artwork) for the owner to review before replacing the current setup, then record it in an ADR if agreed
 
 ## xsim
 
@@ -24,7 +25,10 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Preview 4: publish the rebuilt runtime image and update its pin
 - [ ] Preview 4: decide whether to trim the compilers in the runtime image (about 480 MB unpacked) or move them to a second image
 - [ ] Preview 4: offer to delete the DMG once a runtime is prepared, with deletion as the recommended choice (saves about 10 GB) — **to be reviewed** (`dd5e810`)
-- [ ] Refresh a prepared runtime from its own files after an `xsim` update, so the deleted DMG is not needed again
+- [ ] Refresh a prepared runtime from its own files after an `xsim` update, so the deleted DMG is not needed again — **to be reviewed** (xsim branch `e6f2c47`)
+- [ ] Build the shared library cache while preparing a runtime (4.4 GiB, about 10 minutes on a hard disk) — **to be reviewed** (xsim branch `e6f2c47`)
+- [ ] Prepare runtimes with the image from `XSIM_OCI_IMAGE`, as simulators already do — **to be reviewed** (xsim branch `637283a`)
+- [ ] Offer the runtime refresh in the desktop app after an `xsim` update; today `xsim setup --pull` and `xsim doctor` name the command
 - [ ] Measure disk use and boot time for a compressed read-only runtime (EROFS, SquashFS) and for booting from the DMG, against today's 23 GB copy — **to be reviewed**: only SquashFS is measured. With zstd it needs 9.3 GiB, against 23 GB for the copy. Mounted through FUSE, the Home screen did not appear within 120 s in 2 of 2 boots; with the copy it took 44 s and 98 s on the same busy machine. A kernel mount needs root and was not tried. EROFS, Docker, and booting from the DMG are not measured. Recommendation for now: keep the copy and offer to delete the DMG
 - [ ] Keep `simctl openurl` and `simctl launch` from restarting an app that is slow to start — **to be reviewed**
 - [ ] Fix the cause of the false "has since exited" report on an app's first start: SpringBoard records the process before its final exec, and Darling then replaces the task (`simctl openurl` works around it in about 6 s) — **to be reviewed** (darling `16ec5c2b1`)
@@ -47,9 +51,20 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Support standard input and the options `-w`, `-s` and `-a` in `simctl spawn`
 - [ ] Format the messages of apps in `log show`; some print "compose failure"
 - [ ] Fix the app crash when `AVAssetWriter` writes H.264 video — **to be reviewed** (darling `b1a121a49`)
-- [ ] Offer speech voices: `AVSpeechSynthesizer` lists none, although the runtime has voices such as Fred and their extension starts when an app asks
-- [ ] Support Bonjour in apps (`NWBrowser` fails at start)
+- [ ] Offer speech voices to apps; before, `AVSpeechSynthesizer` listed none, now it has the 68 of the runtime — **to be reviewed** (xsim branch `e714ecf`)
+- [ ] Let `darling shell` start for users other than root in images without zsh — **to be reviewed** (darling `747f2a16f`)
+- [ ] Support Bonjour in apps: find services on the network and announce their own; before, both failed — **to be reviewed** (xsim branch `c0ea466`, `4a7d2c2`)
+- [ ] Isolate apps by default, on Podman and Docker: a hostile test app must fail to read the user's home folder, reach a service on the host's loopback, see another device's processes, and write outside its own data. Keep a simple, documented way to allow a port (Expo needs one), and check Expo, debugging and the viewer afterwards
+- [ ] Make `XSIM_CONTAINER_NETWORK=host-raw` reach the Home screen on Podman; Apple's app database stays empty there and SpringBoard restarts in a loop (also in preview.3)
+- [ ] Merge upstream Darling into our fork once cells 2 and 4 are merged, and before the Preview 4 image; compare the boot, system call and framework checks and the boot time before and after
 - [ ] Find out why Apple's Live Activities service stops at start
+- [ ] Run the simulator without Xcode or an Apple ID: first list every file taken from Xcode (host CoreSimulator parts, device profiles, etc.) and what each is used for, then replace each with our own implementation, source it from the runtime DMG, or make it optional with a clear note on what is lost — never copying or hosting Apple files, including device profiles
+- [ ] Simulate virtual camera hardware (currently refused with `ENOTSUP`): define the test app and expected behaviour before building anything
+- [ ] Simulate virtual Bluetooth hardware (currently refused with `ENOTSUP`): define the test app and expected behaviour before building anything
+- [ ] Simulate virtual NFC hardware (no current support record): define the test app and expected behaviour before building anything
+- [ ] Simulate virtual ARKit sensors (currently refused with `ENOTSUP`): define the test app and expected behaviour before building anything
+- [ ] Build a clean-room framework test suite using a two-agent split (one agent writes plain behavioral checklists with zero code; a second agent implements our own tests from those checklists and Apple's documentation), starting with the frameworks used by the 72-app checklist
+- [ ] Capture Apple's ground-truth framework and `simctl` parity outputs per iOS version on a rented Mac once the first batch of clean-room parity tests is ready
 - [ ] Fill smaller gaps in system calls: `fchflags` is not stored, `getpeereid` reports root for other processes, `confstr` cannot give the user's cache directory, and IPv6 addresses are not listed
 - [ ] Verify upgrades and rollback to preview.3 with existing runtimes
 - [ ] Bring cold boot below 30 seconds. Starting a process takes about 0.25 s, and that part is Apple's: its loader uses no prebuilt start data for simulator programs, so the time has to come from starting fewer programs or from more work in parallel
