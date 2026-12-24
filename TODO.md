@@ -223,6 +223,10 @@ T3 Code keeps the mapping between its threads and leased simulators through the 
   - Print the chosen root to stderr when it is not the current directory.
   - Test `app/src/deep`, `app/ios` (today detected as a plain `XcodeProject` instead of the Expo app) and `app/modules/foo/ios` (its own `package.json` is not an app). Known limit: a library that lists `react-native` can be picked when run from inside it; passing `[dir]` avoids that.
 
+### App extensions
+
+- [ ] Build iOS apps with extensions for simulator and device, starting with a widget: package each extension as `PlugIns/<name>.appex` in the app, sign it with its own entitlements, and share data with the app through an app group. Start with an Expo app and `expo-widgets`, then native Swift projects, then notification and share extensions. Done when the widget shows on the Home screen of `xsim` and updates after the app changes its data
+
 ### Expo and Metro
 
 - [ ] Verify Expo connects to Metro on first launch without a reload
