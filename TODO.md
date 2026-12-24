@@ -55,7 +55,7 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
   - [ ] Describe the iPhones ourselves, from published facts. All 11 were booted next to a simulator with Apple's description on x86_64: same home screen, Settings opens, no crashes — **to be reviewed** (xsim `014111d`; older runtimes need a refresh)
   - [ ] Pass on touches, keys and buttons with our own library instead of Xcode's SimulatorHID. Taps, long press, drag, typing and buttons match Apple's library on x86_64. Pinch and turn now work; with Apple's library the second finger was lost. Not tried yet for arm64 iOS — **to be reviewed** (xsim `5e59bf2`; older runtimes need a refresh)
   - [ ] Add what our touch library still lacks: the proximity sensor, game controllers, a pencil and a mouse
-  - [ ] Prepare a runtime from the simulator DMG alone, without `Xcode.xip`. Written on the xsim branch `setup-without-xcode`; a real preparation and boot are being tested. It needs a new runtime image
+  - [ ] Prepare a runtime from the simulator DMG alone, without `Xcode.xip`. Prepared and booted this way on x86_64 with Podman: the Home screen appears, Settings opens and taps work. It needs a new runtime image, and `xtoolbox setup` still asks for `Xcode.xip` until setup asks for the goal first. Not tried yet for arm64 iOS or with Docker — **to be reviewed** (xsim `d54310b`, `39178ff`)
   - [ ] Build the runtime image without the iPhoneSimulator SDK. Only we need it: the image contains the finished helper, and xtool's SDK is no way out because it is made from `Xcode.xip`
 
 ### Boot time and simulator recovery
