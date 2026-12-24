@@ -11,6 +11,7 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Ask for the user's goal first during setup (simulator only, build only, or build and simulate) and require only what that goal needs, instead of requiring Xcode for everyone: support adding the other half later without starting over, add a flag for scripts, and make `doctor` report only what the chosen goal needs. Write a short proposal of the flow (with our own screens, layout, wording, and artwork) for the owner to review before replacing the current setup, then record it in an ADR if agreed
 - [ ] Test first-run setup on Windows with WSL2 and WSLg
 - [ ] Manage `swbuild` and expose it to `xdev`
+- [ ] Review and polish interactive CLI/TUI UX across all StackFlip CLIs (`xtoolbox setup`, `xdev run:ios -d` device picker, and all other interactive prompts) before release: replace plain numbered text prompts (`Select a device: 1) ... Number [1]:`) with a real keyboard-navigable TUI (keeping non-TTY / `--json` / script flags clean)
 
 ### Downloads and Xcode imports
 
@@ -62,7 +63,7 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 
 - [ ] Bring cold boot below 30 seconds. Starting a process takes about 0.25 s, and that part is Apple's: its loader uses no prebuilt start data for simulator programs, so the time has to come from starting fewer programs or from more work in parallel
   - [ ] Try one start-up library instead of five: apps and many iOS services load five small `xsim` libraries (shared memory, surfaces, input, start-up, drawing). An old attempt that joined them was never merged; its gain is not recorded. Measure the time to start one process first. Some services must not get the input library, so that one may have to stay separate
-  - [ ] Let the workers of Darling's server sleep at once instead of first waiting 5 µs for the next request. In four boots the wait did not make the start faster, and the server used about 2 s less CPU time without it — **to be reviewed** (darling `d54f66291`, darlingserver `066e41e`; the comparison of the finished images is still running)
+  - [ ] Let the workers of Darling's server sleep at once instead of first waiting 5 µs for the next request. In four boots the wait did not make the start faster, and the server used about 2 s less CPU time without it — **to be reviewed** (darling `d54f66291`, darlingserver `066e41e`). The finished image reaches the Home screen as fast as the one before, uses 1.4 s less server CPU time per boot, and 0 of 77 system call checks fail
 - [ ] Keep the simulator running when a guest program makes invalid or unsupported kernel calls, or when memory runs short; before, any program could end the whole simulator — **to be reviewed** (darling `fcd696405`)
 - [ ] Show a simulator as shut down when its server dies, and keep the crash report in the session's `dserver.log` — **to be reviewed** (xsim branch `6bb3dd7`)
 - [ ] Keep a simulator running when its display server is slow to answer — **to be reviewed** (xsim branch `53a69d2`)
@@ -230,6 +231,8 @@ T3 Code keeps the mapping between its threads and leased simulators through the 
 
 - [ ] Let `xdev build <relative path>` work; before, only absolute paths did — **to be reviewed** (xdev `dcd1780`)
 - [ ] Add a device picker to `run:ios -d` with simulator selected by default — **to be reviewed** (xdev `c03cd31`)
+- [ ] Replace the plain numbered text picker in `xdev run:ios -d` (and audit all other interactive `xdev` prompts) with a real keyboard-navigable TUI before public release (acceptable for internal testing now, not for release)
+- [ ] Pin the build progress and elapsed-time status line (`[X/Y] Target` + running indicator) reliably at the bottom of the terminal during native builds so compiler warnings scroll cleanly above it rather than interleaving or displacing the status line
 - [ ] Allow the Metro port when starting a simulator, since simulators are isolated now — **to be reviewed** (xdev `f270386`)
 - [ ] Stop the first `run:ios` from hanging while it downloads React Native; preview.3 has this bug — **to be reviewed** (xdev `743359d`)
 - [ ] Run a real Expo app from build to live reload on Podman and Docker — **to be reviewed** (built with `xdev`, loaded from Metro on both; an edit shows after about a second)
