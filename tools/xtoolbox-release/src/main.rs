@@ -14,9 +14,10 @@ use xtoolbox_release::{
     BuildManifestOptions, BuildZsyncOptions, CompatCheckOptions, CompatVerifyIndexOptions,
     CompatVerifyIndexReport, KeygenOptions, PackageTarballOptions, PromoteReleaseOptions,
     PromoteVerifyOptions, ReleaseError, SecretKeySource, SignDesktopOptions, VerifyDesktopOptions,
-    VerifyReleaseOptions, run_build_manifest, run_build_zsync, run_compat_check,
-    run_compat_verify_index, run_keygen, run_package_tarball, run_promote_release,
-    run_sign_desktop, run_verify_desktop, run_verify_release,
+    VerifyManifestOptions, VerifyReleaseOptions, run_build_manifest, run_build_zsync,
+    run_compat_check, run_compat_verify_index, run_keygen, run_package_tarball,
+    run_promote_release, run_sign_desktop, run_verify_desktop, run_verify_manifest,
+    run_verify_release,
 };
 
 const USAGE: &str = "\
@@ -34,6 +35,8 @@ Usage:
   xtoolbox-release verify-release --dir <release-dir> --channel <stable|nightly>
       (--pubkey <base64> | --use-production-pubkey)
       [--verify-binary-format] [--require-static-linux] [--allow-loopback-http] [--json]
+  xtoolbox-release verify-manifest --dir <manifest-dir> --channel <stable|nightly>
+      (--pubkey <base64> | --use-production-pubkey) [--allow-loopback-http] [--json]
   xtoolbox-release sign-desktop --artifacts-dir <dir> --out-dir <dir> --version <semver>
       (--secret-key <path> | --secret-key-env <VAR>)
       [--require-production-pubkey] [--require-all-targets] [--json]
@@ -71,6 +74,10 @@ enum ParsedCommand {
     },
     VerifyRelease {
         options: VerifyReleaseOptions,
+        json: bool,
+    },
+    VerifyManifest {
+        options: VerifyManifestOptions,
         json: bool,
     },
     SignDesktop {
@@ -182,6 +189,9 @@ fn execute_command(cmd: ParsedCommand, stdout: &mut impl Write) -> Result<(), Re
         ParsedCommand::VerifyRelease { options, json } => {
             execute_verify_release(&options, json, stdout)
         }
+        ParsedCommand::VerifyManifest { options, json } => {
+            execute_verify_manifest(&options, json, stdout)
+        }
         ParsedCommand::SignDesktop { options, json } => {
             execute_sign_desktop(&options, json, stdout)
         }
@@ -229,6 +239,22 @@ fn execute_verify_release(
         report.channel.as_str(),
         report.version,
         report.verified_targets.len(),
+        report.dir.display()
+    );
+    emit_output(stdout, json, &report, &text)
+}
+
+fn execute_verify_manifest(
+    options: &VerifyManifestOptions,
+    json: bool,
+    stdout: &mut impl Write,
+) -> Result<(), ReleaseError> {
+    let report = run_verify_manifest(options)?;
+    let text = format!(
+        "verified {} manifest {} ({} targets) in {}",
+        report.channel.as_str(),
+        report.version,
+        report.xtoolbox_targets.len(),
         report.dir.display()
     );
     emit_output(stdout, json, &report, &text)
@@ -398,6 +424,7 @@ fn parse_command(args: &[String]) -> Result<ParsedCommand, ReleaseError> {
         "build-zsync" => parse_build_zsync(rest),
         "build-manifest" | "prepare-release" => parse_build_manifest(subcommand, rest),
         "verify-release" => parse_verify_release(rest),
+        "verify-manifest" => parse_verify_manifest(rest),
         "sign-desktop" => parse_sign_desktop(rest),
         "verify-desktop" => parse_verify_desktop(rest),
         "promote" => parse_promote(rest),
@@ -661,6 +688,55 @@ fn parse_verify_release(args: &[String]) -> Result<ParsedCommand, ReleaseError> 
         &flags,
         json,
     )
+}
+
+fn parse_verify_manifest(args: &[String]) -> Result<ParsedCommand, ReleaseError> {
+    let mut dir: Option<PathBuf> = None;
+    let mut channel: Option<Channel> = None;
+    let mut pubkey: Option<String> = None;
+    let mut use_production_pubkey = false;
+    let mut allow_loopback_http = false;
+    let mut json = false;
+    let mut idx = 0;
+
+    while let Some(arg) = args.get(idx).map(String::as_str) {
+        match arg {
+            "-h" | "--help" => return Ok(ParsedCommand::Help),
+            "--use-production-pubkey" => use_production_pubkey = true,
+            "--allow-loopback-http" => allow_loopback_http = true,
+            "--json" => json = true,
+            "--dir" => dir = Some(PathBuf::from(next_flag_value(args, &mut idx, arg)?)),
+            "--channel" => channel = Some(parse_channel(next_flag_value(args, &mut idx, arg)?)?),
+            "--pubkey" => pubkey = Some(next_flag_value(args, &mut idx, arg)?.to_owned()),
+            other => {
+                return Err(ReleaseError::InvalidArgument(format!(
+                    "unknown verify-manifest flag '{other}'"
+                )));
+            }
+        }
+        idx += 1;
+    }
+
+    let Some(dir) = dir else {
+        return Err(ReleaseError::InvalidArgument(String::from(
+            "verify-manifest requires --dir <manifest-dir>",
+        )));
+    };
+    let Some(channel) = channel else {
+        return Err(ReleaseError::InvalidArgument(String::from(
+            "verify-manifest requires --channel <stable|nightly>",
+        )));
+    };
+    let resolved_pubkey = resolve_verify_pubkey("verify-manifest", pubkey, use_production_pubkey)?;
+    Ok(ParsedCommand::VerifyManifest {
+        options: VerifyManifestOptions {
+            dir,
+            channel,
+            pubkey: resolved_pubkey,
+            allow_loopback_http,
+        },
+        json,
+    })
 }
 
 #[derive(Default)]
@@ -1550,5 +1626,62 @@ mod tests {
             &mut bad_err,
         );
         assert_eq!(code, ExitCode::FAILURE);
+    }
+
+    #[test]
+    fn cli_verify_manifest_json_roundtrip() {
+        let dir = TempDir::new().unwrap();
+        let kg = run_json_ok(&[
+            "keygen",
+            "--out-dir",
+            dir.path().join("keys").to_str().unwrap(),
+            "--json",
+        ]);
+        let spec_path = dir.path().join("spec.json");
+        fs::write(
+            &spec_path,
+            serde_json::to_vec(&serde_json::json!({
+                "version": "1.0.0",
+                "min_version_to_apply": "0.1.0-0",
+                "release_base_url": "https://xtoolbox.dev/releases",
+                "xtoolbox_assets": {
+                    "linux-x86_64": {
+                        "url": "https://xtoolbox.dev/releases/1.0.0/xtoolbox-linux-x86_64.tar.gz",
+                        "sha256": "a".repeat(64),
+                        "bytes": 4096
+                    }
+                },
+                "components": {},
+                "compat": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let out_dir = dir.path().join("manifest-out");
+        let _built = run_json_ok(&[
+            "build-manifest",
+            "--spec",
+            spec_path.to_str().unwrap(),
+            "--channel",
+            "stable",
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--secret-key",
+            kg["secret_key_path"].as_str().unwrap(),
+            "--json",
+        ]);
+        let verified = run_json_ok(&[
+            "verify-manifest",
+            "--dir",
+            out_dir.to_str().unwrap(),
+            "--channel",
+            "stable",
+            "--pubkey",
+            kg["public_key_base64"].as_str().unwrap(),
+            "--json",
+        ]);
+        assert_eq!(verified["ok"], true);
+        assert_eq!(verified["channel"], "stable");
+        assert_eq!(verified["version"], "1.0.0");
     }
 }

@@ -1,0 +1,192 @@
+name: Publish Component Manifest Updates
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "release/components.template.json"
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "Channel manifest(s) to refresh from release/components.template.json"
+        required: true
+        default: "both"
+        type: choice
+        options:
+          - both
+          - stable
+          - nightly
+      dry_run:
+        description: "Validate and run --dry-run on CDN publish without writing to R2"
+        required: true
+        default: false
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  group: publish-manifest-components
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  publish-manifest:
+    name: Refresh Manifest (${{ matrix.channel }})
+    if: github.repository == 'StackFlip/xtoolbox' && github.ref == 'refs/heads/main'
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        channel:
+          - stable
+          - nightly
+    steps:
+      - name: Check whether channel is selected
+        id: select
+        env:
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          TARGET_CHANNEL: ${{ matrix.channel }}
+        run: |
+          set -eu
+          if [ -z "${INPUT_CHANNEL}" ] || [ "${INPUT_CHANNEL}" = "both" ] || [ "${INPUT_CHANNEL}" = "${TARGET_CHANNEL}" ]; then
+            echo "run=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "run=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Checkout repository
+        if: steps.select.outputs.run == 'true'
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Fetch live manifest and detect component drift
+        id: fetch
+        if: steps.select.outputs.run == 'true'
+        env:
+          TARGET_CHANNEL: ${{ matrix.channel }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -eu
+          mkdir -p live-manifest
+          code="$(curl -sSL -o live-manifest/manifest.json -w '%{http_code}' "https://xtoolbox.dev/manifests/${TARGET_CHANNEL}/manifest.json")"
+          if [ "${code}" = "404" ] && [ "${TARGET_CHANNEL}" = "stable" ]; then
+            echo "No stable manifest published yet; skipping stable refresh."
+            echo "publish=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          if [ "${code}" != "200" ]; then
+            echo "Failed to fetch live ${TARGET_CHANNEL} manifest (HTTP ${code})" >&2
+            exit 1
+          fi
+          curl -fsSL --retry 3 --max-time 60 -o live-manifest/manifest.json.minisig "https://xtoolbox.dev/manifests/${TARGET_CHANNEL}/manifest.json.minisig"
+
+          python3 - <<'PY'
+          import json
+          import os
+
+          live = json.load(open("live-manifest/manifest.json", encoding="utf-8"))
+          tpl = json.load(open("release/components.template.json", encoding="utf-8"))
+          same = (
+              live.get("components") == tpl.get("components")
+              and live.get("compat") == tpl.get("compat")
+          )
+          event_name = os.environ.get("EVENT_NAME", "")
+          should_publish = (not same) or (event_name == "workflow_dispatch")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"publish={'true' if should_publish else 'false'}\n")
+          if not should_publish:
+              print("Live manifest components and compat already match release/components.template.json.")
+          PY
+
+      - name: Setup Node.js
+        if: steps.fetch.outputs.publish == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Rust toolchain
+        if: steps.fetch.outputs.publish == 'true'
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Build xtoolbox-release signer
+        if: steps.fetch.outputs.publish == 'true'
+        run: cargo build --manifest-path tools/xtoolbox-release/Cargo.toml --release --locked
+
+      - name: Verify live manifest, re-sign updated components, and publish manifest-only
+        if: steps.fetch.outputs.publish == 'true'
+        env:
+          TARGET_CHANNEL: ${{ matrix.channel }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          XTOOLBOX_MINISIGN_SECRET_KEY: ${{ secrets.XTOOLBOX_MINISIGN_SECRET_KEY }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_ZONE_ID: ${{ secrets.CLOUDFLARE_ZONE_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -eu
+          if [ -z "${XTOOLBOX_MINISIGN_SECRET_KEY}" ]; then
+            echo "XTOOLBOX_MINISIGN_SECRET_KEY secret is not configured" >&2
+            exit 1
+          fi
+          ./tools/xtoolbox-release/target/release/xtoolbox-release verify-manifest \
+            --dir live-manifest \
+            --channel "${TARGET_CHANNEL}" \
+            --use-production-pubkey \
+            --json
+
+          python3 - <<'PY'
+          import json
+
+          live = json.load(open("live-manifest/manifest.json", encoding="utf-8"))
+          tpl = json.load(open("release/components.template.json", encoding="utf-8"))
+          spec = {
+              "version": live["xtoolbox"]["version"],
+              "min_version_to_apply": live["xtoolbox"]["min_version_to_apply"],
+              "release_base_url": "https://xtoolbox.dev/releases",
+              "xtoolbox_targets": sorted(live["xtoolbox"]["assets"].keys()),
+              "xtoolbox_assets": live["xtoolbox"]["assets"],
+              "components": tpl["components"],
+              "compat": tpl.get("compat", []),
+          }
+          with open("manifest-spec.json", "w", encoding="utf-8") as fh:
+              json.dump(spec, fh, indent=2)
+              fh.write("\n")
+          PY
+
+          mkdir -p manifest-out
+          ./tools/xtoolbox-release/target/release/xtoolbox-release build-manifest \
+            --spec manifest-spec.json \
+            --channel "${TARGET_CHANNEL}" \
+            --out-dir manifest-out \
+            --secret-key-env XTOOLBOX_MINISIGN_SECRET_KEY \
+            --require-production-pubkey \
+            --json
+
+          ./tools/xtoolbox-release/target/release/xtoolbox-release verify-manifest \
+            --dir manifest-out \
+            --channel "${TARGET_CHANNEL}" \
+            --use-production-pubkey \
+            --json
+
+          extra=""
+          if [ "${DRY_RUN}" = "true" ]; then
+            extra="--dry-run"
+          fi
+          node infra/cloudflare-worker/scripts/publish-r2.mjs \
+            --manifest-only \
+            --dir manifest-out \
+            --channel "${TARGET_CHANNEL}" \
+            --bucket xtoolbox-releases \
+            --site-url https://xtoolbox.dev \
+            ${extra} \
+            --json

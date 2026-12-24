@@ -19,17 +19,19 @@ use xtoolbox_core::downloader::{
     format_mib_per_sec, format_speed_human,
 };
 use xtoolbox_core::installer::{
-    InstallOptions, InstallOutcome, UpdateCheckEntry, collect_compat_warnings,
-    install_from_manifest, plan_updates, rollback_component,
+    InstallOptions, InstallOutcome, UpdateCheckEntry, UpstreamInstallOptions,
+    collect_compat_warnings, install_from_manifest, install_from_upstream, plan_updates,
+    plan_upstream_update, rollback_component,
 };
 use xtoolbox_core::manifest::{
     Channel, ComponentId, PRODUCTION_MINISIGN_PUBKEY, SignedManifest, load_cached_manifest,
 };
 use xtoolbox_core::paths::ToolboxPaths;
 use xtoolbox_core::project::{ProjectPins, discover_project_pins};
-use xtoolbox_core::store::{ComponentStore, ComponentStoreReport, RollbackResult};
+use xtoolbox_core::store::{ComponentStore, ComponentStoreReport, InstallTrust, RollbackResult};
 use xtoolbox_core::swift::{IsolatedSwiftlyProvider, SwiftProvider};
 use xtoolbox_core::update_check::{UpdateCheckEnv, run_background_update_check};
+use xtoolbox_core::upstream::{DEFAULT_XTOOL_RELEASES_API_URL, UpstreamPolicy};
 use xtoolbox_core::xsim::ContainerEngine;
 use xtoolbox_core::{CoreError, PRODUCT_NAME, TOOLBOX_VERSION, unix_timestamp_secs};
 
@@ -65,6 +67,13 @@ enum LockWaitPolicy {
     NoWait,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum InstallSource {
+    #[default]
+    Manifest,
+    Upstream,
+}
+
 #[derive(Debug, Default)]
 struct ManifestFlags {
     channel: Option<Channel>,
@@ -73,10 +82,13 @@ struct ManifestFlags {
     output: OutputFormat,
     update_mode: UpdateMode,
     source: ManifestSource,
+    install_source: InstallSource,
     allow_loopback_http: bool,
     allow_preview: bool,
     verify_smoke: bool,
     wait: LockWaitPolicy,
+    upstream_policy: UpstreamPolicy,
+    upstream_url: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -718,6 +730,9 @@ fn run_install_op(
     flags: &ManifestFlags,
     stderr: &mut dyn Write,
 ) -> Result<InstallOutcome, CoreError> {
+    if flags.install_source == InstallSource::Upstream {
+        return run_upstream_install_op(paths, component, requested_version, flags, stderr);
+    }
     let started = Instant::now();
     let config = ToolboxConfig::load(paths)?;
     if flags.wait == LockWaitPolicy::NoWait {
@@ -823,6 +838,123 @@ fn apply_single_update_entry(
     Ok(outcome)
 }
 
+fn run_upstream_install_op(
+    paths: &ToolboxPaths,
+    component: ComponentId,
+    requested_version: Option<&str>,
+    flags: &ManifestFlags,
+    stderr: &mut dyn Write,
+) -> Result<InstallOutcome, CoreError> {
+    let started = Instant::now();
+    let config = ToolboxConfig::load(paths)?;
+    if flags.wait == LockWaitPolicy::NoWait {
+        check_component_lock_no_wait(paths, component)?;
+    }
+    let client = DownloadClient::new(DownloadConfig {
+        allow_loopback_http: flags.allow_loopback_http,
+        ..DownloadConfig::default()
+    });
+    let options = build_upstream_options(flags);
+    let json = flags.output == OutputFormat::Json;
+    if !json {
+        write_line(
+            stderr,
+            format_args!(
+                "[{}] Checking upstream GitHub release for {}...",
+                component.as_str(),
+                component.as_str()
+            ),
+        );
+    }
+    let (client, tracker) = attach_component_progress(client, component, json);
+    let outcome = install_from_upstream(
+        paths,
+        &config,
+        &client,
+        component,
+        requested_version,
+        &options,
+    );
+    let total_bytes = finish_component_tracker(tracker, stderr);
+    if let Ok(ref installed) = outcome
+        && !json
+    {
+        let transferred = if installed.already_installed {
+            0
+        } else {
+            total_bytes
+        };
+        emit_component_completion_timing(
+            "Ready",
+            component,
+            &installed.version,
+            transferred,
+            started.elapsed(),
+            stderr,
+        );
+    }
+    outcome
+}
+
+fn run_upstream_update_op(
+    paths: &ToolboxPaths,
+    config: &ToolboxConfig,
+    targets: &[ComponentId],
+    flags: &ManifestFlags,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> Result<ExitCode, CoreError> {
+    if targets != [ComponentId::Xtool] {
+        return Err(CoreError::ConfigInvalid {
+            message: String::from(
+                "--upstream requires an explicit supported component (currently: xtoolbox update xtool --upstream)",
+            ),
+        });
+    }
+    let component = ComponentId::Xtool;
+    let client = DownloadClient::new(DownloadConfig {
+        allow_loopback_http: flags.allow_loopback_http,
+        ..DownloadConfig::default()
+    });
+    let options = build_upstream_options(flags);
+    let entry = plan_upstream_update(paths, config, &client, component, true, &options)?;
+    let json = flags.output == OutputFormat::Json;
+    let channel = flags
+        .channel
+        .unwrap_or_else(|| config.effective_channel(TOOLBOX_VERSION));
+    if flags.update_mode == UpdateMode::CheckOnly {
+        return Ok(emit_update_check(
+            channel,
+            "upstream",
+            &[entry],
+            json,
+            stdout,
+            stderr,
+        ));
+    }
+    let mut applied = Vec::new();
+    let mut skipped_pinned = Vec::new();
+    if entry.skipped_due_to_pin {
+        skipped_pinned.push(component);
+    } else if entry.update_available {
+        let installed = run_upstream_install_op(
+            paths,
+            component,
+            Some(&entry.manifest_version),
+            flags,
+            stderr,
+        )?;
+        applied.push(installed);
+    }
+    let summary = UpdateApplyOutput {
+        channel,
+        manifest_version: String::from("upstream"),
+        applied,
+        skipped_pinned,
+    };
+    Ok(emit_update_apply(&summary, json, stdout, stderr))
+}
+
 fn run_update_op(
     paths: &ToolboxPaths,
     targets: &[ComponentId],
@@ -831,6 +963,9 @@ fn run_update_op(
     stderr: &mut dyn Write,
 ) -> Result<ExitCode, CoreError> {
     let config = ToolboxConfig::load(paths)?;
+    if flags.install_source == InstallSource::Upstream {
+        return run_upstream_update_op(paths, &config, targets, flags, stdout, stderr);
+    }
     if flags.update_mode == UpdateMode::BackgroundCheck {
         return run_background_update_op(paths, &config, flags, stdout, stderr);
     }
@@ -997,6 +1132,18 @@ fn build_install_options(flags: &ManifestFlags) -> InstallOptions {
     }
 }
 
+fn build_upstream_options(flags: &ManifestFlags) -> UpstreamInstallOptions {
+    UpstreamInstallOptions {
+        api_url: flags
+            .upstream_url
+            .clone()
+            .unwrap_or_else(|| DEFAULT_XTOOL_RELEASES_API_URL.to_owned()),
+        policy: flags.upstream_policy,
+        verify_smoke: flags.verify_smoke,
+        asset_key_override: None,
+    }
+}
+
 fn parse_manifest_command_args(
     args: &[String],
     command_name: &str,
@@ -1020,6 +1167,9 @@ fn parse_manifest_command_args(
             "--no-wait" => flags.wait = LockWaitPolicy::NoWait,
             "--offline" => flags.source = ManifestSource::Offline,
             "--background" => background = true,
+            "--upstream" => flags.install_source = InstallSource::Upstream,
+            "--allow-prerelease" => flags.upstream_policy.allow_prerelease = true,
+            "--allow-major" => flags.upstream_policy.allow_major_upgrade = true,
             "-y" | "--yes" => {}
             "--channel" => {
                 idx = idx.saturating_add(1);
@@ -1045,6 +1195,13 @@ fn parse_manifest_command_args(
                     .ok_or_else(|| String::from("--manifest-pubkey requires a base64 key"))?;
                 flags.pubkey = Some(val.clone());
             }
+            "--upstream-url" => {
+                idx = idx.saturating_add(1);
+                let val = args
+                    .get(idx)
+                    .ok_or_else(|| String::from("--upstream-url requires a URL"))?;
+                flags.upstream_url = Some(val.clone());
+            }
             other if other.starts_with('-') => {
                 return Err(format!("unknown option '{other}' for {command_name}"));
             }
@@ -1053,6 +1210,31 @@ fn parse_manifest_command_args(
         idx = idx.saturating_add(1);
     }
 
+    validate_manifest_flags(&mut flags, command_name, check, background)?;
+    Ok((flags, positionals))
+}
+
+fn validate_manifest_flags(
+    flags: &mut ManifestFlags,
+    command_name: &str,
+    check: bool,
+    background: bool,
+) -> Result<(), String> {
+    let has_upstream_opts = flags.upstream_policy.allow_prerelease
+        || flags.upstream_policy.allow_major_upgrade
+        || flags.upstream_url.is_some();
+    if flags.install_source != InstallSource::Upstream && has_upstream_opts {
+        return Err(String::from(
+            "--allow-prerelease, --allow-major, and --upstream-url require --upstream",
+        ));
+    }
+    if flags.install_source == InstallSource::Upstream
+        && (flags.source == ManifestSource::Offline || background)
+    {
+        return Err(String::from(
+            "--upstream cannot be combined with --offline or --background",
+        ));
+    }
     if background {
         if command_name != "update" {
             return Err(String::from("--background is only supported for update"));
@@ -1064,8 +1246,7 @@ fn parse_manifest_command_args(
     } else if check {
         flags.update_mode = UpdateMode::CheckOnly;
     }
-
-    Ok((flags, positionals))
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1240,10 +1421,15 @@ fn emit_status(
             .pinned
             .as_deref()
             .map_or(String::new(), |v| format!(" (pinned {v})"));
+        let trust_note = if entry.store.active_trust == Some(InstallTrust::UpstreamUnverified) {
+            " [upstream-unverified]"
+        } else {
+            ""
+        };
         write_line(
             stdout,
             format_args!(
-                "  {:<8} active={active}{pin_note}",
+                "  {:<8} active={active}{pin_note}{trust_note}",
                 entry.store.component.as_str()
             ),
         );
@@ -1389,6 +1575,23 @@ fn emit_rollback(
     ExitCode::SUCCESS
 }
 
+fn emit_upstream_trust_warning(outcome: &InstallOutcome, stderr: &mut dyn Write) {
+    if outcome.trust != InstallTrust::UpstreamUnverified {
+        return;
+    }
+    write_line(
+        stderr,
+        format_args!(
+            "{PRODUCT_NAME}: warning: {} {} was installed from upstream GitHub (not verified by StackFlip signed manifest)",
+            outcome.component.as_str(),
+            outcome.version
+        ),
+    );
+    if let Some(sha) = &outcome.sha256 {
+        write_line(stderr, format_args!("{PRODUCT_NAME}: sha256: {sha}"));
+    }
+}
+
 fn emit_install(
     outcome: &InstallOutcome,
     json: bool,
@@ -1407,6 +1610,7 @@ fn emit_install(
         stdout,
         format_args!("{verb} {} {}", outcome.component.as_str(), outcome.version),
     );
+    emit_upstream_trust_warning(outcome, stderr);
     for warning in &outcome.compat_warnings {
         write_line(stderr, format_args!("{PRODUCT_NAME}: warning: {warning}"));
     }
@@ -1495,6 +1699,7 @@ fn emit_update_apply(
         );
     }
     for item in &summary.applied {
+        emit_upstream_trust_warning(item, stderr);
         for warning in &item.compat_warnings {
             write_line(stderr, format_args!("{PRODUCT_NAME}: warning: {warning}"));
         }

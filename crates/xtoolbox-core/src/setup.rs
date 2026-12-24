@@ -1635,6 +1635,7 @@ mod tests {
             bytes: 16,
             source_url: String::from("https://example.invalid/tool"),
             installed_at_unix: 100,
+            trust: crate::store::InstallTrust::ManifestVerified,
         };
         store
             .commit_staged_dir(&lock, component, &staging, &sentinel)

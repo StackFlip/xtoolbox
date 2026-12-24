@@ -105,6 +105,7 @@ mod stage4_3_cli_tests {
                     bytes: script.len() as u64,
                     source_url: String::from("https://example.invalid/xsim"),
                     installed_at_unix: 1_700_000_000,
+                    trust: xtoolbox_core::store::InstallTrust::ManifestVerified,
                 },
             )
             .unwrap();

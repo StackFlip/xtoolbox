@@ -1553,4 +1553,47 @@ pub(crate) mod tests {
             Err(CoreError::ManifestInvalid { .. })
         ));
     }
+
+    #[test]
+    fn compat_matrix_accepts_xtool_1x_range_and_rejects_2x_prereleases_and_old_versions() {
+        let manifest: SignedManifest = serde_json::from_value(serde_json::json!({
+            "schema": 1,
+            "channel": "stable",
+            "published_at": "2026-12-24T00:00:00Z",
+            "xtoolbox": {
+                "version": "1.0.0",
+                "min_version_to_apply": "0.1.0-0",
+                "assets": {}
+            },
+            "components": {},
+            "compat": [
+                { "xtool": ">=1.24, <2.0", "swift": "6.4.x", "status": "supported" },
+                { "xtool": ">=2.0.0-0", "swift": "*", "status": "unsupported" },
+                { "xtool": "<1.21", "swift": "*", "status": "unsupported" }
+            ]
+        }))
+        .unwrap();
+        validate_manifest(&manifest, false).unwrap();
+
+        assert_eq!(
+            manifest.evaluate_compat("1.24.0", "6.4.3"),
+            CompatEvaluation::Supported
+        );
+        assert_eq!(
+            manifest.evaluate_compat("1.26.0", "6.4.3"),
+            CompatEvaluation::Supported
+        );
+        assert!(matches!(
+            manifest.evaluate_compat("2.0.0-beta.5", "6.4.3"),
+            CompatEvaluation::Unsupported { .. }
+        ));
+        assert!(matches!(
+            manifest.evaluate_compat("2.0.0", "6.4.3"),
+            CompatEvaluation::Unsupported { .. }
+        ));
+        assert!(matches!(
+            manifest.evaluate_compat("1.20.9", "6.4.3"),
+            CompatEvaluation::Unsupported { .. }
+        ));
+    }
 }

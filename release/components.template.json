@@ -11,18 +11,18 @@
   ],
   "components": {
     "xtool": {
-      "version": "1.24.0",
+      "version": "1.26.0",
       "status": "stable",
       "assets": {
         "linux-x86_64": {
-          "url": "https://github.com/xtool-org/xtool/releases/download/1.24.0/xtool-x86_64.AppImage",
-          "sha256": "dbfd9d7216f077c84c171b688c4173c37c23ca76bf7fd185d1a9ae8a53dab59f",
-          "bytes": 54135288
+          "url": "https://github.com/xtool-org/xtool/releases/download/1.26.0/xtool-x86_64.AppImage",
+          "sha256": "1db531d39dcc96e18d7365b990f4803b896b20bbb5c2b4c9aac4da860460f26d",
+          "bytes": 57289208
         },
         "linux-aarch64": {
-          "url": "https://github.com/xtool-org/xtool/releases/download/1.24.0/xtool-aarch64.AppImage",
-          "sha256": "4bc0515fed71efb86e82564f358efa0c4c6d76bf1bcfd4c5f256727b53ec59c8",
-          "bytes": 52525576
+          "url": "https://github.com/xtool-org/xtool/releases/download/1.26.0/xtool-aarch64.AppImage",
+          "sha256": "81075219339d1dc766dee6f1317bfd2713db6c2ea1642bf6e26943491a0f7616",
+          "bytes": 55450120
         }
       }
     },
@@ -92,9 +92,14 @@
   },
   "compat": [
     {
-      "xtool": "1.24.x",
+      "xtool": ">=1.24, <2.0",
       "swift": "6.4.x",
       "status": "supported"
+    },
+    {
+      "xtool": ">=2.0.0-0",
+      "swift": "*",
+      "status": "unsupported"
     },
     {
       "xtool": "<1.21",

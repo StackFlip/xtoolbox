@@ -1561,4 +1561,129 @@ exec /bin/mv "$@"
         assert!(zsh_path.is_file());
         assert!(dir.path().join("config/completions/_xtoolbox").is_file());
     }
+
+    fn spawn_upstream_cli_fixture() -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let key = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+        let asset_name = if key == "linux-aarch64" {
+            "xtool-aarch64.AppImage"
+        } else {
+            "xtool-x86_64.AppImage"
+        };
+        let xtool_124_script = b"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"xtool 1.24.0\"; exit 0; fi\nif [ \"$1\" = \"sdk\" ] && [ \"$2\" = \"--help\" ]; then echo sdk; exit 0; fi\nif [ \"$1\" = \"install\" ] && [ \"$2\" = \"--help\" ]; then echo install; exit 0; fi\nexit 1\n".to_vec();
+        let xtool_126_script = b"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"xtool 1.26.0\"; exit 0; fi\nif [ \"$1\" = \"sdk\" ] && [ \"$2\" = \"--help\" ]; then echo sdk; exit 0; fi\nif [ \"$1\" = \"install\" ] && [ \"$2\" = \"--help\" ]; then echo install; exit 0; fi\nexit 1\n".to_vec();
+        let releases_json = serde_json::json!([
+            {
+                "tag_name": "2.0.0-beta.5",
+                "draft": false,
+                "prerelease": true,
+                "assets": [{
+                    "name": asset_name,
+                    "browser_download_url": format!("http://{addr}/beta/{asset_name}"),
+                    "size": xtool_126_script.len()
+                }]
+            },
+            {
+                "tag_name": "1.26.0",
+                "draft": false,
+                "prerelease": false,
+                "assets": [{
+                    "name": asset_name,
+                    "browser_download_url": format!("http://{addr}/126/{asset_name}"),
+                    "size": xtool_126_script.len(),
+                    "digest": format!("sha256:{}", sha256_hex(&xtool_126_script))
+                }]
+            },
+            {
+                "tag_name": "1.24.0",
+                "draft": false,
+                "prerelease": false,
+                "assets": [{
+                    "name": asset_name,
+                    "browser_download_url": format!("http://{addr}/124/{asset_name}"),
+                    "size": xtool_124_script.len(),
+                    "digest": format!("sha256:{}", sha256_hex(&xtool_124_script))
+                }]
+            }
+        ])
+        .to_string()
+        .into_bytes();
+        let routes = vec![
+            ("/releases".to_owned(), releases_json),
+            (format!("/124/{asset_name}"), xtool_124_script),
+            (format!("/126/{asset_name}"), xtool_126_script),
+        ];
+        let (_hits, handle) = spawn_server(listener, routes, 6);
+        (format!("http://{addr}/releases"), handle)
+    }
+
+    fn xtool_component_from_status(home: &Path) -> serde_json::Value {
+        let status_json = run_cli(home, &["status", "--json"]);
+        assert!(status_json.status.success());
+        let parsed: serde_json::Value = serde_json::from_slice(&status_json.stdout).unwrap();
+        parsed["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["component"] == "xtool")
+            .cloned()
+            .unwrap()
+    }
+
+    fn run_upstream_cli(home: &Path, api_url: &str, head: &[&str]) -> Output {
+        let mut args = head.to_vec();
+        args.extend([
+            "--upstream",
+            "--upstream-url",
+            api_url,
+            "--allow-loopback-http",
+        ]);
+        run_cli(home, &args)
+    }
+
+    #[test]
+    fn upstream_cli_checks_installs_tracks_provenance_enforces_gates_and_rolls_back() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("xtoolbox_home");
+        let (api_url, handle) = spawn_upstream_cli_fixture();
+
+        assert!(!run_cli(&home, &["update", "--upstream"]).status.success());
+        let seed_124 = run_upstream_cli(&home, &api_url, &["install", "xtool", "1.24.0"]);
+        assert!(
+            seed_124.status.success(),
+            "{}",
+            String::from_utf8_lossy(&seed_124.stderr)
+        );
+
+        let reject_beta = run_upstream_cli(&home, &api_url, &["install", "xtool", "2.0.0-beta.5"]);
+        assert!(!reject_beta.status.success());
+        assert!(String::from_utf8_lossy(&reject_beta.stderr).contains("--allow-major"));
+
+        let check = run_upstream_cli(&home, &api_url, &["update", "xtool", "--check", "--json"]);
+        assert!(
+            check.status.success(),
+            "{}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+        let check_json: serde_json::Value = serde_json::from_slice(&check.stdout).unwrap();
+        assert_eq!(check_json["entries"][0]["manifest_version"], "1.26.0");
+        assert_eq!(check_json["entries"][0]["trust"], "upstream_unverified");
+
+        let install_126 = run_upstream_cli(&home, &api_url, &["install", "xtool", "1.26.0"]);
+        assert!(install_126.status.success());
+        let stderr = String::from_utf8_lossy(&install_126.stderr);
+        assert!(stderr.contains("not verified by StackFlip signed manifest"));
+        assert!(stderr.contains("sha256:"));
+
+        let status_text = run_cli(&home, &["status"]);
+        assert!(String::from_utf8_lossy(&status_text.stdout).contains("[upstream-unverified]"));
+        let xtool_126 = xtool_component_from_status(&home);
+        assert_eq!(xtool_126["active"], "1.26.0");
+        assert_eq!(xtool_126["active_trust"], "upstream_unverified");
+
+        assert!(run_cli(&home, &["rollback", "xtool"]).status.success());
+        assert_eq!(xtool_component_from_status(&home)["active"], "1.24.0");
+        handle.join().unwrap();
+    }
 }

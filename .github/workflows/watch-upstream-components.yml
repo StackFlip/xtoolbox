@@ -1,0 +1,525 @@
+name: Watch Upstream Components
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional explicit xtool version (must be >=1.24.0 and <2.0.0 stable)"
+        required: false
+        default: ""
+        type: string
+      force_nightly:
+        description: "Force rebuilding and publishing the nightly manifest even if versions match"
+        required: true
+        default: false
+        type: boolean
+      dry_run:
+        description: "Validate and run --dry-run on CDN publish without writing to R2 or opening a PR"
+        required: true
+        default: false
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  group: watch-upstream-components
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  canary-pinned:
+    name: Canary (Pinned Nightly xtool)
+    if: github.repository == 'StackFlip/xtoolbox' && github.ref == 'refs/heads/main'
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Build xtoolbox-release verifier
+        run: cargo build --manifest-path tools/xtoolbox-release/Cargo.toml --release --locked
+
+      - name: Verify live nightly manifest and run pinned xtool canary
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          set -eu
+          mkdir -p pinned-manifest
+          curl -fsSL --retry 3 --max-time 60 -o pinned-manifest/manifest.json "https://xtoolbox.dev/manifests/nightly/manifest.json"
+          curl -fsSL --retry 3 --max-time 60 -o pinned-manifest/manifest.json.minisig "https://xtoolbox.dev/manifests/nightly/manifest.json.minisig"
+          ./tools/xtoolbox-release/target/release/xtoolbox-release verify-manifest \
+            --dir pinned-manifest \
+            --channel nightly \
+            --use-production-pubkey \
+            --json
+
+          read -r XTOOL_VER XTOOL_URL XTOOL_SHA XTOOL_BYTES < <(python3 -c '
+          import json
+          data = json.load(open("pinned-manifest/manifest.json", encoding="utf-8"))
+          x = data["components"]["xtool"]
+          a = x["assets"]["linux-x86_64"]
+          print(x["version"], a["url"], a["sha256"], a["bytes"])
+          ')
+          curl -fsSL --retry 3 --max-time 180 -o pinned-xtool.AppImage "${XTOOL_URL}"
+          ACTUAL_BYTES="$(wc -c < pinned-xtool.AppImage | tr -d ' ')"
+          ACTUAL_SHA="$(sha256sum pinned-xtool.AppImage | awk '{print $1}')"
+          if [ "${ACTUAL_BYTES}" != "${XTOOL_BYTES}" ] || [ "${ACTUAL_SHA}" != "${XTOOL_SHA}" ]; then
+            echo "::error::Pinned xtool ${XTOOL_VER} integrity mismatch"
+            exit 1
+          fi
+          chmod +x pinned-xtool.AppImage
+
+          STATUS="ok"
+          for check in "--version" "sdk --help" "install --help"; do
+            # shellcheck disable=SC2086
+            if ! timeout 60 ./pinned-xtool.AppImage ${check} >/dev/null 2>&1; then
+              echo "::warning::Pinned xtool ${XTOOL_VER} failed CLI check '${check}'"
+              STATUS="failed:${check}"
+            fi
+          done
+          if ! timeout 60 ./pinned-xtool.AppImage ds anisette >/dev/null 2>&1; then
+            echo "::warning::Pinned xtool ${XTOOL_VER} failed non-credentialed 'ds anisette' canary"
+            STATUS="${STATUS},anisette-failed"
+          fi
+          echo "### Pinned nightly xtool canary (${XTOOL_VER}): \`${STATUS}\`" >> "${GITHUB_STEP_SUMMARY}"
+
+  prepare-xtool-refresh:
+    name: Resolve & Verify Candidate xtool
+    if: github.repository == 'StackFlip/xtoolbox' && github.ref == 'refs/heads/main'
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      needs_nightly: ${{ steps.resolve.outputs.needs_nightly }}
+      needs_pr: ${{ steps.resolve.outputs.needs_pr }}
+      version: ${{ steps.resolve.outputs.version }}
+      release_url: ${{ steps.resolve.outputs.release_url }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Fetch upstream releases and decide whether refresh is needed
+        id: resolve
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          FORCE_NIGHTLY: ${{ inputs.force_nightly }}
+        run: |
+          set -eu
+          mkdir -p candidate
+          curl -fsSL --retry 3 --max-time 60 \
+            -H "Accept: application/vnd.github+json" \
+            -H "User-Agent: xtoolbox-watch-components" \
+            "https://api.github.com/repos/xtool-org/xtool/releases?per_page=30" \
+            -o candidate/releases.json
+          curl -fsSL --retry 3 --max-time 60 \
+            "https://xtoolbox.dev/manifests/nightly/manifest.json" \
+            -o candidate/live-nightly.json
+
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+
+          def parse_semver(tag):
+              norm = tag.strip().lstrip("v")
+              m = re.match(r"\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z", norm)
+              if not m:
+                  return None
+              return (int(m.group(1)), int(m.group(2)), int(m.group(3)), norm)
+
+          releases = json.load(open("candidate/releases.json", encoding="utf-8"))
+          requested = os.environ.get("INPUT_VERSION", "").strip().lstrip("v")
+          force_nightly = os.environ.get("FORCE_NIGHTLY", "false").lower() == "true"
+
+          best = None
+          for rel in releases:
+              if rel.get("draft") or rel.get("prerelease"):
+                  continue
+              parsed = parse_semver(rel.get("tag_name", ""))
+              if parsed is None:
+                  continue
+              major, minor, patch, norm = parsed
+              if (major, minor, patch) < (1, 24, 0) or major >= 2:
+                  continue
+              if requested and norm != requested:
+                  continue
+              assets = {a["name"]: a for a in rel.get("assets", [])}
+              if "xtool-x86_64.AppImage" not in assets or "xtool-aarch64.AppImage" not in assets:
+                  continue
+              cand = ((major, minor, patch), norm, rel, assets)
+              if best is None or cand[0] > best[0]:
+                  best = cand
+
+          if best is None:
+              if requested:
+                  sys.exit(f"requested xtool version '{requested}' not found or outside stable >=1.24,<2.0")
+              print("No eligible upstream xtool release found")
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                  out.write("needs_nightly=false\nneeds_pr=false\nversion=\nrelease_url=\n")
+              sys.exit(0)
+
+          _, ver, rel, assets = best
+          live_nightly = json.load(open("candidate/live-nightly.json", encoding="utf-8"))
+          template = json.load(open("release/components.template.json", encoding="utf-8"))
+          nightly_ver = live_nightly.get("components", {}).get("xtool", {}).get("version", "")
+          template_ver = template.get("components", {}).get("xtool", {}).get("version", "")
+          needs_nightly = force_nightly or (nightly_ver != ver)
+          needs_pr = template_ver != ver
+          release_url = rel.get("html_url", f"https://github.com/xtool-org/xtool/releases/tag/{ver}")
+
+          meta = {
+              "version": ver,
+              "release_url": release_url,
+              "nightly_current": nightly_ver,
+              "template_current": template_ver,
+              "raw_assets": {
+                  "linux-x86_64": assets["xtool-x86_64.AppImage"],
+                  "linux-aarch64": assets["xtool-aarch64.AppImage"],
+              },
+          }
+          with open("candidate/meta.json", "w", encoding="utf-8") as fh:
+              json.dump(meta, fh, indent=2)
+              fh.write("\n")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"needs_nightly={'true' if needs_nightly else 'false'}\n")
+              out.write(f"needs_pr={'true' if needs_pr else 'false'}\n")
+              out.write(f"version={ver}\n")
+              out.write(f"release_url={release_url}\n")
+          PY
+
+      - name: Download, hash, and smoke-test candidate AppImages
+        if: steps.resolve.outputs.needs_nightly == 'true' || steps.resolve.outputs.needs_pr == 'true'
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import stat
+          import subprocess
+          import sys
+          import urllib.request
+
+          meta = json.load(open("candidate/meta.json", encoding="utf-8"))
+          ver = meta["version"]
+          verified_assets = {}
+          for target in ("linux-x86_64", "linux-aarch64"):
+              info = meta["raw_assets"][target]
+              url = info["browser_download_url"]
+              if not url.startswith("https://"):
+                  sys.exit(f"refusing non-HTTPS URL for {target}: {url}")
+              dest = f"candidate/xtool-{target}.AppImage"
+              req = urllib.request.Request(url, headers={"User-Agent": "xtoolbox-watch-components"})
+              hasher = hashlib.sha256()
+              total = 0
+              with urllib.request.urlopen(req, timeout=180) as resp, open(dest, "wb") as out:
+                  while True:
+                      chunk = resp.read(65536)
+                      if not chunk:
+                          break
+                      hasher.update(chunk)
+                      out.write(chunk)
+                      total += len(chunk)
+              actual_sha = hasher.hexdigest()
+              api_size = info.get("size", 0)
+              if api_size and total != api_size:
+                  sys.exit(f"{target} size mismatch: expected {api_size}, got {total}")
+              api_digest = info.get("digest") or ""
+              if api_digest.startswith("sha256:") and actual_sha != api_digest[7:].lower():
+                  sys.exit(f"{target} digest mismatch against GitHub API metadata")
+              verified_assets[target] = {
+                  "url": url,
+                  "sha256": actual_sha,
+                  "bytes": total,
+              }
+              if target == "linux-x86_64":
+                  os.chmod(dest, os.stat(dest).st_mode | stat.S_IXUSR)
+
+          xtool_bin = "candidate/xtool-linux-x86_64.AppImage"
+          version_out = subprocess.run(
+              [xtool_bin, "--version"],
+              capture_output=True,
+              text=True,
+              timeout=60,
+              check=False,
+          )
+          if version_out.returncode != 0 or ver not in (version_out.stdout + version_out.stderr):
+              sys.exit(f"candidate --version check failed for {ver}")
+
+          for args in (["sdk", "--help"], ["install", "--help"]):
+              res = subprocess.run(
+                  [xtool_bin, *args],
+                  capture_output=True,
+                  text=True,
+                  timeout=60,
+                  check=False,
+              )
+              if res.returncode != 0:
+                  sys.exit(f"candidate '{' '.join(args)}' failed with code {res.returncode}")
+
+          # Never print raw Anisette header values into CI logs.
+          anisette = subprocess.run(
+              [xtool_bin, "ds", "anisette"],
+              stdout=subprocess.DEVNULL,
+              stderr=subprocess.DEVNULL,
+              timeout=60,
+              check=False,
+          )
+          if anisette.returncode != 0:
+              sys.exit(f"candidate 'ds anisette' canary failed with code {anisette.returncode}")
+
+          candidate = {
+              "version": ver,
+              "release_url": meta["release_url"],
+              "assets": verified_assets,
+              "canary": {
+                  "version_check": "pass",
+                  "sdk_help": "pass",
+                  "install_help": "pass",
+                  "ds_anisette": "pass",
+              },
+          }
+          with open("candidate/xtool-candidate.json", "w", encoding="utf-8") as fh:
+              json.dump(candidate, fh, indent=2)
+              fh.write("\n")
+          PY
+
+      - name: Upload verified candidate metadata
+        if: steps.resolve.outputs.needs_nightly == 'true' || steps.resolve.outputs.needs_pr == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: xtool-candidate-${{ steps.resolve.outputs.version }}
+          path: candidate/xtool-candidate.json
+          if-no-files-found: error
+
+  publish-nightly:
+    name: Auto-Publish Nightly Manifest
+    needs: prepare-xtool-refresh
+    if: needs.prepare-xtool-refresh.outputs.needs_nightly == 'true'
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Download verified candidate metadata
+        uses: actions/download-artifact@v4
+        with:
+          name: xtool-candidate-${{ needs.prepare-xtool-refresh.outputs.version }}
+          path: candidate
+
+      - name: Build xtoolbox-release signer
+        run: cargo build --manifest-path tools/xtoolbox-release/Cargo.toml --release --locked
+
+      - name: Sign, verify, and publish manifest-only nightly refresh
+        env:
+          XTOOLBOX_MINISIGN_SECRET_KEY: ${{ secrets.XTOOLBOX_MINISIGN_SECRET_KEY }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_ZONE_ID: ${{ secrets.CLOUDFLARE_ZONE_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -eu
+          if [ -z "${XTOOLBOX_MINISIGN_SECRET_KEY}" ]; then
+            echo "XTOOLBOX_MINISIGN_SECRET_KEY secret is not configured" >&2
+            exit 1
+          fi
+          mkdir -p live-nightly manifest-nightly
+          curl -fsSL --retry 3 --max-time 60 -o live-nightly/manifest.json "https://xtoolbox.dev/manifests/nightly/manifest.json"
+          curl -fsSL --retry 3 --max-time 60 -o live-nightly/manifest.json.minisig "https://xtoolbox.dev/manifests/nightly/manifest.json.minisig"
+          ./tools/xtoolbox-release/target/release/xtoolbox-release verify-manifest \
+            --dir live-nightly \
+            --channel nightly \
+            --use-production-pubkey \
+            --json
+
+          python3 - <<'PY'
+          import json
+
+          live = json.load(open("live-nightly/manifest.json", encoding="utf-8"))
+          cand = json.load(open("candidate/xtool-candidate.json", encoding="utf-8"))
+          components = dict(live.get("components", {}))
+          components["xtool"] = {
+              "version": cand["version"],
+              "status": "stable",
+              "assets": cand["assets"],
+          }
+          spec = {
+              "version": live["xtoolbox"]["version"],
+              "min_version_to_apply": live["xtoolbox"]["min_version_to_apply"],
+              "release_base_url": "https://xtoolbox.dev/releases",
+              "xtoolbox_targets": sorted(live["xtoolbox"]["assets"].keys()),
+              "xtoolbox_assets": live["xtoolbox"]["assets"],
+              "components": components,
+              "compat": [
+                  {"xtool": ">=1.24, <2.0", "swift": "6.4.x", "status": "supported"},
+                  {"xtool": ">=2.0.0-0", "swift": "*", "status": "unsupported"},
+                  {"xtool": "<1.21", "swift": "*", "status": "unsupported"},
+              ],
+          }
+          with open("candidate/nightly-spec.json", "w", encoding="utf-8") as fh:
+              json.dump(spec, fh, indent=2)
+              fh.write("\n")
+          PY
+
+          ./tools/xtoolbox-release/target/release/xtoolbox-release build-manifest \
+            --spec candidate/nightly-spec.json \
+            --channel nightly \
+            --out-dir manifest-nightly \
+            --secret-key-env XTOOLBOX_MINISIGN_SECRET_KEY \
+            --require-production-pubkey \
+            --json
+
+          ./tools/xtoolbox-release/target/release/xtoolbox-release verify-manifest \
+            --dir manifest-nightly \
+            --channel nightly \
+            --use-production-pubkey \
+            --json
+
+          extra=""
+          if [ "${DRY_RUN}" = "true" ]; then
+            extra="--dry-run"
+          fi
+          node infra/cloudflare-worker/scripts/publish-r2.mjs \
+            --manifest-only \
+            --dir manifest-nightly \
+            --channel nightly \
+            --bucket xtoolbox-releases \
+            --site-url https://xtoolbox.dev \
+            ${extra} \
+            --json
+
+  open-template-pr:
+    name: Open PR for Stable Template Bump
+    needs: [prepare-xtool-refresh, publish-nightly]
+    if: >-
+      always() &&
+      needs.prepare-xtool-refresh.result == 'success' &&
+      needs.prepare-xtool-refresh.outputs.needs_pr == 'true' &&
+      inputs.dry_run != true &&
+      (needs.publish-nightly.result == 'success' || needs.publish-nightly.result == 'skipped')
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download verified candidate metadata
+        uses: actions/download-artifact@v4
+        with:
+          name: xtool-candidate-${{ needs.prepare-xtool-refresh.outputs.version }}
+          path: candidate
+
+      - name: Create or skip bump PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSIGNEE: ${{ vars.UPSTREAM_SYNC_ASSIGNEE || 'MrPancakes39' }}
+          NIGHTLY_RESULT: ${{ needs.publish-nightly.result }}
+        run: |
+          set -eu
+          VER="$(python3 -c 'import json; print(json.load(open("candidate/xtool-candidate.json"))["version"])')"
+          BRANCH="bump/xtool-${VER}"
+
+          EXISTING_COUNT="$(gh pr list --repo "${GITHUB_REPOSITORY}" --head "${BRANCH}" --state all --json number --jq 'length')"
+          if [ "${EXISTING_COUNT}" != "0" ]; then
+            echo "PR for ${BRANCH} already exists; skipping."
+            exit 0
+          fi
+
+          python3 - <<'PY'
+          import json
+          import os
+
+          cand = json.load(open("candidate/xtool-candidate.json", encoding="utf-8"))
+          tpl = json.load(open("release/components.template.json", encoding="utf-8"))
+          tpl["components"]["xtool"] = {
+              "version": cand["version"],
+              "status": "stable",
+              "assets": cand["assets"],
+          }
+          tpl["compat"] = [
+              {"xtool": ">=1.24, <2.0", "swift": "6.4.x", "status": "supported"},
+              {"xtool": ">=2.0.0-0", "swift": "*", "status": "unsupported"},
+              {"xtool": "<1.21", "swift": "*", "status": "unsupported"},
+          ]
+          with open("release/components.template.json", "w", encoding="utf-8") as fh:
+              json.dump(tpl, fh, indent=2)
+              fh.write("\n")
+
+          a64 = cand["assets"]["linux-x86_64"]
+          aa64 = cand["assets"]["linux-aarch64"]
+          nightly_note = (
+              "auto-published to `nightly` R2"
+              if os.environ.get("NIGHTLY_RESULT") == "success"
+              else "already matched `nightly`"
+          )
+          body = "\n".join([
+              f"Bumps `xtool` in `release/components.template.json` to `{cand['version']}`.",
+              "",
+              f"- Upstream release: {cand['release_url']}",
+              f"- Nightly status: {nightly_note}",
+              "- Canary: `--version` pass, `sdk --help` pass, `install --help` pass, `ds anisette` pass",
+              "",
+              "| Platform | SHA-256 | Bytes |",
+              "| --- | --- | --- |",
+              f"| `linux-x86_64` | `{a64['sha256']}` | `{a64['bytes']}` |",
+              f"| `linux-aarch64` | `{aa64['sha256']}` | `{aa64['bytes']}` |",
+              "",
+              "Merging this PR triggers `publish-manifest-components.yml`, which signs and publishes only the updated manifest to `stable` (and syncs `nightly`) without rebuilding `xtoolbox`.",
+          ])
+          with open("candidate/pr-body.md", "w", encoding="utf-8") as fh:
+              fh.write(body + "\n")
+          PY
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "${BRANCH}"
+          git add release/components.template.json
+          git commit -m "chore(components): bump xtool to ${VER}"
+          git push --force-with-lease origin "HEAD:refs/heads/${BRANCH}"
+          gh pr create \
+            --repo "${GITHUB_REPOSITORY}" \
+            --base main \
+            --head "${BRANCH}" \
+            --title "chore(components): bump xtool to ${VER}" \
+            --body-file candidate/pr-body.md \
+            --assignee "${ASSIGNEE}"

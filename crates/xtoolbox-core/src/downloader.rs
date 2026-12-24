@@ -16,8 +16,8 @@ use sha2::{Digest, Sha256};
 
 use crate::atomic::{ensure_dir, remove_file_best_effort, write_atomic};
 use crate::manifest::{
-    AssetSpec, Channel, ComponentId, MANIFEST_BYTES_MAX, MINISIG_BYTES_MAX, SignedManifest,
-    is_allowed_download_url, is_valid_sha256_hex, verify_and_parse_manifest,
+    ASSET_BYTES_MAX, AssetSpec, Channel, ComponentId, MANIFEST_BYTES_MAX, MINISIG_BYTES_MAX,
+    SignedManifest, is_allowed_download_url, is_valid_sha256_hex, verify_and_parse_manifest,
 };
 use crate::paths::ToolboxPaths;
 use crate::{CoreError, PRODUCT_NAME, TOOLBOX_VERSION, validate_version_str};
@@ -327,7 +327,24 @@ impl DownloadClient {
     ///
     /// Returns [`CoreError::DownloadFailed`] on disallowed URLs, HTTP errors, or oversized payloads.
     pub fn fetch_bytes_bounded(&self, url: &str, max_bytes: u64) -> Result<Vec<u8>, CoreError> {
-        self.fetch_bytes_with_generation(url, max_bytes)
+        self.fetch_bytes_inner(url, max_bytes, &[])
+            .map(|(bytes, _generation_id)| bytes)
+    }
+
+    /// Fetches a small payload bounded by `max_bytes` with extra HTTP request headers.
+    ///
+    /// Fails immediately on HTTP 404 or other non-retryable 4xx responses.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::DownloadFailed`] on disallowed URLs, HTTP errors, or oversized payloads.
+    pub fn fetch_bytes_bounded_with_headers(
+        &self,
+        url: &str,
+        max_bytes: u64,
+        headers: &[(&str, &str)],
+    ) -> Result<Vec<u8>, CoreError> {
+        self.fetch_bytes_inner(url, max_bytes, headers)
             .map(|(bytes, _generation_id)| bytes)
     }
 
@@ -336,11 +353,24 @@ impl DownloadClient {
         url: &str,
         max_bytes: u64,
     ) -> Result<(Vec<u8>, Option<String>), CoreError> {
+        self.fetch_bytes_inner(url, max_bytes, &[])
+    }
+
+    fn fetch_bytes_inner(
+        &self,
+        url: &str,
+        max_bytes: u64,
+        headers: &[(&str, &str)],
+    ) -> Result<(Vec<u8>, Option<String>), CoreError> {
         ensure_allowed_url(url, self.config.allow_loopback_http)?;
 
         let mut last_error = String::from("no attempts executed");
         for attempt in 1..=self.config.retries_max {
-            match self.agent.get(url).call() {
+            let mut req = self.agent.get(url);
+            for &(name, value) in headers {
+                req = req.header(name, value);
+            }
+            match req.call() {
                 Ok(response) => {
                     let status = response.status().as_u16();
                     if status == 200 {
@@ -534,6 +564,137 @@ impl DownloadClient {
             url: asset.url.clone(),
             message: String::from("download retries exhausted"),
         }))
+    }
+
+    /// Downloads an upstream asset when expected size or SHA-256 digest may be absent.
+    ///
+    /// Uses [`Self::download_asset_resumable`] when both `expected_bytes` and `expected_sha256`
+    /// are supplied; otherwise streams directly into `CACHE/downloads/<component>-<version>.part`
+    /// up to `expected_bytes.unwrap_or(ASSET_BYTES_MAX)` and computes the SHA-256 digest locally.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::InvalidVersion`], [`CoreError::DownloadFailed`],
+    /// [`CoreError::ByteCountMismatch`], [`CoreError::ChecksumMismatch`], or [`CoreError::Io`].
+    pub fn download_upstream_asset(
+        &self,
+        paths: &ToolboxPaths,
+        component: ComponentId,
+        version: &str,
+        url: &str,
+        expected_bytes: Option<u64>,
+        expected_sha256: Option<&str>,
+    ) -> Result<(PathBuf, String, u64), CoreError> {
+        validate_upstream_expectations(
+            url,
+            expected_bytes,
+            expected_sha256,
+            self.config.allow_loopback_http,
+        )?;
+        validate_version_str(version)?;
+        if let (Some(bytes), Some(sha256)) = (expected_bytes, expected_sha256) {
+            let asset = AssetSpec {
+                url: url.to_owned(),
+                sha256: sha256.to_owned(),
+                bytes,
+                zsync: None,
+                sig: None,
+            };
+            let part_path = self.download_asset_resumable(paths, component, version, &asset)?;
+            return Ok((part_path, sha256.to_owned(), bytes));
+        }
+
+        let downloads_dir = paths.downloads_dir();
+        ensure_dir(&downloads_dir)?;
+        let part_path = downloads_dir.join(format!("{}-{version}.part", component.as_str()));
+        let byte_cap = expected_bytes.unwrap_or(ASSET_BYTES_MAX);
+        let mut last_err: Option<CoreError> = None;
+        for attempt in 1..=self.config.retries_max {
+            match self.download_upstream_once(&part_path, url, byte_cap) {
+                Ok(()) => match verify_upstream_part(&part_path, expected_bytes, expected_sha256) {
+                    Ok((sha, len)) => return Ok((part_path, sha, len)),
+                    Err(err) => {
+                        remove_file_best_effort(&part_path);
+                        last_err = Some(err);
+                    }
+                },
+                Err(DownloadAttemptError::Fatal(err)) => {
+                    remove_file_best_effort(&part_path);
+                    return Err(err);
+                }
+                Err(DownloadAttemptError::Retryable { error, .. }) => {
+                    remove_file_best_effort(&part_path);
+                    last_err = Some(error);
+                }
+            }
+            sleep_backoff(
+                self.config.retry_backoff_ms,
+                attempt,
+                self.config.retries_max,
+            );
+        }
+        Err(last_err.unwrap_or_else(|| CoreError::DownloadFailed {
+            url: url.to_owned(),
+            message: String::from("download retries exhausted"),
+        }))
+    }
+
+    fn download_upstream_once(
+        &self,
+        part_path: &Path,
+        url: &str,
+        byte_cap: u64,
+    ) -> Result<(), DownloadAttemptError> {
+        let response =
+            self.stream_agent
+                .get(url)
+                .call()
+                .map_err(|err| DownloadAttemptError::Retryable {
+                    error: CoreError::DownloadFailed {
+                        url: url.to_owned(),
+                        message: err.to_string(),
+                    },
+                    reset_part: true,
+                })?;
+        let status = response.status().as_u16();
+        if status != 200 {
+            let err = CoreError::DownloadFailed {
+                url: url.to_owned(),
+                message: format!("HTTP {status}"),
+            };
+            return if is_fatal_client_status(status) {
+                Err(DownloadAttemptError::Fatal(err))
+            } else {
+                Err(DownloadAttemptError::Retryable {
+                    error: err,
+                    reset_part: true,
+                })
+            };
+        }
+        let progress_hook = self.progress.as_ref();
+        let dispatch = |done: u64, total: u64| {
+            if let Some(hook) = progress_hook {
+                (hook.0)(done, total);
+            }
+        };
+        let advertised_total = response
+            .headers()
+            .get("content-length")
+            .and_then(|val| val.to_str().ok())
+            .and_then(|text| text.trim().parse::<u64>().ok())
+            .filter(|&len| len > 0 && len <= byte_cap)
+            .unwrap_or(byte_cap);
+        let mut capped_dispatch = |done: u64, _cap: u64| {
+            dispatch(done, advertised_total.max(done));
+        };
+        stream_to_part(
+            part_path,
+            response.into_body().into_reader(),
+            0,
+            byte_cap,
+            url,
+            &mut capped_dispatch,
+        )
     }
 
     fn emit_progress(&self, done: u64, total: u64, on_progress: &mut dyn FnMut(u64, u64)) {
@@ -1130,6 +1291,63 @@ fn sleep_backoff(base_ms: u64, attempt: u32, max_attempts: u32) {
         let delay_ms = base_ms.saturating_mul(u64::from(attempt));
         thread::sleep(Duration::from_millis(delay_ms));
     }
+}
+
+fn validate_upstream_expectations(
+    url: &str,
+    expected_bytes: Option<u64>,
+    expected_sha256: Option<&str>,
+    allow_loopback_http: bool,
+) -> Result<(), CoreError> {
+    ensure_allowed_url(url, allow_loopback_http)?;
+    if let Some(bytes) = expected_bytes
+        && (bytes == 0 || bytes > ASSET_BYTES_MAX)
+    {
+        return Err(CoreError::DownloadFailed {
+            url: url.to_owned(),
+            message: format!("expected byte count ({bytes}) must be in 1..={ASSET_BYTES_MAX}"),
+        });
+    }
+    if let Some(sha) = expected_sha256
+        && !is_valid_sha256_hex(sha)
+    {
+        return Err(CoreError::DownloadFailed {
+            url: url.to_owned(),
+            message: String::from("expected SHA-256 digest is not 64 lowercase hex characters"),
+        });
+    }
+    Ok(())
+}
+
+fn verify_upstream_part(
+    part_path: &Path,
+    expected_bytes: Option<u64>,
+    expected_sha256: Option<&str>,
+) -> Result<(String, u64), CoreError> {
+    let (actual_sha, actual_bytes) = sha256_file_streaming(part_path)?;
+    if actual_bytes == 0 {
+        return Err(CoreError::ByteCountMismatch {
+            expected: expected_bytes.unwrap_or(1),
+            actual: 0,
+        });
+    }
+    if let Some(expected) = expected_bytes
+        && actual_bytes != expected
+    {
+        return Err(CoreError::ByteCountMismatch {
+            expected,
+            actual: actual_bytes,
+        });
+    }
+    if let Some(expected) = expected_sha256
+        && actual_sha != expected
+    {
+        return Err(CoreError::ChecksumMismatch {
+            expected: expected.to_owned(),
+            actual: actual_sha,
+        });
+    }
+    Ok((actual_sha, actual_bytes))
 }
 
 fn encode_lower_hex(bytes: &[u8]) -> String {
@@ -2163,6 +2381,84 @@ mod tests {
 
         let meta_err = client.fetch_bytes_bounded(&url, 1024).unwrap_err();
         assert!(matches!(meta_err, CoreError::DownloadFailed { .. }));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn upstream_download_supports_verified_fast_path_and_digest_free_fallback() {
+        let payload = b"upstream-xtool-appimage-bytes";
+        let payload_sha = sha256_bytes(payload);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                drain_http_headers(&mut reader);
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                if let Err(_err) = stream
+                    .write_all(hdr.as_bytes())
+                    .and_then(|()| stream.write_all(payload))
+                    .and_then(|()| stream.flush())
+                {}
+            }
+        });
+
+        let dir = TempDir::new().unwrap();
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(dir.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        let client = DownloadClient::new(DownloadConfig {
+            allow_loopback_http: true,
+            retries_max: 1,
+            retry_backoff_ms: 1,
+            ..DownloadConfig::default()
+        });
+        let url = format!("http://{addr}/xtool.AppImage");
+
+        let (fast_path, fast_sha, fast_len) = client
+            .download_upstream_asset(
+                &paths,
+                ComponentId::Xtool,
+                "1.26.0",
+                &url,
+                Some(payload.len() as u64),
+                Some(&payload_sha),
+            )
+            .unwrap();
+        assert_eq!(fast_sha, payload_sha);
+        assert_eq!(fast_len, payload.len() as u64);
+        assert_eq!(fs::read(fast_path).unwrap(), payload);
+
+        let (fallback_path, fallback_sha, fallback_len) = client
+            .download_upstream_asset(&paths, ComponentId::Xtool, "1.26.1", &url, None, None)
+            .unwrap();
+        assert_eq!(fallback_sha, payload_sha);
+        assert_eq!(fallback_len, payload.len() as u64);
+        assert_eq!(fs::read(fallback_path).unwrap(), payload);
+
+        let bad_len = client
+            .download_upstream_asset(&paths, ComponentId::Xtool, "1.26.2", &url, Some(9), None)
+            .unwrap_err();
+        assert!(matches!(bad_len, CoreError::ByteCountMismatch { .. }));
+
+        let bad_sha = client
+            .download_upstream_asset(
+                &paths,
+                ComponentId::Xtool,
+                "1.26.3",
+                &url,
+                None,
+                Some(&"0".repeat(64)),
+            )
+            .unwrap_err();
+        assert!(matches!(bad_sha, CoreError::ChecksumMismatch { .. }));
+
         handle.join().unwrap();
     }
 }

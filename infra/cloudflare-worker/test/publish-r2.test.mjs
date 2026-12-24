@@ -1280,3 +1280,139 @@ test("executes desktop .AppImage and canonical .dmg uploads with desktop-latest 
     fs.rmSync(desktopDir, { recursive: true, force: true });
   }
 });
+
+test("manifest-only publishes only generation pair and current.json, serves via worker, and rejects stray inputs", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xtoolbox-manifest-only-"));
+  const channel = "nightly";
+  const version = "0.1.0-preview.3";
+  fs.mkdirSync(path.join(dir, channel), { recursive: true });
+  fs.writeFileSync(path.join(dir, channel, "latest"), `${version}\n`);
+  const manifestBody = JSON.stringify({
+    schema: 1,
+    channel,
+    xtoolbox: {
+      version,
+      assets: {
+        "linux-x86_64": {
+          url: `https://xtoolbox.dev/releases/${version}/xtoolbox-linux-x86_64.tar.gz`,
+        },
+      },
+    },
+    components: {
+      xtool: { version: "1.26.0" },
+    },
+  });
+  const sigBody = "untrusted comment: sig\n";
+  fs.writeFileSync(path.join(dir, "manifest.json"), manifestBody);
+  fs.writeFileSync(path.join(dir, "manifest.json.minisig"), sigBody);
+  try {
+    const plan = buildPublishPlan({ dir, channel, manifestOnly: true });
+    assert.deepEqual(
+      plan.uploads.map((u) => u.key),
+      [
+        `manifests/${channel}/generations/${plan.manifestGeneration}/manifest.json.minisig`,
+        `manifests/${channel}/generations/${plan.manifestGeneration}/manifest.json`,
+        `manifests/${channel}/current.json`,
+      ],
+    );
+    assert.deepEqual(plan.purgeUrls, [
+      `https://xtoolbox.dev/manifests/${channel}/manifest.json`,
+      `https://xtoolbox.dev/manifests/${channel}/manifest.json.minisig`,
+    ]);
+
+    const objects = new Map();
+    const report = await executePublishPlan(plan, {
+      env: {
+        CLOUDFLARE_API_TOKEN: "tok-redacted",
+        CLOUDFLARE_ACCOUNT_ID: "acct-123",
+        CLOUDFLARE_ZONE_ID: "zone-456",
+        R2_ACCESS_KEY_ID: "r2-key-id",
+        R2_SECRET_ACCESS_KEY: "r2-secret",
+        WRANGLER_BIN: "wrangler",
+      },
+      execFn(_cmd, args) {
+        const key = args[args.indexOf("put") + 1].replace(/^xtoolbox-releases\//, "");
+        const body = fs.readFileSync(args[args.indexOf("--file") + 1]);
+        objects.set(key, {
+          body,
+          contentType: args[args.indexOf("--content-type") + 1],
+          cacheControl: args[args.indexOf("--cache-control") + 1],
+          etag: `"etag-${key}"`,
+        });
+        return { stdout: "", stderr: "" };
+      },
+      async fetchImpl(url, init) {
+        if (url.includes(".r2.cloudflarestorage.com/")) {
+          const parsed = new URL(url);
+          const key = parsed.pathname.replace(/^\/xtoolbox-releases\//, "");
+          const bytes = Buffer.from(await new Response(init.body).arrayBuffer());
+          objects.set(key, {
+            body: bytes,
+            contentType: init.headers["content-type"],
+            cacheControl: init.headers["cache-control"],
+            etag: `"etag-${key}"`,
+          });
+          return new Response(null, { status: 200 });
+        }
+        return new Response(JSON.stringify({ success: true }), { status: 200 });
+      },
+    });
+    assert.equal(report.ok, true);
+    const fakeEnv = {
+      RELEASES_BUCKET: {
+        async get(key) {
+          const entry = objects.get(key);
+          if (!entry) return null;
+          return {
+            body: new Response(entry.body).body,
+            size: entry.body.byteLength,
+            etag: entry.etag,
+            httpEtag: entry.etag,
+            httpMetadata: { contentType: entry.contentType, cacheControl: entry.cacheControl },
+            async text() {
+              return entry.body.toString("utf8");
+            },
+          };
+        },
+        async head(key) {
+          const entry = objects.get(key);
+          if (!entry) return null;
+          return {
+            size: entry.body.byteLength,
+            etag: entry.etag,
+            httpEtag: entry.etag,
+            httpMetadata: { contentType: entry.contentType, cacheControl: entry.cacheControl },
+          };
+        },
+      },
+    };
+    const resp = await handleRequest(
+      new Request(`https://xtoolbox.dev/manifests/${channel}/manifest.json`),
+      fakeEnv,
+    );
+    assert.equal(resp.status, 200);
+    assert.equal(await resp.text(), manifestBody);
+
+    assert.throws(
+      () => buildPublishPlan({ dir, channel, manifestOnly: true, desktopDir: dir }),
+      /cannot be combined/,
+    );
+    assert.throws(
+      () => buildPublishPlan({ dir, channel: "stable", manifestOnly: true }),
+      /Unexpected directory 'nightly'/,
+    );
+    fs.writeFileSync(path.join(dir, "release.key"), "secret");
+    assert.throws(
+      () => buildPublishPlan({ dir, channel, manifestOnly: true }),
+      /Disallowed file 'release\.key'/,
+    );
+    fs.rmSync(path.join(dir, "release.key"));
+    fs.symlinkSync(path.join(dir, "manifest.json"), path.join(dir, "link.json"));
+    assert.throws(
+      () => buildPublishPlan({ dir, channel, manifestOnly: true }),
+      /Refusing symlink/,
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

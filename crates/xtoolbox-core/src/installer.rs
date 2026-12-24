@@ -14,13 +14,19 @@ use crate::config::ToolboxConfig;
 use crate::downloader::DownloadClient;
 use crate::env_setup::write_env_snippets;
 use crate::manifest::{
-    ASSET_BYTES_MAX, AssetSpec, CompatEvaluation, ComponentId, SignedManifest, host_asset_key,
+    ASSET_BYTES_MAX, AssetSpec, CompatEvaluation, ComponentId, PRODUCTION_MINISIGN_PUBKEY,
+    SignedManifest, host_asset_key, load_cached_manifest,
 };
 use crate::paths::ToolboxPaths;
-use crate::store::{ActivationResult, ComponentStore, InstallSentinel, RollbackResult};
+use crate::store::{
+    ActivationResult, ComponentStore, InstallSentinel, InstallTrust, RollbackResult,
+};
 use crate::swift::{
     IsolatedSwiftlyProvider, POST_INSTALL_HOOK_TIMEOUT_SECS, SUBPROCESS_TIMEOUT_SECS,
     SwiftProvider, build_isolated_path, run_command_bounded,
+};
+use crate::upstream::{
+    DEFAULT_XTOOL_RELEASES_API_URL, UpstreamPolicy, resolve_xtool_upstream_release,
 };
 use crate::zsync::{
     ZsyncAttemptOutcome, ZsyncDownloadRequest, is_safe_seed_file, try_zsync_delta_download,
@@ -115,7 +121,31 @@ impl Default for InstallOptions {
     }
 }
 
-/// Result of installing and activating one component from a signed manifest.
+/// Options controlling opt-in upstream GitHub installation for `xtool`.
+#[derive(Debug, Clone)]
+pub struct UpstreamInstallOptions {
+    /// GitHub Releases API URL (defaults to [`DEFAULT_XTOOL_RELEASES_API_URL`]).
+    pub api_url: String,
+    /// Version floor, major ceiling, and prerelease policy.
+    pub policy: UpstreamPolicy,
+    /// Run `--version` and CLI-contract smoke validation before committing.
+    pub verify_smoke: bool,
+    /// Override host platform key (defaults to [`host_asset_key`]).
+    pub asset_key_override: Option<String>,
+}
+
+impl Default for UpstreamInstallOptions {
+    fn default() -> Self {
+        Self {
+            api_url: DEFAULT_XTOOL_RELEASES_API_URL.to_owned(),
+            policy: UpstreamPolicy::default(),
+            verify_smoke: true,
+            asset_key_override: None,
+        }
+    }
+}
+
+/// Result of installing and activating one component from a signed manifest or upstream release.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstallOutcome {
     /// Component installed.
@@ -131,6 +161,12 @@ pub struct InstallOutcome {
     /// Non-fatal actionable notice from the post-install `xtool sdk status` hook.
     #[serde(default)]
     pub sdk_status_notice: Option<String>,
+    /// Trust provenance recorded for the activated version.
+    #[serde(default)]
+    pub trust: InstallTrust,
+    /// Verified or computed lowercase hex SHA-256 digest of the installed asset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 /// Dry-run update check report for one component.
@@ -140,7 +176,7 @@ pub struct UpdateCheckEntry {
     pub component: ComponentId,
     /// Currently active installed version, if any.
     pub installed_version: Option<String>,
-    /// Version published in the signed manifest.
+    /// Version published in the signed manifest or upstream release.
     pub manifest_version: String,
     /// Pinned version from `config.toml`, if any.
     pub pinned_version: Option<String>,
@@ -148,6 +184,9 @@ pub struct UpdateCheckEntry {
     pub update_available: bool,
     /// Whether the update is held back by a user pin.
     pub skipped_due_to_pin: bool,
+    /// Trust provenance of the candidate update source.
+    #[serde(default)]
+    pub trust: InstallTrust,
 }
 
 /// Executes the ADR-002 10-step verified install and atomic activation for `component`.
@@ -177,15 +216,7 @@ pub fn install_from_manifest(
         manifest.resolve_asset(component, &asset_key, options.allow_preview)?;
 
     if let Some(req) = requested_version {
-        validate_version_str(req)?;
-        if req != manifest_version {
-            return Err(CoreError::ManifestInvalid {
-                message: format!(
-                    "manifest pins '{}' at {manifest_version}, not requested version {req}",
-                    component.as_str()
-                ),
-            });
-        }
+        ensure_requested_matches_manifest(component, req, manifest_version)?;
     }
 
     let store = ComponentStore::new(paths);
@@ -237,7 +268,207 @@ pub fn install_from_manifest(
         activation,
         compat_warnings,
         sdk_status_notice,
+        trust: InstallTrust::ManifestVerified,
+        sha256: Some(asset.sha256.clone()),
     })
+}
+
+fn ensure_requested_matches_manifest(
+    component: ComponentId,
+    requested: &str,
+    manifest_version: &str,
+) -> Result<(), CoreError> {
+    validate_version_str(requested)?;
+    if requested != manifest_version {
+        let hint = if component == ComponentId::Xtool {
+            "; pass --upstream to install directly from upstream GitHub"
+        } else {
+            ""
+        };
+        return Err(CoreError::ManifestInvalid {
+            message: format!(
+                "manifest pins '{}' at {manifest_version}, not requested version {requested}{hint}",
+                component.as_str()
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Checks whether a newer compatible upstream `xtool` release is available from GitHub Releases.
+///
+/// # Errors
+///
+/// Returns [`CoreError::ConfigInvalid`] for components other than `xtool`, or propagates
+/// resolver and store read errors.
+pub fn plan_upstream_update(
+    paths: &ToolboxPaths,
+    config: &ToolboxConfig,
+    downloader: &DownloadClient,
+    component: ComponentId,
+    explicitly_requested: bool,
+    options: &UpstreamInstallOptions,
+) -> Result<UpdateCheckEntry, CoreError> {
+    if component != ComponentId::Xtool {
+        return Err(CoreError::ConfigInvalid {
+            message: format!(
+                "--upstream is currently supported only for 'xtool', not '{}'",
+                component.as_str()
+            ),
+        });
+    }
+    let asset_key = options
+        .asset_key_override
+        .clone()
+        .unwrap_or_else(host_asset_key);
+    let resolved = resolve_xtool_upstream_release(
+        downloader,
+        &options.api_url,
+        None,
+        &asset_key,
+        options.policy,
+    )?;
+    let store = ComponentStore::new(paths);
+    let installed_version = store.active_version(component)?;
+    let pinned_version = config.pinned_version(component).map(str::to_owned);
+    let skipped_due_to_pin = !explicitly_requested && pinned_version.is_some();
+    let update_available =
+        installed_version.as_deref() != Some(resolved.version.as_str()) && !skipped_due_to_pin;
+    Ok(UpdateCheckEntry {
+        component,
+        installed_version,
+        manifest_version: resolved.version,
+        pinned_version,
+        update_available,
+        skipped_due_to_pin,
+        trust: InstallTrust::UpstreamUnverified,
+    })
+}
+
+/// Installs and atomically activates `xtool` directly from upstream GitHub Releases.
+///
+/// Records [`InstallTrust::UpstreamUnverified`] in `.install-complete.json` (unless that
+/// exact version was already installed from a verified manifest).
+///
+/// # Errors
+///
+/// Returns [`CoreError::ConfigInvalid`] for non-`xtool` components or policy rejections,
+/// or propagates download, smoke-check, lock, and activation errors.
+pub fn install_from_upstream(
+    paths: &ToolboxPaths,
+    config: &ToolboxConfig,
+    downloader: &DownloadClient,
+    component: ComponentId,
+    requested_version: Option<&str>,
+    options: &UpstreamInstallOptions,
+) -> Result<InstallOutcome, CoreError> {
+    if component != ComponentId::Xtool {
+        return Err(CoreError::ConfigInvalid {
+            message: format!(
+                "--upstream is currently supported only for 'xtool', not '{}'",
+                component.as_str()
+            ),
+        });
+    }
+    let asset_key = options
+        .asset_key_override
+        .clone()
+        .unwrap_or_else(host_asset_key);
+    let resolved = resolve_xtool_upstream_release(
+        downloader,
+        &options.api_url,
+        requested_version,
+        &asset_key,
+        options.policy,
+    )?;
+    let store = ComponentStore::new(paths);
+    let lock = store.acquire_lock(component)?;
+    let (already_installed, trust, sha256) =
+        ensure_upstream_staged(paths, store, &lock, downloader, &resolved, options)?;
+
+    let activation = store.activate(
+        &lock,
+        component,
+        &resolved.version,
+        config.keep_versions,
+        config.bare_shims,
+    )?;
+    let compat_warnings = match load_cached_manifest(
+        paths,
+        PRODUCTION_MINISIGN_PUBKEY,
+        downloader.allow_loopback_http(),
+    ) {
+        Ok(Some(manifest)) => collect_compat_warnings(store, &manifest)?,
+        _ => Vec::new(),
+    };
+    let sdk_status_notice = run_post_install_hooks(paths, component)?;
+    Ok(InstallOutcome {
+        component,
+        version: resolved.version,
+        already_installed,
+        activation,
+        compat_warnings,
+        sdk_status_notice,
+        trust,
+        sha256,
+    })
+}
+
+fn ensure_upstream_staged(
+    paths: &ToolboxPaths,
+    store: ComponentStore<'_>,
+    lock: &crate::atomic::ComponentLock,
+    downloader: &DownloadClient,
+    resolved: &crate::upstream::ResolvedUpstreamRelease,
+    options: &UpstreamInstallOptions,
+) -> Result<(bool, InstallTrust, Option<String>), CoreError> {
+    let component = resolved.component;
+    if let Some(existing) = store.read_sentinel(component, &resolved.version)? {
+        return Ok((true, existing.trust, Some(existing.sha256)));
+    }
+    let (part_path, computed_sha, actual_bytes) = downloader.download_upstream_asset(
+        paths,
+        component,
+        &resolved.version,
+        &resolved.url,
+        resolved.expected_bytes,
+        resolved.expected_sha256.as_deref(),
+    )?;
+    let staging_dir = paths.component_staging_dir(
+        component,
+        &resolved.version,
+        std::process::id(),
+        unix_timestamp_secs(),
+    )?;
+    if staging_dir.exists() {
+        remove_dir_best_effort(&staging_dir);
+    }
+    if let Err(err) = stage_single_executable(&part_path, &staging_dir, Path::new("xtool.AppImage"))
+    {
+        remove_dir_best_effort(&staging_dir);
+        return Err(err);
+    }
+    if options.verify_smoke
+        && let Err(err) = run_xtool_cli_contract_smoke_check(
+            &staging_dir,
+            &resolved.version,
+            !options.policy.allow_major_upgrade,
+        )
+    {
+        remove_dir_best_effort(&staging_dir);
+        return Err(err);
+    }
+    let sentinel = InstallSentinel {
+        version: resolved.version.clone(),
+        sha256: computed_sha.clone(),
+        bytes: actual_bytes,
+        source_url: resolved.url.clone(),
+        installed_at_unix: unix_timestamp_secs(),
+        trust: InstallTrust::UpstreamUnverified,
+    };
+    store.commit_staged_dir(lock, component, &staging_dir, &sentinel)?;
+    remove_file_best_effort(&part_path);
+    Ok((false, InstallTrust::UpstreamUnverified, Some(computed_sha)))
 }
 
 fn ensure_component_staged(req: &StageRequest<'_>) -> Result<bool, CoreError> {
@@ -360,6 +591,7 @@ pub fn plan_updates(
             pinned_version,
             update_available,
             skipped_due_to_pin,
+            trust: InstallTrust::ManifestVerified,
         });
     }
     Ok(plan)
@@ -505,6 +737,7 @@ fn download_stage_and_commit(req: &StageRequest<'_>) -> Result<(), CoreError> {
         bytes: req.asset.bytes,
         source_url: req.asset.url.clone(),
         installed_at_unix: unix_timestamp_secs(),
+        trust: InstallTrust::ManifestVerified,
     };
     req.store
         .commit_staged_dir(req.lock, req.component, &staging_dir, &sentinel)?;
@@ -714,6 +947,59 @@ fn run_version_smoke_check(
                 output.stdout.trim()
             ),
         });
+    }
+    Ok(())
+}
+
+#[cfg_attr(
+    target_os = "linux",
+    expect(
+        clippy::disallowed_methods,
+        reason = "subprocess seam: respects user APPIMAGE_EXTRACT_AND_RUN override"
+    )
+)]
+fn run_xtool_cli_contract_smoke_check(
+    staging_dir: &Path,
+    expected_version: &str,
+    check_v1_subcommands: bool,
+) -> Result<(), CoreError> {
+    run_version_smoke_check(staging_dir, ComponentId::Xtool, expected_version)?;
+    if !check_v1_subcommands {
+        return Ok(());
+    }
+    let Some(binary) = find_staged_binary(staging_dir, ComponentId::Xtool) else {
+        return Err(CoreError::SmokeCheckFailed {
+            component: ComponentId::Xtool,
+            message: String::from("staged archive contains no recognized executable"),
+        });
+    };
+    for subcommand in ["sdk", "install"] {
+        let mut command = Command::new(&binary);
+        command.args([subcommand, "--help"]);
+        #[cfg(target_os = "linux")]
+        if !Path::new("/dev/fuse").exists()
+            && std::env::var_os("APPIMAGE_EXTRACT_AND_RUN").is_none()
+        {
+            command.env("APPIMAGE_EXTRACT_AND_RUN", "1");
+        }
+        let output = run_command_bounded(&mut command, SUBPROCESS_TIMEOUT_SECS).map_err(|err| {
+            CoreError::SmokeCheckFailed {
+                component: ComponentId::Xtool,
+                message: format!(
+                    "failed to execute '{} {subcommand} --help': {err}",
+                    binary.display()
+                ),
+            }
+        })?;
+        if output.timed_out || !output.success {
+            return Err(CoreError::SmokeCheckFailed {
+                component: ComponentId::Xtool,
+                message: format!(
+                    "'{subcommand} --help' failed (timed_out={}, code={:?})",
+                    output.timed_out, output.exit_code
+                ),
+            });
+        }
     }
     Ok(())
 }
@@ -2082,5 +2368,189 @@ mod tests {
         );
         let rb = rollback_component(&paths, &cfg, ComponentId::Xtoolbox).unwrap();
         assert_eq!(rb.restored_version, "1.0.0");
+    }
+
+    #[cfg(unix)]
+    fn start_upstream_test_server(
+        asset_name: &str,
+        xtool_124: Vec<u8>,
+        xtool_126_ok: Vec<u8>,
+        xtool_126_bad: Vec<u8>,
+    ) -> (String, thread::JoinHandle<()>) {
+        let srv_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let srv_addr = srv_listener.local_addr().unwrap();
+        let releases_ok = serde_json::json!([{
+            "tag_name": "1.26.0",
+            "draft": false,
+            "prerelease": false,
+            "assets": [{
+                "name": asset_name,
+                "browser_download_url": format!("http://{srv_addr}/good/{asset_name}"),
+                "size": xtool_126_ok.len(),
+                "digest": format!("sha256:{}", hex_sha256(&xtool_126_ok))
+            }]
+        }])
+        .to_string()
+        .into_bytes();
+        let releases_bad = serde_json::json!([{
+            "tag_name": "1.26.0",
+            "draft": false,
+            "prerelease": false,
+            "assets": [{
+                "name": asset_name,
+                "browser_download_url": format!("http://{srv_addr}/bad/{asset_name}"),
+                "size": xtool_126_bad.len(),
+                "digest": format!("sha256:{}", hex_sha256(&xtool_126_bad))
+            }]
+        }])
+        .to_string()
+        .into_bytes();
+        let routes = [
+            ("/xtool-1.24.0", xtool_124),
+            ("/releases-ok", releases_ok),
+            ("/releases-bad", releases_bad),
+            ("/good/xtool-x86_64.AppImage", xtool_126_ok.clone()),
+            ("/good/xtool-aarch64.AppImage", xtool_126_ok),
+            ("/bad/xtool-x86_64.AppImage", xtool_126_bad.clone()),
+            ("/bad/xtool-aarch64.AppImage", xtool_126_bad),
+        ];
+        let handle = thread::spawn(move || {
+            for _ in 0..6 {
+                let (mut stream, _) = srv_listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                drain_http_headers(&mut reader);
+                let body = routes
+                    .iter()
+                    .find(|(p, _)| *p == path)
+                    .map(|(_, b)| b.as_slice());
+                write_served_file(&mut stream, body);
+            }
+        });
+        (format!("http://{srv_addr}"), handle)
+    }
+
+    #[cfg(unix)]
+    fn seed_verified_xtool_124(
+        paths: &ToolboxPaths,
+        cfg: &ToolboxConfig,
+        client: &DownloadClient,
+        key: &str,
+        base_url: &str,
+        xtool_124: &[u8],
+    ) {
+        let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+        let m1_raw = serde_json::to_vec(&serde_json::json!({
+            "schema": 1,
+            "channel": "stable",
+            "published_at": "2026-12-03T00:00:00Z",
+            "xtoolbox": { "version": "1.0.0", "min_version_to_apply": "0.1.0-dev", "assets": {} },
+            "components": {
+                "xtool": {
+                    "version": "1.24.0",
+                    "status": "stable",
+                    "assets": {
+                        key: {
+                            "url": format!("{base_url}/xtool-1.24.0"),
+                            "sha256": hex_sha256(xtool_124),
+                            "bytes": xtool_124.len()
+                        }
+                    }
+                }
+            },
+            "compat": []
+        }))
+        .unwrap();
+        let sig = minisign::sign(Some(&kp.pk), &kp.sk, Cursor::new(&m1_raw), None, None)
+            .unwrap()
+            .to_string();
+        let m1 = verify_and_parse_manifest(&m1_raw, &sig, &kp.pk.to_base64(), true).unwrap();
+        install_from_manifest(
+            paths,
+            cfg,
+            client,
+            &m1,
+            ComponentId::Xtool,
+            None,
+            &InstallOptions::default(),
+        )
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn upstream_install_verifies_cli_contract_tracks_provenance_and_rolls_back() {
+        let dir = TempDir::new().unwrap();
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(dir.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        let cfg = ToolboxConfig::default();
+        let key = host_asset_key();
+        let store = ComponentStore::new(&paths);
+        let xtool_124 = b"#!/bin/sh\necho 1.24.0\n".to_vec();
+        let xtool_126_ok = b"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"xtool 1.26.0\"; exit 0; fi\nif [ \"$1\" = \"sdk\" ] && [ \"$2\" = \"--help\" ]; then echo \"sdk help\"; exit 0; fi\nif [ \"$1\" = \"install\" ] && [ \"$2\" = \"--help\" ]; then echo \"install help\"; exit 0; fi\nexit 1\n".to_vec();
+        let xtool_126_bad = b"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"xtool 1.26.0\"; exit 0; fi\nexit 1\n".to_vec();
+        let asset_name = crate::upstream::xtool_asset_filename(&key).unwrap();
+        let (base_url, handle) = start_upstream_test_server(
+            asset_name,
+            xtool_124.clone(),
+            xtool_126_ok.clone(),
+            xtool_126_bad,
+        );
+        let client = test_client();
+        seed_verified_xtool_124(&paths, &cfg, &client, &key, &base_url, &xtool_124);
+
+        let bad_opts = UpstreamInstallOptions {
+            api_url: format!("{base_url}/releases-bad"),
+            ..UpstreamInstallOptions::default()
+        };
+        assert!(matches!(
+            install_from_upstream(
+                &paths,
+                &cfg,
+                &client,
+                ComponentId::Xtool,
+                Some("1.26.0"),
+                &bad_opts
+            ),
+            Err(CoreError::SmokeCheckFailed { .. })
+        ));
+        assert_eq!(
+            store.active_version(ComponentId::Xtool).unwrap().as_deref(),
+            Some("1.24.0")
+        );
+
+        let ok_opts = UpstreamInstallOptions {
+            api_url: format!("{base_url}/releases-ok"),
+            ..UpstreamInstallOptions::default()
+        };
+        let planned =
+            plan_upstream_update(&paths, &cfg, &client, ComponentId::Xtool, true, &ok_opts)
+                .unwrap();
+        assert!(planned.update_available);
+        assert_eq!(planned.manifest_version, "1.26.0");
+        assert_eq!(planned.trust, InstallTrust::UpstreamUnverified);
+
+        let installed =
+            install_from_upstream(&paths, &cfg, &client, ComponentId::Xtool, None, &ok_opts)
+                .unwrap();
+        assert_eq!(installed.version, "1.26.0");
+        assert_eq!(installed.trust, InstallTrust::UpstreamUnverified);
+        assert_eq!(installed.sha256, Some(hex_sha256(&xtool_126_ok)));
+        assert_eq!(
+            store.report(ComponentId::Xtool).unwrap().active_trust,
+            Some(InstallTrust::UpstreamUnverified)
+        );
+        let rb = rollback_component(&paths, &cfg, ComponentId::Xtool).unwrap();
+        assert_eq!(rb.restored_version, "1.24.0");
+        assert_eq!(
+            store.report(ComponentId::Xtool).unwrap().active_trust,
+            Some(InstallTrust::ManifestVerified)
+        );
+        handle.join().unwrap();
     }
 }

@@ -353,6 +353,128 @@ function validateInstallSh(installShPath) {
   return stat.size;
 }
 
+function buildManifestOnlyPlan({ dir, channel, bucket, normalizedSiteUrl }) {
+  if (!VALID_CHANNELS.has(channel)) {
+    throw new Error(`Invalid --channel '${channel}' (expected 'stable' or 'nightly')`);
+  }
+  if (!dir) {
+    throw new Error("--dir <manifest-out> is required for --manifest-only");
+  }
+  const resolvedDir = path.resolve(dir);
+  assertRealDirectory(resolvedDir, "manifest bundle");
+  assertNoAppleArtifactsRecursive(resolvedDir);
+
+  const manifestPath = path.join(resolvedDir, "manifest.json");
+  const manifestSigPath = path.join(resolvedDir, "manifest.json.minisig");
+  const manifestStat = assertRegularFile(manifestPath, "manifest.json");
+  if (manifestStat.size === 0 || manifestStat.size > MANIFEST_MAX_BYTES) {
+    throw new Error(`manifest.json size ${manifestStat.size} is invalid`);
+  }
+  const manifestSigStat = assertRegularFile(manifestSigPath, "manifest.json.minisig");
+  if (manifestSigStat.size === 0 || manifestSigStat.size > MINISIG_MAX_BYTES) {
+    throw new Error(`manifest.json.minisig size ${manifestSigStat.size} is invalid`);
+  }
+
+  let hasLatest = false;
+  for (const entry of fs.readdirSync(resolvedDir, { withFileTypes: true })) {
+    if (entry.isDirectory()) {
+      if (entry.name !== channel) {
+        throw new Error(`Unexpected directory '${entry.name}' in manifest-only bundle '${resolvedDir}'`);
+      }
+      const subEntries = fs.readdirSync(path.join(resolvedDir, entry.name));
+      if (subEntries.length !== 1 || subEntries[0] !== "latest") {
+        throw new Error(`Expected only '${channel}/latest' inside '${channel}/'`);
+      }
+      hasLatest = true;
+      continue;
+    }
+    if (entry.name !== "manifest.json" && entry.name !== "manifest.json.minisig") {
+      throw new Error(`Disallowed file '${entry.name}' in manifest-only bundle '${resolvedDir}'`);
+    }
+  }
+
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+  if (manifest?.channel !== channel) {
+    throw new Error(
+      `manifest.json channel '${manifest?.channel}' does not match --channel '${channel}'`,
+    );
+  }
+  const version = manifest?.xtoolbox?.version;
+  validateVersion(version);
+  extractManifestReleaseFiles(manifest, version);
+
+  if (hasLatest) {
+    const latestPath = path.join(resolvedDir, channel, "latest");
+    const latestStat = assertRegularFile(latestPath, `${channel}/latest`);
+    if (latestStat.size === 0 || latestStat.size > LATEST_MAX_BYTES) {
+      throw new Error(`${channel}/latest size ${latestStat.size} is invalid`);
+    }
+    const latestVersion = fs.readFileSync(latestPath, "utf8").trim();
+    if (latestVersion !== version) {
+      throw new Error(
+        `manifest.json xtoolbox.version '${version}' does not match ${channel}/latest '${latestVersion}'`,
+      );
+    }
+  }
+
+  const manifestSha256 = sha256File(manifestPath, MANIFEST_MAX_BYTES);
+  const manifestSigSha256 = sha256File(manifestSigPath, MINISIG_MAX_BYTES);
+  const manifestGeneration = crypto
+    .createHash("sha256")
+    .update(`${channel}\n${version}\n${manifestSha256}\n${manifestSigSha256}\n`, "utf8")
+    .digest("hex");
+  const manifestGenKey = `manifests/${channel}/generations/${manifestGeneration}/manifest.json`;
+  const manifestGenSigKey = `manifests/${channel}/generations/${manifestGeneration}/manifest.json.minisig`;
+  const manifestPointerBody = `${JSON.stringify({
+    schema: 1,
+    channel,
+    version,
+    generation: manifestGeneration,
+    manifest_key: manifestGenKey,
+    signature_key: manifestGenSigKey,
+  })}\n`;
+
+  return {
+    bucket,
+    siteUrl: normalizedSiteUrl,
+    channel,
+    version,
+    manifestGeneration,
+    uploads: [
+      {
+        phase: "immutable",
+        key: manifestGenSigKey,
+        localPath: manifestSigPath,
+        contentType: "text/plain; charset=utf-8",
+        cacheControl: IMMUTABLE_CC,
+        bytes: manifestSigStat.size,
+        sha256: manifestSigSha256,
+      },
+      {
+        phase: "immutable",
+        key: manifestGenKey,
+        localPath: manifestPath,
+        contentType: "application/json; charset=utf-8",
+        cacheControl: IMMUTABLE_CC,
+        bytes: manifestStat.size,
+        sha256: manifestSha256,
+      },
+      {
+        phase: "manifest",
+        key: `manifests/${channel}/current.json`,
+        inlineBody: manifestPointerBody,
+        contentType: "application/json; charset=utf-8",
+        cacheControl: MANIFEST_CC,
+        bytes: Buffer.byteLength(manifestPointerBody, "utf8"),
+      },
+    ],
+    purgeUrls: [
+      `${normalizedSiteUrl}/manifests/${channel}/manifest.json`,
+      `${normalizedSiteUrl}/manifests/${channel}/manifest.json.minisig`,
+    ],
+  };
+}
+
 /**
  * Validates release inputs and builds an ordered upload + edge cache purge plan.
  */
@@ -362,6 +484,7 @@ export function buildPublishPlan({
   channel = "",
   installShPath = "",
   installShOnly = false,
+  manifestOnly = false,
   bucket = "xtoolbox-releases",
   siteUrl = "https://xtoolbox.dev",
 }) {
@@ -375,6 +498,13 @@ export function buildPublishPlan({
 
   const uploads = [];
   const purgeUrls = [];
+
+  if (manifestOnly) {
+    if (desktopDir || installShPath || installShOnly) {
+      throw new Error("--manifest-only cannot be combined with --desktop-dir, --install-sh, or --install-sh-only");
+    }
+    return buildManifestOnlyPlan({ dir, channel, bucket, normalizedSiteUrl });
+  }
 
   if (installShOnly) {
     if (!installShPath) {
@@ -1247,6 +1377,7 @@ function parseCliArgs(argv) {
     channel: "",
     installShPath: "",
     installShOnly: false,
+    manifestOnly: false,
     bucket: "xtoolbox-releases",
     siteUrl: "https://xtoolbox.dev",
     dryRun: false,
@@ -1279,6 +1410,9 @@ function parseCliArgs(argv) {
         opts.installShOnly = true;
         opts.installShPath = next();
         break;
+      case "--manifest-only":
+        opts.manifestOnly = true;
+        break;
       case "--bucket":
         opts.bucket = next();
         break;
@@ -1299,9 +1433,11 @@ function parseCliArgs(argv) {
         process.stdout.write(
           [
             "Usage: publish-r2.mjs --dir <release-out> --channel <stable|nightly> [options]",
+            "       publish-r2.mjs --manifest-only --dir <manifest-out> --channel <stable|nightly> [options]",
             "       publish-r2.mjs --install-sh-only <path/to/install.sh> [options]",
             "",
             "Options:",
+            "  --manifest-only       Publish only the signed manifest generation pair and current.json pointer",
             "  --desktop-dir <dir>   Optional desktop archive directory to upload under releases/<ver>/",
             "  --install-sh <path>   Also publish install.sh and purge /install.sh + /releases/install.sh",
             "  --bucket <name>       R2 bucket name (default: xtoolbox-releases)",

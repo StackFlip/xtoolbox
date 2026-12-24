@@ -29,6 +29,17 @@ pub const INSTALLED_VERSIONS_SCAN_MAX: usize = 256;
 /// Relative symlink target from `DATA/bin/<name>` to the active `xtoolbox` binary.
 pub const SHIM_RELATIVE_TARGET: &str = "../current/bin/xtoolbox";
 
+/// Trust provenance recorded in `.install-complete.json` when a version is installed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallTrust {
+    /// Installed and verified against a minisign-signed `StackFlip` release manifest.
+    #[default]
+    ManifestVerified,
+    /// Installed directly from an upstream GitHub release without a `StackFlip` manifest signature.
+    UpstreamUnverified,
+}
+
 /// Sentinel written inside a staged version directory before atomic rename.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstallSentinel {
@@ -38,10 +49,13 @@ pub struct InstallSentinel {
     pub sha256: String,
     /// Exact byte size of the downloaded asset.
     pub bytes: u64,
-    /// Source URL from the signed manifest.
+    /// Source URL from the signed manifest or upstream release.
     pub source_url: String,
     /// UNIX epoch timestamp (seconds) when staging completed.
     pub installed_at_unix: u64,
+    /// Trust provenance of this installation (defaults to `manifest_verified` for legacy sentinels).
+    #[serde(default)]
+    pub trust: InstallTrust,
 }
 
 /// Atomic pointer file (`active.json` or `previous.json`).
@@ -82,6 +96,9 @@ pub struct ComponentStoreReport {
     pub component: ComponentId,
     /// Active version, if any.
     pub active: Option<String>,
+    /// Trust provenance of the currently active version, if installed and verified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_trust: Option<InstallTrust>,
     /// Previous version available for rollback, if any.
     pub previous: Option<String>,
     /// Valid installed versions (each verified to carry `.install-complete.json`).
@@ -296,9 +313,17 @@ impl<'a> ComponentStore<'a> {
     ///
     /// Propagates store read errors.
     pub fn report(self, component: ComponentId) -> Result<ComponentStoreReport, CoreError> {
+        let active = self.active_version(component)?;
+        let active_trust = active.as_deref().and_then(|ver| {
+            self.read_sentinel(component, ver)
+                .ok()
+                .flatten()
+                .map(|sentinel| sentinel.trust)
+        });
         Ok(ComponentStoreReport {
             component,
-            active: self.active_version(component)?,
+            active,
+            active_trust,
             previous: self.previous_version(component)?,
             installed: self.list_installed_versions(component)?,
         })
@@ -761,6 +786,7 @@ mod tests {
             bytes: 5,
             source_url: "https://example.invalid/asset".to_owned(),
             installed_at_unix: ts,
+            trust: InstallTrust::ManifestVerified,
         };
         store
             .commit_staged_dir(lock, component, &staging, &sentinel)
@@ -958,5 +984,61 @@ mod tests {
             .resolve_effective_executable(ComponentId::Xtool, Some("9.9.9"), &provider)
             .unwrap_err();
         assert!(missing.to_string().contains("xtoolbox install xtool 9.9.9"));
+    }
+
+    #[test]
+    fn install_trust_defaults_for_legacy_sentinels_and_tracks_upstream_unverified() {
+        let legacy_json = serde_json::json!({
+            "version": "1.24.0",
+            "sha256": "a".repeat(64),
+            "bytes": 123,
+            "source_url": "https://example.invalid/xtool.AppImage",
+            "installed_at_unix": 42
+        });
+        let parsed: InstallSentinel = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(parsed.trust, InstallTrust::ManifestVerified);
+
+        let (_dir, paths) = make_store();
+        let store = ComponentStore::new(&paths);
+        let lock = store.acquire_lock(ComponentId::Xtool).unwrap();
+
+        stage_dummy(&paths, store, &lock, ComponentId::Xtool, "1.24.0", 10);
+        store
+            .activate(&lock, ComponentId::Xtool, "1.24.0", 2, false)
+            .unwrap();
+        assert_eq!(
+            store.report(ComponentId::Xtool).unwrap().active_trust,
+            Some(InstallTrust::ManifestVerified)
+        );
+
+        let staging = paths
+            .component_staging_dir(ComponentId::Xtool, "1.26.0", 1, 20)
+            .unwrap();
+        ensure_dir(&staging).unwrap();
+        write_atomic(&staging.join("xtool.AppImage"), b"dummy").unwrap();
+        let sentinel = InstallSentinel {
+            version: String::from("1.26.0"),
+            sha256: "b".repeat(64),
+            bytes: 5,
+            source_url: String::from("https://example.invalid/xtool-1.26.0.AppImage"),
+            installed_at_unix: 20,
+            trust: InstallTrust::UpstreamUnverified,
+        };
+        store
+            .commit_staged_dir(&lock, ComponentId::Xtool, &staging, &sentinel)
+            .unwrap();
+        store
+            .activate(&lock, ComponentId::Xtool, "1.26.0", 2, false)
+            .unwrap();
+        assert_eq!(
+            store.report(ComponentId::Xtool).unwrap().active_trust,
+            Some(InstallTrust::UpstreamUnverified)
+        );
+
+        store.rollback(&lock, ComponentId::Xtool, 2, false).unwrap();
+        assert_eq!(
+            store.report(ComponentId::Xtool).unwrap().active_trust,
+            Some(InstallTrust::ManifestVerified)
+        );
     }
 }

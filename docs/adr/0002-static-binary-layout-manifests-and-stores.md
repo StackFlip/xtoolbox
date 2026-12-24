@@ -158,6 +158,26 @@ rewriting dispatch logic.
   - `compat`: compatibility matrix rules producing warnings (never silent
     corruption) when a user's `config.toml` Pin pairs incompatible versions.
 
+**Amendment (2026-12-24): Decoupled manifest-only component refreshes and opt-in `--upstream` escape hatch.**
+- Third-party component pins (starting with `xtool`) are no longer welded to full
+  `xtoolbox` binary releases. `watch-upstream-components.yml` polls upstream
+  `xtool-org/xtool` stable releases (`>=1.24.0, <2.0.0`), hashes both AppImages,
+  runs CLI-contract (`sdk --help`, `install --help`) and non-credentialed
+  `ds anisette` canaries, auto-publishes the updated manifest to `nightly` via
+  `publish-r2.mjs --manifest-only` (without touching `releases/<ver>/*` or
+  `releases/<channel>/latest`), and opens a PR bumping
+  `release/components.template.json`. Merging that PR triggers
+  `publish-manifest-components.yml`, which signs and publishes the manifest-only
+  update to `stable` (and syncs `nightly`).
+- For users who need a compatible upstream `xtool` release before a signed
+  manifest lands, `xtoolbox install xtool [ver] --upstream` and
+  `xtoolbox update xtool --upstream [--check]` opt out of the signed manifest,
+  enforce the `>=1.24.0, <2.0.0` non-prerelease guard by default (overridable
+  via `--allow-major` / `--allow-prerelease`), run CLI-contract smoke checks,
+  print the asset SHA-256 and an unverified warning to `stderr`, and record
+  `"trust": "upstream_unverified"` in `.install-complete.json` and
+  `xtoolbox status` while keeping offline `xtoolbox rollback` unchanged.
+
 ### 5. Atomic install, self-update, rollback, and bootstrap
 
 Every Component—including `xtoolbox` itself—uses the exact same 10-step

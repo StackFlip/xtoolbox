@@ -391,8 +391,8 @@ fn help_text() -> String {
          \x20   disk [--json]                       Show human-readable disk usage by store category\n\
          \x20   gc [--dry-run] [-y|--yes] [--no-wait] [--json]  Clean abandoned partials and stale caches\n\
          \x20   which <tool> [--json]               Print the active executable path for a tool\n\
-         \x20   install <component> [ver] [--json]  Download, verify, and activate a component\n\
-         \x20   update [component...] [--check]     Check or apply signed manifest updates\n\
+         \x20   install <component> [ver] [--upstream] [--json]  Download, verify, and activate a component\n\
+         \x20   update [component...] [--check] [--upstream]     Check or apply manifest or upstream updates\n\
          \x20   rollback <component> [--json]       Roll back offline to previous.json\n\
          \x20   pin <component> <version|--unset>   Hold a component at a pinned version\n\
          \x20   unpin <component> [--json]          Remove a component version pin\n\

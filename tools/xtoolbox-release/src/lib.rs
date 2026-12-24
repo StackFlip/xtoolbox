@@ -1215,6 +1215,153 @@ struct VerifiedReleaseBundle {
     sha256sums_signature: String,
 }
 
+/// Options for [`run_verify_manifest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyManifestOptions {
+    /// Directory containing only `manifest.json`, `manifest.json.minisig`, and optional `<channel>/latest`.
+    pub dir: PathBuf,
+    /// Expected release channel (`stable` or `nightly`).
+    pub channel: Channel,
+    /// Base64 (or `PublicKeyBox`) minisign public key to verify against.
+    pub pubkey: String,
+    /// Permit loopback HTTP URLs during offline tests.
+    pub allow_loopback_http: bool,
+}
+
+/// Output metadata returned by [`run_verify_manifest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyManifestReport {
+    /// Verified manifest directory.
+    pub dir: PathBuf,
+    /// Verified channel.
+    pub channel: Channel,
+    /// Verified `xtoolbox` version embedded in the manifest.
+    pub version: String,
+    /// Publication timestamp from the signed manifest.
+    pub published_at: String,
+    /// Sorted `xtoolbox` platform target keys declared in the manifest.
+    pub xtoolbox_targets: Vec<String>,
+    /// Always `true` when verification succeeds.
+    pub ok: bool,
+}
+
+/// Verifies a manifest-only directory (`manifest.json`, `manifest.json.minisig`, and
+/// optional `<channel>/latest`) against `options.pubkey` and `options.channel`.
+///
+/// Rejects symlinks, unexpected files (preventing secret or tarball leaks), wrong
+/// channels, empty `xtoolbox.assets`, policy violations, and mismatched `<channel>/latest`.
+///
+/// # Errors
+///
+/// Returns [`ReleaseError`] on any unsafe path, unexpected file, signature error,
+/// schema error, channel mismatch, or policy violation.
+pub fn run_verify_manifest(
+    options: &VerifyManifestOptions,
+) -> Result<VerifyManifestReport, ReleaseError> {
+    refuse_symlink_if_present(&options.dir, "manifest directory")?;
+    let has_latest = verify_manifest_only_dir_entries(&options.dir, options.channel)?;
+    let manifest_path = options.dir.join("manifest.json");
+    let sig_path = options.dir.join("manifest.json.minisig");
+    refuse_symlink_if_present(&manifest_path, "manifest.json")?;
+    refuse_symlink_if_present(&sig_path, "manifest.json.minisig")?;
+
+    let manifest_bytes = read_bounded(&manifest_path, MANIFEST_BYTES_MAX)?;
+    let sig_bytes = read_bounded(&sig_path, MINISIG_BYTES_MAX)?;
+    let sig_text = String::from_utf8(sig_bytes).map_err(|err| {
+        ReleaseError::VerificationFailed(format!("manifest.json.minisig is not UTF-8: {err}"))
+    })?;
+    let manifest = verify_and_parse_manifest(
+        &manifest_bytes,
+        &sig_text,
+        &options.pubkey,
+        options.allow_loopback_http,
+    )?;
+    if manifest.channel != options.channel {
+        return Err(ReleaseError::VerificationFailed(format!(
+            "manifest channel '{}' does not match expected '{}'",
+            manifest.channel.as_str(),
+            options.channel.as_str()
+        )));
+    }
+    enforce_manifest_policy(&manifest)?;
+    if manifest.xtoolbox.assets.is_empty() {
+        return Err(ReleaseError::VerificationFailed(String::from(
+            "manifest.xtoolbox.assets must declare at least one platform target",
+        )));
+    }
+    if has_latest {
+        verify_latest_pointer(&options.dir, options.channel, &manifest.xtoolbox.version)?;
+    }
+    Ok(VerifyManifestReport {
+        dir: options.dir.clone(),
+        channel: manifest.channel,
+        version: manifest.xtoolbox.version.clone(),
+        published_at: manifest.published_at.clone(),
+        xtoolbox_targets: manifest.xtoolbox.assets.keys().cloned().collect(),
+        ok: true,
+    })
+}
+
+fn verify_manifest_only_dir_entries(dir: &Path, channel: Channel) -> Result<bool, ReleaseError> {
+    let entries =
+        fs::read_dir(dir).map_err(|err| ReleaseError::io("read manifest dir", dir, &err))?;
+    let mut has_manifest = false;
+    let mut has_sig = false;
+    let mut has_latest = false;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|err| ReleaseError::io("read manifest entry", dir, &err))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let file_type = entry
+            .file_type()
+            .map_err(|err| ReleaseError::io("stat manifest entry", entry.path(), &err))?;
+        if file_type.is_symlink() {
+            return Err(ReleaseError::PathUnsafe {
+                path: entry.path(),
+                reason: String::from("refusing symlink in manifest directory"),
+            });
+        }
+        if name == "manifest.json" && file_type.is_file() {
+            has_manifest = true;
+        } else if name == "manifest.json.minisig" && file_type.is_file() {
+            has_sig = true;
+        } else if name == channel.as_str() && file_type.is_dir() {
+            has_latest = verify_manifest_channel_dir(&entry.path(), channel)?;
+        } else {
+            return Err(ReleaseError::VerificationFailed(format!(
+                "unexpected entry '{name}' in manifest-only directory"
+            )));
+        }
+    }
+    if !has_manifest || !has_sig {
+        return Err(ReleaseError::VerificationFailed(String::from(
+            "manifest directory must contain manifest.json and manifest.json.minisig",
+        )));
+    }
+    Ok(has_latest)
+}
+
+fn verify_manifest_channel_dir(channel_dir: &Path, channel: Channel) -> Result<bool, ReleaseError> {
+    let entries = fs::read_dir(channel_dir)
+        .map_err(|err| ReleaseError::io("read channel dir", channel_dir, &err))?;
+    let mut has_latest = false;
+    for entry_res in entries {
+        let entry =
+            entry_res.map_err(|err| ReleaseError::io("read channel entry", channel_dir, &err))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let file_type = entry
+            .file_type()
+            .map_err(|err| ReleaseError::io("stat channel entry", entry.path(), &err))?;
+        if file_type.is_symlink() || !file_type.is_file() || name != "latest" {
+            return Err(ReleaseError::VerificationFailed(format!(
+                "unexpected entry '{name}' inside '{}'",
+                channel.as_str()
+            )));
+        }
+        has_latest = true;
+    }
+    Ok(has_latest)
+}
+
 /// Verifies a complete release directory against `options.pubkey` and `options.channel`.
 ///
 /// Checks the release-directory file set, both minisign signatures, schema v1 validity,
@@ -5966,5 +6113,108 @@ cmp "$8" "$RELEASE_DIR/SHA256SUMS.minisig"
         fs::write(&options.file, b"{}").unwrap();
         fs::write(&options.index, INDEX_FIXTURE).unwrap();
         assert!(run_compat_verify_index(&options).is_err());
+    }
+
+    fn build_manifest_only_fixture(dir: &Path) -> (PathBuf, String) {
+        let keys = run_keygen(&KeygenOptions {
+            out_dir: dir.join("keys"),
+            force: false,
+        })
+        .unwrap();
+        let spec_path = dir.join("spec.json");
+        fs::write(
+            &spec_path,
+            serde_json::to_vec(&serde_json::json!({
+                "version": "1.0.0",
+                "min_version_to_apply": "0.1.0-0",
+                "release_base_url": "https://xtoolbox.dev/releases",
+                "xtoolbox_assets": {
+                    "linux-x86_64": {
+                        "url": "https://xtoolbox.dev/releases/1.0.0/xtoolbox-linux-x86_64.tar.gz",
+                        "sha256": "a".repeat(64),
+                        "bytes": 4096
+                    }
+                },
+                "components": {
+                    "xtool": {
+                        "version": "1.26.0",
+                        "status": "stable",
+                        "assets": {
+                            "linux-x86_64": {
+                                "url": "https://github.com/xtool-org/xtool/releases/download/1.26.0/xtool-x86_64.AppImage",
+                                "sha256": "b".repeat(64),
+                                "bytes": 57_289_208_u64
+                            }
+                        }
+                    }
+                },
+                "compat": [
+                    { "xtool": ">=1.24, <2.0", "swift": "6.4.x", "status": "supported" },
+                    { "xtool": ">=2.0.0-0", "swift": "*", "status": "unsupported" }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let out_dir = dir.join("manifest-out");
+        run_build_manifest(&BuildManifestOptions {
+            spec_path,
+            channel: Channel::Nightly,
+            out_dir: out_dir.clone(),
+            artifacts_dir: None,
+            secret_key: SecretKeySource::File(keys.secret_key_path),
+            allow_loopback_http: false,
+            require_production_pubkey: false,
+        })
+        .unwrap();
+        (out_dir, keys.public_key_base64)
+    }
+
+    #[test]
+    fn verify_manifest_round_trips_manifest_only_bundle_and_rejects_tamper_or_stray_files() {
+        let dir = TempDir::new().unwrap();
+        let (out_dir, pubkey) = build_manifest_only_fixture(dir.path());
+        let report = run_verify_manifest(&VerifyManifestOptions {
+            dir: out_dir.clone(),
+            channel: Channel::Nightly,
+            pubkey: pubkey.clone(),
+            allow_loopback_http: false,
+        })
+        .unwrap();
+        assert!(report.ok);
+        assert_eq!(report.channel, Channel::Nightly);
+        assert_eq!(report.version, "1.0.0");
+
+        let wrong_channel = run_verify_manifest(&VerifyManifestOptions {
+            dir: out_dir.clone(),
+            channel: Channel::Stable,
+            pubkey: pubkey.clone(),
+            allow_loopback_http: false,
+        });
+        assert!(wrong_channel.is_err());
+
+        fs::write(out_dir.join("stray.txt"), b"unexpected").unwrap();
+        let stray = run_verify_manifest(&VerifyManifestOptions {
+            dir: out_dir.clone(),
+            channel: Channel::Nightly,
+            pubkey: pubkey.clone(),
+            allow_loopback_http: false,
+        });
+        assert!(stray.is_err());
+        fs::remove_file(out_dir.join("stray.txt")).unwrap();
+
+        let original = fs::read_to_string(out_dir.join("manifest.json")).unwrap();
+        fs::write(
+            out_dir.join("manifest.json"),
+            original.replace("1.26.0", "1.27.0"),
+        )
+        .unwrap();
+        let tampered = run_verify_manifest(&VerifyManifestOptions {
+            dir: out_dir,
+            channel: Channel::Nightly,
+            pubkey,
+            allow_loopback_http: false,
+        });
+        assert!(tampered.is_err());
     }
 }

@@ -1909,6 +1909,7 @@ mod tests {
                     bytes: script.len() as u64,
                     source_url: String::from("https://example.invalid/xsim"),
                     installed_at_unix: 1_700_000_000,
+                    trust: crate::store::InstallTrust::ManifestVerified,
                 },
             )
             .unwrap();
@@ -2399,6 +2400,7 @@ mod tests {
                         bytes: 4,
                         source_url: "https://example.invalid/asset".into(),
                         installed_at_unix: 100,
+                        trust: crate::store::InstallTrust::ManifestVerified,
                     },
                 )
                 .unwrap();

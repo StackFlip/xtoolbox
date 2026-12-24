@@ -53,6 +53,7 @@ mod stage4_cli_tests {
             bytes: body.len() as u64,
             source_url: format!("https://example.invalid/{version}"),
             installed_at_unix: 1_700_000_000,
+            trust: xtoolbox_core::store::InstallTrust::ManifestVerified,
         };
         store
             .commit_staged_dir(&lock, component, &staging, &sentinel)
@@ -816,6 +817,7 @@ mod stage4_cli_tests {
             bytes: fs::metadata(&exe).unwrap().len(),
             source_url: format!("https://example.invalid/xtoolbox-{version}"),
             installed_at_unix: 1_700_000_000,
+            trust: xtoolbox_core::store::InstallTrust::ManifestVerified,
         };
         store
             .commit_staged_dir(&lock, ComponentId::Xtoolbox, &staging, &sentinel)
