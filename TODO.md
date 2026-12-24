@@ -97,6 +97,7 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Support standard input and the options `-w`, `-s` and `-a` in `simctl spawn`
 - [ ] Let apps write to the system log, so `simctl spawn booted log stream` shows their messages — **to be reviewed** (xsim branch `191689e`)
 - [ ] Format the messages of apps in `log show`; some print "compose failure"
+- [ ] Let apps read their own log: `OSLogStore(scope: .currentProcessIdentifier)` opens, but reading the entries never returns
 
 ### Darling and system calls
 
@@ -114,7 +115,9 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 
 - [ ] Support Bonjour in apps: find services on the network and announce their own; before, both failed — **to be reviewed** (xsim branch `c0ea466`, `4a7d2c2`)
 - [ ] Support background `URLSession` downloads, and register the services that calendars, reminders, Now Playing, sharing and StoreKit ask for; adds about 450 MB of memory once most of them run — **to be reviewed** (xsim branch `162b390`, darling `9989ab065`)
-- [ ] Find out why Apple's Live Activities service stops at start
+- [ ] Find out why Apple's Live Activities service stops at start. Apps get ActivityKit error 1003, and the console says that `com.apple.sessionservices` cannot be reached (two failing checks in the framework test app)
+- [ ] Fix browsing for Bonjour services with their text records (`NWBrowser` with `bonjourWithTXTRecord`): the browser fails with -65554 while the app's own announcement is ready. Likely cause: `mdns_bridge.rs` answers "no such record" at once for a service it does not see yet, where Apple's service keeps waiting
+- [ ] Report IPv4 and IPv6 support in `NWPathMonitor`: the path is "satisfied" but supports neither, although both kinds of traffic work
 - [ ] Answer the first address lookup (`CLGeocoder`) on a new device. It never returns while Apple's map service downloads its settings; later lookups take 0.3 s
 
 ### Audio, speech and video
@@ -175,8 +178,12 @@ T3 Code keeps the mapping between its threads and leased simulators through the 
 - [ ] Test function stitching: a Core Image kernel made of `[[stitchable]]` functions, and SwiftUI `colorEffect` and `layerEffect` if practical. Check the state of the "function stitching" group in metal2vulkan's coverage list first. The present Core Image check covers a Gaussian blur only
 - [ ] Add our own Metal checks to the framework tests: reflection, mipmaps, multisampling, tile shaders and texture copies
 - [ ] Test HEVC playback: decode a short clip through AVFoundation and VideoToolbox and check the frames
-- [ ] Build a clean-room framework test suite using a two-agent split (one agent writes plain behavioral checklists with zero code; a second agent implements our own tests from those checklists and Apple's documentation), starting with the frameworks used by the 72-app checklist. One raw Swift app, the same file for `xsim` and the Mac: it lists every public framework and shows which have no test yet, reports "Apple's simulator cannot do this either" separately, and after a crash or hang starts again with the next check. The checklist is written (1,593 behaviours, 431 of them common in ordinary apps) and waits for the owner's review; no test is written yet
+- [ ] Build a clean-room framework test suite using a two-agent split (one agent writes plain behavioral checklists with zero code; a second agent implements our own tests from those checklists and Apple's documentation), starting with the frameworks used by the 72-app checklist. One raw Swift app, the same file for `xsim` and the Mac: it lists every public framework and shows which have no test yet, reports "Apple's simulator cannot do this either" separately, and after a crash or hang starts again with the next check. The checklist is written (1,593 behaviours, 431 of them common in ordinary apps) and waits for the owner's review. A first version of the app runs from start to end on `xsim`: 251 of 264 checks passed. An independent review found weak spots, which are being fixed; it has not run on a Mac
 - [ ] Replace the made-up "Mac reference" files in `xsim-simctl/fixtures` with recordings from a real Mac: the lists of devices, runtimes, pairs and apps contain `xsim`'s own paths and sample apps, so their tests mostly compare `xsim` with itself
+- [ ] Show content in the share sheet: `UIActivityViewController` opens as an empty sheet and stays empty for at least 15 s
+- [ ] Show the home indicator: it is missing on every page of the framework test app. Compare with a Mac
+- [ ] Connect the sign-in services: a passkey request ends with a broken service connection (`NSCocoaErrorDomain` 4099), and `LAContext` ends with the undocumented error -1000 when no passcode is set. Record a Mac's answers first
+- [ ] Check on a Mac whether `URLSession` reuses one HTTP/1.1 connection for requests in a row: on `xsim` it often closes the connection in between. Apple does not promise reuse
 - [ ] Check the error code for an unknown device on a Mac: `xsim simctl` returns 164, a recording from a Mac suggests 148
 - [ ] Fix `mac_ref_parity.py --mac-ssh`: it compares `bootstatus` on the Mac with `clone` on `xsim`, and otherwise checks only the keys of one list
 - [ ] Write the Mac comparison so that it runs unchanged on macOS and Linux with one command: a recorder, about 200 `simctl` calls including wrong input, the framework test app and Safari checks. Finish it and practise on `xsim` before renting a Mac
