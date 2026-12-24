@@ -49,7 +49,9 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Preview 4: decide how the images of all four cells are published. `pins/oci.toml` holds one pin, for x86_64 iOS on x86_64 Linux
 - [ ] Build the images of all four cells with one command — **to be reviewed** (xsim `3d524bd`)
 - [ ] Preview 4: decide whether to trim the compilers in the runtime image (about 480 MB unpacked) or move them to a second image
-- [ ] Verify upgrades and rollback to preview.3 with existing runtimes
+- [ ] Verify upgrades and rollback to preview.3 with existing runtimes. Tested on 24 Dec with Podman: the runtime, devices, an installed app and its files survive the update, `xsim setup --refresh-runtimes`, going back to preview.3 and updating again. Before the fix, no existing Podman device started after an update — **to be reviewed** (xsim `84f0ac4`)
+  - Repeat with Docker and with the published Preview 4 packages
+  - Tell people in the release notes to run `xsim setup --refresh-runtimes`. It took 4 minutes here, and starts are much faster afterwards
 
 ### Runtime preparation, updates and disk space
 
@@ -122,7 +124,7 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Report file and socket events to every part of a program that watches the same file; before, the second watch was refused or silenced the first — **to be reviewed** (darling `d067a4a8a`)
 - [ ] Use far fewer of the computer's file watches (`inotify` instances). One simulator used about 460, two reached the limit of 1024 on the test machine and broke file watching in other programs. Now it is about 180 — **to be reviewed** (darling `d067a4a8a`)
 - [ ] Bring the file watches of a simulator well below 128, the default limit of Linux: let `darlingserver` hold one instance for all processes. 141 of the 177 left watch only the file for simulated memory warnings. Until then, let `xsim doctor` report a low `fs.inotify.max_user_instances`
-- [ ] Let `xsim doctor` report when the file watches of the account are used up (`fs.inotify.max_user_watches`). On 24 Dec `watchman` held 65,004 of 65,536; Podman, systemd and one of our tests were refused
+- [ ] Let `xsim doctor` report when the file watches of the account are used up (`fs.inotify.max_user_watches`). On 24 Dec `watchman` held 65,004 of 65,536; Podman, systemd and one of our tests were refused — **to be reviewed** (xsim `f9dd52c`, which also reports a low `fs.inotify.max_user_instances`)
 - [ ] Let `darling shell` start for users other than root in images without zsh — **to be reviewed** (darling `747f2a16f`)
 
 ### Networking and background services
