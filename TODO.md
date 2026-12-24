@@ -132,7 +132,7 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Support Bonjour in apps: find services on the network and announce their own; before, both failed — **to be reviewed** (xsim branch `c0ea466`, `4a7d2c2`)
 - [ ] Support background `URLSession` downloads, and register the services that calendars, reminders, Now Playing, sharing and StoreKit ask for; adds about 450 MB of memory once most of them run — **to be reviewed** (xsim branch `162b390`, darling `9989ab065`)
 - [ ] Find out why Apple's Live Activities service stops at start. Apps get ActivityKit error 1003, and the console says that `com.apple.sessionservices` cannot be reached (two failing checks in the framework test app)
-- [ ] Fix browsing for Bonjour services with their text records (`NWBrowser` with `bonjourWithTXTRecord`): the browser fails with -65554 while the app's own announcement is ready. Likely cause: `mdns_bridge.rs` answers "no such record" at once for a service it does not see yet, where Apple's service keeps waiting
+- [ ] Let apps browse Bonjour services together with their text records (`NWBrowser` with `bonjourWithTXTRecord`); before, the browser failed with -65554 — **to be reviewed** (xsim `3383865`)
 - [ ] Report IPv4 and IPv6 support in `NWPathMonitor`: the path is "satisfied" but supports neither, although both kinds of traffic work
 - [ ] Answer the first address lookup (`CLGeocoder`) on a new device. It never returns while Apple's map service downloads its settings; later lookups take 0.3 s
 
