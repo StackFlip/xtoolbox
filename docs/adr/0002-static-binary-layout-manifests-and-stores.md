@@ -157,6 +157,11 @@ rewriting dispatch logic.
     Stage 3 locks §10.
   - `compat`: compatibility matrix rules producing warnings (never silent
     corruption) when a user's `config.toml` Pin pairs incompatible versions.
+  - `advisories` (optional): known-bad Component versions, each
+    `{ component, known_bad, min_known_good?, reason, remedy? }`. Omitted when
+    empty; binaries that predate the field ignore it, so `schema` stays `1`.
+    Sibling tools such as `xdev` read advisories from the cached Manifest to
+    warn before a build.
 
 **Amendment (2026-12-24): Decoupled manifest-only component refreshes and opt-in `--upstream` escape hatch.**
 - Third-party component pins (starting with `xtool`) are no longer welded to full

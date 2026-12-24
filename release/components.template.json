@@ -106,5 +106,14 @@
       "swift": "*",
       "status": "unsupported"
     }
+  ],
+  "advisories": [
+    {
+      "component": "xtool",
+      "known_bad": "<1.26.0",
+      "min_known_good": "1.26.0",
+      "reason": "known Apple sign-in failure",
+      "remedy": "xtoolbox update xtool"
+    }
   ]
 }

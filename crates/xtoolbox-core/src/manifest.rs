@@ -36,6 +36,12 @@ pub const ASSET_BYTES_MAX: u64 = 2 * 1024 * 1024 * 1024;
 /// Maximum compatibility matrix rules permitted in a single manifest.
 pub const COMPAT_RULES_MAX: usize = 128;
 
+/// Maximum Component advisories permitted in a single manifest.
+pub const ADVISORIES_MAX: usize = 64;
+
+/// Maximum byte length of advisory `reason` and `remedy` text.
+pub const ADVISORY_TEXT_BYTES_MAX: usize = 512;
+
 /// Compiled-in `StackFlip` minisign public key (base64).
 ///
 /// Official `StackFlip` CI release signing public key (ADR-002). The
@@ -344,6 +350,23 @@ pub struct CompatRule {
     pub status: CompatStatus,
 }
 
+/// Known-bad version range published for one Component without a new `xtoolbox` release.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComponentAdvisory {
+    /// Affected Component.
+    pub component: ComponentId,
+    /// `SemVer` requirement matching affected versions (for example `<1.26.0`).
+    pub known_bad: String,
+    /// First version known to fix the problem, when one exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_known_good: Option<String>,
+    /// Short human-readable description of the problem.
+    pub reason: String,
+    /// Command that moves the user off the affected version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remedy: Option<String>,
+}
+
 /// Result of evaluating an `(xtool, swift)` version pair against `compat`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "lowercase")]
@@ -375,6 +398,9 @@ pub struct SignedManifest {
     /// Tested `xtool` / `swift` compatibility rules.
     #[serde(default)]
     pub compat: Vec<CompatRule>,
+    /// Known-bad Component versions; absent from manifests that publish none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub advisories: Vec<ComponentAdvisory>,
 }
 
 impl SignedManifest {
@@ -883,6 +909,49 @@ fn validate_manifest(
     for rule in &manifest.compat {
         parse_compat_req(&rule.xtool)?;
         parse_compat_req(&rule.swift)?;
+    }
+    validate_advisories(&manifest.advisories)
+}
+
+fn validate_advisories(advisories: &[ComponentAdvisory]) -> Result<(), CoreError> {
+    let invalid = |message: String| CoreError::ManifestInvalid { message };
+    if advisories.len() > ADVISORIES_MAX {
+        return Err(invalid(format!(
+            "advisories exceed cap of {ADVISORIES_MAX} entries"
+        )));
+    }
+    for advisory in advisories {
+        let name = advisory.component.as_str();
+        let known_bad = VersionReq::parse(advisory.known_bad.trim()).map_err(|err| {
+            invalid(format!(
+                "invalid {name} advisory known_bad '{}': {err}",
+                advisory.known_bad
+            ))
+        })?;
+        if let Some(raw) = &advisory.min_known_good {
+            let good = Version::parse(raw).map_err(|err| {
+                invalid(format!(
+                    "invalid {name} advisory min_known_good '{raw}': {err}"
+                ))
+            })?;
+            if known_bad.matches(&good) {
+                return Err(invalid(format!(
+                    "{name} advisory min_known_good '{raw}' is inside known_bad '{}'",
+                    advisory.known_bad
+                )));
+            }
+        }
+        for text in std::iter::once(&advisory.reason).chain(&advisory.remedy) {
+            if text.trim().is_empty()
+                || text.len() > ADVISORY_TEXT_BYTES_MAX
+                || text.chars().any(char::is_control)
+            {
+                return Err(invalid(format!(
+                    "{name} advisory reason and remedy must be one non-empty line of at most \
+                     {ADVISORY_TEXT_BYTES_MAX} bytes"
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -1595,5 +1664,78 @@ pub(crate) mod tests {
             manifest.evaluate_compat("1.20.9", "6.4.3"),
             CompatEvaluation::Unsupported { .. }
         ));
+    }
+
+    #[test]
+    fn advisories_round_trip_and_stay_absent_from_manifests_without_them() -> TestResult {
+        let plain = sample_manifest_json("0.1.0");
+        let manifest = parse_and_validate_manifest(&plain, false)?;
+        assert_eq!(manifest.advisories, Vec::new());
+        assert!(!serde_json::to_string(&manifest)?.contains("advisories"));
+
+        let mut json: serde_json::Value = serde_json::from_slice(&plain)?;
+        json["advisories"] = serde_json::json!([{
+            "component": "xtool",
+            "known_bad": "<1.26.0",
+            "min_known_good": "1.26.0",
+            "reason": "known Apple sign-in failure"
+        }]);
+        let manifest = parse_and_validate_manifest(&serde_json::to_vec(&json)?, false)?;
+        let advisory = manifest.advisories.first().ok_or("missing advisory")?;
+        assert_eq!(advisory.component, ComponentId::Xtool);
+        assert_eq!(advisory.known_bad, "<1.26.0");
+        assert_eq!(advisory.min_known_good.as_deref(), Some("1.26.0"));
+        assert_eq!(advisory.remedy, None);
+        assert_eq!(
+            serde_json::to_value(&manifest)?["advisories"],
+            json["advisories"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn advisories_reject_invalid_ranges_versions_text_and_counts() -> TestResult {
+        let base: serde_json::Value = serde_json::from_slice(&sample_manifest_json("0.1.0"))?;
+        let valid = serde_json::json!({
+            "component": "xtool",
+            "known_bad": "<1.26.0",
+            "min_known_good": "1.26.0",
+            "reason": "known Apple sign-in failure",
+            "remedy": "xtoolbox update xtool"
+        });
+        let parse = |advisories: serde_json::Value| -> TestResult<Result<_, CoreError>> {
+            let mut json = base.clone();
+            json["advisories"] = advisories;
+            Ok(parse_and_validate_manifest(
+                &serde_json::to_vec(&json)?,
+                false,
+            ))
+        };
+        assert!(parse(serde_json::json!([valid]))?.is_ok());
+        for (field, bad) in [
+            ("component", "unknown"),
+            ("known_bad", "not a range"),
+            ("known_bad", ""),
+            ("min_known_good", "1.26"),
+            ("min_known_good", "1.25.0"),
+            ("reason", "  "),
+            ("reason", "two\nlines"),
+            ("remedy", ""),
+        ] {
+            let mut advisory = valid.clone();
+            advisory[field] = serde_json::json!(bad);
+            assert!(
+                matches!(
+                    parse(serde_json::json!([advisory]))?,
+                    Err(CoreError::ManifestInvalid { .. })
+                ),
+                "{field}={bad:?} must be rejected"
+            );
+        }
+        let at_cap = vec![valid.clone(); ADVISORIES_MAX];
+        assert!(parse(serde_json::json!(at_cap))?.is_ok());
+        let over_cap = vec![valid; ADVISORIES_MAX + 1];
+        assert!(parse(serde_json::json!(over_cap))?.is_err());
+        Ok(())
     }
 }

@@ -39,10 +39,10 @@ use xtoolbox_core::atomic::{
     ensure_dir, read_bounded, remove_dir_best_effort, remove_file_best_effort, write_atomic,
 };
 use xtoolbox_core::manifest::{
-    AssetSpec, Channel, CompatRule, ComponentStatus, MANIFEST_BYTES_MAX, MANIFEST_SCHEMA_VERSION,
-    MINISIG_BYTES_MAX, ManifestComponents, PRODUCTION_MINISIGN_PUBKEY, SignedManifest,
-    ToolboxReleaseEntry, is_allowed_download_url, is_prerelease_version, is_valid_sha256_hex,
-    verify_and_parse_manifest, verify_manifest_signature,
+    AssetSpec, Channel, CompatRule, ComponentAdvisory, ComponentStatus, MANIFEST_BYTES_MAX,
+    MANIFEST_SCHEMA_VERSION, MINISIG_BYTES_MAX, ManifestComponents, PRODUCTION_MINISIGN_PUBKEY,
+    SignedManifest, ToolboxReleaseEntry, is_allowed_download_url, is_prerelease_version,
+    is_valid_sha256_hex, verify_and_parse_manifest, verify_manifest_signature,
 };
 use xtoolbox_core::zsync::{
     ZSYNC_CONTROL_BYTES_MAX, ZSYNC_DEFAULT_BLOCKSIZE, ZsyncBuildOptions, ZsyncControl,
@@ -300,6 +300,9 @@ pub struct ReleaseSpec {
     /// Compatibility matrix rules (`xtool` / `swift` `VersionReq` pairs).
     #[serde(default)]
     pub compat: Vec<CompatRule>,
+    /// Known-bad Component versions published to `xtoolbox` and `xdev`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub advisories: Vec<ComponentAdvisory>,
 }
 
 /// Options for [`run_build_manifest`].
@@ -1171,6 +1174,7 @@ pub fn run_build_manifest(
         },
         components: spec.components,
         compat: spec.compat,
+        advisories: spec.advisories,
     };
     enforce_manifest_policy(&manifest)?;
 
@@ -1903,6 +1907,7 @@ fn build_promoted_manifest(
         xtoolbox: src.xtoolbox,
         components: src.components,
         compat: src.compat,
+        advisories: src.advisories,
     };
     enforce_manifest_policy(&promoted)?;
     Ok(promoted)
@@ -3677,12 +3682,24 @@ mod tests {
             },
             "compat": [
                 { "xtool": "1.22.x", "swift": "6.4.x", "status": "supported" }
-            ]
+            ],
+            "advisories": [{
+                "component": "xtool",
+                "known_bad": "<1.26.0",
+                "min_known_good": "1.26.0",
+                "reason": "known Apple sign-in failure"
+            }]
         })
     }
 
     fn write_fake_binary(path: &Path, body: &[u8]) {
         fs::write(path, body).unwrap();
+    }
+
+    fn manifest_advisories(release_dir: &Path) -> serde_json::Value {
+        let bytes = read_bounded(&release_dir.join("manifest.json"), MANIFEST_BYTES_MAX).unwrap();
+        let mut manifest: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        manifest["advisories"].take()
     }
 
     #[test]
@@ -4336,6 +4353,11 @@ cmp "$8" "$RELEASE_DIR/SHA256SUMS.minisig"
         )
         .unwrap();
         manifest.check_min_version("0.1.0-nightly.1").unwrap();
+        let advisories = manifest_advisories(&out_dir);
+        assert_eq!(advisories[0]["component"], "xtool");
+        assert_eq!(advisories[0]["known_bad"], "<1.26.0");
+        assert_eq!(advisories[0]["min_known_good"], "1.26.0");
+        assert_eq!(advisories[0]["remedy"], "xtoolbox update xtool");
 
         spec["min_version_to_apply"] = serde_json::json!("0.1.0");
         let bad_spec = dir.path().join("bad-nightly-spec.json");
@@ -4963,6 +4985,10 @@ cmp "$8" "$RELEASE_DIR/SHA256SUMS.minisig"
         assert_eq!(promoted.promoted_targets, vec!["linux-x86_64"]);
         assert!(stable_dir.join("stable/latest").is_file());
         assert!(stable_dir.join("xtoolbox-linux-x86_64.tar.gz").is_file());
+        assert_eq!(
+            manifest_advisories(&stable_dir)[0]["min_known_good"],
+            "1.26.0"
+        );
     }
 
     #[test]

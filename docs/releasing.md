@@ -126,6 +126,9 @@ component pins follow the Linux-first Joint v1.0 release):
    - Set `components.swift.version` and `components.swift.assets.<target>.{url,sha256,bytes}`.
    - Update `compat` rows (`SemVer` `VersionReq` rules) to record tested
      `(xtool, swift)` pairs and any known incompatibilities.
+   - Update `advisories` rows when a pinned or older Component version is known
+     to be broken: `known_bad` is a `SemVer` `VersionReq`, `min_known_good` the
+     first fixed version, and `reason` one line shown to users by `xdev`.
    - Set `components.xsim` (`version`, `status: "stable"`, `assets.<target>`, and
      matching `oci` digest/image ID/GPL source pin from `xsim` Stage 4.4) when
      cutting Joint v1.0 releases.
