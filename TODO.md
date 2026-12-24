@@ -61,6 +61,7 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 ### Boot time and simulator recovery
 
 - [ ] Bring cold boot below 30 seconds. Starting a process takes about 0.25 s, and that part is Apple's: its loader uses no prebuilt start data for simulator programs, so the time has to come from starting fewer programs or from more work in parallel
+  - [ ] Try one start-up library instead of five: apps and many iOS services load five small `xsim` libraries (shared memory, surfaces, input, start-up, drawing). An old attempt that joined them was never merged; its gain is not recorded. Measure the time to start one process first. Some services must not get the input library, so that one may have to stay separate
 - [ ] Keep the simulator running when a guest program makes invalid or unsupported kernel calls, or when memory runs short; before, any program could end the whole simulator — **to be reviewed** (darling `fcd696405`)
 - [ ] Show a simulator as shut down when its server dies, and keep the crash report in the session's `dserver.log` — **to be reviewed** (xsim branch `6bb3dd7`)
 - [ ] Keep a simulator running when its display server is slow to answer — **to be reviewed** (xsim branch `53a69d2`)
@@ -88,7 +89,7 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Start simulators on computers without logind: containers, WSL without systemd — **to be reviewed** (xsim `83ef700`; existing runtimes need a refresh). A computer without the libsystemd library is still not supported
 - [ ] Notice a prepared runtime whose files were moved or copied: its shared library cache no longer matches, and simulators silently needed far more memory and time. Boot and `xsim doctor` say so, `xsim setup --refresh-runtimes` repairs it — **to be reviewed** (xsim `66e1306`)
 - [ ] Say when a runtime prepared by an older version has neither a shared library cache nor the builder for one (every runtime installed with preview.3): refresh and `xsim doctor` explain that it must be deleted and added again from the DMG — **to be reviewed** (xsim `699f118`)
-- [ ] Give translated arm64 simulators longer to list the elements on the screen for the first time; the first list missed the 50 s limit in a virtual machine with Docker — **to be reviewed** (xsim `db4d1a8`; the repeat in the virtual machine is still open)
+- [ ] Give translated arm64 simulators longer to list the elements on the screen for the first time; the first list missed the 50 s limit in a virtual machine with Docker — **to be reviewed** (xsim `db4d1a8`). The repeat on a fresh Ubuntu 26.04 with Docker passed all its steps; the Home screen took 291 s there
 - [ ] Let Metal and WebKit issue file tokens inside apps — **to be reviewed** (darling `9989ab065`)
 
 ### Process output and logging
