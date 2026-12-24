@@ -52,9 +52,11 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Measure disk use and boot time for a compressed read-only runtime (EROFS, SquashFS) and for booting from the DMG, against today's 23 GB copy — **to be reviewed**: only SquashFS is measured. With zstd it needs 9.3 GiB, against 23 GB for the copy. Mounted through FUSE, the Home screen did not appear within 120 s in 2 of 2 boots; with the copy it took 44 s and 98 s on the same busy machine. A kernel mount needs root and was not tried. EROFS, Docker, and booting from the DMG are not measured. Recommendation for now: keep the copy and offer to delete the DMG
 - [ ] Run the simulator without Xcode or an Apple ID: first list every file taken from Xcode (host CoreSimulator parts, device profiles, etc.) and what each is used for, then replace each with our own implementation, source it from the runtime DMG, or make it optional with a clear note on what is lost — never copying or hosting Apple files, including device profiles
   - [ ] Show the screen with our own library and display server instead of Xcode's SimFramebuffer. Home screen, Settings, Safari and scrolling work on x86_64; the home screen was ready after 42 s and 43 s, against 38 s and 50 s with Apple's library. Not tried yet for arm64 iOS — **to be reviewed** (xsim `6fb3144`; older runtimes need a refresh)
-  - [ ] Describe the iPhones ourselves, from Apple's published specifications
-  - [ ] Pass on touches, keys and buttons with our own library instead of Xcode's SimulatorHID
-  - [ ] Build the runtime image without the iPhoneSimulator SDK, then drop `Xcode.xip` from the setup of the simulator
+  - [ ] Describe the iPhones ourselves, from published facts. All 11 were booted next to a simulator with Apple's description on x86_64: same home screen, Settings opens, no crashes — **to be reviewed** (xsim `014111d`; older runtimes need a refresh)
+  - [ ] Pass on touches, keys and buttons with our own library instead of Xcode's SimulatorHID. Taps, long press, drag, typing and buttons match Apple's library on x86_64. Pinch and turn now work; with Apple's library the second finger was lost. Not tried yet for arm64 iOS — **to be reviewed** (xsim `5e59bf2`; older runtimes need a refresh)
+  - [ ] Add what our touch library still lacks: the proximity sensor, game controllers, a pencil and a mouse
+  - [ ] Prepare a runtime from the simulator DMG alone, without `Xcode.xip`. Written on the xsim branch `setup-without-xcode`; a real preparation and boot are being tested. It needs a new runtime image
+  - [ ] Build the runtime image without the iPhoneSimulator SDK. Only we need it: the image contains the finished helper, and xtool's SDK is no way out because it is made from `Xcode.xip`
 
 ### Boot time and simulator recovery
 
