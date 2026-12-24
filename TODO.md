@@ -172,6 +172,7 @@ T3 Code keeps the mapping between its threads and leased simulators through the 
 - [ ] Replace the made-up "Mac reference" files in `xsim-simctl/fixtures` with recordings from a real Mac: the lists of devices, runtimes, pairs and apps contain `xsim`'s own paths and sample apps, so their tests mostly compare `xsim` with itself
 - [ ] Check the error code for an unknown device on a Mac: `xsim simctl` returns 164, a recording from a Mac suggests 148
 - [ ] Fix `mac_ref_parity.py --mac-ssh`: it compares `bootstatus` on the Mac with `clone` on `xsim`, and otherwise checks only the keys of one list
+- [ ] Build Bare Expo (C03) for the simulator with `xdev`, run its test suite (about 2,400 tests in the source) on `xsim` and list what fails; later run the same build and Expo's own `simctl` and Maestro script on a Mac
 - [ ] Write the Mac comparison so that it runs unchanged on macOS and Linux with one command: a recorder, about 200 `simctl` calls including wrong input, the framework test app and Safari checks. Finish it and practise on `xsim` before renting a Mac
 - [ ] Run the comparison on a rented Mac (Daytona, one 24-hour period, automated) and save Apple's framework, Safari and `simctl` results per iOS version as test data. Also run `xtoolbox` and `xdev` there. Buying needs the owner's approval; no Apple login or keys on that Mac
 - [ ] Test by hand on a clean Mac at the end (Scaleway): `xtoolbox setup` from nothing, Apple login, interrupted downloads, and how Simulator feels next to `xsim`
