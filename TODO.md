@@ -229,7 +229,7 @@ T3 Code keeps the mapping between its threads and leased simulators through the 
 - [ ] Check Expo error overlays and button taps in the simulator
 - [ ] Retest the Bare Expo Worklets debug crash
 - [ ] Recheck Bare Expo file permissions, uploads, and linking
-- [ ] Optional, after the framework test app: run Bare Expo's own test suite on `xsim` and on a Mac, and compare
+- [ ] After the framework test app: run Bare Expo's own test suite on `xsim` and on a Mac, and compare. A failure on both is not an `xsim` bug
 
 ### App compatibility by framework
 
