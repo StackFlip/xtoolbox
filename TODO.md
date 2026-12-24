@@ -35,7 +35,7 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Integrate Linux onboarding with the latest boot changes — **to be reviewed**
 - [ ] Rebuild the runtime image so Docker can prepare runtimes from the DMG — **to be reviewed**
 - [ ] Retest fresh installs on Docker and Podman after integration — **to be reviewed**
-- [ ] Merge upstream Darling into our fork once cells 2 and 4 are merged (cells 2 and 4 are now merged in darling `f5535e981` and xsim branch `a7d0054`..`2884491`), and before the Preview 4 image; compare the boot, system call and framework checks and the boot time before and after
+- [ ] Merge upstream Darling into our fork once cells 2 and 4 are merged (cells 2 and 4 are now merged in darling `f5535e981` and xsim branch `a7d0054`..`2884491`), and before the Preview 4 image; compare the boot, system call and framework checks and the boot time before and after — **to be reviewed** (darling `422758a0d`). System calls: 0 of 77 fail. Frameworks: 1 of 59 fails (Vision, as before). A boot takes about 2 s longer; the cause is still open. The first merged build ended apps when they scrolled; that is fixed, and the fix is in every image built since
 - [ ] Preview 4: publish the rebuilt runtime image and update its pin
 - [ ] Preview 4: decide whether to trim the compilers in the runtime image (about 480 MB unpacked) or move them to a second image
 - [ ] Verify upgrades and rollback to preview.3 with existing runtimes
@@ -109,13 +109,13 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Play and record sound in apps through the host's audio; before, apps had no audio device — **to be reviewed** (xsim branch `cfb8563`, darling `77448ec39`)
 - [ ] Offer speech voices to apps; before, `AVSpeechSynthesizer` listed none, now it has the 68 of the runtime — **to be reviewed** (xsim branch `e714ecf`)
 - [ ] Fix the app crash when `AVAssetWriter` writes H.264 video — **to be reviewed** (darling `b1a121a49`)
-- [ ] Stop `xsim-serve` from crashing on NVIDIA GPUs when a viewer replaces its H.264 stream. The crash also shuts down the simulator. T3 Code triggers it because it opens the new stream before closing the old one.
+- [ ] Stop `xsim-serve` from crashing on NVIDIA GPUs when a viewer replaces its H.264 stream. The crash also shuts down the simulator. T3 Code triggers it because it opens the new stream before closing the old one — **to be reviewed** (xsim `d2d6250`; survived 40 stream replacements on a real simulator).
   - Cause: `libnvcuvid` starts a background thread for the first NVENC session in the process and passes it that session's pointer. Later sessions only raise a user count. If the first session closes while another is open, the thread reads freed memory. This is inferred from the disassembly and the tests below; NVIDIA has not confirmed it.
   - Evidence: seen with driver 580.178.04 and xsim preview.3, always as a segfault at `libnvcuvid` offset `0x19e01`. `nvenc.rs` and `encode.rs` have not changed between preview.3 and xsim `915076c`.
   - Reproduce without iOS: start `xsim-serve --codec nvenc` with `MALLOC_ARENA_MAX=2` and `MALLOC_MMAP_THRESHOLD_=131072`, as `serve_allocator_env` does for real simulators, and send generated frames to the display socket. Open `/ws?video=h264&fps=60` twice, close the first connection and keep the second. It died within a second in 2 of 2 runs. It survived 14 seconds in 2 of 2 runs each when the second stream closed instead, when the first closed before the second opened, and with `--codec openh264`.
-  - Proposed fix, not tried yet: open one small NVENC session before any stream session and keep it until the process exits, for example owned by `NvencRuntime` in `crates/xsim-serve/src/codec_ffi/nvenc.rs`. The isolated probe runs in another process, so it does not count. If this session cannot open, fall back to the next encoder instead of using NVENC unprotected. Measure its GPU memory, and check behaviour at the driver's limit on concurrent sessions.
+  - Fix: open one small NVENC session before any stream session and keep it until the process exits, for example owned by `NvencRuntime` in `crates/xsim-serve/src/codec_ffi/nvenc.rs`. The isolated probe runs in another process, so it does not count. If this session cannot open, fall back to the next encoder instead of using NVENC unprotected. Measure its GPU memory, and check behaviour at the driver's limit on concurrent sessions.
   - Done when a regression test (skipped without an NVIDIA GPU) covers the failing order for at least 15 seconds, and a real simulator on the default encoder survives repeated stream replacement from T3 Code. Every stream must be closed before the test starts, because a viewer that connected first and stays open hides the bug.
-  - Until then, boot with `XSIM_H264_CODEC=openh264`. It applies to that boot only. In one rough comparison it delivered about a third of the frames and used about twice the CPU.
+  - Older versions: boot with `XSIM_H264_CODEC=openh264`. It applies to that boot only. In one rough comparison it delivered about a third of the frames and used about twice the CPU.
   - Investigation, with the test scripts and disassembly: [PearCode as a T3Code frontend](t3-thread://v2/db40c555-d0fd-4a60-8536-52e62934957b/65f8bfa6-2d6a-48f8-8191-6b7b798354ce). Agents can read it with `t3_thread_read`, thread ID `65f8bfa6-2d6a-48f8-8191-6b7b798354ce`.
 
 ### Virtual hardware and sensors
@@ -135,12 +135,12 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 
 ### Simlock compatibility
 
-- [ ] Add an opt-in Simlock-compatible gateway to xsim's Rust server so stock T3 Code can use xsim without the PearCode fork or a separate gateway process.
+- [ ] Add an opt-in Simlock-compatible gateway to xsim's Rust server so stock T3 Code can use xsim without the PearCode fork or a separate gateway process — **to be reviewed** (xsim `2737d7f`). It is one `xsim gateway` command for the whole computer, because T3 Code treats a gateway as a pool of devices. T3 Code's own device host code lists, opens, streams and releases a simulator through it. A lease does not lock out direct xsim and MCP clients yet. Not tested yet: the T3 Code windows on desktop and Mobile, and a lease that expires by time.
   - Support authenticated discovery, exclusive device leases, renewal, expiry and release. Preserve existing simulators and their data when a lease ends.
   - Verify H.264 video, touch input, agent screenshots and taps on the same live simulator from T3 Code desktop and Mobile using T3's pinned `agent-device` client.
   - Let users keep a separate Simlock pool alongside xsim. Give each source its own label, endpoint and credentials. Test identical model names, concurrent sessions and independent disconnects without changing existing Simlock settings.
   - Coordinate ownership with direct xsim and MCP clients so a second controller cannot take over a leased simulator. Use the PearCode Frontend gateway prototype as a protocol reference.
-- [ ] Support the remaining `agent-device` commands through the Simlock-compatible gateway. The prototype handles session `open` and `close`, `screenshot`, and coordinate `press` only.
+- [ ] Support the remaining `agent-device` commands through the Simlock-compatible gateway — **to be reviewed** (xsim `2737d7f`, `d8423c0`, `ee7f9d1`). Still refused with a clear error: `alert`, `install`, `gesture`, `devices`, `diff snapshot`, `settings`, `logs`, `push` and `verify`.
   - Match the PearCode fork first: `apps`, `open <app>`, `snapshot -i` with `@eN` refs, `press` on a ref, `fill`, `type`, `home`, `lock-screen`, `app-switcher`, `orientation`, `clipboard`, and `shake`.
   - Then cover what the client's own agent guide relies on: selectors, `--settle`, `scroll`, `swipe`, `longpress`, `back`, `find`, `wait`, `alert`, `keyboard`, and `install`.
   - Return a clear unsupported-command error for everything else. Test each command with T3's pinned `agent-device` client against a live simulator, including stale refs and expired leases.
