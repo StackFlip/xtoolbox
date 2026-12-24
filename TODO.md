@@ -61,6 +61,7 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 
 ### Boot time and simulator recovery
 
+- [ ] Do not lose the folder `lsd` (iOS's list of apps) waits for at the first start of a new device. Two iOS services share one work folder and one empties it as it starts, so `lsd` sometimes crashed and was started again (1 of about 60 starts). Starting the second service on demand separates the two steps by about half a second — **to be reviewed** (xsim `81f032f`)
 - [ ] Bring cold boot below 30 seconds. Starting a process takes about 0.25 s, and that part is Apple's: its loader uses no prebuilt start data for simulator programs, so the time has to come from starting fewer programs or from more work in parallel
   - [ ] Try one start-up library instead of five: apps and many iOS services load five small `xsim` libraries (shared memory, surfaces, input, start-up, drawing). An old attempt that joined them was never merged; its gain is not recorded. Measure the time to start one process first. Some services must not get the input library, so that one may have to stay separate
   - [ ] Let the workers of Darling's server sleep at once instead of first waiting 5 µs for the next request. In four boots the wait did not make the start faster, and the server used about 2 s less CPU time without it — **to be reviewed** (darling `d54f66291`, darlingserver `066e41e`). The finished image reaches the Home screen as fast as the one before, uses 1.4 s less server CPU time per boot, and 0 of 77 system call checks fail
@@ -113,6 +114,7 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Report file and socket events to every part of a program that watches the same file; before, the second watch was refused or silenced the first — **to be reviewed** (darling `d067a4a8a`)
 - [ ] Use far fewer of the computer's file watches (`inotify` instances). One simulator used about 460, two reached the limit of 1024 on the test machine and broke file watching in other programs. Now it is about 180 — **to be reviewed** (darling `d067a4a8a`)
 - [ ] Bring the file watches of a simulator well below 128, the default limit of Linux: let `darlingserver` hold one instance for all processes. 141 of the 177 left watch only the file for simulated memory warnings. Until then, let `xsim doctor` report a low `fs.inotify.max_user_instances`
+- [ ] Let `xsim doctor` report when the file watches of the account are used up (`fs.inotify.max_user_watches`). On 24 Dec `watchman` held 65,004 of 65,536; Podman, systemd and one of our tests were refused
 - [ ] Let `darling shell` start for users other than root in images without zsh — **to be reviewed** (darling `747f2a16f`)
 
 ### Networking and background services
