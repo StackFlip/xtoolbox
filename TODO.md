@@ -24,6 +24,14 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Verify distribution signing with a real App Store build
 - [ ] Support App Store uploads without a `.p8` key
 
+### Branches and releases
+
+- [ ] After Preview 4 is released: work on `develop` in xtoolbox, xsim and xdev, and let `main` hold released versions only, developer previews included
+  - Create `develop` from `main` right after the Preview 4 tag, and keep `main` as the default branch on GitHub, so that visitors see the released README
+  - Run CI on both branches. The site and the signed component updates keep publishing from `main`, so unreleased work no longer reaches them
+  - Release by merging `develop` into `main` and tagging there. Then merge `main` back into `develop`, also after a component update that was merged into `main`; otherwise the release notes of the next version start from the wrong tag
+  - Update the commit rules in each `CLAUDE.md` and the release guides
+
 ### Crash reports and privacy
 
 - [ ] Resolve crash reports to source lines with `.dSYM` and DWARF — **to be reviewed** (`8478bda`, `28f0264`)
