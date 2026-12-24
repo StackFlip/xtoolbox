@@ -49,8 +49,8 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Preview 4: decide how the images of all four cells are published. `pins/oci.toml` holds one pin, for x86_64 iOS on x86_64 Linux
 - [ ] Build the images of all four cells with one command — **to be reviewed** (xsim `3d524bd`)
 - [ ] Preview 4: decide whether to trim the compilers in the runtime image (about 480 MB unpacked) or move them to a second image
-- [ ] Verify upgrades and rollback to preview.3 with existing runtimes. Tested on 24 Dec with Podman: the runtime, devices, an installed app and its files survive the update, `xsim setup --refresh-runtimes`, going back to preview.3 and updating again. Before the fix, no existing Podman device started after an update — **to be reviewed** (xsim `84f0ac4`)
-  - Repeat with Docker and with the published Preview 4 packages
+- [ ] Verify upgrades and rollback to preview.3 with existing runtimes. Tested on 24 Dec with Podman and Docker: the runtime, devices, an installed app and its files survive the update, `xsim setup --refresh-runtimes`, going back to preview.3 and updating again. Before the fix, no existing Podman device started after an update — **to be reviewed** (xsim `84f0ac4`)
+  - Repeat with the final Preview 4 packages
   - Tell people in the release notes to run `xsim setup --refresh-runtimes`. It took 4 minutes here, and starts are much faster afterwards
 
 ### Runtime preparation, updates and disk space
