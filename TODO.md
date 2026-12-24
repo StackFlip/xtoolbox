@@ -80,6 +80,7 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Boot on Docker for users whose ID is not 1000, as on GitHub's runners (1001) — **to be reviewed** (xsim `f7a2c65`; needs a rebuilt image). Tried as user 1001: Home screen in 41 s, 0 of 77 system call checks fail, and install, shutdown and delete work
 - [ ] Draw on computers that can neither use a GPU nor export dma-bufs, such as containers and probably GitHub's runners; the screen stayed blank — **to be reviewed** (xsim `08c364f`)
 - [ ] Start simulators on computers without logind: containers, WSL without systemd — **to be reviewed** (xsim `83ef700`; existing runtimes need a refresh). A computer without the libsystemd library is still not supported
+- [ ] Notice a prepared runtime whose files were moved or copied: its shared library cache no longer matches, and simulators silently needed far more memory and time. Boot and `xsim doctor` say so, `xsim setup --refresh-runtimes` repairs it — **to be reviewed** (xsim `66e1306`)
 - [ ] Let Metal and WebKit issue file tokens inside apps — **to be reviewed** (darling `9989ab065`)
 
 ### Process output and logging
@@ -175,7 +176,7 @@ T3 Code keeps the mapping between its threads and leased simulators through the 
 - [ ] Boot iOS 27 on native ARM64 Linux
 - [ ] Build the runtime image for ARM64 Linux on an x86_64 machine, and prepare and boot arm64 iOS 26.5 with it (Cell 3): starts SpringBoard and backboardd in an emulated ARM64 machine; the Home screen and real ARM64 hardware remain open — **to be reviewed** (darling `4a5db45b9`, xsim branch `955cecc`, `a51ce41`)
 - [ ] Boot iOS 27 on x86_64 Linux (single arm64 programs and `launchd_sim` with 4 daemons start; full boot still open)
-- [ ] Boot arm64 iOS 26.5 on x86_64 Linux via Dynarmic (Cell 4): reaches Home Screen and renders Settings, Safari, and Maps; experimental (needs ~24 GiB host RAM, slow, app install untested) — **to be reviewed** (darling `f5535e981`, xsim branch `a7d0054`, `64af5d6`, `348727c`, `839c688`, `ff35893`, `2884491`)
+- [ ] Boot arm64 iOS 26.5 on x86_64 Linux via Dynarmic (Cell 4): reaches Home Screen and renders Settings, Safari, and Maps; experimental (needs ~24 GiB host RAM; first frame 32 s, an app draws after 32-39 s, peak 7.8 GB; app install untested) — **to be reviewed** (darling `f5535e981`, xsim branch `a7d0054`, `64af5d6`, `348727c`, `839c688`, `ff35893`, `2884491`, `6176c61`)
 - [ ] Unblock x86_64 runtimes on Ubuntu and Fedora ARM64 (Cell 2): native ARM64 `darlingserver` + FEXCore linked into `mldr` passes 9/9 test programs and draws SpringBoard/PosterBoard 1170x2532 frames under QEMU TCG; Home Screen, apps, and real ARM64 hardware remain open — **to be reviewed** (darling `f5535e981`, xsim branch `839c688`)
 - [ ] Verify app launches on real ARM64 hardware
 
