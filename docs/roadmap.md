@@ -230,6 +230,31 @@ Items explicitly deferred until after v1.0 ships:
 
 ---
 
+## Long-term idea for v2 or later — Windows with a managed WSL2 distribution
+
+**Revisit no earlier than v2 planning.** No Windows release is scheduled.
+This idea is outside the post-v1 backlog and requires no changes to the
+current Linux, macOS or WSL2 work.
+
+A future Windows CLI or desktop app could install and manage a dedicated
+[WSL2 distribution](https://learn.microsoft.com/en-us/windows/wsl/build-custom-distro),
+as [Docker Desktop does](https://docs.docker.com/desktop/features/wsl/).
+Developers could work entirely from PowerShell or the desktop app without
+opening a Linux shell or configuring their own distribution. Enabling WSL2
+may still require administrator approval and a restart.
+
+The Linux Toolbox and its Components could run inside that distribution.
+The existing CLI and Simctl Interface let us defer Windows integration until
+there is demand. Apple Artifacts would still come from the user or directly
+from Apple.
+
+If revisited, first verify simulator boot, graphics and input on the standard
+WSL2 kernel, then measure build performance for projects stored on Windows.
+A custom distribution controls the Linux userspace while [WSL2 kernel settings
+apply across distributions](https://learn.microsoft.com/en-us/windows/wsl/wsl-config).
+
+---
+
 ## Current Verification Baseline
 
 On Linux, `just check` passed **765 offline and loopback tests** across the
