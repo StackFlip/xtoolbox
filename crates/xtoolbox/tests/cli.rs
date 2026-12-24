@@ -2,6 +2,7 @@
 
 #[cfg(test)]
 mod cli_tests {
+    use std::collections::BTreeSet;
     use std::fs;
     use std::io::{BufRead, BufReader, Cursor, Write};
     use std::net::TcpListener;
@@ -187,6 +188,38 @@ mod cli_tests {
         assert!(help_text.contains("status"));
         assert!(help_text.contains("rollback"));
         assert_eq!(help.stderr, [] as [u8; 0]);
+    }
+
+    #[test]
+    fn every_listed_command_explains_itself() {
+        let dir = TempDir::new().unwrap();
+        let help = run_cli(dir.path(), &["--help"]);
+        let help = String::from_utf8(help.stdout).unwrap();
+        let commands: BTreeSet<&str> = help
+            .lines()
+            .skip_while(|line| *line != "MANAGEMENT COMMANDS:")
+            .skip(1)
+            .take_while(|line| !line.is_empty())
+            .filter(|line| !line.starts_with("     "))
+            .filter_map(|line| line.split_whitespace().next())
+            .collect();
+        assert!(commands.len() > 20, "{commands:?}");
+        for command in commands {
+            let shown = run_cli(dir.path(), &[command, "--help"]);
+            assert!(shown.status.success(), "{command}");
+            // `mcp` keeps its standard output for the protocol.
+            let text = [shown.stdout, shown.stderr].concat();
+            let text = String::from_utf8(text).unwrap().to_lowercase();
+            assert!(text.contains("usage"), "{command}: {text}");
+            assert!(
+                text.contains(&format!("xtoolbox {command}")),
+                "{command}: {text}"
+            );
+        }
+        // Help wins over the work that other options ask for.
+        let shown = run_cli(dir.path(), &["setup", "--install", "-h"]);
+        assert!(shown.status.success());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]

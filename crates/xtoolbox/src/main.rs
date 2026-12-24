@@ -129,8 +129,57 @@ fn handle_stateless_toolbox_flags(args: &[String], stdout: &mut dyn Write) -> Op
             write_line(stdout, format_args!("{PRODUCT_NAME} {TOOLBOX_VERSION}"));
             Some(ExitCode::SUCCESS)
         }
-        _ => None,
+        Some(subcommand) => {
+            let asked = args
+                .iter()
+                .skip(1)
+                .any(|arg| arg == "-h" || arg == "--help");
+            let help = subcommand_help(subcommand).filter(|_| asked)?;
+            write_line(stdout, format_args!("{help}"));
+            Some(ExitCode::SUCCESS)
+        }
     }
+}
+
+/// Commands whose only help is their entry in [`help_text`]. The others print more themselves.
+const LISTED_HELP: [&str; 16] = [
+    "completions",
+    "disk",
+    "doctor",
+    "env",
+    "implode",
+    "install",
+    "pin",
+    "rollback",
+    "run",
+    "serve",
+    "setup",
+    "status",
+    "uninstall",
+    "unpin",
+    "update",
+    "which",
+];
+
+/// Usage and description of one command, taken from the full help.
+fn subcommand_help(subcommand: &str) -> Option<String> {
+    if !LISTED_HELP.contains(&subcommand) {
+        return None;
+    }
+    let name = if subcommand == "implode" {
+        "uninstall"
+    } else {
+        subcommand
+    };
+    let help = help_text();
+    let (usage, description) = help
+        .lines()
+        .filter_map(|line| line.trim_start().split_once("  "))
+        .find(|(usage, _)| usage.split(' ').next() == Some(name))?;
+    Some(format!(
+        "{}\n\nUsage: {PRODUCT_NAME} {usage}",
+        description.trim_start()
+    ))
 }
 
 fn subcommand_uses_cwd(subcommand: &str) -> bool {
