@@ -51,6 +51,10 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Offer the runtime refresh in the desktop app after an `xsim` update; today `xsim setup --pull` and `xsim doctor` name the command
 - [ ] Measure disk use and boot time for a compressed read-only runtime (EROFS, SquashFS) and for booting from the DMG, against today's 23 GB copy — **to be reviewed**: only SquashFS is measured. With zstd it needs 9.3 GiB, against 23 GB for the copy. Mounted through FUSE, the Home screen did not appear within 120 s in 2 of 2 boots; with the copy it took 44 s and 98 s on the same busy machine. A kernel mount needs root and was not tried. EROFS, Docker, and booting from the DMG are not measured. Recommendation for now: keep the copy and offer to delete the DMG
 - [ ] Run the simulator without Xcode or an Apple ID: first list every file taken from Xcode (host CoreSimulator parts, device profiles, etc.) and what each is used for, then replace each with our own implementation, source it from the runtime DMG, or make it optional with a clear note on what is lost — never copying or hosting Apple files, including device profiles
+  - [ ] Show the screen with our own library and display server instead of Xcode's SimFramebuffer. Home screen, Settings, Safari and scrolling work on x86_64; the home screen was ready after 42 s and 43 s, against 38 s and 50 s with Apple's library. Not tried yet for arm64 iOS — **to be reviewed** (xsim `6fb3144`; older runtimes need a refresh)
+  - [ ] Describe the iPhones ourselves, from Apple's published specifications
+  - [ ] Pass on touches, keys and buttons with our own library instead of Xcode's SimulatorHID
+  - [ ] Build the runtime image without the iPhoneSimulator SDK, then drop `Xcode.xip` from the setup of the simulator
 
 ### Boot time and simulator recovery
 
@@ -82,6 +86,7 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Start simulators on computers without logind: containers, WSL without systemd — **to be reviewed** (xsim `83ef700`; existing runtimes need a refresh). A computer without the libsystemd library is still not supported
 - [ ] Notice a prepared runtime whose files were moved or copied: its shared library cache no longer matches, and simulators silently needed far more memory and time. Boot and `xsim doctor` say so, `xsim setup --refresh-runtimes` repairs it — **to be reviewed** (xsim `66e1306`)
 - [ ] Say when a runtime prepared by an older version has neither a shared library cache nor the builder for one (every runtime installed with preview.3): refresh and `xsim doctor` explain that it must be deleted and added again from the DMG — **to be reviewed** (xsim `699f118`)
+- [ ] Give translated arm64 simulators longer to list the elements on the screen for the first time; the first list missed the 50 s limit in a virtual machine with Docker — **to be reviewed** (xsim `db4d1a8`; the repeat in the virtual machine is still open)
 - [ ] Let Metal and WebKit issue file tokens inside apps — **to be reviewed** (darling `9989ab065`)
 
 ### Process output and logging
