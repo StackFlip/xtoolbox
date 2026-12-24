@@ -218,6 +218,9 @@ T3 Code keeps the mapping between its threads and leased simulators through the 
 
 - [ ] Test AMD and Intel GPUs on real hardware
 - [ ] Compare WSL2 graphics performance with and without GPU acceleration
+- [ ] Low priority: evaluate Google's VROOOM, a software Vulkan driver in Rust, as a selectable alternative to Mesa's lavapipe for CI and computers without a GPU
+  - Confirm its license, the Vulkan version and extensions our renderer needs, and support for x86_64 and ARM64
+  - Compare boot time, frame rate, memory use and image size with lavapipe
 - [ ] Check Calendar icon flicker when swiping between Home screens
 - [ ] Retest Maps globe tiles and widgets after a device reset
 
