@@ -274,6 +274,10 @@ XTOOLBOX_SKIP_SETUP=1 \
    which locks the `xtoolbox-core` path dependency), and verify cleanly with
    `just check` and `--locked`.
 2. `.github/workflows/release.yml` runs six jobs:
+   - Release notes: on a tag push, `prepare` also runs `scripts/release_notes.py`. The
+     notes start with the section of the version in [CHANGELOG.md](../CHANGELOG.md) and
+     list all commits since the previous tag below it. Without that section the release
+     stops before anything is built. Preview them with `just release-notes <version>`.
    - `prepare` (`contents: read`): resolves and validates strict SemVer 2.0.0
      `version` (defaulting an empty `workflow_dispatch` version to
      `Cargo.toml`'s `[workspace.package].version`), `channel`, and `spec_path`

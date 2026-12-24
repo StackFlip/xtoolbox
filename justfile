@@ -51,13 +51,19 @@ actions-check:
 worker-check:
     node --test infra/cloudflare-worker/test/*.test.mjs
 
-# Verify POSIX shell scripts and lint-suppression hygiene
+# Verify the changelog, POSIX shell scripts and lint-suppression hygiene
 scripts-check:
+    python3 -B scripts/release_notes.py
+    python3 -B scripts/test_release_notes.py
     sh -n install.sh
     sh -n scripts/build-release.sh
     sh -n scripts/build-desktop-release.sh
     sh -n spikes/macos-setup-spike/probe.sh
     ! grep -rn '#\[allow(' crates/ apps/xtoolbox-app/src/ apps/xtoolbox-apple-auth/src/ spikes/asc-upload-spike/src/ tools/xtoolbox-release/src/
+
+# Print the GitHub release notes that a version would get
+release-notes version:
+    python3 -B scripts/release_notes.py {{version}}
 
 # Run full offline verification suite
 check: rust-check tools-check spike-check app-check apple-auth-check actions-check worker-check scripts-check
