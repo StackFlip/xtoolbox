@@ -62,6 +62,7 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 
 - [ ] Bring cold boot below 30 seconds. Starting a process takes about 0.25 s, and that part is Apple's: its loader uses no prebuilt start data for simulator programs, so the time has to come from starting fewer programs or from more work in parallel
   - [ ] Try one start-up library instead of five: apps and many iOS services load five small `xsim` libraries (shared memory, surfaces, input, start-up, drawing). An old attempt that joined them was never merged; its gain is not recorded. Measure the time to start one process first. Some services must not get the input library, so that one may have to stay separate
+  - [ ] Decide whether Darling's server should still wait 5 µs for the next request before a worker sleeps (`DSERVER_WORKER_SPIN`). Without the wait, boots were not clearly slower or faster. Compare CPU time and boot time with 0 and 5 µs, during a boot and while scrolling, and remove the wait if it does not help
 - [ ] Keep the simulator running when a guest program makes invalid or unsupported kernel calls, or when memory runs short; before, any program could end the whole simulator — **to be reviewed** (darling `fcd696405`)
 - [ ] Show a simulator as shut down when its server dies, and keep the crash report in the session's `dserver.log` — **to be reviewed** (xsim branch `6bb3dd7`)
 - [ ] Keep a simulator running when its display server is slow to answer — **to be reviewed** (xsim branch `53a69d2`)
