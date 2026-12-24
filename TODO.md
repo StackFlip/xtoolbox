@@ -169,7 +169,12 @@ T3 Code keeps the mapping between its threads and leased simulators through the 
 - [ ] Add our own Metal checks to the framework tests: reflection, mipmaps, multisampling, tile shaders and texture copies
 - [ ] Test HEVC playback: decode a short clip through AVFoundation and VideoToolbox and check the frames
 - [ ] Build a clean-room framework test suite using a two-agent split (one agent writes plain behavioral checklists with zero code; a second agent implements our own tests from those checklists and Apple's documentation), starting with the frameworks used by the 72-app checklist
-- [ ] Capture Apple's ground-truth framework and `simctl` parity outputs per iOS version on a rented Mac once the first batch of clean-room parity tests is ready
+- [ ] Replace the made-up "Mac reference" files in `xsim-simctl/fixtures` with recordings from a real Mac: the lists of devices, runtimes, pairs and apps contain `xsim`'s own paths and sample apps, so their tests mostly compare `xsim` with itself
+- [ ] Check the error code for an unknown device on a Mac: `xsim simctl` returns 164, a recording from a Mac suggests 148
+- [ ] Fix `mac_ref_parity.py --mac-ssh`: it compares `bootstatus` on the Mac with `clone` on `xsim`, and otherwise checks only the keys of one list
+- [ ] Write the Mac comparison so that it runs unchanged on macOS and Linux with one command: a recorder, about 200 `simctl` calls including wrong input, the framework test app and Safari checks. Finish it and practise on `xsim` before renting a Mac
+- [ ] Run the comparison on a rented Mac (Daytona, one 24-hour period, automated) and save Apple's framework, Safari and `simctl` results per iOS version as test data. Also run `xtoolbox` and `xdev` there. Buying needs the owner's approval; no Apple login or keys on that Mac
+- [ ] Test by hand on a clean Mac at the end (Scaleway): `xtoolbox setup` from nothing, Apple login, interrupted downloads, and how Simulator feels next to `xsim`
 - [ ] Drop-in `xcrun simctl` parity proved against a Mac: add a general Linux `xcrun` shim (outside `xdev`'s build folder) and implement the 9 missing `simctl` verbs (`rename`, `upgrade`, `diagnose`, `appinfo`, `monitor`, `icloud_sync`, `logverbose`, `install_app_data`, `darwinup`, alongside `simctl launch --wait-for-debugger`); done when ~200 `xcrun simctl` calls match the rented Mac's exit codes and JSON shape at >= 95% (differences documented) and unmodified Expo, Maestro, and T3 Code flows pass
 
 ### CPU architectures and iOS versions
