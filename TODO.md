@@ -81,6 +81,7 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Draw on computers that can neither use a GPU nor export dma-bufs, such as containers and probably GitHub's runners; the screen stayed blank — **to be reviewed** (xsim `08c364f`)
 - [ ] Start simulators on computers without logind: containers, WSL without systemd — **to be reviewed** (xsim `83ef700`; existing runtimes need a refresh). A computer without the libsystemd library is still not supported
 - [ ] Notice a prepared runtime whose files were moved or copied: its shared library cache no longer matches, and simulators silently needed far more memory and time. Boot and `xsim doctor` say so, `xsim setup --refresh-runtimes` repairs it — **to be reviewed** (xsim `66e1306`)
+- [ ] Say when a runtime prepared by an older version has neither a shared library cache nor the builder for one (every runtime installed with preview.3): refresh and `xsim doctor` explain that it must be deleted and added again from the DMG — **to be reviewed** (xsim `699f118`)
 - [ ] Let Metal and WebKit issue file tokens inside apps — **to be reviewed** (darling `9989ab065`)
 
 ### Process output and logging
