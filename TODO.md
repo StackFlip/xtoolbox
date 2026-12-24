@@ -37,6 +37,8 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Retest fresh installs on Docker and Podman after integration — **to be reviewed**
 - [ ] Merge upstream Darling into our fork once cells 2 and 4 are merged (cells 2 and 4 are now merged in darling `f5535e981` and xsim branch `a7d0054`..`2884491`), and before the Preview 4 image; compare the boot, system call and framework checks and the boot time before and after — **to be reviewed** (darling `422758a0d`). System calls: 0 of 77 fail. Frameworks: 1 of 59 fails (Vision, as before). A boot takes about 2 s longer; the cause is still open. The first merged build ended apps when they scrolled; that is fixed, and the fix is in every image built since
 - [ ] Preview 4: publish the rebuilt runtime image and update its pin
+- [ ] Preview 4: decide how the images of all four cells are published. `pins/oci.toml` holds one pin, for x86_64 iOS on x86_64 Linux
+- [ ] Build the images of all four cells with one command — **to be reviewed** (xsim `3d524bd`)
 - [ ] Preview 4: decide whether to trim the compilers in the runtime image (about 480 MB unpacked) or move them to a second image
 - [ ] Verify upgrades and rollback to preview.3 with existing runtimes
 
@@ -75,7 +77,9 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Isolate apps by default, on Podman and Docker: a hostile test app must fail to read the user's home folder, reach a service on the host's loopback, see another device's processes, and write outside its own data. Keep a simple, documented way to allow a port (Expo needs one), and check Expo, debugging and the viewer afterwards — **to be reviewed** (xsim branch `0880dd1`, `44e06c8`; zero escapes on Podman and Docker, `XSIM_ALLOW_HOST_PORTS` forwards only allowed ports, DNS/debugserver/screenshots verified; Darling `Mode::Root` startup still needs container `SYS_ADMIN`/`SYS_PTRACE` and Docker `apparmor=unconfined` until upstream Darling's rootless/nonroot server is merged, after which guest apps already run as UID 1000 with `CapEff=0`)
 - [ ] Reach an allowed port such as Expo's also through the computer's own network address under Podman — **to be reviewed** (xsim branch `a722095`)
 - [ ] Boot on Podman for users whose ID is not 1000 — **to be reviewed** (xsim branch `ad111a5`; not yet tried as another user)
-- [ ] Boot on Docker for users whose ID is not 1000, as on GitHub's runners (1001); the image's launcher accepts only 1000
+- [ ] Boot on Docker for users whose ID is not 1000, as on GitHub's runners (1001) — **to be reviewed** (xsim `f7a2c65`; needs a rebuilt image). Tried as user 1001: Home screen in 41 s, 0 of 77 system call checks fail, and install, shutdown and delete work
+- [ ] Draw on computers that can neither use a GPU nor export dma-bufs, such as containers and probably GitHub's runners; the screen stayed blank — **to be reviewed** (xsim `08c364f`)
+- [ ] Start simulators on computers without logind: containers, WSL without systemd — **to be reviewed** (xsim `83ef700`; existing runtimes need a refresh). A computer without the libsystemd library is still not supported
 - [ ] Let Metal and WebKit issue file tokens inside apps — **to be reviewed** (darling `9989ab065`)
 
 ### Process output and logging
@@ -140,7 +144,7 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
   - Verify H.264 video, touch input, agent screenshots and taps on the same live simulator from T3 Code desktop and Mobile using T3's pinned `agent-device` client.
   - Let users keep a separate Simlock pool alongside xsim. Give each source its own label, endpoint and credentials. Test identical model names, concurrent sessions and independent disconnects without changing existing Simlock settings.
   - Coordinate ownership with direct xsim and MCP clients so a second controller cannot take over a leased simulator. Use the PearCode Frontend gateway prototype as a protocol reference.
-- [ ] Support the remaining `agent-device` commands through the Simlock-compatible gateway — **to be reviewed** (xsim `2737d7f`, `d8423c0`, `ee7f9d1`). Still refused with a clear error: `alert`, `install`, `gesture`, `devices`, `diff snapshot`, `settings`, `logs`, `push` and `verify`.
+- [ ] Support the remaining `agent-device` commands through the Simlock-compatible gateway — **to be reviewed** (xsim `2737d7f`, `d8423c0`, `ee7f9d1`). System alerts are visible to agents and can be answered (xsim `a7bd3e0`, `375f478`; existing runtimes need a refresh). Still refused with a clear error: `install`, `gesture`, `devices`, `diff snapshot`, `settings`, `logs`, `push` and `verify`.
   - Match the PearCode fork first: `apps`, `open <app>`, `snapshot -i` with `@eN` refs, `press` on a ref, `fill`, `type`, `home`, `lock-screen`, `app-switcher`, `orientation`, `clipboard`, and `shake`.
   - Then cover what the client's own agent guide relies on: selectors, `--settle`, `scroll`, `swipe`, `longpress`, `back`, `find`, `wait`, `alert`, `keyboard`, and `install`.
   - Return a clear unsupported-command error for everything else. Test each command with T3's pinned `agent-device` client against a live simulator, including stale refs and expired leases.
