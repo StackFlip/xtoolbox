@@ -913,6 +913,81 @@ mod stage4_cli_tests {
         )));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cli_stage4_xcrun_shim_runs_simctl_and_tools_on_path() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("xtoolbox_home");
+        let paths = resolve_home_paths(&home);
+        stage_real_xtoolbox(&paths, "0.1.0-dev");
+        seed_tool_script(
+            &paths,
+            ComponentId::Xsim,
+            "0.1.0-dev",
+            "bin/xsim",
+            "#!/bin/sh\necho \"xsim:$*\"\nexit 149\n",
+            true,
+        );
+        ComponentStore::new(&paths).sync_shims(true).unwrap();
+        let tools = dir.path().join("tools");
+        fs::create_dir_all(&tools).unwrap();
+        let other = tools.join("othertool");
+        fs::write(&other, "#!/bin/sh\necho \"other:$*\"\n").unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).unwrap();
+        let xcrun = |args: &[&str]| {
+            let out = Command::new(paths.shim_path("xcrun"))
+                .env("HOME", dir.path())
+                .env("XTOOLBOX_HOME", &home)
+                .env(
+                    "PATH",
+                    format!("{}:{}", paths.bin_dir().display(), tools.display()),
+                )
+                .args(args)
+                .output()
+                .unwrap();
+            let text = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
+            (
+                out.status.code().unwrap(),
+                text(out.stdout),
+                text(out.stderr),
+            )
+        };
+        // The answer and the exit status of `simctl` come through unchanged.
+        let boot = xcrun(&["--sdk", "iphonesimulator", "simctl", "boot", "--fresh", "X"]);
+        assert_eq!(
+            boot,
+            (
+                149,
+                "xsim:simctl boot --fresh X\n".to_owned(),
+                String::new()
+            )
+        );
+        assert_eq!(
+            xcrun(&["othertool", "-h"]),
+            (0, "other:-h\n".to_owned(), String::new())
+        );
+        let found = |path: &Path| (0, format!("{}\n", path.display()), String::new());
+        assert_eq!(
+            xcrun(&["--find", "simctl"]),
+            found(&paths.shim_path("simctl"))
+        );
+        assert_eq!(xcrun(&["-f", "othertool"]), found(&other));
+
+        for args in [&["altool"][..], &["--find", "altool"]] {
+            let (code, stdout, stderr) = xcrun(args);
+            assert_eq!((code, stdout.as_str()), (72, ""));
+            assert!(
+                stderr.contains("unable to find utility \"altool\""),
+                "{stderr}"
+            );
+        }
+        for args in [&["--show-sdk-path"][..], &["--sdk"], &["--bogus"]] {
+            let (code, stdout, stderr) = xcrun(args);
+            assert_eq!((code, stdout.as_str()), (1, ""), "{args:?}");
+            assert!(stderr.starts_with("xcrun: error: "), "{stderr}");
+        }
+    }
+
     #[cfg(unix)]
     fn assert_bare_shim_bypass(root: &Path, home: &Path, fake_home: &Path, paths: &ToolboxPaths) {
         let missing_bypass = Command::new(paths.shim_path("xdev"))

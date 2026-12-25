@@ -498,7 +498,7 @@ impl<'a> ComponentStore<'a> {
     /// Synchronizes `DATA/bin` symlinks according to `policy` while guarding unmanaged files.
     ///
     /// Always creates `xtoolbox` pointing to `../current/bin/xtoolbox`. Creates `xdev`, `xsim`,
-    /// and bare tool symlinks (`xtool`, `swift`, `simctl`) when enabled by `policy`, or removes
+    /// and bare tool symlinks (`xtool`, `swift`, `simctl`, `xcrun`) when enabled by `policy`, or removes
     /// stale managed symlinks when disabled. Never overwrites non-symlink files or external links.
     ///
     /// # Errors
@@ -518,6 +518,10 @@ impl<'a> ComponentStore<'a> {
         sync_optional_shim(&self.paths.shim_path("xsim"), "xsim", policy.xsim)?;
         for name in ["xtool", "swift", "simctl"] {
             sync_optional_shim(&self.paths.shim_path(name), name, policy.bare)?;
+        }
+        // On macOS `xcrun` is Apple's own.
+        if cfg!(not(target_os = "macos")) {
+            sync_optional_shim(&self.paths.shim_path("xcrun"), "xcrun", policy.bare)?;
         }
         Ok(())
     }
@@ -889,6 +893,10 @@ mod tests {
         assert!(paths.shim_path("xtool").is_symlink());
         assert!(paths.shim_path("swift").is_symlink());
         assert!(paths.shim_path("simctl").is_symlink());
+        assert_eq!(
+            paths.shim_path("xcrun").is_symlink(),
+            cfg!(not(target_os = "macos"))
+        );
 
         store.sync_shims(false).unwrap();
         assert!(paths.shim_path("xtoolbox").is_symlink());
@@ -897,6 +905,7 @@ mod tests {
         assert!(!paths.shim_path("xtool").exists());
         assert!(!paths.shim_path("swift").exists());
         assert!(!paths.shim_path("simctl").exists());
+        assert!(!paths.shim_path("xcrun").exists());
     }
 
     #[cfg(unix)]

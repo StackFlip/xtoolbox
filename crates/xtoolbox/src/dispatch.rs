@@ -22,10 +22,18 @@ use xtoolbox_core::xsim::{
 };
 use xtoolbox_core::{CoreError, PRODUCT_NAME};
 
+#[cfg(not(target_os = "macos"))]
+use xtoolbox_core::xcrun::{EXIT_TOOL_NOT_FOUND, XcrunRequest, parse_xcrun_args};
+
 use crate::write_line;
 
 /// Non-zero exit code used when a tool is unavailable or fails pre-flight lookup.
 pub const EXIT_UNAVAILABLE: u8 = 2;
+
+#[cfg(not(target_os = "macos"))]
+const XCRUN_USAGE: &str = "Usage: xcrun [--find] <tool name> [arguments]
+Runs simctl and swift through xtoolbox, and any other tool from PATH.
+The options --sdk, --toolchain, --run, --log, --verbose, --no-cache and --kill-cache have no effect.";
 
 /// Resolves `component` using the nearest `.xtool-version` in `cwd` if present,
 /// falling back to the global active version pointer.
@@ -94,6 +102,7 @@ pub fn run_shim(
     bypass: BypassPolicy,
     paths: &ToolboxPaths,
     cwd: Option<&Path>,
+    stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> ExitCode {
     if bypass.is_bypassed(tool) {
@@ -103,6 +112,7 @@ pub fn run_shim(
         ShimTool::Xtool => PrefixedTool::Xtool,
         ShimTool::Swift => PrefixedTool::Swift,
         ShimTool::Simctl => PrefixedTool::Simctl,
+        ShimTool::Xcrun => return run_xcrun(args, paths, cwd, stdout, stderr),
         ShimTool::Xdev => PrefixedTool::Xdev,
         ShimTool::Xsim => PrefixedTool::Xsim,
     };
@@ -124,6 +134,88 @@ pub fn run_prefixed(
         PrefixedTool::Xsim => run_xsim(args, paths, cwd, stderr),
         PrefixedTool::Xdev => run_xdev(args, paths, cwd, stderr),
     }
+}
+
+#[cfg(target_os = "macos")]
+fn run_xcrun(
+    args: &[String],
+    _paths: &ToolboxPaths,
+    _cwd: Option<&Path>,
+    _stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let apple = Path::new("/usr/bin/xcrun");
+    exec_or_status(Command::new(apple).args(args), apple, stderr)
+}
+
+/// Runs `simctl` and `swift` through `xtoolbox`, and any other tool from `PATH`, as Apple's `xcrun` does.
+#[cfg(not(target_os = "macos"))]
+fn run_xcrun(
+    args: &[String],
+    paths: &ToolboxPaths,
+    cwd: Option<&Path>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> ExitCode {
+    let request = match parse_xcrun_args(args) {
+        Ok(request) => request,
+        Err(message) => {
+            write_line(stderr, format_args!("xcrun: error: {message}"));
+            return ExitCode::FAILURE;
+        }
+    };
+    match request {
+        XcrunRequest::Help => write_line(stdout, format_args!("{XCRUN_USAGE}")),
+        XcrunRequest::Version => write_line(
+            stdout,
+            format_args!("xcrun ({PRODUCT_NAME} {})", env!("CARGO_PKG_VERSION")),
+        ),
+        XcrunRequest::KillCache => {}
+        XcrunRequest::ShowSdk(option) => {
+            write_line(
+                stderr,
+                format_args!("xcrun: error: '{option}' is not supported on Linux"),
+            );
+            return ExitCode::FAILURE;
+        }
+        XcrunRequest::Find(tool) => match find_xcrun_tool(&tool, paths) {
+            Some(path) => write_line(stdout, format_args!("{}", path.display())),
+            None => return xcrun_tool_not_found(&tool, stderr),
+        },
+        XcrunRequest::Run { tool, args } => match tool.as_str() {
+            "simctl" => return run_simctl(&args, paths, cwd, stderr),
+            "swift" => return run_swift(&args, paths, cwd, stderr),
+            _ => {
+                return match find_xcrun_tool(&tool, paths) {
+                    Some(path) => exec_or_status(Command::new(&path).args(&args), &path, stderr),
+                    None => xcrun_tool_not_found(&tool, stderr),
+                };
+            }
+        },
+    }
+    ExitCode::SUCCESS
+}
+
+#[cfg(not(target_os = "macos"))]
+fn find_xcrun_tool(tool: &str, paths: &ToolboxPaths) -> Option<PathBuf> {
+    let managed = match tool {
+        "simctl" | "swift" => Some(paths.shim_path(tool)),
+        _ => None,
+    };
+    managed
+        .filter(|shim| shim.exists())
+        .or_else(|| find_next_on_path(tool, &paths.bin_dir()))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn xcrun_tool_not_found(tool: &str, stderr: &mut dyn Write) -> ExitCode {
+    write_line(
+        stderr,
+        format_args!(
+            "xcrun: error: unable to find utility \"{tool}\", not a developer tool or in PATH"
+        ),
+    );
+    ExitCode::from(EXIT_TOOL_NOT_FOUND)
 }
 
 fn run_xdev(

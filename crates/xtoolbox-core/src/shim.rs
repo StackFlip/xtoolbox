@@ -7,7 +7,7 @@ pub const ENV_XTOOLBOX_BYPASS: &str = "XTOOLBOX_BYPASS";
 
 /// Maximum comma-separated entries accepted in `XTOOLBOX_BYPASS`.
 ///
-/// Five Shims exist (`xtool`, `swift`, `simctl`, `xdev`, `xsim`), plus `all`; a
+/// Six Shims exist (`xtool`, `swift`, `simctl`, `xcrun`, `xdev`, `xsim`), plus `all`; a
 /// cap of 32 easily covers duplicates or future shims while bounding parsing.
 pub const BYPASS_ENTRIES_MAX: u32 = 32;
 
@@ -20,6 +20,8 @@ pub enum ShimTool {
     Swift,
     /// Apple `simctl` interface Shim (macOS passthrough; Linux `xsim` in Stage 3).
     Simctl,
+    /// Apple `xcrun` Shim, on Linux only: runs `simctl`, `swift` and tools on `PATH`.
+    Xcrun,
     /// `xdev` sibling CLI Shim in `DATA/bin`.
     Xdev,
     /// `xsim` simulator CLI Shim in `DATA/bin`.
@@ -34,6 +36,7 @@ impl ShimTool {
             Self::Xtool => "xtool",
             Self::Swift => "swift",
             Self::Simctl => "simctl",
+            Self::Xcrun => "xcrun",
             Self::Xdev => "xdev",
             Self::Xsim => "xsim",
         }
@@ -51,6 +54,7 @@ impl ShimTool {
             "xtool" => Some(Self::Xtool),
             "swift" => Some(Self::Swift),
             "simctl" => Some(Self::Simctl),
+            "xcrun" => Some(Self::Xcrun),
             "xdev" => Some(Self::Xdev),
             "xsim" => Some(Self::Xsim),
             _ => None,
@@ -150,6 +154,7 @@ const BYPASS_BIT_SWIFT: u8 = 1 << 2;
 const BYPASS_BIT_SIMCTL: u8 = 1 << 3;
 const BYPASS_BIT_XDEV: u8 = 1 << 4;
 const BYPASS_BIT_XSIM: u8 = 1 << 5;
+const BYPASS_BIT_XCRUN: u8 = 1 << 6;
 
 /// Parsed `XTOOLBOX_BYPASS` policy stored as a compact bitmask with zero heap allocation.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -160,7 +165,7 @@ pub struct BypassPolicy {
 impl BypassPolicy {
     /// Parses a comma-separated `XTOOLBOX_BYPASS` value.
     ///
-    /// Recognized tokens: `all`, `1`, `xtool`, `swift`, `simctl`, `xdev`, `xsim`.
+    /// Recognized tokens: `all`, `1`, `xtool`, `swift`, `simctl`, `xcrun`, `xdev`, `xsim`.
     /// Unknown tokens are ignored so forward-compatible shims do not break older binaries.
     ///
     /// # Errors
@@ -207,6 +212,7 @@ impl BypassPolicy {
             ShimTool::Xtool => BYPASS_BIT_XTOOL,
             ShimTool::Swift => BYPASS_BIT_SWIFT,
             ShimTool::Simctl => BYPASS_BIT_SIMCTL,
+            ShimTool::Xcrun => BYPASS_BIT_XCRUN,
             ShimTool::Xdev => BYPASS_BIT_XDEV,
             ShimTool::Xsim => BYPASS_BIT_XSIM,
         };
@@ -223,6 +229,7 @@ impl BypassPolicy {
                 ShimTool::Xtool => BYPASS_BIT_XTOOL,
                 ShimTool::Swift => BYPASS_BIT_SWIFT,
                 ShimTool::Simctl => BYPASS_BIT_SIMCTL,
+                ShimTool::Xcrun => BYPASS_BIT_XCRUN,
                 ShimTool::Xdev => BYPASS_BIT_XDEV,
                 ShimTool::Xsim => BYPASS_BIT_XSIM,
             };
@@ -271,6 +278,10 @@ mod tests {
         assert_eq!(
             resolve_invocation(Some("simctl.exe")),
             InvocationMode::Shim(ShimTool::Simctl)
+        );
+        assert_eq!(
+            resolve_invocation(Some("/data/bin/xcrun")),
+            InvocationMode::Shim(ShimTool::Xcrun)
         );
         assert_eq!(
             resolve_invocation(Some("xdev")),
@@ -353,6 +364,10 @@ mod tests {
         assert!(selective.is_bypassed(ShimTool::Simctl));
         assert!(selective.is_bypassed(ShimTool::Xdev));
         assert!(!selective.is_bypassed(ShimTool::Xsim));
+
+        let xcrun_only = BypassPolicy::parse(Some("xcrun")).unwrap();
+        assert!(xcrun_only.is_bypassed(ShimTool::Xcrun));
+        assert!(!xcrun_only.is_bypassed(ShimTool::Simctl));
 
         let xsim_only = BypassPolicy::parse(Some("xsim")).unwrap();
         assert!(xsim_only.is_bypassed(ShimTool::Xsim));

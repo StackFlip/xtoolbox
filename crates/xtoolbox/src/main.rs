@@ -113,7 +113,7 @@ where
             } else {
                 resolve_cwd()
             };
-            dispatch::run_shim(tool, args, bypass, &paths, cwd.as_deref(), stderr)
+            dispatch::run_shim(tool, args, bypass, &paths, cwd.as_deref(), stdout, stderr)
         }
         InvocationMode::Toolbox => run_toolbox(args, &paths, &mut resolve_cwd, stdout, stderr),
     }

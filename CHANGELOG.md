@@ -19,6 +19,7 @@ Preview 4 is a major update across `xtoolbox`, `xsim`, and `xdev`. Run `xtoolbox
 - `xtoolbox apple list` and the desktop app now flag simulator DMGs that are no longer needed once their prepared runtime exists, and `xtoolbox apple remove` lets you delete them to reclaim about 10 GB.
 - `xtoolbox update xtool --upstream` installs a new upstream `xtool` release before it has been verified in the manifest, with `xtoolbox status` marking those installs clearly.
 - `xtool` updates can now ship through the signed manifest without waiting for a new `xtoolbox` release, and the manifest can carry advisories for known-bad versions so `xdev` warns you before a build.
+- `xtoolbox env on` now also adds an `xcrun` command on Linux, so tools and scripts that call `xcrun simctl` work without changes.
 - The `setup-xsim` GitHub action can prepare the simulator runtime with `prepare-runtime: "true"`, so later steps can boot simulators, and it installs from the `nightly` channel by default because `stable` has no releases yet.
 
 ### Changed

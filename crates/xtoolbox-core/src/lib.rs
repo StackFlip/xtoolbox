@@ -42,6 +42,7 @@ pub mod swift;
 pub mod update_check;
 pub mod upload;
 pub mod upstream;
+pub mod xcrun;
 pub mod xsim;
 pub mod zsync;
 

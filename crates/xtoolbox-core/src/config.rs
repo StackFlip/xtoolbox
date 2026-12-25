@@ -38,7 +38,7 @@ pub struct ShimPolicy {
     pub xdev: bool,
     /// Whether the `xsim` simulator shim is managed in `DATA/bin`.
     pub xsim: bool,
-    /// Whether optional bare shims (`xtool`, `swift`, `simctl`) are managed in `DATA/bin`.
+    /// Whether optional bare shims (`xtool`, `swift`, `simctl`, `xcrun`) are managed in `DATA/bin`.
     pub bare: bool,
 }
 
@@ -55,7 +55,7 @@ pub struct ToolboxConfig {
     /// Number of versions to keep per component when pruning (default: 2).
     #[serde(default = "default_keep_versions")]
     pub keep_versions: u32,
-    /// Whether optional bare `PATH` symlinks (`xtool`, `swift`, `simctl`) are managed
+    /// Whether optional bare `PATH` symlinks (`xtool`, `swift`, `simctl`, `xcrun`) are managed
     /// alongside `xtoolbox`, `xdev`, and `xsim` in `DATA/bin`. Defaults to `false` per ADR-001.
     #[serde(default)]
     pub bare_shims: bool,

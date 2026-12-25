@@ -409,7 +409,12 @@ fn emit_env_toggle(
         write_line(
             stdout,
             format_args!(
-                "Enabled bare shims (xtool, swift, simctl) in {}.",
+                "Enabled bare shims (xtool, swift, simctl{}) in {}.",
+                if cfg!(target_os = "macos") {
+                    ""
+                } else {
+                    ", xcrun"
+                },
                 outcome.bin_dir.display()
             ),
         );
