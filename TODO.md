@@ -75,7 +75,7 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Bring cold boot below 30 seconds. Starting a process takes about 0.25 s, and that part is Apple's: its loader uses no prebuilt start data for simulator programs, so the time has to come from starting fewer programs or from more work in parallel
   - [ ] Try one start-up library instead of five: apps and many iOS services load five small `xsim` libraries (shared memory, surfaces, input, start-up, drawing). An old attempt that joined them was never merged; its gain is not recorded. Measure the time to start one process first. Some services must not get the input library, so that one may have to stay separate
   - [ ] Let the workers of Darling's server sleep at once instead of first waiting 5 µs for the next request. In four boots the wait did not make the start faster, and the server used about 2 s less CPU time without it — **to be reviewed** (darling `d54f66291`, darlingserver `066e41e`). The finished image reaches the Home screen as fast as the one before, uses 1.4 s less server CPU time per boot, and 0 of 77 system call checks fail
-  - [ ] Decide whether the image should keep the macOS `configd` and `securityd` that the Darling merge now starts. Two boots without `configd` were as fast as with it. On ARM64 Linux `securityd` crashes when it starts, which does not stop iOS
+  - [ ] Never start the macOS `configd` and `securityd` that the Darling merge brought in; iOS does not use them. The keychain works without them with Podman and Docker — **to be reviewed** (xsim `1b7e959`)
 - [ ] Keep the simulator running when a guest program makes invalid or unsupported kernel calls, or when memory runs short; before, any program could end the whole simulator — **to be reviewed** (darling `fcd696405`)
 - [ ] Show a simulator as shut down when its server dies, and keep the crash report in the session's `dserver.log` — **to be reviewed** (xsim branch `6bb3dd7`)
 - [ ] Keep a simulator running when its display server is slow to answer — **to be reviewed** (xsim branch `53a69d2`)
@@ -111,8 +111,8 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Show the output of `simctl spawn` while the program runs, without a time limit; Ctrl-C ends the program — **to be reviewed** (xsim branch `0655941`)
 - [ ] Support standard input and the options `-w`, `-s` and `-a` in `simctl spawn`
 - [ ] Let apps write to the system log, so `simctl spawn booted log stream` shows their messages — **to be reviewed** (xsim branch `191689e`)
-- [ ] Format the messages of apps in `log show`; some print "compose failure"
-- [ ] Let apps read their own log: `OSLogStore(scope: .currentProcessIdentifier)` opens, but reading the entries never returns
+- [ ] Format the messages of apps in `log show`; most printed "compose failure" before, now all 23,268 messages of a test are readable. The texts take about 125 MB in each simulator — **to be reviewed** (xsim `95c6aee`)
+- [ ] Let apps read their own log with `OSLogStore(scope: .currentProcessIdentifier)`; before, reading the entries never returned — **to be reviewed** (xsim `95c6aee`)
 
 ### Darling and system calls
 
@@ -127,14 +127,21 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Let `xsim doctor` report when the file watches of the account are used up (`fs.inotify.max_user_watches`). On 24 Dec `watchman` held 65,004 of 65,536; Podman, systemd and one of our tests were refused — **to be reviewed** (xsim `f9dd52c`, which also reports a low `fs.inotify.max_user_instances`)
 - [ ] Let `darling shell` start for users other than root in images without zsh — **to be reviewed** (darling `747f2a16f`)
 
+- [ ] Count two quick signals as two. When a worker thread sends the same signal twice at once, `DispatchSource.makeSignalSource` reports three: `darlingserver` keeps one bit per signal, so the second run of the handler looks like a signal from outside. Mark the signals the server sends instead of remembering them
+- [ ] Accept a second signal source for the same signal in one dispatch workloop; `liveactivitiesd` logs "kevent add: Operation not supported" for `SIGTERM`
+- [ ] Give `statfs` and `stat` the same volume number for a file, as on macOS (`f_fsid` and `st_dev` differ in the simulator)
+- [ ] Try Debian 13 (Linux 6.12) again, where `launchd_sim` failed. The server now has a second way to identify mounted directories, for Linux 6.8 and newer; it may be the missing part
+
 ### Networking and background services
 
 - [ ] Support Bonjour in apps: find services on the network and announce their own; before, both failed — **to be reviewed** (xsim branch `c0ea466`, `4a7d2c2`)
 - [ ] Support background `URLSession` downloads, and register the services that calendars, reminders, Now Playing, sharing and StoreKit ask for; adds about 450 MB of memory once most of them run — **to be reviewed** (xsim branch `162b390`, darling `9989ab065`)
-- [ ] Find out why Apple's Live Activities service stops at start. Apps get ActivityKit error 1003, and the console says that `com.apple.sessionservices` cannot be reached (two failing checks in the framework test app)
+- [ ] Show Live Activities: an app can start, update and end one, and it appears on the lock screen. Before, apps got ActivityKit error 1003 — **to be reviewed** (xsim `95c6aee`, `db6cda3`). On a new simulator it takes up to about a minute to appear, because iOS first asks its own widgets
+- [ ] Do not lose the widgets, share extensions and notification extensions of apps. After about 1 in 4 starts, iOS placed an installed app on the wrong volume and left its extensions out until the next start; now 12 of 12 starts are right — **to be reviewed** (darling `13e4a8b3a`, darlingserver `675f1a4`)
 - [ ] Let apps browse Bonjour services together with their text records (`NWBrowser` with `bonjourWithTXTRecord`); before, the browser failed with -65554 — **to be reviewed** (xsim `3383865`)
-- [ ] Report IPv4 and IPv6 support in `NWPathMonitor`: the path is "satisfied" but supports neither, although both kinds of traffic work
-- [ ] Answer the first address lookup (`CLGeocoder`) on a new device. It never returns while Apple's map service downloads its settings; later lookups take 0.3 s
+- [ ] Compare `NWPathMonitor` with a Mac: the path is "satisfied" but supports neither IPv4 nor IPv6. We found this to be what Apple's own code answers in a simulator. The network results below it now do report IPv6 — **to be reviewed** (xnu `90ca37a5`)
+- [ ] Answer the first address lookup (`CLGeocoder`) on a new device: 0.8 s; before, over a minute or no answer — **to be reviewed** (xnu `455d5cb5`)
+- [ ] Make downloads in apps fast: 20 MB from the same computer took 1.8 to 9.9 s, now 0.03 to 0.06 s — **to be reviewed** (xnu `455d5cb5`)
 
 ### Audio, speech and video
 
