@@ -223,7 +223,18 @@ T3 Code keeps the mapping between its threads and leased simulators through the 
 - [ ] Decide what `clonefile` should do: it answers "not supported" (`ENOTSUP`) in an app's folder, where a Mac's file system makes a copy that shares its data. An app without a fallback fails
 - [ ] Check the error code for an unknown device on a Mac: `xsim simctl` returns 164, a recording from a Mac suggests 148
 - [ ] Fix `mac_ref_parity.py --mac-ssh`: it compares `bootstatus` on the Mac with `clone` on `xsim`, and otherwise checks only the keys of one list
-- [ ] Write the Mac comparison so that it runs unchanged on macOS and Linux with one command: a recorder, about 200 `simctl` calls including wrong input, the framework test app and Safari checks. Finish it and practise on `xsim` before renting a Mac
+- [ ] Write the Mac comparison so that it runs unchanged on macOS and Linux with one command: a recorder, about 200 `simctl` calls including wrong input, the framework test app and Safari checks. Finish it and practise on `xsim` before renting a Mac. The recorder with 261 calls is written and rehearsed: two recordings of xsim `1248023` agree in exit code and structure for 256 of 260 judged calls, and the other four could not run or did not end. Safari checks and the single command are open
+- [ ] Close the `simctl` gaps that the recorder showed (xsim `1248023`, 25 December 2026). Each ends with exit code 64 or as described. "Help" means a public copy of Apple's help text, so confirm on a Mac. The most used ones first:
+  - `list devices booted` and `list devices <name>`: refused as an unknown flag, although Apple's `list` takes a search term (help)
+  - `io recordVideo`, ended with Ctrl-C as usual: `xsim` is stopped by the signal and leaves an empty `.mov`, and sometimes an empty `.mp4`
+  - `status_bar override --batteryLevel=70` and the other values with `=`; `status_bar list` (help). `override` without any value should be an error (help), but ends with 0
+  - `push`: the app may be named in the file as `Simulator Target Bundle` instead of on the command line (help). A payload over 4,096 bytes or without `aps` should be refused (help), but ends with 0
+  - `io screenshot` with `--type`, `--mask` and `--display`; `io enumerate` (help)
+  - `list -v`, and `--json-output` (Apple's notes for Xcode 16.3)
+  - `location list`, `location run <scenario>` (Apple's notes for Xcode 14) and `location start -` (help)
+  - `erase` with several devices, `launch -w`, `runtime match list`, `runtime verify` and `runtime delete --dry-run` (help)
+  - `ui content_size` answers `unknown` on a new simulator, so `increment` fails
+  - Missing commands besides those named below: `pbsync` and the option `--set`; `notify_post` is not in Apple's help
 - [ ] Run the comparison on a rented Mac (Daytona, one 24-hour period, automated) and save Apple's framework, Safari and `simctl` results per iOS version as test data. Also run `xtoolbox` and `xdev` there. Buying needs the owner's approval; no Apple login or keys on that Mac
 - [ ] Test by hand on a clean Mac at the end (Scaleway): `xtoolbox setup` from nothing, Apple login, interrupted downloads, and how Simulator feels next to `xsim`
 - [ ] Drop-in `xcrun simctl` parity proved against a Mac: add a general Linux `xcrun` shim (outside `xdev`'s build folder) and implement the 9 missing `simctl` verbs (`rename`, `upgrade`, `diagnose`, `appinfo`, `monitor`, `icloud_sync`, `logverbose`, `install_app_data`, `darwinup`, alongside `simctl launch --wait-for-debugger`); done when ~200 `xcrun simctl` calls match the rented Mac's exit codes and JSON shape at >= 95% (differences documented) and unmodified Expo, Maestro, and T3 Code flows pass
