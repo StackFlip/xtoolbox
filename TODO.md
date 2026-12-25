@@ -136,6 +136,7 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 
 ### Networking and background services
 
+- [ ] Start a simulator while the computer has no network. With Podman it fails at once: `pasta failed with exit code 1: No routable interface for IPv4 ... External interface not usable`. Seen on 25 December 2026 during a connection loss (xsim `1248023`). Fall back to a container with only the loopback address, say so in the output, and check what happens when the network comes back. Docker is not tested
 - [ ] Support Bonjour in apps: find services on the network and announce their own; before, both failed — **to be reviewed** (xsim branch `c0ea466`, `4a7d2c2`)
 - [ ] Support background `URLSession` downloads, and register the services that calendars, reminders, Now Playing, sharing and StoreKit ask for; adds about 450 MB of memory once most of them run — **to be reviewed** (xsim branch `162b390`, darling `9989ab065`)
 - [ ] Show Live Activities: an app can start, update and end one, and it appears on the lock screen. Before, apps got ActivityKit error 1003 — **to be reviewed** (xsim `95c6aee`, `db6cda3`). On a new simulator it takes up to about a minute to appear, because iOS first asks its own widgets
