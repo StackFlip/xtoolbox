@@ -14,9 +14,9 @@ inputs:
     required: false
     default: "latest"
   channel:
-    description: Release manifest channel ("stable" or "nightly").
+    description: Release manifest channel ("stable" or "nightly"). Only "nightly" has releases so far.
     required: false
-    default: "stable"
+    default: "nightly"
   engine:
     description: OCI engine on Linux ("auto", "podman", or "docker"). On macOS, "auto" uses macos-passthrough.
     required: false
@@ -33,6 +33,10 @@ inputs:
     description: Optional simulator runtime .dmg path to copy into the Apple Artifact Store without unpacking.
     required: false
     default: ""
+  prepare-runtime:
+    description: Prepare the runtime so that simulators can boot (Linux). Needs 25 GiB of free disk space, 33 GiB for fast starts.
+    required: false
+    default: "false"
   read-only-dmg:
     description: Enforce read-only DMG store references instead of unpacking 45 GB DMGs (must be "true").
     required: false
@@ -90,6 +94,7 @@ runs:
         INPUT_IOS_RUNTIME: ${{ inputs.ios-runtime }}
         INPUT_RUNTIME_ARCH: ${{ inputs.runtime-arch }}
         INPUT_RUNTIME_DMG_PATH: ${{ inputs.runtime-dmg-path }}
+        INPUT_PREPARE_RUNTIME: ${{ inputs.prepare-runtime }}
         INPUT_READ_ONLY_DMG: ${{ inputs.read-only-dmg }}
         INPUT_NO_XCODE_TOUCH: ${{ inputs.no-xcode-touch }}
         INPUT_XTOOLBOX_HOME: ${{ inputs.xtoolbox-home }}

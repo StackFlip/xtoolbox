@@ -136,7 +136,7 @@ export function validateInputs(rawInputs = {}, env = process.env, target = resol
   }
 
   const version = validateToken(rawInputs.version ?? env.INPUT_VERSION ?? "latest", "version");
-  const channel = String(rawInputs.channel ?? env.INPUT_CHANNEL ?? "stable").trim().toLowerCase();
+  const channel = String(rawInputs.channel ?? env.INPUT_CHANNEL ?? "nightly").trim().toLowerCase();
   if (!VALID_CHANNELS.has(channel)) {
     throw new Error(`Invalid channel '${channel}' (expected 'stable' or 'nightly')`);
   }
@@ -182,6 +182,18 @@ export function validateInputs(rawInputs = {}, env = process.env, target = resol
     }
   }
 
+  const prepareRuntime = parseStrictBool(
+    rawInputs.prepareRuntime ?? env.INPUT_PREPARE_RUNTIME,
+    "prepare-runtime",
+    false
+  );
+  if (prepareRuntime && target.isMacos) {
+    throw new Error("prepare-runtime is only for Linux; on macOS Xcode manages the simulator runtimes");
+  }
+  if (prepareRuntime && !iosRuntime && !runtimeDmgPath) {
+    throw new Error("prepare-runtime needs a runtime: set ios-runtime or runtime-dmg-path");
+  }
+
   const rawHome = validatePathInput(rawInputs.xtoolboxHome ?? env.INPUT_XTOOLBOX_HOME, "xtoolbox-home");
   const baseTemp = validatePathInput(env.RUNNER_TEMP || os.tmpdir(), "RUNNER_TEMP") || os.tmpdir();
   const xtoolboxHome = rawHome ? path.resolve(rawHome) : path.resolve(baseTemp, "xtoolbox-home");
@@ -204,6 +216,7 @@ export function validateInputs(rawInputs = {}, env = process.env, target = resol
     engine: resolvedEngine,
     iosRuntime,
     runtimeArch,
+    prepareRuntime,
     runtimeDmgPath: runtimeDmgPath ? path.resolve(runtimeDmgPath) : "",
     readOnlyDmg: true,
     noXcodeTouch: true,
@@ -304,6 +317,14 @@ export function buildSetupPlan(cfg) {
         id: "stage-runtime-ref",
         cmd: xtoolboxPath,
         args: ["apple", "stage-runtime", "<SHA256>", runtimeVersion, "--json"],
+      });
+    }
+    if (cfg.prepareRuntime) {
+      steps.push({
+        id: "prepare-runtime",
+        cmd: xtoolboxPath,
+        args: ["simctl", "runtime", "add", path.join(dataDir, "apple", "blobs", "sha256", "<SHA256>")],
+        note: "Copy the system out of the read-only DMG so that simulators can boot (at least 25 GiB, 33 GiB for fast starts)",
       });
     }
 
@@ -448,7 +469,7 @@ export function runSetupXsim({
     if (step.id === "bootstrap-xtoolbox" && existsFn(plan.xtoolbox_path)) {
       continue;
     }
-    const resolvedArgs = step.args.map((arg) => (arg === "<SHA256>" ? stagedHash : arg));
+    const resolvedArgs = step.args.map((arg) => arg.replace("<SHA256>", () => stagedHash));
     if (step.id === "import-readonly-dmg" && !existsFn(cfg.runtimeDmgPath)) {
       throw new Error(`Specified runtime-dmg-path does not exist: '${cfg.runtimeDmgPath}'`);
     }

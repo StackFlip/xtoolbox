@@ -248,6 +248,51 @@ test("buildSetupPlan selects unauthenticated MobileAsset Pallas download when ru
   ]);
 });
 
+test("the default channel is the one that has releases", () => {
+  const cfg = validateInputs({}, { RUNNER_TEMP: "/tmp" }, resolveTarget({ platform: "linux", arch: "x64" }));
+  assert.equal(cfg.channel, "nightly");
+  const action = fs.readFileSync(new URL("../action.yml", import.meta.url), "utf8");
+  const readme = fs.readFileSync(new URL("../README.md", import.meta.url), "utf8");
+  assert.match(action, /\n  channel:\n.*\n.*\n    default: "nightly"\n/);
+  assert.match(readme, /\| `channel` \| `nightly` \|/);
+});
+
+test("prepare-runtime adds the protected DMG to xsim after it is staged", () => {
+  const sha = "d".repeat(64);
+  const run = (rawInputs, platform = "linux") => {
+    const calls = [];
+    const { plan } = runSetupXsim({
+      platform,
+      arch: "x64",
+      env: { RUNNER_TEMP: "/tmp" },
+      rawInputs,
+      existsFn: () => true,
+      execFn: (cmd, args) => {
+        calls.push(args.join(" "));
+        if (args[1] === "download") return { stdout: JSON.stringify({ import: { record: { sha256: sha } } }) };
+        if (args[1] === "stage-runtime") {
+          return { stdout: JSON.stringify({
+            artifact_sha256: sha,
+            runtime_version: "26.5",
+            runtime_dir: "/tmp/xtoolbox-home/data/runtimes/ios/26.5",
+            reference_id: "xsim-runtime-26.5",
+          }) };
+        }
+        return { stdout: "{}" };
+      },
+    });
+    return { plan, calls };
+  };
+  const { calls } = run({ iosRuntime: "26.5", prepareRuntime: "true" });
+  const add = calls.indexOf(`simctl runtime add /tmp/xtoolbox-home/data/apple/blobs/sha256/${sha}`);
+  assert.ok(add > calls.findIndex((call) => call.startsWith("apple stage-runtime")));
+  assert.ok(add < calls.findIndex((call) => call.startsWith("doctor")));
+  assert.ok(!run({ iosRuntime: "26.5" }).calls.some((call) => call.includes("runtime add")));
+  assert.throws(() => run({ prepareRuntime: "true" }), /prepare-runtime needs/);
+  assert.throws(() => run({ iosRuntime: "26.5", prepareRuntime: "yes" }), /Invalid boolean/);
+  assert.throws(() => run({ iosRuntime: "26.5", prepareRuntime: "true" }, "darwin"), /prepare-runtime .*Linux/);
+});
+
 test("DMG-only staging uses the same fallback version for the command and output", () => {
   const { plan, outputs } = runSetupXsim({
     platform: "linux",

@@ -45,7 +45,7 @@ apple-auth-check:
 
 # Check setup-xsim GitHub Action tests offline
 actions-check:
-    node --test actions/setup-xsim/scripts/setup-xsim.test.mjs
+    node --test actions/setup-xsim/scripts/setup-xsim.test.mjs actions/setup-xsim/scripts/boot-check.test.mjs
 
 # Check Cloudflare Worker and R2 publisher tests offline
 worker-check:

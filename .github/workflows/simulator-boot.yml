@@ -1,0 +1,68 @@
+# Start real simulators on a runner without a screen and record how many starts succeed.
+# Run it by hand. It needs a published release whose simulator can be prepared without Xcode (Preview 4 or newer).
+name: Simulator boot
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: xtoolbox version to test
+        default: latest
+      ios-runtime:
+        description: iOS simulator runtime version
+        default: "26.5"
+      device:
+        description: iPhone model
+        default: iPhone 17e
+      runs:
+        description: Number of simulators to start, one after another
+        default: "5"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: simulator-boot-${{ github.ref }}
+
+jobs:
+  boot:
+    name: ${{ matrix.engine }}
+    # The runtime, its shared library cache and the image need about 50 GB of disk space.
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [podman, docker]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check disk space, memory and FUSE
+        run: |
+          df -h . "$RUNNER_TEMP"
+          free -g
+          test -c /dev/fuse
+          test "$(df --output=avail -BG "$RUNNER_TEMP" | tail -1 | tr -dc 0-9)" -ge 50
+      - uses: ./actions/setup-xsim
+        with:
+          version: ${{ inputs.version }}
+          engine: ${{ matrix.engine }}
+          ios-runtime: ${{ inputs.ios-runtime }}
+          prepare-runtime: "true"
+      - name: Start simulators
+        env:
+          DEVICE: ${{ inputs.device }}
+          IOS: ${{ inputs.ios-runtime }}
+          RUNS: ${{ inputs.runs }}
+          # The runner has no GPU. This profile draws on the processor and limits the memory.
+          XSIM_CI_PROFILE: lavapipe-2x
+        run: |
+          node actions/setup-xsim/scripts/boot-check.mjs \
+            --runs "$RUNS" --device "$DEVICE" --out "$RUNNER_TEMP/boot-check" \
+            --runtime "com.apple.CoreSimulator.SimRuntime.iOS-${IOS//./-}"
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: simulator-boot-${{ matrix.engine }}
+          path: ${{ runner.temp }}/boot-check
+          if-no-files-found: ignore
