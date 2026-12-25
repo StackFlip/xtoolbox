@@ -80,7 +80,7 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Keep the simulator running when a guest program makes invalid or unsupported kernel calls, or when memory runs short; before, any program could end the whole simulator — **to be reviewed** (darling `fcd696405`)
 - [ ] Show a simulator as shut down when its server dies, and keep the crash report in the session's `dserver.log` — **to be reviewed** (xsim branch `6bb3dd7`)
 - [ ] Keep a simulator running when its display server is slow to answer — **to be reviewed** (xsim branch `53a69d2`)
-- [ ] Make `XSIM_CONTAINER_NETWORK=host-raw` reach the Home screen on Podman; Apple's app database stays empty there and SpringBoard restarts in a loop (also in preview.3)
+- [ ] Make `XSIM_CONTAINER_NETWORK=host-raw` reach the Home screen on Podman; Apple's app database stays empty there and SpringBoard restarts in a loop (also in preview.3). Still so on 25 Dec with xsim `47eeaf4`: the first SpringBoard waits 50 s and aborts, then every few seconds
 - [ ] Wait in `simctl bootstatus` until contacts, location, the pasteboard and other late services are registered; before, an app launched right after it was told for about 2 s that they do not exist — **to be reviewed** (xsim branch `85de860`)
 
 ### App launch and debugging
