@@ -117,14 +117,17 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 
 ### Darling and system calls
 
-- [ ] Update the darlingserver host tests that no longer match the code (10 fail with and without our changes)
+- [ ] Update the darlingserver host tests that no longer match the code — **to be reviewed** (darlingserver `23a1cb4`): 49 of 51 pass, and 2 say that they test upstream code which we do not use. They showed four fixes of upstream that our merges had left out (`1b9185e`, `23a1cb4`): crashed programs wait for the computer's crash handler, `/var/tmp` was emptied at each start, a failed start of `launchd` was not noticed, and an error could leave the server's list of connections half changed
 - [ ] Make the ways to map memory twice work that audio apps use for ring buffers (`vm_remap`, memory entries), and `minherit`, `vm_map`, and purgeable memory; they failed before — **to be reviewed** (darling xnu `c20e14ca`)
 - [ ] Make common system calls of apps work (process and network queries, file attributes, spawn, signals, memory figures); 12 of 74 checks failed before, 0 of 77 now — **to be reviewed** (darling `77448ec39`)
-- [ ] Fill smaller gaps in system calls: `fchflags` is not stored, `getpeereid` reports root for other processes, `confstr` cannot give the user's cache directory, and IPv6 addresses are not listed
+- [ ] Fill smaller gaps in system calls: `getpeereid` reported root for other processes, and IPv6 addresses were not listed — **to be reviewed** (darling xnu `30d38370`, `44cf67d1`). `fchflags` works by now
+- [ ] Let `confstr` give the user's directory and cache directory. In our simulator it fails with `EIO` for both, and only the temporary directory works: Apple's library asks a service that the iOS runtime does not contain. Check on a Mac what a simulator answers there
+- [ ] Protect the simulator's own file descriptors from a program that closes every number up to its limit of 10,240: it crashed or lost its dispatch events — **to be reviewed** (darling libkqueue `5339855`, darling xnu `6ae30db4`, `a614879c`, `eab7720c`)
 - [ ] Let apps replace a file safely (`replaceItemAtURL`); before, it failed with "Permission denied" — **to be reviewed** (darling `9fd270a09`)
 - [ ] Report file and socket events to every part of a program that watches the same file; before, the second watch was refused or silenced the first — **to be reviewed** (darling `d067a4a8a`)
 - [ ] Use far fewer of the computer's file watches (`inotify` instances). One simulator used about 460, two reached the limit of 1024 on the test machine and broke file watching in other programs. Now it is about 180 — **to be reviewed** (darling `d067a4a8a`)
-- [ ] Bring the file watches of a simulator well below 128, the default limit of Linux: let `darlingserver` hold one instance for all processes. 141 of the 177 left watch only the file for simulated memory warnings. Until then, let `xsim doctor` report a low `fs.inotify.max_user_instances`
+- [ ] Bring the file watches of a simulator well below 128, the default limit of Linux: `darlingserver` holds the one for simulated memory warnings for all processes — **to be reviewed** (darlingserver `91dbe60`, darling libkqueue `fe08e47`, `d6cb762`, darling xnu `6ae30db4`): 136 before, 36 right after a start and 20 later
+- [ ] Report changes of a file or folder that happen while an app handles the previous one; they were lost. `touch` was not reported as a change of the attributes either — **to be reviewed** (darling libkqueue `d6cb762`, darling xnu `a9145cc7`)
 - [ ] Let `xsim doctor` report when the file watches of the account are used up (`fs.inotify.max_user_watches`). On 24 Dec `watchman` held 65,004 of 65,536; Podman, systemd and one of our tests were refused — **to be reviewed** (xsim `f9dd52c`, which also reports a low `fs.inotify.max_user_instances`)
 - [ ] Let `darling shell` start for users other than root in images without zsh — **to be reviewed** (darling `747f2a16f`)
 
@@ -235,7 +238,7 @@ T3 Code keeps the mapping between its threads and leased simulators through the 
   - SwiftUI gradients look washed out: red to yellow becomes brown to grey. iOS asks whether the graphics chip supports ASTC textures, and ours does not say so. Proven on the iPhone 17e; the other iPhones lack the same statement
   - Lists on the iPhone 17e get wider margins: ours calls it a large phone, although its screen has the size of an iPhone 14. Proven there
   - Not tested on the screen: ours did not say which iPhones have a Dynamic Island. Six do now, as on Apple's specification pages
-- [ ] Decide what `clonefile` should do: it answers "not supported" (`ENOTSUP`) in an app's folder, where a Mac's file system makes a copy that shares its data. An app without a fallback fails
+- [ ] Let `clonefile` work in an app's folder on every Linux file system: it copies the data where Linux cannot share it (`ext4`), as a Mac's file system never refuses it. A clone also keeps its extended attributes now — **to be reviewed** (darling xnu `3bd8ed4b`)
 - [ ] Check the error code for an unknown device on a Mac: `xsim simctl` returns 164, a recording from a Mac suggests 148
 - [ ] Fix `mac_ref_parity.py --mac-ssh`: it compares `bootstatus` on the Mac with `clone` on `xsim`, and otherwise checks only the keys of one list — **to be reviewed** (xsim `33adf02`; tested only with a stand-in for the Mac)
 - [ ] Write the Mac comparison so that it runs unchanged on macOS and Linux with one command: a recorder, about 200 `simctl` calls including wrong input, the framework test app and Safari checks. Finish it and practise on `xsim` before renting a Mac. The recorder with 261 calls is written and rehearsed: two recordings of xsim `1248023` agree in exit code and structure for 256 of 260 judged calls, and the other four could not run or did not end. Safari checks and the single command are open
