@@ -131,7 +131,7 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Count two quick signals as two; before, a dispatch source could report three — **to be reviewed** (darling `e96cea754`): the server marks the signals it sends. 200 of 200 rounds are right, before some 5%
 - [ ] Accept a second signal source for the same signal in one dispatch workloop — **to be reviewed** (darling `e96cea754`): timers and user events had the same limit, and `NOTE_TRIGGER` did nothing for a user event registered with `EV_UDATA_SPECIFIC`
 - [ ] Pause background apps as a real iPhone does — **to be reviewed** (darling `970e2ad8e`, xsim `165e1d1`): a paused app uses no processor time, and terminate, update, relaunch, uninstall and shutdown end it within 1 to 2 s. Apps that play audio or hold a background task go on, and a finished background download wakes its app
-- [ ] Find out why Safari and Messages are not paused in the background
+- [ ] Find out why Safari and Messages are not paused in the background — **to be reviewed**: iOS decides that itself. Its log says "Ignoring suspend because this process is simulated and has background audio capabilities", so Apple's simulators leave them running too
 - [ ] Test pausing apps with arm64 iOS and on ARM64 Linux (cells 2, 3 and 4), and with a debugger attached
 - [ ] Give `statfs` and `stat` the same volume number for a file, as on macOS (`f_fsid` and `st_dev` differ in the simulator) — **to be reviewed** (xsim `e1b2f72`): needs a runtime refresh
 - [ ] Try Debian 13 (Linux 6.12) again, where `launchd_sim` failed. The server now has a second way to identify mounted directories, for Linux 6.8 and newer; it may be the missing part
