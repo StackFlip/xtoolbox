@@ -35,7 +35,7 @@ use xtoolbox_core::paths::ToolboxPaths;
 use xtoolbox_core::setup::{SetupState, SetupStep, StepStatus};
 use xtoolbox_core::xsim::{
     ContainerEngine, DistroFamily, EngineProbe, RECOMMENDED_IOS_RUNTIME_ARM64,
-    RECOMMENDED_IOS_RUNTIME_X86_64, detect_host_distro, install_plan_for_distro,
+    RECOMMENDED_IOS_RUNTIME_X86_64, detect_host_distro, install_plan_for_distro, outdated_runtimes,
     probe_host_engines, recommended_ios_runtime_for_arch, secret_tool_install_argv_for_distro,
     usbmuxd_install_argv_for_distro,
 };
@@ -496,6 +496,8 @@ pub struct SetupHostProbe {
     pub keyring_ready: bool,
     /// Tightest filesystem capacity readout covering `CACHE/downloads` and `DATA/apple`.
     pub disk_space: Option<DiskSpaceStats>,
+    /// How many prepared simulator runtimes were made for another `xsim` version.
+    pub outdated_runtimes: usize,
 }
 
 impl SetupHostProbe {
@@ -523,6 +525,7 @@ impl SetupHostProbe {
             installed_completions: BTreeSet::new(),
             keyring_ready: is_macos,
             disk_space: probe_download_disk_space(paths),
+            outdated_runtimes: 0,
         }
     }
 
@@ -557,6 +560,8 @@ impl SetupHostProbe {
             .availability()
             .available;
         info.apple_status = check_apple_sign_in_status(paths);
+        // Without a report there is nothing to offer; the doctor checks show what is wrong with xsim.
+        info.outdated_runtimes = outdated_runtimes(paths).map_or(0, |ids| ids.len());
 
         let user_home = (!is_sandboxed)
             .then(|| OnboardingEnvSnapshot::from_process().home)

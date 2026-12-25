@@ -27,6 +27,9 @@ use crate::daemon::{
 use crate::setup_flow::should_show_resume_setup_banner;
 use crate::theme::cupertino::CupertinoTokens;
 use crate::theme::icons::AppIcon;
+use crate::ui::components_view::{
+    needs_runtime_refresh, runtime_refresh_button, runtime_refresh_detail,
+};
 use crate::ui::cupertino_controls::{
     CupertinoButtonLabel, CupertinoButtonSize, CupertinoButtonVariant, command_drawer_well,
     cupertino_button, cupertino_inline_error, cupertino_pill, cupertino_segment_button,
@@ -2371,6 +2374,36 @@ impl AppShellWindow {
             .child(label_col)
     }
 
+    /// The iOS runtimes row: it offers the update of outdated runtimes first.
+    fn render_runtimes_row(
+        &self,
+        snap: &DaemonShellSnapshot,
+        show_divider: bool,
+        tokens: &CupertinoTokens,
+        cx: &mut Context<'_, Self>,
+    ) -> Div {
+        let outdated = self.setup_ui.host_probe.outdated_runtimes;
+        let refreshing = self.is_refreshing_runtimes();
+        if !refreshing && !needs_runtime_refresh(Some(snap), outdated) {
+            return render_prepared_runtimes_row(snap, show_divider, tokens, cx);
+        }
+        let button = runtime_refresh_button(
+            "sim-env-runtimes-refresh",
+            ComponentLogOrigin::Simulators,
+            refreshing,
+            self.is_component_action_locked(),
+            tokens,
+            cx,
+        );
+        cupertino_settings_row(
+            "iOS runtimes",
+            &runtime_refresh_detail(outdated, refreshing),
+            button.into_any_element(),
+            show_divider,
+            tokens,
+        )
+    }
+
     fn render_simulators_env_section(
         &self,
         snap: &DaemonShellSnapshot,
@@ -2388,7 +2421,7 @@ impl AppShellWindow {
         let locked = self.sim_ui.is_locked();
         let mut group = cupertino_settings_group(tokens)
             .child(render_linux_engine_row(snap, locked, tokens, cx))
-            .child(render_prepared_runtimes_row(snap, has_pool, tokens, cx));
+            .child(self.render_runtimes_row(snap, has_pool, tokens, cx));
         match self.sim_ui.pool.as_ref() {
             Some(SimPoolState::Ready(pool)) => {
                 let pending_release_lease = match self.sim_ui.pending_confirm.as_ref() {

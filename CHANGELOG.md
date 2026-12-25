@@ -17,6 +17,7 @@ Preview 4 is a major update across `xtoolbox`, `xsim`, and `xdev`. Run `xtoolbox
 
 - `xtoolbox symbolicate` now resolves source files, line numbers, and inlined functions from `.dSYM` bundles, auto-detecting a `.dSYM` beside an app binary and accepting a directory of `.dSYM` bundles with `--binary`.
 - `xtoolbox apple list` and the desktop app now flag simulator DMGs that are no longer needed once their prepared runtime exists, and `xtoolbox apple remove` lets you delete them to reclaim about 10 GB.
+- The desktop app offers to update your simulator runtimes when a new `xsim` version needs it, on the Overview and Simulators pages. This needs no download from Apple.
 - `xtoolbox update xtool --upstream` installs a new upstream `xtool` release before it has been verified in the manifest, with `xtoolbox status` marking those installs clearly.
 - `xtool` updates can now ship through the signed manifest without waiting for a new `xtoolbox` release, and the manifest can carry advisories for known-bad versions so `xdev` warns you before a build.
 - `xtoolbox env on` now also adds an `xcrun` command on Linux, so tools and scripts that call `xcrun simctl` work without changes.

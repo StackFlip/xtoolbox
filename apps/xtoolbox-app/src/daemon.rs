@@ -1068,6 +1068,42 @@ where
     run_streaming_command(command, "run xtoolbox apple install-sdk", &binary, on_line)
 }
 
+/// Constructs an isolated command that prepares outdated simulator runtimes again.
+#[must_use]
+pub fn build_runtime_refresh_command(
+    binary: &Path,
+    paths: &ToolboxPaths,
+    sandbox_home: Option<&Path>,
+) -> Command {
+    let mut command = Command::new(binary);
+    command.args(RUNTIME_REFRESH_ARGS);
+    isolate_toolbox_env(&mut command, paths, sandbox_home);
+    strip_asc_secrets(&mut command);
+    command
+}
+
+/// Prepares outdated simulator runtimes again for the active `xsim`, streaming sanitized lines.
+///
+/// # Errors
+///
+/// Returns [`CoreError`] when spawning `xtoolbox` fails or the refresh exits non-zero, for example
+/// because a simulator still uses the runtime.
+pub fn run_runtime_refresh_streaming<F>(
+    paths: &ToolboxPaths,
+    sandbox_home: Option<&Path>,
+    current_exe: Option<&Path>,
+    mut on_line: F,
+) -> Result<(), CoreError>
+where
+    F: FnMut(String),
+{
+    let binary = resolve_xtoolbox_binary(current_exe, Some(paths));
+    on_line(format!("$ xtoolbox {}", RUNTIME_REFRESH_ARGS.join(" ")));
+    let command = build_runtime_refresh_command(&binary, paths, sandbox_home);
+    run_streaming_command(command, "run xsim setup", &binary, on_line)
+}
+
+const RUNTIME_REFRESH_ARGS: [&str; 4] = ["xsim", "setup", "--pull", "--refresh-runtimes"];
 const MAX_CLI_STDERR_CHARS: usize = 220;
 const MAX_LOG_LINE_CHARS: usize = 240;
 const MAX_RAW_LINE_BYTES: usize = 4096;
@@ -4146,6 +4182,26 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert_eq!(args, vec!["apple", "install-sdk"]);
+    }
+
+    #[test]
+    fn runtime_refresh_command_isolates_env_and_args() {
+        let dir = TempDir::new().unwrap();
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(dir.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        let cmd =
+            build_runtime_refresh_command(Path::new("/usr/bin/xtoolbox"), &paths, Some(dir.path()));
+        assert_eq!(
+            cmd.get_args().collect::<Vec<_>>(),
+            ["xsim", "setup", "--pull", "--refresh-runtimes"]
+        );
+        assert!(
+            cmd.get_envs()
+                .any(|(key, value)| key == "XTOOLBOX_HOME" && value == Some(dir.path().as_os_str()))
+        );
     }
 
     #[test]

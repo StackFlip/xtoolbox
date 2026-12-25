@@ -7,14 +7,14 @@ use std::collections::BTreeSet;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
-use gpui_kit::{Div, FontWeight, Hsla, SharedString, Window, div, prelude::*, px};
+use gpui_kit::{Div, FontWeight, Hsla, SharedString, Stateful, Window, div, prelude::*, px};
 use xtoolbox_core::TOOLBOX_VERSION;
 use xtoolbox_core::apple_store::AppleArtifactKind;
 use xtoolbox_core::manifest::ComponentId;
 
 use crate::daemon::{
     ComponentEntrySummary, DaemonConnectionState, DaemonShellSnapshot,
-    format_service_error_for_user, run_component_install_streaming,
+    format_service_error_for_user, run_component_install_streaming, run_runtime_refresh_streaming,
 };
 use crate::setup_flow::{
     ActiveAppleDownloadKind, SetupHostProbe, TaskStatus, XcodeReadiness, component_active_version,
@@ -112,6 +112,8 @@ pub(super) enum ComponentOpKind {
     Rollback,
     /// Configuring the `xtool` Darwin SDK from a locally stored `Xcode.xip`.
     ConfigureSdk,
+    /// Preparing the simulator runtimes again for the installed simulator version.
+    RefreshRuntimes,
 }
 
 /// Active single-component operation tracked on the UI shell.
@@ -500,25 +502,40 @@ impl AppShellWindow {
         tokens: &CupertinoTokens,
         cx: &mut Context<'_, Self>,
     ) -> Div {
+        let outdated = self.setup_ui.host_probe.outdated_runtimes;
+        let refreshing = self.is_refreshing_runtimes();
         let (pill_label, pill_color, detail, ready_icon) =
-            simulator_env_row_status(snap, is_macos, tokens);
+            runtime_refresh_row_status(snap, outdated, refreshing, tokens)
+                .unwrap_or_else(|| simulator_env_row_status(snap, is_macos, tokens));
+        let needs_refresh = refreshing || needs_runtime_refresh(snap, outdated);
 
         let (sim_action_label, sim_target) = if ready_icon {
             ("Open Simulators", NavSection::Simulators)
         } else {
             ("Manage Runtimes", NavSection::AppleStore)
         };
-        let manage_btn = cupertino_button(
-            "overview-env-sim-manage",
-            CupertinoButtonLabel::Text(sim_action_label),
-            CupertinoButtonVariant::Bordered,
-            CupertinoButtonSize::Medium,
-            false,
-            tokens,
-        )
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.select_section(sim_target, cx);
-        }));
+        let action = if needs_refresh {
+            runtime_refresh_button(
+                "overview-env-sim-refresh",
+                ComponentLogOrigin::Overview,
+                refreshing,
+                self.is_component_action_locked(),
+                tokens,
+                cx,
+            )
+        } else {
+            cupertino_button(
+                "overview-env-sim-manage",
+                CupertinoButtonLabel::Text(sim_action_label),
+                CupertinoButtonVariant::Bordered,
+                CupertinoButtonSize::Medium,
+                false,
+                tokens,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.select_section(sim_target, cx);
+            }))
+        };
 
         render_capability_row(
             CapabilityRowSpec {
@@ -536,7 +553,7 @@ impl AppShellWindow {
                 detail: detail.into(),
                 pill_label,
                 pill_color,
-                action: Some(manage_btn),
+                action: Some(action),
                 show_divider: false,
             },
             tokens,
@@ -976,6 +993,67 @@ impl AppShellWindow {
             .is_some_and(|op| op.kind == ComponentOpKind::ConfigureSdk)
     }
 
+    pub(super) fn is_refreshing_runtimes(&self) -> bool {
+        self.busy_component
+            .as_ref()
+            .is_some_and(|op| op.kind == ComponentOpKind::RefreshRuntimes)
+    }
+
+    /// Prepares the outdated simulator runtimes again, showing the output on the page of `origin`.
+    pub(super) fn trigger_runtime_refresh(
+        &mut self,
+        origin: ComponentLogOrigin,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.is_component_action_locked() {
+            return;
+        }
+        self.busy_component = Some(ActiveComponentOp {
+            component: String::from("xsim"),
+            kind: ComponentOpKind::RefreshRuntimes,
+        });
+        self.component_install_log.clear();
+        self.component_log_generation = self.component_log_generation.wrapping_add(1);
+        self.component_log_origin = Some(origin);
+        let (log_tx, log_rx) = std::sync::mpsc::sync_channel(STREAMING_LOG_CHANNEL_CAPACITY);
+        Self::start_component_log_drainer(log_rx, self.component_log_generation, cx);
+
+        let paths = self.launch.paths.clone();
+        let sandbox_home = self.launch.sandbox_root.clone();
+        let current_exe = self.launch.current_exe.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    run_runtime_refresh_streaming(
+                        &paths,
+                        sandbox_home.as_deref(),
+                        current_exe.as_deref(),
+                        move |line| drop(log_tx.try_send(line)),
+                    )
+                    .map_err(|err| err.to_string())
+                })
+                .await;
+            drop(this.update_in(cx, |shell, window, cx| {
+                shell.busy_component = None;
+                let updated = outcome.is_ok();
+                let message = outcome
+                    .err()
+                    .unwrap_or_else(|| String::from("The simulator runtime is up to date."));
+                Self::push_status_toast(window, cx, updated, "iOS Simulator", message);
+                if updated {
+                    shell.setup_ui.host_probe.outdated_runtimes = 0;
+                }
+                shell.trigger_daemon_connect(false, cx);
+                shell.trigger_host_probe(cx);
+                cx.notify();
+            }));
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub(super) fn trigger_component_install(
         &mut self,
         component: ComponentId,
@@ -1228,7 +1306,7 @@ pub(super) fn active_hero_install(
             Some(HeroInstallKind::BuildTools)
         }
         ComponentOpKind::Install => Some(HeroInstallKind::Component),
-        ComponentOpKind::Pin | ComponentOpKind::Rollback => None,
+        ComponentOpKind::Pin | ComponentOpKind::Rollback | ComponentOpKind::RefreshRuntimes => None,
     }
 }
 
@@ -1370,7 +1448,7 @@ fn hero_copy(
 fn hero_retry_button(
     tokens: &CupertinoTokens,
     cx: &mut Context<'_, AppShellWindow>,
-) -> gpui_kit::Stateful<Div> {
+) -> Stateful<Div> {
     cupertino_button(
         "overview-hero-retry",
         CupertinoButtonLabel::Text("Retry"),
@@ -1387,7 +1465,7 @@ fn hero_retry_button(
 fn hero_guided_setup_link(
     tokens: &CupertinoTokens,
     cx: &mut Context<'_, AppShellWindow>,
-) -> gpui_kit::Stateful<Div> {
+) -> Stateful<Div> {
     cupertino_button(
         "overview-hero-guided-setup",
         CupertinoButtonLabel::Text("Resume Setup"),
@@ -1414,7 +1492,7 @@ fn hero_nav_button(
         &mut Context<'_, AppShellWindow>,
     ) + 'static,
     cx: &mut Context<'_, AppShellWindow>,
-) -> gpui_kit::Stateful<Div> {
+) -> Stateful<Div> {
     cupertino_button(
         id,
         CupertinoButtonLabel::Text(label),
@@ -1436,7 +1514,7 @@ struct CapabilityRowSpec {
     detail: SharedString,
     pill_label: &'static str,
     pill_color: Hsla,
-    action: Option<gpui_kit::Stateful<Div>>,
+    action: Option<Stateful<Div>>,
     show_divider: bool,
 }
 
@@ -1695,6 +1773,73 @@ fn prepared_simulator_row_status(
     )
 }
 
+/// Whether to offer the runtime update: only next to an installed simulator with a prepared runtime.
+pub(super) fn needs_runtime_refresh(snap: Option<&DaemonShellSnapshot>, outdated: usize) -> bool {
+    outdated > 0
+        && is_component_installed(snap, "xsim")
+        && snap.is_some_and(|data| !data.prepared_runtimes.is_empty())
+}
+
+fn runtime_refresh_row_status(
+    snap: Option<&DaemonShellSnapshot>,
+    outdated: usize,
+    refreshing: bool,
+    tokens: &CupertinoTokens,
+) -> Option<(&'static str, Hsla, String, bool)> {
+    let (pill, color) = if refreshing {
+        ("Updating…", tokens.accent)
+    } else if needs_runtime_refresh(snap, outdated) {
+        ("Update Needed", tokens.warn)
+    } else {
+        return None;
+    };
+    Some((
+        pill,
+        color,
+        runtime_refresh_detail(outdated, refreshing),
+        false,
+    ))
+}
+
+pub(super) fn runtime_refresh_detail(outdated: usize, refreshing: bool) -> String {
+    if refreshing {
+        return String::from("Updating the simulator runtime. This can take several minutes.");
+    }
+    format!(
+        "{outdated} {} made for another simulator version. Shut down your simulators, then update. This needs no download from Apple.",
+        plural_word(outdated, "runtime was", "runtimes were")
+    )
+}
+
+/// The button that updates outdated runtimes, for the Overview and Simulators pages.
+pub(super) fn runtime_refresh_button(
+    id: &'static str,
+    origin: ComponentLogOrigin,
+    refreshing: bool,
+    locked: bool,
+    tokens: &CupertinoTokens,
+    cx: &Context<'_, AppShellWindow>,
+) -> Stateful<Div> {
+    let label = if refreshing {
+        "Updating…"
+    } else {
+        "Update Runtime"
+    };
+    cupertino_button(
+        id,
+        CupertinoButtonLabel::Text(label),
+        CupertinoButtonVariant::Bordered,
+        CupertinoButtonSize::Medium,
+        locked,
+        tokens,
+    )
+    .on_click(cx.listener(move |this, _, window, cx| {
+        if !locked {
+            this.trigger_runtime_refresh(origin, window, cx);
+        }
+    }))
+}
+
 fn simulator_env_row_status(
     snap: Option<&DaemonShellSnapshot>,
     is_macos: bool,
@@ -1887,6 +2032,7 @@ mod tests {
             installed_completions: BTreeSet::new(),
             keyring_ready: true,
             disk_space: None,
+            outdated_runtimes: 0,
         }
     }
 
@@ -2269,6 +2415,47 @@ mod tests {
         assert_eq!(empty_pill, "Optional", "xsim without runtimes is not ready");
         assert!(!empty_ready);
         assert_eq!(plural_word(0, "update", "updates"), "updates");
+    }
+
+    #[test]
+    fn runtime_update_is_offered_only_for_an_installed_simulator_with_outdated_runtimes() {
+        let tokens = CupertinoTokens::dark(crate::theme::cupertino::AccentColor::Blue);
+        let xsim = entry("xsim", Some("0.2.0"), None, vec!["0.2.0"], None, false);
+        let mut snap = base_snapshot(vec![xsim], vec![]);
+        assert!(!needs_runtime_refresh(Some(&snap), 1), "nothing prepared");
+        snap.prepared_runtimes.push(prepared_runtime("ios-26.5"));
+        assert!(needs_runtime_refresh(Some(&snap), 1));
+        assert!(!needs_runtime_refresh(Some(&snap), 0));
+        assert!(!needs_runtime_refresh(None, 1));
+        let mut without_xsim = base_snapshot(vec![], vec![]);
+        without_xsim
+            .prepared_runtimes
+            .push(prepared_runtime("ios-26.5"));
+        assert!(!needs_runtime_refresh(Some(&without_xsim), 1));
+
+        assert!(runtime_refresh_row_status(Some(&snap), 0, false, &tokens).is_none());
+        let (pill, color, detail, ready) =
+            runtime_refresh_row_status(Some(&snap), 1, false, &tokens).unwrap();
+        assert_eq!(pill, "Update Needed");
+        assert_eq!(color, tokens.warn);
+        assert!(!ready);
+        assert!(detail.starts_with("1 runtime was made"), "{detail}");
+        assert!(runtime_refresh_detail(2, false).starts_with("2 runtimes were made"));
+        let (busy, ..) = runtime_refresh_row_status(Some(&snap), 1, true, &tokens).unwrap();
+        assert_eq!(busy, "Updating…");
+
+        // The update locks other installs, but the page does not claim that a tool is being installed.
+        let op = ActiveComponentOp {
+            component: String::from("xsim"),
+            kind: ComponentOpKind::RefreshRuntimes,
+        };
+        assert_eq!(active_hero_install(false, Some(&op)), None);
+        assert!(component_action_locked(
+            Some(&op),
+            false,
+            &TaskStatus::Idle,
+            None
+        ));
     }
 
     #[test]

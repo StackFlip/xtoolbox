@@ -893,6 +893,53 @@ pub fn build_xsim_command(paths: &ToolboxPaths, cwd: Option<&Path>) -> Result<Co
     Ok(command)
 }
 
+/// Identifiers of the prepared runtimes that the active `xsim` wants to prepare again, for example
+/// after an `xsim` update. Empty when `xsim` is not installed, or is too old to report them.
+///
+/// # Errors
+///
+/// Returns [`CoreError`] when `xsim doctor` cannot run or prints something else than its report.
+#[cfg(not(target_os = "macos"))]
+pub fn outdated_runtimes(paths: &ToolboxPaths) -> Result<Vec<String>, CoreError> {
+    const DOCTOR_TIMEOUT_SECS: u64 = 30;
+    let mut command = match build_xsim_command(paths, None) {
+        Ok(command) => command,
+        Err(CoreError::NoActiveVersion { .. }) => return Ok(Vec::new()),
+        Err(err) => return Err(err),
+    };
+    // A failed check, such as a missing engine, also ends the command with an error; the report is still valid.
+    let output = run_command_bounded(command.args(["doctor", "--json"]), DOCTOR_TIMEOUT_SECS)?;
+    parse_outdated_runtimes(&output.stdout)
+}
+
+/// macOS uses Apple's own simulator runtimes, which `xsim` does not prepare.
+///
+/// # Errors
+///
+/// Never fails on macOS.
+#[cfg(target_os = "macos")]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "cross-platform API returns Result on non-macOS hosts where xsim runs"
+)]
+pub const fn outdated_runtimes(_paths: &ToolboxPaths) -> Result<Vec<String>, CoreError> {
+    Ok(Vec::new())
+}
+
+#[cfg(any(test, not(target_os = "macos")))]
+fn parse_outdated_runtimes(report: &str) -> Result<Vec<String>, CoreError> {
+    #[derive(Deserialize)]
+    struct Report {
+        #[serde(default)]
+        outdated_runtimes: Vec<String>,
+    }
+    let report: Report = serde_json::from_str(report).map_err(|err| CoreError::Json {
+        context: "decode xsim doctor report",
+        message: err.to_string(),
+    })?;
+    Ok(report.outdated_runtimes)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -905,6 +952,20 @@ mod tests {
     use super::*;
     use crate::apple_store::{ImportOptions, import_artifact, remove_artifact};
     use crate::paths::EnvSnapshot;
+
+    #[test]
+    fn outdated_runtimes_come_from_the_doctor_report() {
+        let id = "com.apple.CoreSimulator.SimRuntime.iOS-26-5";
+        let report = format!(r#"{{"ok":false,"outdated_runtimes":["{id}"],"checks":[]}}"#);
+        assert_eq!(parse_outdated_runtimes(&report).unwrap(), [id]);
+        // An xsim from before this field exists must not look outdated.
+        assert_eq!(
+            parse_outdated_runtimes(r#"{"ok":true}"#).unwrap(),
+            Vec::<String>::new()
+        );
+        assert!(parse_outdated_runtimes("").is_err());
+        assert!(parse_outdated_runtimes(r#"{"outdated_runtimes":"all"}"#).is_err());
+    }
 
     #[test]
     fn resolves_container_engine_precedence_and_parses_names() {
