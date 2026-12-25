@@ -175,7 +175,7 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 
 ### Simlock compatibility
 
-- [ ] Add an opt-in Simlock-compatible gateway to xsim's Rust server so stock T3 Code can use xsim without the PearCode fork or a separate gateway process — **to be reviewed** (xsim `2737d7f`). It is one `xsim gateway` command for the whole computer, because T3 Code treats a gateway as a pool of devices. T3 Code's own device host code lists, opens, streams and releases a simulator through it. A lease does not lock out direct xsim and MCP clients yet. Not tested yet: the T3 Code windows on desktop and Mobile, and a lease that expires by time.
+- [ ] Add an opt-in Simlock-compatible gateway to xsim's Rust server so stock T3 Code can use xsim without the PearCode fork or a separate gateway process — **to be reviewed** (xsim `2737d7f`). It is one `xsim gateway` command for the whole computer, because T3 Code treats a gateway as a pool of devices. T3 Code's own device host code lists, opens, streams and releases a simulator through it. A lease locks out agents that use `xsim mcp` (xsim `c958c12`), but not `simctl` in a shell. Not tested yet: the T3 Code windows on desktop and Mobile, and a lease that expires by time.
   - Support authenticated discovery, exclusive device leases, renewal, expiry and release. Preserve existing simulators and their data when a lease ends.
   - Verify H.264 video, touch input, agent screenshots and taps on the same live simulator from T3 Code desktop and Mobile using T3's pinned `agent-device` client.
   - Let users keep a separate Simlock pool alongside xsim. Give each source its own label, endpoint and credentials. Test identical model names, concurrent sessions and independent disconnects without changing existing Simlock settings.
@@ -192,7 +192,7 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 
 ### Device ownership and input
 
-- [ ] Prevent two agents from controlling the same simulator at the same time. Require release, expiry or an explicit transfer before another agent can send input. Test recovery after an agent disconnects without shutting down the simulator.
+- [ ] Prevent two agents from controlling the same simulator at the same time. Require release, expiry or an explicit transfer before another agent can send input. Test recovery after an agent disconnects without shutting down the simulator — **to be reviewed** (xsim `c958c12`). `xsim mcp` and `xsim gateway` share one record per simulator. Control ends after 5 minutes without a change, with the agent's program, by a release, or by an explicit takeover (`sim_control`). Agents that run `simctl` in a shell are not covered, because `xsim` cannot tell them from a person. Opening a simulator in T3 Code's Device panel through the gateway counts as an agent too, so it is refused while another agent uses that simulator. Try this and decide whether watching should stay possible there.
 
 T3 Code keeps the mapping between its threads and leased simulators through the Simlock-compatible gateway. The PearCode custom frontend is parked, so xsim should not depend on it.
 
