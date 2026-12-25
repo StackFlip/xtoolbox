@@ -167,7 +167,7 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 
 ### MCP client setup
 
-- [ ] Add a native Rust `xsim mcp setup` wizard to register `xsim mcp` as a stdio server for Codex, Claude Code, Antigravity, and T3 Code, independently of PearCode.
+- [ ] Add a native Rust `xsim mcp setup` wizard to register `xsim mcp` as a stdio server for Codex, Claude Code, Antigravity, and T3 Code, independently of PearCode — **to be reviewed** (xsim `0ef4adc`). Tried with the real Claude Code, Codex and Antigravity commands in an empty home folder. For T3 Code it prints what to ask an agent there, because only its agents can change its servers.
   - Detect installed clients, allow individual targets and a dry run, and explain the simulator access being granted.
   - Preserve the xsim launcher path, skip matching entries, and report disabled or conflicting entries without overwriting them.
   - Use each client's supported registration interface. For T3 Code, use `t3_mcp_servers_read` and `t3_mcp_server_update` in a connected agent session and explain how to finish when that connection is unavailable.
