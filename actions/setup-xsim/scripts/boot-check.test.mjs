@@ -67,7 +67,7 @@ function fixture(fail = () => null) {
   return { out, calls, exec, now: () => clock, wait: () => { clock += 1000; } };
 }
 
-const options = { runs: 2, device: "iPhone 17e", runtime: "com.apple.CoreSimulator.SimRuntime.iOS-26-5" };
+const options = { runs: 2, device: "iPhone 11", runtime: "com.apple.CoreSimulator.SimRuntime.iOS-26-5" };
 
 test("every run starts a new simulator, opens Settings, takes a picture and cleans up", () => {
   const f = fixture();

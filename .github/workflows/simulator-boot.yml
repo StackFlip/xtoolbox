@@ -12,8 +12,8 @@ on:
         description: iOS simulator runtime version
         default: "26.5"
       device:
-        description: iPhone model
-        default: iPhone 17e
+        description: iPhone model. The scale of its screen should be 2, or iOS shows a red bar in place of the status bar
+        default: iPhone 11
       runs:
         description: Number of simulators to start, one after another
         default: "5"

@@ -22,7 +22,7 @@ const UDID_RE = /^[0-9A-Fa-f-]{36}$/;
 const APP = "com.apple.Preferences";
 
 export function parseArgs(argv) {
-  const options = { runs: 5, device: "iPhone 17e", runtime: "com.apple.CoreSimulator.SimRuntime.iOS-26-5", out: "" };
+  const options = { runs: 5, device: "iPhone 11", runtime: "com.apple.CoreSimulator.SimRuntime.iOS-26-5", out: "" };
   for (let i = 0; i < argv.length; i += 2) {
     const name = argv[i].replace(/^--/, "");
     const value = argv[i + 1];
