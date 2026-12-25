@@ -137,10 +137,10 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Support Bonjour in apps: find services on the network and announce their own; before, both failed — **to be reviewed** (xsim branch `c0ea466`, `4a7d2c2`)
 - [ ] Support background `URLSession` downloads, and register the services that calendars, reminders, Now Playing, sharing and StoreKit ask for; adds about 450 MB of memory once most of them run — **to be reviewed** (xsim branch `162b390`, darling `9989ab065`)
 - [ ] Show Live Activities: an app can start, update and end one, and it appears on the lock screen. Before, apps got ActivityKit error 1003 — **to be reviewed** (xsim `95c6aee`, `db6cda3`). On a new simulator it takes up to about a minute to appear, because iOS first asks its own widgets
-- [ ] Do not lose the widgets, share extensions and notification extensions of apps. After about 1 in 4 starts, iOS placed an installed app on the wrong volume and left its extensions out until the next start; now 12 of 12 starts are right — **to be reviewed** (darling `13e4a8b3a`, darlingserver `675f1a4`)
+- [ ] Do not lose the widgets, share extensions and notification extensions of apps. After about 1 in 4 starts, iOS placed an installed app on the wrong volume and left its extensions out until the next start; now 20 of 20 starts are right — **to be reviewed** (darling `13e4a8b3a`, darlingserver `675f1a4`)
 - [ ] Let apps browse Bonjour services together with their text records (`NWBrowser` with `bonjourWithTXTRecord`); before, the browser failed with -65554 — **to be reviewed** (xsim `3383865`)
 - [ ] Compare `NWPathMonitor` with a Mac: the path is "satisfied" but supports neither IPv4 nor IPv6. We found this to be what Apple's own code answers in a simulator. The network results below it now do report IPv6 — **to be reviewed** (xnu `90ca37a5`)
-- [ ] Answer the first address lookup (`CLGeocoder`) on a new device: 0.8 s; before, over a minute or no answer — **to be reviewed** (xnu `455d5cb5`)
+- [ ] Answer the first address lookup (`CLGeocoder`) on a new device: 20 s right after its first start, and under 1 s later; before, 31 s to over a minute, or no answer — **to be reviewed** (xnu `455d5cb5`)
 - [ ] Make downloads in apps fast: 20 MB from the same computer took 1.8 to 9.9 s, now 0.03 to 0.06 s — **to be reviewed** (xnu `455d5cb5`)
 
 ### Audio, speech and video
