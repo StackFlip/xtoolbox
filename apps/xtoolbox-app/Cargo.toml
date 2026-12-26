@@ -106,8 +106,17 @@ verbose_file_reads = "warn"
 negative_feature_names = "warn"
 redundant_feature_names = "warn"
 
+[features]
+default = ["gui"]
+gui = ["dep:gpui-kit"]
+
+[[bin]]
+name = "xtoolbox-app"
+path = "src/main.rs"
+required-features = ["gui"]
+
 [dependencies]
-gpui-kit = "=1.0.0"
+gpui-kit = { version = "=1.0.0", optional = true }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
 toml = "=1.1.2"

@@ -17,7 +17,7 @@ use xtoolbox_core::store::{SHIM_RELATIVE_TARGET, ensure_managed_shim_or_absent};
 use xtoolbox_core::xsim::{ContainerEngine, normalize_ios_runtime_preference};
 use xtoolbox_core::{CoreError, TOOLBOX_VERSION};
 
-use crate::theme::cupertino::{AccentPreference, AppearancePreference};
+use crate::appearance::{AccentPreference, AppearancePreference};
 
 /// Maximum size accepted for `<CONFIG>/desktop.toml` (16 KiB).
 pub const DESKTOP_PREFS_BYTES_MAX: u64 = 16_384;
@@ -358,7 +358,7 @@ mod tests {
 
         let custom = DesktopPrefs {
             appearance: AppearancePreference::Dark,
-            accent: AccentPreference::Preset(crate::theme::cupertino::AccentColor::Purple),
+            accent: AccentPreference::Preset(crate::appearance::AccentColor::Purple),
             setup_dismissed: true,
             apple_account: Some(String::from("dev@example.com")),
         };
@@ -396,7 +396,7 @@ mod tests {
 
     #[test]
     fn save_visual_prefs_preserves_account_and_setup_state_already_on_disk() {
-        use crate::theme::cupertino::AccentColor;
+        use crate::appearance::AccentColor;
 
         let (_dir, paths) = temp_paths();
 
