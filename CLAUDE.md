@@ -84,6 +84,11 @@ cargo test --workspace
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items
 ```
 
+For long commands, keep the original process handle and use its completion
+notification or a bounded wait for its exit status. A fixed sleep before
+reading a log delays feedback and can hide a failed command. If a log is the
+only signal, bound the wait and check for failure as well as success.
+
 Keep tests offline and deterministic using isolated temporary `XTOOLBOX_HOME`
 directories; never touch the user's real `~/.local/share/xtoolbox`, `~/.config/xtool`,
 or `~/.swiftpm` in automated tests.
