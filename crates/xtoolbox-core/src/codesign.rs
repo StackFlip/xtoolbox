@@ -1309,16 +1309,13 @@ struct CodeDirectoryParams<'a> {
     exec_seg_flags: u64,
 }
 
-fn build_code_directory_blob(
-    macho_image: &[u8],
+// The signature headers need the final length before any executable pages can be hashed.
+fn build_code_directory_prefix(
     params: &CodeDirectoryParams<'_>,
     special_digests: &[[u8; SHA256_LEN]; SPECIAL_SLOT_COUNT as usize],
-) -> Result<Vec<u8>, CoreError> {
+) -> Result<(Vec<u8>, usize), CoreError> {
     let code_limit_usize = usize::try_from(params.code_limit)
         .map_err(|_| codesign_err("codeLimit exceeds usize".to_owned()))?;
-    let hashed_image = macho_image
-        .get(..code_limit_usize)
-        .ok_or_else(|| codesign_err("Mach-O shorter than codeLimit".to_owned()))?;
     let n_code_slots = code_limit_usize.div_ceil(CODE_SIGN_PAGE_SIZE);
     let n_code_slots_u32 = u32::try_from(n_code_slots)
         .map_err(|_| codesign_err("code slot count exceeds u32".to_owned()))?;
@@ -1352,15 +1349,7 @@ fn build_code_directory_blob(
     for slot in special_digests {
         cd.extend_from_slice(slot);
     }
-    for chunk in hashed_image.chunks(CODE_SIGN_PAGE_SIZE) {
-        cd.extend_from_slice(&Sha256::digest(chunk));
-    }
-    if cd.len() != total_len {
-        return Err(codesign_err(
-            "internal CodeDirectory length mismatch".to_owned(),
-        ));
-    }
-    Ok(cd)
+    Ok((cd, total_len))
 }
 
 fn write_codedir_header(
@@ -1778,8 +1767,7 @@ fn parse_segment_64(bytes: &[u8], off: usize) -> Result<Segment64Summary, CoreEr
     })
 }
 
-fn prepare_macho_for_signing(raw_macho: &[u8]) -> Result<(Vec<u8>, MachoLayout, u32), CoreError> {
-    let mut work = raw_macho.to_vec();
+fn prepare_macho_for_signing(mut work: Vec<u8>) -> Result<(Vec<u8>, MachoLayout, u32), CoreError> {
     let mut layout = parse_macho_layout(&work)?;
     if let Some(old_sig_off) = layout.old_code_sig_off {
         let truncate_to = usize::try_from(old_sig_off)
@@ -2455,6 +2443,8 @@ fn sign_and_commit_bundle(
         .map_err(|err| CoreError::io("inspect Mach-O permissions", exe, &err))?
         .permissions();
     write_atomic(exe, &signed_macho)?;
+    // Verification reads the staged executable back from disk.
+    drop(signed_macho);
     fs::set_permissions(exe, permissions)
         .map_err(|err| CoreError::io("restore Mach-O permissions", exe, &err))?;
 
@@ -2496,7 +2486,7 @@ fn build_signed_macho_bytes(
     code_res_xml: &[u8],
 ) -> Result<Vec<u8>, CoreError> {
     let raw_macho = read_bounded(&bundle.executable_path, MACHO_BYTES_MAX)?;
-    let (mut work_macho, layout, code_limit) = prepare_macho_for_signing(&raw_macho)?;
+    let (mut work_macho, layout, code_limit) = prepare_macho_for_signing(raw_macho)?;
     let req_blob = encode_empty_requirements_blob();
     let ent_xml_blob = encode_xml_entitlements_blob(entitlements_dict)?;
     let ent_der_blob = encode_der_entitlements_blob(entitlements_dict)?;
@@ -2517,9 +2507,10 @@ fn build_signed_macho_bytes(
         exec_seg_limit: layout.exec_seg_limit,
         exec_seg_flags: u64::from(layout.filetype == MH_EXECUTE),
     };
-    let placeholder_cd = build_code_directory_blob(&work_macho, &cd_params, &special_digests)?;
+    let (mut code_directory, directory_len) =
+        build_code_directory_prefix(&cd_params, &special_digests)?;
     let max_superblob_est = 640usize
-        .saturating_add(placeholder_cd.len())
+        .saturating_add(directory_len)
         .saturating_add(req_blob.len())
         .saturating_add(ent_xml_blob.len())
         .saturating_add(ent_der_blob.len())
@@ -2530,7 +2521,11 @@ fn build_signed_macho_bytes(
         .map_err(|_| codesign_err("reserved signature size exceeds u32".to_owned()))?;
     write_macho_signature_headers(&mut work_macho, &layout, code_limit, reserved_datasize)?;
 
-    let code_directory = build_code_directory_blob(&work_macho, &cd_params, &special_digests)?;
+    assert_eq!(work_macho.len(), code_limit as usize);
+    for page in work_macho.chunks(CODE_SIGN_PAGE_SIZE) {
+        code_directory.extend_from_slice(&Sha256::digest(page));
+    }
+    assert_eq!(code_directory.len(), directory_len);
     let cms_signature = build_cms_signature_blob(&code_directory, cert, signing_key)?;
     let superblob = assemble_superblob(&SuperBlobSlots {
         code_directory,
@@ -2791,6 +2786,36 @@ mod tests {
             dry_run: false,
             verify_only: false,
             now_unix: Some(1_760_000_000),
+        }
+    }
+
+    #[test]
+    fn signing_reuses_the_aligned_executable_buffer_and_rejects_truncation() {
+        let image = build_minimal_arm64_macho();
+        let original = image.as_ptr();
+        let (work, _, limit) = prepare_macho_for_signing(image).unwrap();
+        assert_eq!(work.as_ptr(), original);
+        assert_eq!(work.len(), limit as usize);
+        assert!(prepare_macho_for_signing(vec![0; 16]).is_err());
+    }
+
+    #[test]
+    fn signing_covers_aligned_and_partial_final_pages() {
+        for extra_bytes in [0, 1] {
+            let fixture = build_fixture(2_000_000_000);
+            let mut image = build_minimal_arm64_macho();
+            image.resize(image.len() + extra_bytes, 0x5a);
+            let executable = fixture.app_dir.join("SampleApp");
+            fs::write(&executable, &image).unwrap();
+            let report = execute_app_sign(&base_sign_request(&fixture, None)).unwrap();
+            assert!(report.verified);
+            let mut signed = fs::read(&executable).unwrap();
+            signed[image.len() - 1] ^= 1;
+            fs::write(executable, signed).unwrap();
+            assert!(
+                verify_app_distribution_signature(&fixture.app_dir, None, Some(1_760_000_000))
+                    .is_err()
+            );
         }
     }
 

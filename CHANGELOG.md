@@ -25,6 +25,7 @@ Preview 4 is a major update across `xtoolbox`, `xsim`, and `xdev`. Run `xtoolbox
 
 ### Changed
 
+- `xtoolbox sign` uses less memory and CPU when signing apps with large executables.
 - Updated the bundled `xtool` release to 1.26.0, which fixes Apple sign-in. `xtool` 2.x is not supported yet.
 
 ### Fixed
