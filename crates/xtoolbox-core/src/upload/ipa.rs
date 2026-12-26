@@ -1234,26 +1234,23 @@ mod tests {
 
     #[test]
     fn computes_composite_md5_across_single_and_multi_5mib_boundaries() {
-        let chunk = usize::try_from(COMPOSITE_MD5_CHUNK_BYTES).unwrap();
-        for total_len in [100usize, chunk, chunk + 1, chunk * 2 + 17] {
-            let data: Vec<u8> = (0..total_len)
-                .map(|i| u8::try_from((i * 19 + 3) % 251).unwrap())
-                .collect();
-            let mut cursor = std::io::Cursor::new(&data);
+        // Independent known answers for MD5 of the concatenated binary part digests.
+        // Distinct fill bytes make the order of the 5 MiB parts observable.
+        let chunk = COMPOSITE_MD5_CHUNK_BYTES;
+        for (total_len, expected) in [
+            (100, "f0de34a965b1c8831a2939e153b21929-1-5242880"),
+            (chunk, "ad68245c78c0fbbbe87df8ecf43247bf-1-5242880"),
+            (chunk + 1, "f508fb2124051f6498dc6fd2018a7c29-2-5242880"),
+            (chunk * 2 + 17, "f1f831a9b49097eea1bb59ce58828640-3-5242880"),
+        ] {
+            let mut reader = std::io::repeat(b'A')
+                .take(chunk)
+                .chain(std::io::repeat(b'B').take(chunk))
+                .chain(std::io::repeat(b'C'))
+                .take(total_len);
             let sums =
-                compute_reader_checksums(&mut cursor, Path::new("mem.ipa"), total_len as u64)
-                    .unwrap();
-
-            let mut expected_outer = Md5::new();
-            let mut parts = 0usize;
-            for part in data.chunks(chunk) {
-                expected_outer.update(Md5::digest(part));
-                parts += 1;
-            }
-            let expected = format!(
-                "{}-{parts}-{COMPOSITE_MD5_CHUNK_BYTES}",
-                encode_lower_hex(&expected_outer.finalize())
-            );
+                compute_reader_checksums(&mut reader, Path::new("mem.ipa"), total_len).unwrap();
+            assert_eq!(sums.file_size, total_len);
             assert_eq!(sums.composite_md5, expected, "len={total_len}");
         }
     }

@@ -3915,11 +3915,16 @@ mod tests {
     #[test]
     fn cross_fs_single_pass_copy_and_hash_skips_second_read_and_streams_large_buffers() {
         let (dir, paths) = make_paths();
-        // 9 MiB payload spans multiple 4 MiB buffers.
-        let payload: Vec<u8> = (0..9 * 1024 * 1024)
+        // Span multiple 4 MiB buffers without keeping a separate 9 MiB payload.
+        let mut raw_xip = build_synthetic_xip("16.8", &[]);
+        let header_len = raw_xip.len();
+        let cycle: Vec<u8> = (0..251)
             .map(|idx| u8::try_from((idx * 17 + 3) % 251).unwrap())
             .collect();
-        let raw_xip = build_synthetic_xip("16.8", &payload);
+        raw_xip.resize(header_len + 9 * 1024 * 1024, 0);
+        for chunk in raw_xip[header_len..].chunks_mut(cycle.len()) {
+            chunk.copy_from_slice(&cycle[..chunk.len()]);
+        }
         let expected_sha = encode_lower_hex(&Sha256::digest(&raw_xip));
         let src_xip = dir.path().join("Xcode_16.8.xip");
         fs::write(&src_xip, &raw_xip).unwrap();
