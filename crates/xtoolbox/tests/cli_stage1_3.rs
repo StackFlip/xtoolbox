@@ -33,7 +33,15 @@ mod stage1_3_tests {
     }
 
     fn build_tar_gz_script(rel_path: &str, script_body: &str) -> Vec<u8> {
-        let encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        build_script_with_compression(rel_path, script_body, Compression::fast())
+    }
+
+    fn build_script_with_compression(
+        rel_path: &str,
+        script_body: &str,
+        compression: Compression,
+    ) -> Vec<u8> {
+        let encoder = GzEncoder::new(Vec::new(), compression);
         let mut builder = Builder::new(encoder);
         let mut header = Header::new_gnu();
         header.set_size(script_body.len() as u64);
@@ -344,18 +352,19 @@ mod stage1_3_tests {
     fn install_killed_during_the_download_resumes_and_finishes() {
         let dir = TempDir::new().unwrap();
         let kp = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
-        // Hashes do not compress, so the archive is large enough to be cut in the middle.
-        let padding: String = (0..20_000)
-            .map(|i: u32| sha256_hex(&i.to_le_bytes()))
-            .collect();
-        let archive = build_tar_gz_script(
+        // Store the script in gzip without compression so even half spans two read buffers.
+        let padding = "x".repeat(4 * xtoolbox_core::downloader::DOWNLOAD_BUFFER_BYTES);
+        let archive = build_script_with_compression(
             "xtool.AppImage",
             &format!("#!/bin/sh\necho 'xtool 1.22.2'\nexit 0\n# {padding}\n"),
+            Compression::none(),
         );
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let (manifest, signature) =
             build_swift_and_xtool_manifest(&kp, &url, "6.3.0", b"unused", "/s.tgz", &archive);
+        let archive_len = archive.len() as u64;
+        assert!(archive.len() / 2 >= 2 * xtoolbox_core::downloader::DOWNLOAD_BUFFER_BYTES);
         let (half_sent, wait_for_half) = std::sync::mpsc::channel();
         let server = thread::spawn(move || {
             serve_interrupted_archive(&listener, &manifest, &signature, &archive, &half_sent)
@@ -397,6 +406,7 @@ mod stage1_3_tests {
         first.wait().unwrap();
         let kept = written();
         assert!(kept > 0);
+        assert!(kept <= archive_len / 2);
 
         let second = run_cli(dir.path(), &args);
         assert!(
