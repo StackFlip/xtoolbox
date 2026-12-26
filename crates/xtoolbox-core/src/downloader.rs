@@ -209,9 +209,7 @@ pub struct DownloadClient {
     progress: Option<ProgressHook>,
 }
 
-fn build_http_agent(config: &DownloadConfig, streaming: bool) -> ureq::Agent {
-    let connect = Duration::from_secs(config.connect_timeout_secs);
-    let recv = Duration::from_secs(config.recv_timeout_secs);
+fn build_http_agent(connect: Duration, recv: Duration, streaming: bool) -> ureq::Agent {
     let mut builder = ureq::Agent::config_builder()
         .timeout_connect(Some(connect))
         .max_redirects(HTTP_REDIRECTS_MAX)
@@ -240,9 +238,15 @@ impl DownloadClient {
     /// Panics only if `config.retries_max == 0`.
     #[must_use]
     pub fn new(config: DownloadConfig) -> Self {
+        let recv = Duration::from_secs(config.recv_timeout_secs);
+        Self::with_recv_timeout(config, recv)
+    }
+
+    fn with_recv_timeout(config: DownloadConfig, recv: Duration) -> Self {
         assert!(config.retries_max >= 1);
-        let agent = build_http_agent(&config, false);
-        let stream_agent = build_http_agent(&config, true);
+        let connect = Duration::from_secs(config.connect_timeout_secs);
+        let agent = build_http_agent(connect, recv, false);
+        let stream_agent = build_http_agent(connect, recv, true);
         Self {
             agent,
             stream_agent,
@@ -2321,12 +2325,14 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = thread::spawn(move || {
+            // Straddle the 90 ms metadata deadline between writes at 72 and 108 ms.
+            // Each 36 ms gap is short enough for a streaming read to make progress.
             let slow_chunks = [&b"aaa"[..], b"bbb", b"ccc", b"ddd"];
-            let stall_chunks = [&b"aaa"[..], b"bbb"];
+            let stall_chunks = [&b"aaabbb"[..]];
             let cases: [(&[&[u8]], usize, u64); 3] = [
-                (&slow_chunks, 12, 400),
-                (&stall_chunks, 6, 1_300),
-                (&slow_chunks, 12, 400),
+                (&slow_chunks, 12, 36),
+                (&stall_chunks, 6, 120),
+                (&slow_chunks, 12, 36),
             ];
             for (chunks, total_len, pause_ms) in cases {
                 let (mut stream, _) = listener.accept().unwrap();
@@ -2347,13 +2353,12 @@ mod tests {
             ..EnvSnapshot::default()
         })
         .unwrap();
-        let client = DownloadClient::new(DownloadConfig {
+        let config = DownloadConfig {
             allow_loopback_http: true,
             retries_max: 1,
-            retry_backoff_ms: 1,
-            connect_timeout_secs: 2,
-            recv_timeout_secs: 1,
-        });
+            ..DownloadConfig::default()
+        };
+        let client = DownloadClient::with_recv_timeout(config, Duration::from_millis(90));
         let url = format!("http://{addr}/slow.bin");
         let slow_asset = AssetSpec {
             url: url.clone(),
