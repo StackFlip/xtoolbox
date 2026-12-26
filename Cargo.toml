@@ -169,3 +169,11 @@ lto = "fat"
 codegen-units = 1
 strip = true
 overflow-checks = true
+
+# Multi-MiB import and upload fixtures spend seconds hashing in debug builds.
+# Optimize just the digest crates and keep workspace tests debuggable.
+[profile.test.package.sha2]
+opt-level = 3
+
+[profile.test.package.md-5]
+opt-level = 3
