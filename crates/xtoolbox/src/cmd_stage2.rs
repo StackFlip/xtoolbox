@@ -2719,6 +2719,8 @@ esac
 
     fn read_fixture_request(stream: &mut std::net::TcpStream) -> (String, Vec<u8>) {
         use std::io::{BufRead as _, BufReader, Read as _};
+        // macOS can pass the listener's nonblocking mode to the accepted socket.
+        stream.set_nonblocking(false).unwrap();
         let mut reader = BufReader::new(stream);
         let mut headers = String::new();
         let mut length = 0;
