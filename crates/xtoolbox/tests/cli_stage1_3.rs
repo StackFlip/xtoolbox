@@ -1562,6 +1562,7 @@ exec /bin/mv "$@"
         assert!(dir.path().join("config/completions/_xtoolbox").is_file());
     }
 
+    #[cfg(target_os = "linux")]
     fn spawn_upstream_cli_fixture() -> (String, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1618,6 +1619,7 @@ exec /bin/mv "$@"
         (format!("http://{addr}/releases"), handle)
     }
 
+    #[cfg(target_os = "linux")]
     fn xtool_component_from_status(home: &Path) -> serde_json::Value {
         let status_json = run_cli(home, &["status", "--json"]);
         assert!(status_json.status.success());
@@ -1642,6 +1644,24 @@ exec /bin/mv "$@"
         run_cli(home, &args)
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn upstream_cli_rejects_linux_only_appimages_on_macos() {
+        let dir = TempDir::new().unwrap();
+        let out = run_upstream_cli(
+            dir.path(),
+            "http://127.0.0.1:1/never",
+            &["install", "xtool", "1.24.0"],
+        );
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("no 'xtool' asset published for host platform 'macos-"),
+            "{stderr}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn upstream_cli_checks_installs_tracks_provenance_enforces_gates_and_rolls_back() {
         let dir = TempDir::new().unwrap();

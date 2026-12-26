@@ -67,6 +67,13 @@ Clippy with root `clippy.toml`, tests, private-item rustdoc, POSIX script checks
 just check
 ```
 
+While iterating, run the affected recipe (for example, `just app-check`) or
+a focused test. When agents share a checkout, coordinate one full `just check`
+on the final tree before committing. Concurrent copies compete for Cargo locks
+and run the same tests again. On a busy host, try
+`CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 just check` to limit peak CPU and RAM.
+Run timing-sensitive simulator measurements separately from builds.
+
 Equivalent workspace-level checks:
 
 ```bash
