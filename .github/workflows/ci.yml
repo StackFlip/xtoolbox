@@ -3,7 +3,19 @@ name: CI
 on:
   push:
     branches: [main]
+    # Site builds have their own workflow. Keep all PR checks available to branch protection.
+    paths-ignore:
+      - "site/**"
+      - "docs/**"
+      - "README.md"
+      - "GLOSSARY.md"
+      - "TODO.md"
   pull_request:
+
+# Supersede stale PR revisions without cancelling any main build.
+concurrency:
+  group: ci-pr-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
