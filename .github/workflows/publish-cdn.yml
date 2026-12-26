@@ -71,6 +71,7 @@ concurrency:
 
 jobs:
   publish-r2:
+    if: github.ref == 'refs/heads/main' || (inputs.artifact_name != '' && startsWith(github.ref, 'refs/tags/v'))
     name: Publish ${{ inputs.channel }} to R2 & Purge Cache
     runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
@@ -78,6 +79,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -156,6 +158,10 @@ jobs:
           CHANNEL: ${{ inputs.channel }}
         run: |
           set -eu
+          git merge-base --is-ancestor "refs/tags/${RELEASE_TAG}^{commit}" refs/remotes/origin/main || {
+            echo "::error::Only tags on main can be published."
+            exit 1
+          }
           mkdir -p "gh-release-raw" "bundle-in/${CHANNEL}" "desktop-in"
           gh release download "${RELEASE_TAG}" \
             --repo "${GITHUB_REPOSITORY}" \

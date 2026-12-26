@@ -30,6 +30,7 @@ env:
 
 jobs:
   promote:
+    if: github.ref == 'refs/heads/main'
     name: Promote Nightly Release to Stable
     runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
@@ -42,6 +43,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Validate promotion inputs
         id: meta
@@ -96,6 +98,11 @@ jobs:
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
           set -eu
+          RUN_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RELEASE_RUN_ID}" --jq '.head_sha')"
+          git merge-base --is-ancestor "${RUN_SHA}" refs/remotes/origin/main || {
+            echo "::error::Only builds from main can be promoted."
+            exit 1
+          }
           mkdir -p nightly-in desktop-in
           gh run download "${RELEASE_RUN_ID}" \
             --repo "${GITHUB_REPOSITORY}" \

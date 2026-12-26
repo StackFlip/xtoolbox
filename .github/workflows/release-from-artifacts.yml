@@ -48,6 +48,7 @@ env:
 
 jobs:
   sign-and-verify:
+    if: github.ref == 'refs/heads/main'
     name: Sign Manifest & Verify Release Artifacts
     runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
@@ -63,7 +64,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           persist-credentials: false
-          fetch-depth: 0 # The release notes list the commits since the previous tag.
+          fetch-depth: 0
 
       - name: Validate inputs and tag commit match
         id: meta
@@ -177,27 +178,15 @@ jobs:
           BUILD_RUN_ID="$(printf '%s' "${INPUT_BUILD_RUN_ID}" | tr -d '[:space:]')"
           VERSION="$(printf '%s' "${INPUT_VERSION}" | tr -d '[:space:]')"
           TAG_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/commits/v${VERSION}" --jq '.sha')"
+          git merge-base --is-ancestor "${TAG_SHA}" refs/remotes/origin/main || {
+            echo "::error::The release tag must point to a commit on main."
+            exit 1
+          }
           RUN_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${BUILD_RUN_ID}" --jq '.head_sha')"
           if [ -z "${TAG_SHA}" ] || [ "${TAG_SHA}" != "${RUN_SHA}" ]; then
             echo "Tag v${VERSION} commit (${TAG_SHA}) does not match run ${BUILD_RUN_ID} head_sha (${RUN_SHA})" >&2
             exit 1
           fi
-
-      - name: Write release notes from CHANGELOG.md
-        if: inputs.publish_github_release == true
-        env:
-          VERSION: ${{ steps.meta.outputs.version }}
-        run: |
-          python3 scripts/release_notes.py "${VERSION}" --ref "v${VERSION}" --output release-notes.md
-          cat release-notes.md >> "${GITHUB_STEP_SUMMARY}"
-
-      - name: Upload release notes
-        if: inputs.publish_github_release == true
-        uses: actions/upload-artifact@v4
-        with:
-          name: github-release-notes
-          path: release-notes.md
-          if-no-files-found: error
 
       - name: Download built CLI tarballs from build run
         uses: actions/download-artifact@v4
@@ -386,7 +375,21 @@ jobs:
     runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
       contents: write
+      pull-requests: read
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Generate release notes from commits and pull requests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          VERSION: ${{ needs.sign-and-verify.outputs.version }}
+        run: |
+          python3 scripts/release_notes.py "${VERSION}" --ref "refs/tags/v${VERSION}" --github --output release-notes.md
+          cat release-notes.md >> "${GITHUB_STEP_SUMMARY}"
+
       - name: Download verified release bundle
         uses: actions/download-artifact@v4
         with:
@@ -398,11 +401,6 @@ jobs:
         with:
           name: desktop-bundle-${{ needs.sign-and-verify.outputs.channel }}-${{ needs.sign-and-verify.outputs.version }}
           path: desktop-out
-
-      - name: Download release notes
-        uses: actions/download-artifact@v4
-        with:
-          name: github-release-notes
 
       - name: Publish GitHub Release for verified tag
         env:

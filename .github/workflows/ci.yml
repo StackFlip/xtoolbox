@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [develop, main]
     # Site builds have their own workflow. Keep all PR checks available to branch protection.
     paths-ignore:
       - "site/**"
@@ -12,7 +12,7 @@ on:
       - "TODO.md"
   pull_request:
 
-# Supersede stale PR revisions without cancelling any main build.
+# Supersede stale PR revisions without cancelling branch builds.
 concurrency:
   group: ci-pr-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -85,7 +85,7 @@ jobs:
           cargo run --locked -- compat-check --file ../../crates/xtoolbox-core/data/compatibility.json --require-embedded-match --json >/dev/null
           RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items --locked
 
-      - name: Check CHANGELOG.md and the release notes script
+      - name: Check release notes and optional upgrade instructions
         if: runner.os == 'Linux'
         run: |
           python3 -B scripts/release_notes.py

@@ -70,9 +70,9 @@ scripts-check:
     sh -n spikes/macos-setup-spike/probe.sh
     ! grep -rn '#\[allow(' crates/ apps/xtoolbox-app/src/ apps/xtoolbox-apple-auth/src/ spikes/asc-upload-spike/src/ tools/xtoolbox-release/src/
 
-# Print the GitHub release notes that a version would get
+# Preview release notes offline from Git history
 release-notes version:
-    python3 -B scripts/release_notes.py {{version}}
+    python3 -B scripts/release_notes.py {{quote(version)}}
 
 # Run full offline verification suite
 check: rust-check tools-check spike-check app-check apple-auth-check actions-check worker-check scripts-check

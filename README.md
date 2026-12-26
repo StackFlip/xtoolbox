@@ -138,6 +138,10 @@ Full status, release gates, and history live in [docs/roadmap.md](docs/roadmap.m
 
 ## Documentation & Community
 
+Open pull requests against `develop`. Releases are tagged on `main`.
+See the [release guide](docs/releasing.md#branches-and-release-notes) and
+[release notes](https://github.com/StackFlip/xtoolbox/releases).
+
 - [xtoolbox.dev](https://xtoolbox.dev): guides, CLI reference, and security model.
 - [docs/roadmap.md](docs/roadmap.md): stage status, release gates, and verification baseline.
 - [docs/adr/README.md](docs/adr/README.md): Architecture Decision Records.

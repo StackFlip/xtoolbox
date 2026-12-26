@@ -33,7 +33,7 @@ env:
 jobs:
   canary-pinned:
     name: Canary (Pinned Nightly xtool)
-    if: github.repository == 'StackFlip/xtoolbox' && github.ref == 'refs/heads/main'
+    if: github.repository == 'StackFlip/xtoolbox' && (github.event_name == 'schedule' || github.ref == 'refs/heads/main')
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 15
     permissions:
@@ -42,6 +42,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
+          ref: main
           persist-credentials: false
 
       - name: Install Rust toolchain
@@ -98,7 +99,7 @@ jobs:
 
   prepare-xtool-refresh:
     name: Resolve & Verify Candidate xtool
-    if: github.repository == 'StackFlip/xtoolbox' && github.ref == 'refs/heads/main'
+    if: github.repository == 'StackFlip/xtoolbox' && (github.event_name == 'schedule' || github.ref == 'refs/heads/main')
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 20
     permissions:
@@ -112,6 +113,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
+          ref: main
           persist-credentials: false
 
       - name: Fetch upstream releases and decide whether refresh is needed
@@ -324,6 +326,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
+          ref: main
           persist-credentials: false
 
       - name: Setup Node.js
@@ -442,6 +445,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: main
 
       - name: Download verified candidate metadata
         uses: actions/download-artifact@v4

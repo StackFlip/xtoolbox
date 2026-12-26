@@ -4,6 +4,29 @@ Operator runbook for building reproducible static `xtoolbox` release tarballs,
 managing the minisign signing key, pinning `xtool` and `swiftly` assets, and
 promoting `nightly` and `stable` releases.
 
+## Branches and release notes
+
+Start branches from `develop` and send normal pull requests there. When ready
+to ship, merge `develop` into `main` with the commit history intact. Wait for
+CI on `main`, then tag the tested commit there. Select `main` for manual release
+runs. The release workflow rejects tags outside the history of `main`.
+Merge any release-only fixes back into `develop`.
+
+Preview the notes offline with `just release-notes <version>`. The
+[GitHub releases](https://github.com/StackFlip/xtoolbox/releases) show the
+version, change and contributor counts, up to seven highlights and a folded
+changelog. Write commit subjects and PR descriptions that explain what users
+can do and how to migrate. The comparison starts at the previous release tag,
+preferring a previous stable tag for stable releases.
+
+The release job adds GitHub's generated notes. If the Actions secret
+`OPENAI_API_KEY` is set, it sends commit subjects and short PR excerpts to
+OpenAI for highlights. Without a key or if a service fails, Git history
+still supplies the notes. Use `feat:` for highlights, `fix:` and `perf:` for
+counts, and `feat!:` or `fix!:` for breaking changes. A matching section in
+[CHANGELOG.md](../CHANGELOG.md) is optional. Its introduction and breaking
+changes stay visible above the full list.
+
 ## Architectural Guardrails (ADR-001 & ADR-002)
 
 Every release MUST uphold these non-negotiable invariants (enforced by
@@ -274,10 +297,6 @@ XTOOLBOX_SKIP_SETUP=1 \
    which locks the `xtoolbox-core` path dependency), and verify cleanly with
    `just check` and `--locked`.
 2. `.github/workflows/release.yml` runs six jobs:
-   - Release notes: on a tag push, `prepare` also runs `scripts/release_notes.py`. The
-     notes start with the section of the version in [CHANGELOG.md](../CHANGELOG.md) and
-     list all commits since the previous tag below it. Without that section the release
-     stops before anything is built. Preview them with `just release-notes <version>`.
    - `prepare` (`contents: read`): resolves and validates strict SemVer 2.0.0
      `version` (defaulting an empty `workflow_dispatch` version to
      `Cargo.toml`'s `[workspace.package].version`), `channel`, and `spec_path`
@@ -307,7 +326,8 @@ XTOOLBOX_SKIP_SETUP=1 \
      `release-bundle` and `desktop-bundle` artifacts. `release/components.template.json`
      keeps `min_version_to_apply: "0.1.0-0"` so `0.1.0-nightly.*` releases can
      install and self-update cleanly.
-   - `publish` (`contents: write`, `push` on `refs/tags/v*` only): downloads both
+   - `publish` (`contents: write`, `pull-requests: read`, `push` on `refs/tags/v*` only)
+     generates [release notes](#branches-and-release-notes), downloads both
      verified bundles and creates the GitHub Release (attaching CLI tarballs,
      `.zsync` sidecars, `SHA256SUMS{.minisig}`, `manifest.json{.minisig}`,
      all four desktop `xtoolbox-app-<os>-<arch>.tar.gz` archives,
