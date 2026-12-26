@@ -2474,7 +2474,10 @@ mod tests {
             &m1,
             ComponentId::Xtool,
             None,
-            &InstallOptions::default(),
+            &InstallOptions {
+                asset_key_override: Some(key.to_owned()),
+                ..InstallOptions::default()
+            },
         )
         .unwrap();
     }
@@ -2489,7 +2492,8 @@ mod tests {
         })
         .unwrap();
         let cfg = ToolboxConfig::default();
-        let key = host_asset_key();
+        // Upstream publishes Linux AppImages. The fixture uses portable shell scripts.
+        let key = format!("linux-{}", std::env::consts::ARCH);
         let store = ComponentStore::new(&paths);
         let xtool_124 = b"#!/bin/sh\necho 1.24.0\n".to_vec();
         let xtool_126_ok = b"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"xtool 1.26.0\"; exit 0; fi\nif [ \"$1\" = \"sdk\" ] && [ \"$2\" = \"--help\" ]; then echo \"sdk help\"; exit 0; fi\nif [ \"$1\" = \"install\" ] && [ \"$2\" = \"--help\" ]; then echo \"install help\"; exit 0; fi\nexit 1\n".to_vec();
@@ -2506,6 +2510,7 @@ mod tests {
 
         let bad_opts = UpstreamInstallOptions {
             api_url: format!("{base_url}/releases-bad"),
+            asset_key_override: Some(key.clone()),
             ..UpstreamInstallOptions::default()
         };
         assert!(matches!(
@@ -2526,6 +2531,7 @@ mod tests {
 
         let ok_opts = UpstreamInstallOptions {
             api_url: format!("{base_url}/releases-ok"),
+            asset_key_override: Some(key),
             ..UpstreamInstallOptions::default()
         };
         let planned =

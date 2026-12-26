@@ -1616,6 +1616,8 @@ mod tests {
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             for _ in 0..3 {
                 let mut stream = accept_with_deadline(&listener, deadline);
+                // Only accept should be nonblocking, even when the socket inherits that mode.
+                stream.set_nonblocking(false).unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .unwrap();
