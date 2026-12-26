@@ -80,7 +80,7 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Keep the simulator running when a guest program makes invalid or unsupported kernel calls, or when memory runs short; before, any program could end the whole simulator — **to be reviewed** (darling `fcd696405`)
 - [ ] Show a simulator as shut down when its server dies, and keep the crash report in the session's `dserver.log` — **to be reviewed** (xsim branch `6bb3dd7`)
 - [ ] Keep a simulator running when its display server is slow to answer — **to be reviewed** (xsim branch `53a69d2`)
-- [ ] Make `XSIM_CONTAINER_NETWORK=host-raw` reach the Home screen on Podman; Apple's app database stays empty there and SpringBoard restarts in a loop (also in preview.3). Still so on 25 Dec with xsim `47eeaf4`: the first SpringBoard waits 50 s and aborts, then every few seconds
+- [ ] Make `XSIM_CONTAINER_NETWORK=host-raw` reach the Home screen on Podman; Apple's app database stays empty there and SpringBoard restarts in a loop (also in preview.3). Still so on 25 Dec with xsim `47eeaf4`: the first SpringBoard waits 50 s and aborts, then every few seconds. It aborts since the list of apps is empty; why it stays empty is still open
 - [ ] Wait in `simctl bootstatus` until contacts, location, the pasteboard and other late services are registered; before, an app launched right after it was told for about 2 s that they do not exist — **to be reviewed** (xsim branch `85de860`)
 
 ### App launch and debugging
@@ -89,7 +89,9 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Keep `simctl openurl` and `simctl launch` from restarting an app that is slow to start — **to be reviewed**
 - [ ] Fix the cause of the false "has since exited" report on an app's first start: SpringBoard records the process before its final exec, and Darling then replaces the task (`simctl openurl` works around it in about 6 s) — **to be reviewed** (darling `16ec5c2b1`)
 - [ ] Support the options of `simctl launch` (console, output files, `--terminate-running-process`, `--arch`) — **to be reviewed** (xsim branch `e14fd16`)
-- [ ] Support `simctl launch --wait-for-debugger` (a debugger also needs to change the memory protection of another process, which the simulator refuses today)
+- [ ] Support `simctl launch --wait-for-debugger` — **to be reviewed** (xsim `bf36240`): the app waits before its first line of code, and LLDB and `gdb` attach, stop it at a breakpoint and let it go on. Tried in a simulator on 26 Dec. Users need a runtime refresh
+- [ ] Let LLDB name Apple's libraries and stop in them: breakpoints in UIKit stay pending, and a backtrace shows only numbers there
+- [ ] Compare on a Mac: an exception that nothing catches on a dispatch queue ends the app without the usual message. Apple's `libdispatch` for x86_64 simulators in iOS 26.5 holds an address there that points nowhere, so an Intel Mac should do the same. On the main thread and on an `NSThread` the message appears
 
 ### App containers, permissions and isolation
 
@@ -110,7 +112,7 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 ### Process output and logging
 
 - [ ] Show the output of `simctl spawn` while the program runs, without a time limit; Ctrl-C ends the program — **to be reviewed** (xsim branch `0655941`)
-- [ ] Support standard input and the options `-w`, `-s` and `-a` in `simctl spawn`: standard input and `-a` are written — **to be reviewed** (xsim `059d87b`). Standard input works only with the next runtime image, and still has to be tried in a simulator with it. `-w` needs the same debugger support as `simctl launch -w`; `-s` runs without a booted device and is still missing
+- [ ] Support standard input and the options `-w`, `-s` and `-a` in `simctl spawn`: standard input and `-a` are written — **to be reviewed** (xsim `059d87b`). Standard input works only with the next runtime image, and still has to be tried in a simulator with it. `-w` is still missing; `-s` runs without a booted device and is still missing
 - [ ] Let apps write to the system log, so `simctl spawn booted log stream` shows their messages — **to be reviewed** (xsim branch `191689e`)
 - [ ] Format the messages of apps in `log show`; most printed "compose failure" before, now all 23,268 messages of a test are readable. The texts take about 125 MB in each simulator — **to be reviewed** (xsim `95c6aee`)
 - [ ] Let apps read their own log with `OSLogStore(scope: .currentProcessIdentifier)`; before, reading the entries never returned — **to be reviewed** (xsim `95c6aee`)
@@ -254,13 +256,13 @@ T3 Code keeps the mapping between its threads and leased simulators through the 
 - [ ] Write the Mac comparison so that it runs unchanged on macOS and Linux with one command: a recorder, about 200 `simctl` calls including wrong input, the framework test app and Safari checks. Finish it and practise on `xsim` before renting a Mac. The recorder with 306 calls is written, reviewed and rehearsed: two recordings of xsim `1248023` agree in exit code and structure for 299 of 304 judged calls, and the other five could not run or did not end. Safari checks and the single command are open
 - [ ] Close the `simctl` gaps that the recorder showed — **to be reviewed** (xsim `9796819`, `a306ff9`): `list devices <text>`, `list -v`, `io recordVideo` ended with Ctrl-C (the movie of a still screen was also far too short), `io screenshot --type`, `status_bar override` with `=` or without a value, `push` without a bundle ID and with Apple's limits, `location start -`, `erase` with several devices, `runtime delete --dry-run`, `runtime list -v`, and `ui content_size` on a new simulator (needs a runtime refresh). "Help" means a public copy of Apple's help text, so confirm all of it on a Mac. The recorder confirms on xsim `47eeaf4` that these calls work now, all but `runtime delete` together with `--notUsedSinceDays`. Still missing, each ends with exit code 64:
   - Record the output on a Mac first: `io enumerate`, `status_bar list`, `location list` and `location run <scenario>`, `runtime verify`, `runtime match list`, `list --json-output`
-  - `launch --wait-for-debugger` and `spawn --wait-for-debugger`
+  - `spawn --wait-for-debugger`
   - `io screenshot --mask=alpha` and `--mask=black`; `io recordVideo --codec=hevc` records H.264
   - Missing commands besides those named below: `pbsync`, `reboot` and the option `--set`; `notify_post` is not in Apple's help
   - Options: `boot --arch=arm64`, `diagnose --timeout=60`, `launch --stdout <path>` with a space, `runtime delete --notUsedSinceDays <days>`, `spawn -s`. Compare each with a Mac before building it
 - [ ] Run the comparison on a rented Mac (Daytona, one 24-hour period, automated) and save Apple's framework, Safari and `simctl` results per iOS version as test data. Also run `xtoolbox` and `xdev` there. Buying needs the owner's approval; no Apple login or keys on that Mac
 - [ ] Test by hand on a clean Mac at the end (Scaleway): `xtoolbox setup` from nothing, Apple login, interrupted downloads, and how Simulator feels next to `xsim`
-- [ ] Drop-in `xcrun simctl` parity proved against a Mac: add a general Linux `xcrun` shim (outside `xdev`'s build folder) and implement the missing `simctl` verbs (`upgrade`, `monitor`, `icloud_sync`, `logverbose`, `install_app_data`, `darwinup`, alongside `simctl launch --wait-for-debugger`); done when ~200 `xcrun simctl` calls match the rented Mac's exit codes and JSON shape at >= 95% (differences documented) and unmodified Expo, Maestro, and T3 Code flows pass
+- [ ] Drop-in `xcrun simctl` parity proved against a Mac: add a general Linux `xcrun` shim (outside `xdev`'s build folder) and implement the missing `simctl` verbs (`upgrade`, `monitor`, `icloud_sync`, `logverbose`, `install_app_data`, `darwinup`); done when ~200 `xcrun simctl` calls match the rented Mac's exit codes and JSON shape at >= 95% (differences documented) and unmodified Expo, Maestro, and T3 Code flows pass
   - Added on 25 Dec, **to be reviewed**: `diagnose`, which packs the logs of the booted simulators for a bug report without secret settings (xsim `0f59377`), `rename` and `appinfo` (xsim `bc12a1b`), and an `xcrun` command from `xtoolbox env on` (`740ecd0`). `install_app_data` waits for the Mac, because Apple does not document the format of `.xcappdata`. Compare the output of `appinfo` and its error for an unknown app with a Mac
 
 ### CPU architectures and iOS versions
