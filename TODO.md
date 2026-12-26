@@ -263,7 +263,8 @@ T3 Code keeps the mapping between its threads and leased simulators through the 
   - `io screenshot` and `io recordVideo` with `--mask=alpha` and `--mask=black` — **to be reviewed** (xsim `df12d7c`): they cut the rounded corners, but not the Dynamic Island or a notch. Compare the corner's shape with a Mac
   - `io recordVideo --codec=hevc` records H.264
   - `pbsync` — **to be reviewed** (xsim `31c92e5`): text only, between simulators or with the computer (`host`). Tried in two simulators on 26 Dec with a stand-in for the computer's clipboard
-  - Missing commands besides those named below: `reboot` and the option `--set`; `notify_post` is not in Apple's help
+  - The option `--set`, with a folder, `testing` or `previews` — **to be reviewed** (xsim `d002e70`)
+  - Missing commands besides those named below: `reboot`; `notify_post` is not in Apple's help
   - Options: `boot --arch=arm64`, `diagnose --timeout=60`, `launch --stdout <path>` with a space, `runtime delete --notUsedSinceDays <days>`, `spawn -s`. Compare each with a Mac before building it
 - [ ] Run the comparison on a rented Mac (Daytona, one 24-hour period, automated) and save Apple's framework, Safari and `simctl` results per iOS version as test data. Also run `xtoolbox` and `xdev` there. Buying needs the owner's approval; no Apple login or keys on that Mac
 - [ ] Test by hand on a clean Mac at the end (Scaleway): `xtoolbox setup` from nothing, Apple login, interrupted downloads, and how Simulator feels next to `xsim`
