@@ -74,6 +74,11 @@ and run the same tests again. On a busy host, try
 `CARGO_BUILD_JOBS=2 RUST_TEST_THREADS=2 just check` to limit peak CPU and RAM.
 Run timing-sensitive simulator measurements separately from builds.
 
+For desktop daemon, setup, launch and preference changes, `just app-logic-test`
+runs the library tests without compiling GPUI. Append a filter such as
+`just app-logic-test setup_flow::` to narrow the run. Use `just app-check`
+for rendering, theme and binary changes. Keep `just check` as the final gate.
+
 Equivalent workspace-level checks:
 
 ```bash

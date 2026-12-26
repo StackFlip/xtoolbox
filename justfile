@@ -31,6 +31,11 @@ spike-check:
     cd spikes/asc-upload-spike && RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items --offline
     cd spikes/asc-upload-spike && cargo test --offline
 
+# Run desktop logic tests without compiling GPUI or linking the window system
+[positional-arguments]
+app-logic-test *args:
+    cd apps/xtoolbox-app && cargo test --offline --locked --lib --no-default-features "$@"
+
 # Check standalone gpui-kit desktop app offline
 app-check:
     cd apps/xtoolbox-app && cargo fmt --check

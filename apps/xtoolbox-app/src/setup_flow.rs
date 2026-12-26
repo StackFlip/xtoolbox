@@ -43,6 +43,7 @@ use xtoolbox_core::xsim::{
 use crate::daemon::DaemonShellSnapshot;
 use crate::launch::EntryMode;
 use crate::prefs::{DesktopPrefs, set_apple_account};
+#[cfg(feature = "gui")]
 use crate::theme::icons::AppIcon;
 
 /// Official Apple Downloads portal URL opened in the user's browser for manual `Xcode.xip` download.
@@ -149,6 +150,7 @@ impl SetupPane {
         }
     }
 
+    #[cfg(feature = "gui")]
     /// Semantic icon displayed at the top of the stepper stage.
     #[must_use]
     pub const fn icon(self) -> AppIcon {
