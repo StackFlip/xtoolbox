@@ -126,9 +126,27 @@ pub fn run_command_bounded_streaming_with_heartbeat(
     timeout_secs: u64,
     log_prefix: &str,
     heartbeat_interval: Option<Duration>,
-    mut stderr_sink: Option<&mut dyn Write>,
+    stderr_sink: Option<&mut dyn Write>,
 ) -> Result<BoundedProcessOutput, CoreError> {
     assert!(timeout_secs >= 1);
+    run_with_timeouts(
+        command,
+        Duration::from_secs(timeout_secs),
+        Duration::from_secs(STREAM_DRAIN_JOIN_TIMEOUT_SECS),
+        log_prefix,
+        heartbeat_interval,
+        stderr_sink,
+    )
+}
+
+fn run_with_timeouts(
+    command: &mut Command,
+    timeout: Duration,
+    drain_wait: Duration,
+    log_prefix: &str,
+    heartbeat_interval: Option<Duration>,
+    mut stderr_sink: Option<&mut dyn Write>,
+) -> Result<BoundedProcessOutput, CoreError> {
     let program = command.get_program().to_string_lossy().into_owned();
     command
         .stdin(Stdio::null())
@@ -151,14 +169,13 @@ pub fn run_command_bounded_streaming_with_heartbeat(
     let (final_status, timed_out) = wait_child_bounded(
         &mut child,
         &program,
-        timeout_secs,
+        timeout,
         log_prefix,
         heartbeat_interval,
         &line_rx,
         &mut stderr_sink,
     )?;
 
-    let drain_wait = Duration::from_secs(STREAM_DRAIN_JOIN_TIMEOUT_SECS);
     let stdout_bytes = collect_drained_stream(stdout_pipe, drain_wait);
     let stderr_bytes = collect_drained_stream(stderr_pipe, drain_wait);
     // The child can exit before its last lines are read, and those often carry the error.
@@ -736,16 +753,16 @@ fn terminate_child_best_effort(child: &mut Child) {
 fn wait_child_bounded(
     child: &mut Child,
     program: &str,
-    timeout_secs: u64,
+    timeout: Duration,
     log_prefix: &str,
     heartbeat_interval: Option<Duration>,
     line_rx: &mpsc::Receiver<String>,
     stderr_sink: &mut Option<&mut dyn Write>,
 ) -> Result<(Option<ExitStatus>, bool), CoreError> {
     let started = Instant::now();
-    let deadline = started + Duration::from_secs(timeout_secs);
-    let max_polls = timeout_secs
-        .saturating_mul(1_000)
+    let deadline = started + timeout;
+    let max_polls = u64::try_from(timeout.as_millis())
+        .unwrap_or(u64::MAX)
         .div_ceil(SUBPROCESS_POLL_INTERVAL_MS)
         .saturating_add(4);
     let mut last_activity = started;
@@ -1191,16 +1208,30 @@ esac
     #[test]
     fn drainer_handles_grandchild_inheriting_fd_without_hanging() {
         let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", "(sleep 5) >/dev/null 2>&1 & echo fast"]);
+        cmd.args(["-c", "(sleep 1) >/dev/null 2>&1 & echo fast"]);
         let out = run_command_bounded(&mut cmd, 2).unwrap();
         assert!(out.success);
         assert_eq!(out.stdout.trim(), "fast");
 
         let mut leak_fd = Command::new("/bin/sh");
-        leak_fd.args(["-c", "sleep 5 & echo ok"]);
-        let out_leak = run_command_bounded(&mut leak_fd, 2).unwrap();
+        // Both pipes stay open past the drain budget. Capture the child's output only.
+        leak_fd.args([
+            "-c",
+            "(sleep 1; echo late; echo late >&2) & echo ok; echo err >&2",
+        ]);
+        let out_leak = run_with_timeouts(
+            &mut leak_fd,
+            Duration::from_secs(2),
+            Duration::from_millis(125),
+            "",
+            None,
+            None,
+        )
+        .unwrap();
         assert!(out_leak.success);
+        assert!(!out_leak.timed_out);
         assert_eq!(out_leak.stdout.trim(), "ok");
+        assert_eq!(out_leak.stderr.trim(), "err");
     }
 
     #[cfg(unix)]
@@ -1232,8 +1263,17 @@ esac
         ));
 
         let mut slow = Command::new("/bin/sh");
-        slow.args(["-c", "sleep 5"]);
-        let out = run_command_bounded(&mut slow, 1).unwrap();
+        // Kill the sleeper itself so no orphan holds the pipes open after the timeout.
+        slow.args(["-c", "exec sleep 5"]);
+        let out = run_with_timeouts(
+            &mut slow,
+            Duration::from_millis(100),
+            Duration::from_secs(STREAM_DRAIN_JOIN_TIMEOUT_SECS),
+            "",
+            None,
+            None,
+        )
+        .unwrap();
         assert!(out.timed_out);
         assert!(!out.success);
     }
