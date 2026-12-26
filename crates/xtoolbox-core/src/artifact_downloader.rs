@@ -3113,6 +3113,8 @@ mod tests {
     }
 
     fn digestless_request_headers(stream: &mut std::net::TcpStream) -> String {
+        // macOS can inherit the listener's nonblocking mode. Use the stream's read timeout.
+        stream.set_nonblocking(false).unwrap();
         let mut reader = BufReader::new(stream);
         let mut headers = String::new();
         for _ in 0..64 {
