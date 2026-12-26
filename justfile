@@ -1,3 +1,7 @@
+# Reuse dependencies across the five Cargo roots while keeping final outputs separate.
+target_dir := env("CARGO_TARGET_DIR", env("CARGO_BUILD_TARGET_DIR", justfile_directory() / "target"))
+export CARGO_BUILD_BUILD_DIR := env("CARGO_BUILD_BUILD_DIR", target_dir)
+
 # Print the list of available tasks
 default:
     just --list

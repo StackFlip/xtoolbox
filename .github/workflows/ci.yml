@@ -13,6 +13,9 @@ env:
 
 jobs:
   check:
+    env:
+      # Share intermediate dependencies across Cargo roots on this runner.
+      CARGO_BUILD_BUILD_DIR: ${{ github.workspace }}/target
     name: Check & Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
