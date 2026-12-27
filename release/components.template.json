@@ -11,18 +11,18 @@
   ],
   "components": {
     "xtool": {
-      "version": "1.26.0",
+      "version": "1.27.0",
       "status": "stable",
       "assets": {
         "linux-x86_64": {
-          "url": "https://github.com/xtool-org/xtool/releases/download/1.26.0/xtool-x86_64.AppImage",
-          "sha256": "1db531d39dcc96e18d7365b990f4803b896b20bbb5c2b4c9aac4da860460f26d",
-          "bytes": 57289208
+          "url": "https://github.com/xtool-org/xtool/releases/download/1.27.0/xtool-x86_64.AppImage",
+          "sha256": "7cab2f13ae19225909b64b3a82db4018f360ce54dd75f59de6865e64ea025ef3",
+          "bytes": 57297400
         },
         "linux-aarch64": {
-          "url": "https://github.com/xtool-org/xtool/releases/download/1.26.0/xtool-aarch64.AppImage",
-          "sha256": "81075219339d1dc766dee6f1317bfd2713db6c2ea1642bf6e26943491a0f7616",
-          "bytes": 55450120
+          "url": "https://github.com/xtool-org/xtool/releases/download/1.27.0/xtool-aarch64.AppImage",
+          "sha256": "61cc885a6c7bf89850f7a3d16713da3a772afa06a091cf381b94d15bdfb5ce33",
+          "bytes": 55446024
         }
       }
     },
