@@ -325,6 +325,8 @@ T3 Code keeps the mapping between its threads and leased simulators through the 
 
 ### Build and device selection
 
+- [ ] Let `xdev doctor` look for the Darwin SDK where SwiftPM looks: with `XDG_CONFIG_HOME` set, doctor finds `~/.swiftpm` and says "ready", but the build finds no SDK there and stops at the question for `Xcode.xip`. Seen on Linux with the tools check for the Mac comparison (xdev `aa09bd2`; the lookup in `toolchain.rs` is unchanged)
+- [ ] Check the hand-over to Apple's tools on macOS (`passthrough.rs`, `main.rs`), read in the code and not yet tried on a Mac: SwiftPM projects are refused although the README says "Passthrough"; `run:ios --simulator` on an Xcode project builds for a real device, and only builds, without install or start; `-d <udid>` is passed on as `name=<udid>`; `--json` is ignored. The Mac comparison checks all but the last
 - [ ] Let `xdev build <relative path>` work; before, only absolute paths did — **to be reviewed** (xdev `dcd1780`)
 - [ ] Add a device picker to `run:ios -d` with simulator selected by default — **to be reviewed** (xdev `c03cd31`)
 - [ ] Replace the plain numbered text picker in `xdev run:ios -d` (and audit all other interactive `xdev` prompts) with a real keyboard-navigable TUI before public release (acceptable for internal testing now, not for release)
