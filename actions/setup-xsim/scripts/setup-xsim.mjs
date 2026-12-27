@@ -325,6 +325,8 @@ export function buildSetupPlan(cfg) {
         cmd: xtoolboxPath,
         args: ["simctl", "runtime", "add", path.join(dataDir, "apple", "blobs", "sha256", "<SHA256>")],
         note: "Copy the system out of the read-only DMG so that simulators can boot (at least 25 GiB, 33 GiB for fast starts)",
+        // A job uses its runtime for a few starts only, so one extra start to speed up later ones does not pay off.
+        env: { XSIM_DISABLE_AUTO_TEMPLATE: "1" },
       });
     }
 
@@ -473,7 +475,7 @@ export function runSetupXsim({
     if (step.id === "import-readonly-dmg" && !existsFn(cfg.runtimeDmgPath)) {
       throw new Error(`Specified runtime-dmg-path does not exist: '${cfg.runtimeDmgPath}'`);
     }
-    const result = execFn(step.cmd, resolvedArgs, plan.env);
+    const result = execFn(step.cmd, resolvedArgs, { ...plan.env, ...step.env });
     if (step.id === "import-readonly-dmg" || step.id === "download-mobileasset-runtime") {
       const parsed = JSON.parse(result.stdout || "{}");
       stagedHash = parsed?.record?.sha256 || parsed?.import?.record?.sha256 || "";

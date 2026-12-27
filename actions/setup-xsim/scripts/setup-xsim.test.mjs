@@ -261,14 +261,16 @@ test("prepare-runtime adds the protected DMG to xsim after it is staged", () => 
   const sha = "d".repeat(64);
   const run = (rawInputs, platform = "linux") => {
     const calls = [];
+    const quiet = [];
     const { plan } = runSetupXsim({
       platform,
       arch: "x64",
       env: { RUNNER_TEMP: "/tmp" },
       rawInputs,
       existsFn: () => true,
-      execFn: (cmd, args) => {
+      execFn: (cmd, args, env) => {
         calls.push(args.join(" "));
+        if (env.XSIM_DISABLE_AUTO_TEMPLATE) quiet.push(args.slice(0, 3).join(" "));
         if (args[1] === "download") return { stdout: JSON.stringify({ import: { record: { sha256: sha } } }) };
         if (args[1] === "stage-runtime") {
           return { stdout: JSON.stringify({
@@ -281,9 +283,10 @@ test("prepare-runtime adds the protected DMG to xsim after it is staged", () => 
         return { stdout: "{}" };
       },
     });
-    return { plan, calls };
+    return { plan, calls, quiet };
   };
-  const { calls } = run({ iosRuntime: "26.5", prepareRuntime: "true" });
+  const { calls, quiet } = run({ iosRuntime: "26.5", prepareRuntime: "true" });
+  assert.deepEqual(quiet, ["simctl runtime add"]);
   const add = calls.indexOf(`simctl runtime add /tmp/xtoolbox-home/data/apple/blobs/sha256/${sha}`);
   assert.ok(add > calls.findIndex((call) => call.startsWith("apple stage-runtime")));
   assert.ok(add < calls.findIndex((call) => call.startsWith("doctor")));
