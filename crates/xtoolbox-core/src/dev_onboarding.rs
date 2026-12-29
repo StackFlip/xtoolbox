@@ -3008,6 +3008,7 @@ const FEDORA_NOTES: &[&str] = &[
     "Fedora 45: install `libxml2_2.13` compat if UBI 9 Swift/LLDB expects `libxml2.so.2`.",
 ];
 const DEBIAN_NOTES: &[&str] = &[
+    "Ubuntu 26.04: Swift also asks for `binutils-gold`. `xtoolbox install swift` prints the exact command when packages are missing.",
     "Ubuntu 24.04+: `xtoolbox install swift` avoids manual `--strip-components` usr/ tarball mistakes.",
     "Ubuntu 24.04 libimobiledevice 1.3.0 lacks `idevice_events_subscribe` for building xtool from source; managed `xtoolbox install xtool` avoids this.",
 ];
@@ -3045,6 +3046,10 @@ const SPEC_DEBIAN: DistroGuidanceSpec = DistroGuidanceSpec {
         "llvm",
         "python3",
         "zip",
+        "gnupg2",
+        "libcurl4-openssl-dev",
+        "libpython3-dev",
+        "libz3-dev",
     ],
     usbmuxd: "Ubuntu/Debian: install `usbmuxd` via apt-get and ensure `systemctl status usbmuxd` activates on USB connect.",
     notes: DEBIAN_NOTES,

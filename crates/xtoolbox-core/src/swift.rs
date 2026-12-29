@@ -54,6 +54,15 @@ pub const DEFAULT_HEARTBEAT_SECS: u64 = 15;
 const SANITIZED_LINE_CHARS_MAX: usize = 512;
 const FAILURE_TAIL_BYTES_MAX: usize = 512;
 
+/// File inside `SWIFTLY_HOME_DIR` where `swiftly` writes commands the host still needs.
+const POST_INSTALL_FILE_NAME: &str = "xtoolbox-post-install.sh";
+/// Last commands `swiftly` asked for, kept until Swift starts: it names them only once.
+const MISSING_PACKAGES_FILE_NAME: &str = "xtoolbox-missing-packages.sh";
+/// Maximum bytes read from [`POST_INSTALL_FILE_NAME`].
+const POST_INSTALL_BYTES_MAX: u64 = 16_384;
+/// Maximum commands repeated from [`POST_INSTALL_FILE_NAME`].
+const POST_INSTALL_LINES_MAX: usize = 16;
+
 static SWIFT_COPY_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// Result of running a subprocess with bounded output capture and wall-clock timeout.
@@ -329,6 +338,10 @@ impl IsolatedSwiftlyProvider {
     /// Installs `version` using isolated `swiftly`, streaming sanitized `[swiftly]` stderr
     /// and elapsed heartbeats to `stderr_sink` when provided.
     ///
+    /// Missing system packages do not fail the installation: `swiftly` has already
+    /// installed the toolchain when it finds them, so the command that installs them
+    /// is written to `stderr_sink` instead.
+    ///
     /// # Errors
     ///
     /// Returns [`CoreError::InvalidVersion`], [`CoreError::SwiftProvisionFailed`], or [`CoreError::Io`].
@@ -336,17 +349,41 @@ impl IsolatedSwiftlyProvider {
         self,
         paths: &ToolboxPaths,
         version: &str,
-        stderr_sink: Option<&mut dyn Write>,
+        mut stderr_sink: Option<&mut dyn Write>,
     ) -> Result<PathBuf, CoreError> {
         validate_version_str(version)?;
         ensure_swiftly_present(paths)?;
 
-        self.run_swiftly_with_stderr(
+        // `run_swiftly` starts in `SWIFTLY_HOME_DIR`, so the bare file name lands there.
+        let post_install = paths.swiftly_home_dir().join(POST_INSTALL_FILE_NAME);
+        remove_file_best_effort(&post_install);
+        let outcome = self.run_swiftly_with_stderr(
             paths,
-            &["install", version, "--assume-yes"],
+            &[
+                "install",
+                version,
+                "--assume-yes",
+                "--post-install-file",
+                POST_INSTALL_FILE_NAME,
+            ],
             SWIFT_INSTALL_TIMEOUT_SECS,
-            stderr_sink,
-        )?;
+            // Reborrowed so the notice below can use the sink again.
+            match stderr_sink {
+                Some(ref mut sink) => Some(&mut **sink),
+                None => None,
+            },
+        );
+        let commands = read_post_install_commands(&post_install);
+        remove_file_best_effort(&post_install);
+        let _ = outcome?;
+        if let Some(notice) = missing_packages_notice(version, &commands) {
+            let kept = paths.swiftly_home_dir().join(MISSING_PACKAGES_FILE_NAME);
+            write_atomic(&kept, commands.join("\n").as_bytes())?;
+            if let Some(sink) = stderr_sink {
+                drop(sink.write_all(notice.as_bytes()));
+                drop(sink.flush());
+            }
+        }
         Ok(self.swift_binary_path(paths))
     }
 
@@ -462,6 +499,70 @@ impl SwiftProvider for IsolatedSwiftlyProvider {
             (ENV_SWIFTLY_BIN_DIR, bin_dir),
         ]
     }
+}
+
+/// Explains how to continue when Swift does not start and `swiftly` named missing packages.
+pub(crate) fn missing_packages_remedy(paths: &ToolboxPaths) -> Option<String> {
+    let kept = paths.swiftly_home_dir().join(MISSING_PACKAGES_FILE_NAME);
+    let commands = read_post_install_commands(&kept);
+    if commands.is_empty() {
+        return None;
+    }
+    let commands: Vec<String> = commands.iter().map(|line| with_sudo(line)).collect();
+    Some(format!(
+        "Swift needs packages this computer lacks. Run `{}`, then `xtoolbox install swift` again. Swift is not downloaded again.",
+        commands.join(" && ")
+    ))
+}
+
+/// Forgets the missing packages once Swift starts.
+pub(crate) fn forget_missing_packages(paths: &ToolboxPaths) {
+    remove_file_best_effort(&paths.swiftly_home_dir().join(MISSING_PACKAGES_FILE_NAME));
+}
+
+fn with_sudo(command: &str) -> String {
+    if command.starts_with("sudo ") {
+        command.to_owned()
+    } else {
+        format!("sudo {command}")
+    }
+}
+
+/// Reads the commands `swiftly` left for the administrator, without comments or blank lines.
+fn read_post_install_commands(path: &Path) -> Vec<String> {
+    let Ok(file) = File::open(path) else {
+        return Vec::new();
+    };
+    let mut bytes = Vec::new();
+    if file
+        .take(POST_INSTALL_BYTES_MAX)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&bytes)
+        .lines()
+        .filter_map(sanitize_subprocess_line)
+        .filter(|line| !line.starts_with('#'))
+        .take(POST_INSTALL_LINES_MAX)
+        .collect()
+}
+
+/// Tells the user which command installs the missing packages, or `None` when nothing is missing.
+fn missing_packages_notice(version: &str, commands: &[String]) -> Option<String> {
+    if commands.is_empty() {
+        return None;
+    }
+    let mut notice = format!(
+        "xtoolbox: Swift {version} is installed, but this computer lacks packages it needs. Run:\n"
+    );
+    for command in commands {
+        notice.push_str("  ");
+        notice.push_str(&with_sudo(command));
+        notice.push('\n');
+    }
+    Some(notice)
 }
 
 fn ensure_swiftly_present(paths: &ToolboxPaths) -> Result<(), CoreError> {
@@ -1096,6 +1197,13 @@ case "${1:-}" in
       exit 1
     fi
     : > "${SWIFTLY_HOME_DIR}/installed-${ver}"
+    if [ "$ver" = "6.4.3" ]; then
+      if [ "${4:-}" != "--post-install-file" ]; then
+        echo "There are some dependencies that should be installed before using this toolchain." >&2
+        exit 1
+      fi
+      echo "apt-get -y install binutils-gold libz3-dev" > "$5"
+    fi
     ;;
   use)
     ver=""
@@ -1199,9 +1307,78 @@ esac
                 .all(|l| l.contains(&format!("|{expected_pwd}|")))
         );
         assert!(lines[0].ends_with("|init --assume-yes --no-modify-profile --skip-install"));
-        assert!(lines[1].ends_with("|install 6.4.0 --assume-yes"));
+        assert!(
+            lines[1].ends_with(
+                "|install 6.4.0 --assume-yes --post-install-file xtoolbox-post-install.sh"
+            )
+        );
         assert!(!lines[1].contains("--use"));
         assert!(lines[2].ends_with("|use --global-default 6.3.0"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_system_packages_are_reported_without_failing_the_install() {
+        let dir = TempDir::new().unwrap();
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(dir.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        let staged = dir.path().join("staged-swiftly");
+        write_fake_swiftly_script(&staged);
+        let provider = IsolatedSwiftlyProvider;
+        provider.bootstrap_swiftly(&paths, &staged).unwrap();
+        let post_install = paths.swiftly_home_dir().join(POST_INSTALL_FILE_NAME);
+
+        let mut stderr = Vec::new();
+        provider
+            .install_swift_toolchain_with_stderr(&paths, "6.4.3", Some(&mut stderr))
+            .unwrap();
+        let text = String::from_utf8(stderr).unwrap();
+        assert!(text.contains("Swift 6.4.3 is installed"), "{text}");
+        assert!(
+            text.contains("\n  sudo apt-get -y install binutils-gold libz3-dev\n"),
+            "{text}"
+        );
+        assert!(!post_install.exists());
+
+        // `swiftly` stays silent about packages for a toolchain it already has.
+        let remedy = missing_packages_remedy(&paths).unwrap();
+        assert!(
+            remedy.contains("`sudo apt-get -y install binutils-gold libz3-dev`"),
+            "{remedy}"
+        );
+        forget_missing_packages(&paths);
+        assert_eq!(missing_packages_remedy(&paths), None);
+
+        // A file left by an interrupted run must not be reported for a complete host.
+        fs::write(&post_install, "apt-get -y install stale\n").unwrap();
+        let mut stderr = Vec::new();
+        provider
+            .install_swift_toolchain_with_stderr(&paths, "6.4.0", Some(&mut stderr))
+            .unwrap();
+        assert!(!String::from_utf8(stderr).unwrap().contains("sudo"));
+
+        // A real failure is still an error.
+        let mut stderr = Vec::new();
+        let err = provider
+            .install_swift_toolchain_with_stderr(&paths, "broken", Some(&mut stderr))
+            .unwrap_err();
+        assert!(err.to_string().contains("download failed"));
+    }
+
+    #[test]
+    fn post_install_commands_skip_comments_and_keep_an_existing_sudo() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("post.sh");
+        assert_eq!(read_post_install_commands(&file), Vec::<String>::new());
+        fs::write(&file, "#!/bin/sh\n\nsudo yum install -y gcc-c++\n").unwrap();
+        let commands = read_post_install_commands(&file);
+        assert_eq!(commands, vec!["sudo yum install -y gcc-c++"]);
+        let notice = missing_packages_notice("6.4.3", &commands).unwrap();
+        assert!(notice.ends_with("\n  sudo yum install -y gcc-c++\n"));
+        assert_eq!(missing_packages_notice("6.4.3", &[]), None);
     }
 
     #[cfg(unix)]

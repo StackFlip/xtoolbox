@@ -9,6 +9,9 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 ### First run and toolchain setup
 
 - [ ] Ask for the user's goal first during setup (simulator only, build only, or build and simulate) and require only what that goal needs, instead of requiring Xcode for everyone: support adding the other half later without starting over, add a flag for scripts, and make `doctor` report only what the chosen goal needs. Write a short proposal of the flow (with our own screens, layout, wording, and artwork) for the owner to review before replacing the current setup, then record it in an ADR if agreed
+- [ ] Finish `xtoolbox install swift` when the computer lacks packages Swift needs, and print the command that installs them. Until now the installation failed after the 1 GB download (seen on a new Ubuntu 26.04 on 29 Dec: `binutils-gold gnupg2 libcurl4-openssl-dev libpython3-dev libz3-dev`) — **to be reviewed**. Tried in an empty Ubuntu 26.04 container: when Swift can't start without a package, the error names the command, and the next run takes a few seconds and downloads nothing again
+  - Check for these packages before the download, and in `xtoolbox doctor` and the desktop app, so that nobody finds out at the end
+- [ ] Keep Swift in our own folder. `swiftly` puts toolchains in `~/.local/share/swiftly/toolchains` because we never set `SWIFTLY_TOOLCHAINS_DIR`, although our code looks for them in `tools/swift/home/toolchains`. Move or keep using toolchains that are already installed
 - [ ] Test first-run setup on Windows with WSL2 and WSLg
 - [ ] Manage `swbuild` and expose it to `xdev`
 - [ ] Review and polish interactive CLI/TUI UX across all StackFlip CLIs (`xtoolbox setup`, `xdev run:ios -d` device picker, and all other interactive prompts) before release: replace plain numbered text prompts (`Select a device: 1) ... Number [1]:`) with a real keyboard-navigable TUI (keeping non-TTY / `--json` / script flags clean)

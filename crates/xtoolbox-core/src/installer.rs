@@ -23,7 +23,8 @@ use crate::store::{
 };
 use crate::swift::{
     IsolatedSwiftlyProvider, POST_INSTALL_HOOK_TIMEOUT_SECS, SUBPROCESS_TIMEOUT_SECS,
-    SwiftProvider, build_isolated_path, run_command_bounded,
+    SwiftProvider, build_isolated_path, forget_missing_packages, missing_packages_remedy,
+    run_command_bounded, tail_snippet_bytes,
 };
 use crate::upstream::{
     DEFAULT_XTOOL_RELEASES_API_URL, UpstreamPolicy, resolve_xtool_upstream_release,
@@ -1111,6 +1112,9 @@ fn restore_prior_swift(
     {}
 }
 
+/// Maximum bytes of Swift's own error repeated when it does not start.
+const SWIFT_FAILURE_BYTES_MAX: usize = 256;
+
 #[expect(
     clippy::disallowed_methods,
     reason = "subprocess seam: inherits host PATH while prepending isolated swiftly bin dir"
@@ -1141,16 +1145,20 @@ fn verify_swift_binary_version(
         }
     })?;
     if out.timed_out || !out.success {
+        let detail = tail_snippet_bytes(&out.stderr, SWIFT_FAILURE_BYTES_MAX);
+        let remedy =
+            missing_packages_remedy(paths).map_or_else(String::new, |remedy| format!("\n{remedy}"));
         return Err(CoreError::SmokeCheckFailed {
             component: ComponentId::Swift,
             message: format!(
-                "'{} --version' failed (timed_out={}, code={:?})",
+                "'{} --version' failed (timed_out={}, code={:?}): {detail}{remedy}",
                 swift_bin.display(),
                 out.timed_out,
                 out.exit_code
             ),
         });
     }
+    forget_missing_packages(paths);
     if !out.stdout.contains(expected_version) && !out.stderr.contains(expected_version) {
         return Err(CoreError::SmokeCheckFailed {
             component: ComponentId::Swift,
@@ -1727,6 +1735,47 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[cfg(unix)]
+    #[test]
+    fn swift_that_cannot_start_names_the_missing_packages() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let paths = ToolboxPaths::resolve(&EnvSnapshot {
+            xtoolbox_home: Some(dir.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        })
+        .unwrap();
+        let home = paths.swiftly_home_dir();
+        fs::create_dir_all(&home).unwrap();
+        let swift = dir.path().join("swift");
+        let write_swift = |body: &str| {
+            fs::write(&swift, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(&swift, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let verify =
+            || verify_swift_binary_version(IsolatedSwiftlyProvider, &paths, &swift, "6.4.3");
+        let kept = home.join("xtoolbox-missing-packages.sh");
+        fs::write(&kept, "apt-get -y install libncurses-dev").unwrap();
+
+        write_swift("echo 'libncurses.so.6: cannot open shared object file' >&2; exit 127");
+        let text = verify().unwrap_err().to_string();
+        assert!(text.contains("libncurses.so.6"), "{text}");
+        assert!(
+            text.contains("`sudo apt-get -y install libncurses-dev`"),
+            "{text}"
+        );
+        assert!(kept.exists());
+
+        write_swift("echo 'Swift version 6.4.3'");
+        verify().unwrap();
+        assert!(!kept.exists());
+
+        // Without missing packages, only Swift's own error is shown.
+        write_swift("exit 1");
+        assert!(!verify().unwrap_err().to_string().contains("sudo"));
+    }
+
     #[test]
     fn failed_swift_upgrade_smoke_check_restores_prior_swiftly_toolchain() {
         let dir = TempDir::new().unwrap();
