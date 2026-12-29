@@ -24,6 +24,7 @@ and [ADR-0006](adr/0006-macos-auto-setup-and-offline-compat-matrix.md) for macOS
 | **Stage 4.4** | **Done (offline & loopback verified)** | Pure-Rust RFC 1320 MD4 + zsync 0.6.2 rolling checksum delta transfer (`zsync.rs`) layered onto `NativeRangeDownloader` (`artifact_downloader.rs`, wired into `xtool` upgrades in `installer.rs`) with fail-closed SHA-256 verification & full-archive fallback, `xtoolbox-release build-zsync` + `.zsync` verification, and clean-room App Store distribution codesigning (`codesign.rs`, `xtoolbox sign` CLI with `.mobileprovision` policy checks, `CodeResources` v2, Mach-O `LC_CODE_SIGNATURE` SuperBlob, ECDSA P-256 CMS `SignedData`, zeroized `SecretPem`, tamper verification, and `.ipa` packaging, verified offline with synthetic P-256 fixtures) | Offline/loopback suites pass; live CDN `.zsync` upgrades and real-world Apple distribution certificate, provisioning profile, and App Store acceptance testing for `xtoolbox sign` remain external gates |
 | **Stage 4.5** | **Local prep done - Joint Public Release Gate** | **Local prep done:** `actions/setup-xsim` composite GitHub Action (zero-dep ESM driver with plans for Linux x86_64 and both macOS architectures, Linux DMG reference staging without unpacking, and zero `Xcode.xip` input) and 4-target `--emit-zsync` / `--dry-run-matrix` packaging prep in `scripts/build-release.sh` & `.github/workflows/release.yml`. **Parked external gates:** re-sync polished `xsim` (Stages A-I) + `xdev` (Stages 4.2-5.3), commit `PRODUCTION_MINISIGN_PUBKEY`, live-verify hosted GitHub Actions CI + `setup-xsim` + 4-target signed releases, and live-test `xtoolbox upload` when Apple Dev Account is ready | Hosted CI/release verification, `PRODUCTION_MINISIGN_PUBKEY`, `xsim` Stage 4.5 sync, and live App Store Connect upload |
 | **macOS setup** | **Offline planning available** | [ADR-0006](adr/0006-macos-auto-setup-and-offline-compat-matrix.md) offline planning, host discovery, diagnostics and session handling | [Rented-Mac spike](../spikes/macos-setup-spike/README.md) before live provisioning |
+| **Environment linking (post-v1)** | **Proposed** | [ADR-0007](adr/0007-environment-linking.md) pairs Linux and macOS hosts over LAN, Tailscale, private VPNs or SSH without a StackFlip-hosted relay | Verify pairing, route changes and revocation across Linux and macOS |
 
 ---
 
@@ -221,6 +222,17 @@ Promoted tracks below form the `v1.0` baseline (remaining deferred work is track
 ## Post-v1 Backlog
 
 Items explicitly deferred until after v1.0 ships:
+
+- **Environment linking** ([ADR-0007](adr/0007-environment-linking.md), proposed)
+  1. Add opt-in host sharing and one-time QR or link pairing. Show read-only
+     host status and device inventory in the CLI and desktop. Let the owner
+     revoke each client independently. Keep local RPC private.
+  2. Learn LAN and Tailscale routes automatically, including Headscale-managed
+     clients. Support manual private VPN addresses and SSH. Reconnect to the
+     same host when networks change, and show it as offline if no route works.
+  3. Verify LAN → VPN → LAN switching, host identity checks and revocation on
+     Linux and macOS [before release](adr/0007-environment-linking.md#verification).
+     Physical iPhone pairing and deployment remain separate from host linking.
 
 - **Desktop error tracking (PostHog):** Website analytics for `xtoolbox.dev` (cookieless via Cloudflare Worker proxy) ship in v1; native binary/desktop error tracking is deferred to post-v1:
   - **Project isolation:** Use a separate PostHog project (`xtoolbox-desktop`, distinct from `xtoolbox-web` on Pay-as-you-go with a billing cap) to isolate API keys and Error Tracking queues; if staying on the 1-project Free plan, tag every event with `surface` (`web` / `desktop`) and `env` (`prod` / `dev`) and keep browser JS exception autocapture off.

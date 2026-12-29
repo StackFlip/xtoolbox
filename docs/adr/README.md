@@ -26,3 +26,6 @@ consequences. Start here for why `xtoolbox` is shaped the way it is.
   iOS setup (`setup`), embedded offline `compatibility.json` + validator,
   separate SDK-vs-runtime modeling, Rosetta-safe host probes, fail-closed root
   guard, and rented-Mac empirical spike gate.
+- [0007](0007-environment-linking.md) (proposed) covers direct environment
+  pairing, automatic LAN and Tailscale route selection, private VPN and SSH
+  access, and per-client revocation without a StackFlip-hosted relay.
