@@ -234,6 +234,22 @@ Items explicitly deferred until after v1.0 ships:
      Linux and macOS [before release](adr/0007-environment-linking.md#verification).
      Physical iPhone pairing and deployment remain separate from host linking.
 
+- **Simulator streaming in the browser**
+  - Update the Browser Hub UI first. Then let developers open a running
+    simulator and watch its live screen in a desktop or mobile browser.
+    Start locally, then support linked hosts over the developer's network
+    without a StackFlip relay.
+  - Follow [Expo Simulators (EAS)](https://docs.expo.dev/eas/simulators/how-to/hand-off-a-session/)
+    for live previews. A teammate opening the link should see the same
+    running app, exactly where the developer or agent left it.
+  - Add access controls for sharing. Offer a time-limited link or QR code for one
+    simulator. Default to viewing and require a separate grant for input.
+    Pairing a host alone grants neither permission.
+  - Keep streaming and input in `xsim` under [ADR-0001](adr/0001-product-scope-hard-boundary-and-simctl-parity.md).
+    Verify that viewers cannot send input, switch simulators or access the
+    rest of the Hub. Expiry or revocation must end active sessions and
+    prevent reconnection without shutting down the simulator.
+
 - **Desktop error tracking (PostHog):** Website analytics for `xtoolbox.dev` (cookieless via Cloudflare Worker proxy) ship in v1; native binary/desktop error tracking is deferred to post-v1:
   - **Project isolation:** Use a separate PostHog project (`xtoolbox-desktop`, distinct from `xtoolbox-web` on Pay-as-you-go with a billing cap) to isolate API keys and Error Tracking queues; if staying on the 1-project Free plan, tag every event with `surface` (`web` / `desktop`) and `env` (`prod` / `dev`) and keep browser JS exception autocapture off.
   - **Desktop app (`apps/xtoolbox-app`):** Opt-out by default on interactive installs, automatically disabled in CI, always disabled when `DO_NOT_TRACK=1`, overridable via `XTOOLBOX_TELEMETRY_ENABLED=0` and a Settings toggle, using hashed anonymous IDs. Keep the CLI (`xtoolbox`) telemetry-free.
