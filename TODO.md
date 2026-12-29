@@ -26,11 +26,9 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 
 ### Branches and releases
 
-- [ ] After Preview 4 is released: work on `develop` in xtoolbox, xsim and xdev, and let `main` hold released versions only, developer previews included
-  - Create `develop` from `main` right after the Preview 4 tag, and keep `main` as the default branch on GitHub, so that visitors see the released README
-  - Run CI on both branches. The site and the signed component updates keep publishing from `main`, so unreleased work no longer reaches them
-  - Release by merging `develop` into `main` and tagging there. Then merge `main` back into `develop`, also after a component update that was merged into `main`; otherwise the release notes of the next version start from the wrong tag
-  - Update the commit rules in each `CLAUDE.md` and the release guides
+- [ ] Use `develop` for feature work in xtoolbox, xsim and xdev — **to be reviewed** (xtoolbox `35142ef`, xsim `0fdb848`, xdev `d608e42`). All three switched on 26 Dec, before Preview 4. The release guides and commit rules now describe the workflow.
+  - Merge `develop` into `main` without squashing, wait for CI on `main`, then tag the tested commit. Merge release-only fixes back into `develop`.
+  - Preview the generated notes with `just release-notes <version>` and check the migration instructions before publication.
 
 ### Crash reports and privacy
 
@@ -45,14 +43,14 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Rebuild the runtime image so Docker can prepare runtimes from the DMG — **to be reviewed**
 - [ ] Retest fresh installs on Docker and Podman after integration — **to be reviewed**
 - [ ] Merge upstream Darling into our fork once cells 2 and 4 are merged (cells 2 and 4 are now merged in darling `f5535e981` and xsim branch `a7d0054`..`2884491`), and before the Preview 4 image; compare the boot, system call and framework checks and the boot time before and after — **to be reviewed** (darling `422758a0d`). System calls: 0 of 77 fail. Frameworks: 1 of 59 fails (Vision, as before). A boot takes about 2 s longer; the cause is still open. The first merged build ended apps when they scrolled; that is fixed, and the fix is in every image built since
-- [ ] Preview 4: publish the rebuilt runtime image and update its pin
+- [ ] Rebuild all four Preview 4 images with the final source pins and LLVM 21. Repeat fresh installs, boot and app launch tests before publishing the images and updating their pins
   - The image for x86_64 iOS on x86_64 Linux is built with LLVM 21 (darling `bc248b4bb`, xsim `8b2015c`) and tested on 27 Dec: 0 of 77 system call checks fail, and the strict audit finds nothing after a cold and two warm starts. The other three are still to be built
 - [ ] Preview 4: decide how the images of all four cells are published. `pins/oci.toml` holds one pin, for x86_64 iOS on x86_64 Linux
 - [ ] Build the images of all four cells with one command — **to be reviewed** (xsim `3d524bd`)
 - [ ] Preview 4: decide whether to trim the compilers in the runtime image (about 480 MB unpacked) or move them to a second image
 - [ ] Verify upgrades and rollback to preview.3 with existing runtimes. Tested on 24 Dec with Podman and Docker: the runtime, devices, an installed app and its files survive the update, `xsim setup --refresh-runtimes`, going back to preview.3 and updating again. Before the fix, no existing Podman device started after an update — **to be reviewed** (xsim `84f0ac4`)
   - Repeat with the final Preview 4 packages
-  - Tell people in the release notes to run `xsim setup --refresh-runtimes`. It took 4 minutes here, and starts are much faster afterwards
+  - Tell people in the release notes to run `xsim setup --pull --refresh-runtimes`. The refresh took 4 minutes here. Explain that a runtime prepared with preview.3 needs to be added again from the DMG to get the new shared cache
 
 ### Runtime preparation, updates and disk space
 
@@ -74,7 +72,7 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 
 - [ ] Do not lose the folder `lsd` (iOS's list of apps) waits for at the first start of a new device. Two iOS services share one work folder and one empties it as it starts, so `lsd` sometimes crashed and was started again (1 of about 60 starts). Starting the second service on demand separates the two steps by about half a second — **to be reviewed** (xsim `81f032f`)
 - [ ] Reach the Home screen also after a very slow first start. iOS's input service lost shared memory for every program that connected to it, and after about 7 minutes behind the Apple logo SpringBoard crashed at every start. The cause was in Darling: a label that iOS puts on memory was read as an option of our own. Held back for 10 minutes on purpose, a new simulator now reaches the Home screen (x86_64). Needs a new runtime image — **to be reviewed** (xnu `6f777514`)
-- [ ] Bring cold boot below 30 seconds. Starting a process takes about 0.25 s, and that part is Apple's: its loader uses no prebuilt start data for simulator programs, so the time has to come from starting fewer programs or from more work in parallel
+- [ ] Bring cold boot below 30 seconds. Measure five cold starts with the shared library cache changes (xsim `61b1e23`) and check that Settings stays open. An empty program dropped from 1.14 billion to 377 million instructions. Full boot time still needs measuring.
   - [ ] Share Darling's system libraries through the simulator's cache, so that programs no longer load them one by one — **to be reviewed** (dyld `9be47ab`, xnu `4f37bc99`, darling `bc248b4bb`; needs the new image and a runtime refresh). First start of a new device on 27 Dec, two starts each: 168.6 and 173.2 s of processor time instead of 194.7 and 198.4 s (13% less), but Home is not there sooner: 48 to 62 s with both, on a busy computer. Settings and Contacts stayed open in 5 of 5 tries
   - [ ] Read folders with many entries faster, also from several threads at once — **to be reviewed** (xnu `a44a50d6`; needs the new image). With it, Home came after 45.5 and 45.6 s in two starts, and after 85 s in one start right after the runtime had left the computer's memory
   - Why a first start is slow, measured on 27 Dec: from second 8 to 36 everything waits for one iOS service (`lsd`) that registers all built-in apps one after the other. About three quarters of its processor time is Apple's own code, so faster system calls can shorten this part by half at most
@@ -97,7 +95,7 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Fix the cause of the false "has since exited" report on an app's first start: SpringBoard records the process before its final exec, and Darling then replaces the task (`simctl openurl` works around it in about 6 s) — **to be reviewed** (darling `16ec5c2b1`)
 - [ ] Support the options of `simctl launch` (console, output files, `--terminate-running-process`, `--arch`) — **to be reviewed** (xsim branch `e14fd16`)
 - [ ] Support `simctl launch --wait-for-debugger` — **to be reviewed** (xsim `bf36240`): the app waits before its first line of code, and LLDB and `gdb` attach, stop it at a breakpoint and let it go on. Tried in a simulator on 26 Dec. Users need a runtime refresh
-- [ ] Let LLDB name Apple's libraries and stop in them — **to be reviewed** (xsim `54ffd57`): a breakpoint in UIKit set before the app starts is hit, and backtraces show the names of all system libraries (491 in the test app, 76 before). Tried in a simulator on 26 Dec. LLDB took about a minute to read the names with an unoptimised build; the time with the faster reads is still to be measured
+- [ ] Let LLDB name Apple's libraries and stop in them — **to be reviewed** (xsim `54ffd57`): a breakpoint in UIKit set before the app starts is hit, and backtraces show the names of all system libraries (491 in the test app, 76 before). Tried in a simulator on 26 Dec. LLDB took about a minute to read the names with an unoptimised build; measure the faster reads and index caching in `347d77d` on a full simulator
   - Measured on a full simulator on 27 Dec with `347d77d`: LLDB is ready after 21.6 s the first time and 19.0 s the second time, instead of 44.9 and 31.6 s
 - [ ] Compare on a Mac: an exception that nothing catches on a dispatch queue ends the app without the usual message. Apple's `libdispatch` for x86_64 simulators in iOS 26.5 holds an address there that points nowhere, so an Intel Mac should do the same. On the main thread and on an `NSThread` the message appears
 
@@ -275,7 +273,7 @@ T3 Code keeps the mapping between its threads and leased simulators through the 
 - [ ] Check the error code for an unknown device on a Mac: `xsim simctl` returns 164, a recording from a Mac suggests 148
 - [ ] Fix `mac_ref_parity.py --mac-ssh`: it compares `bootstatus` on the Mac with `clone` on `xsim`, and otherwise checks only the keys of one list — **to be reviewed** (xsim `33adf02`; tested only with a stand-in for the Mac)
 - [ ] Write the Mac comparison so that it runs unchanged on macOS and Linux with one command: a recorder, about 200 `simctl` calls including wrong input, the framework test app and Safari checks. Finish it and practise on `xsim` before renting a Mac. The recorder with 306 calls is written, reviewed and rehearsed: two recordings of xsim `1248023` agree in exit code and structure for 299 of 304 judged calls, and the other five could not run or did not end. Safari checks and the single command are open
-- [ ] Close the `simctl` gaps that the recorder showed — **to be reviewed** (xsim `9796819`, `a306ff9`): `list devices <text>`, `list -v`, `io recordVideo` ended with Ctrl-C (the movie of a still screen was also far too short), `io screenshot --type`, `status_bar override` with `=` or without a value, `push` without a bundle ID and with Apple's limits, `location start -`, `erase` with several devices, `runtime delete --dry-run`, `runtime list -v`, and `ui content_size` on a new simulator (needs a runtime refresh). "Help" means a public copy of Apple's help text, so confirm all of it on a Mac. The recorder confirms on xsim `47eeaf4` that these calls work now, all but `runtime delete` together with `--notUsedSinceDays`. Still missing, each ends with exit code 64:
+- [ ] Close the `simctl` gaps that the recorder showed — **to be reviewed** (xsim `9796819`, `a306ff9`): `list devices <text>`, `list -v`, `io recordVideo` ended with Ctrl-C (the movie of a still screen was also far too short), `io screenshot --type`, `status_bar override` with `=` or without a value, `push` without a bundle ID and with Apple's limits, `location start -`, `erase` with several devices, `runtime delete --dry-run`, `runtime list -v`, and `ui content_size` on a new simulator (needs a runtime refresh). "Help" means a public copy of Apple's help text, so confirm all of it on a Mac. The recorder confirms on xsim `47eeaf4` that these calls work now, all but `runtime delete` together with `--notUsedSinceDays`. Remaining gaps and subsequent fixes to verify against a Mac follow.
   - Record the output on a Mac first: `io enumerate`, `status_bar list`, `location list` and `location run <scenario>`, `runtime verify`, `runtime match list`, `list --json-output`
   - `spawn --wait-for-debugger` — **to be reviewed** (xsim `8b1167c`). Tried in a simulator on 26 Dec; needs the next runtime image
   - `io screenshot` and `io recordVideo` with `--mask=alpha` and `--mask=black` — **to be reviewed** (xsim `df12d7c`): they cut the rounded corners, but not the Dynamic Island or a notch. Compare the corner's shape with a Mac
@@ -286,7 +284,7 @@ T3 Code keeps the mapping between its threads and leased simulators through the 
   - Options: `boot --arch=arm64`, `diagnose --timeout=60`, `launch --stdout <path>` with a space, `runtime delete --notUsedSinceDays <days>`, `spawn -s`. Compare each with a Mac before building it
 - [ ] Run the comparison on a rented Mac (Daytona, one 24-hour period, automated) and save Apple's framework, Safari and `simctl` results per iOS version as test data. Also run `xtoolbox` and `xdev` there. Buying needs the owner's approval; no Apple login or keys on that Mac
 - [ ] Test by hand on a clean Mac at the end (Scaleway): `xtoolbox setup` from nothing, Apple login, interrupted downloads, and how Simulator feels next to `xsim`
-- [ ] Drop-in `xcrun simctl` parity proved against a Mac: add a general Linux `xcrun` shim (outside `xdev`'s build folder) and implement the missing `simctl` verbs (`upgrade`, `monitor`, `icloud_sync`, `logverbose`, `install_app_data`, `darwinup`); done when ~200 `xcrun simctl` calls match the rented Mac's exit codes and JSON shape at >= 95% (differences documented) and unmodified Expo, Maestro, and T3 Code flows pass
+- [ ] Drop-in `xcrun simctl` parity proved against a Mac: verify the Linux `xcrun` Shim installed by `xtoolbox env on` and implement the missing `simctl` verbs (`upgrade`, `monitor`, `icloud_sync`, `logverbose`, `install_app_data`, `darwinup`); done when judged calls from the 306-call suite match the rented Mac's exit codes and JSON shape at >= 95% (differences documented) and unmodified Expo, Maestro, and T3 Code flows pass
   - Added on 25 Dec, **to be reviewed**: `diagnose`, which packs the logs of the booted simulators for a bug report without secret settings (xsim `0f59377`), `rename` and `appinfo` (xsim `bc12a1b`), and an `xcrun` command from `xtoolbox env on` (`740ecd0`). `install_app_data` waits for the Mac, because Apple does not document the format of `.xcappdata`. Compare the output of `appinfo` and its error for an unknown app with a Mac
 
 ### CPU architectures and iOS versions
@@ -340,6 +338,7 @@ T3 Code keeps the mapping between its threads and leased simulators through the 
 
 ### Build and device selection
 
+- [ ] Verify the 26 Dec xdev performance changes on a physical iPad. CI passed on `develop` at `73a2a06`. Test a normal launch, a rebuild from a new shell, Expo Dev Client and a release IPA install
 - [ ] Let `xdev doctor` look for the Darwin SDK where SwiftPM looks: with `XDG_CONFIG_HOME` set, doctor finds `~/.swiftpm` and says "ready", but the build finds no SDK there and stops at the question for `Xcode.xip`. Seen on Linux with the tools check for the Mac comparison (xdev `aa09bd2`; the lookup in `toolchain.rs` is unchanged)
 - [ ] Check the hand-over to Apple's tools on macOS (`passthrough.rs`, `main.rs`), read in the code and not yet tried on a Mac: SwiftPM projects are refused although the README says "Passthrough"; `run:ios --simulator` on an Xcode project builds for a real device, and only builds, without install or start; `-d <udid>` is passed on as `name=<udid>`; `--json` is ignored. The Mac comparison checks all but the last
 - [ ] Let `xdev build <relative path>` work; before, only absolute paths did — **to be reviewed** (xdev `dcd1780`)
@@ -358,11 +357,11 @@ T3 Code keeps the mapping between its threads and leased simulators through the 
 
 ### App extensions
 
-- [ ] Build iOS apps with extensions for simulator and device, starting with a widget: package each extension as `PlugIns/<name>.appex` in the app, sign it with its own entitlements, and share data with the app through an app group. Start with an Expo app and `expo-widgets`, then native Swift projects, then notification and share extensions. Done when the widget shows on the Home screen of `xsim` and updates after the app changes its data
+- [ ] Build iOS apps with extensions for simulator and device, starting with a widget: package each extension as `PlugIns/<name>.appex` in the app, sign it with its own entitlements, and share data with the app through an app group. Start with an Expo app and `expo-widgets`, then native Swift projects, then notification and share extensions. On 25 Dec, Ota-Log (C09) showed static and configurable widgets on iPad with App Groups and App Intents metadata (xdev `b94be0e`, `1139553`, `a8543b5`). Still verify that the widget appears on the Home screen of `xsim` and updates after the app changes its data
 
 ### Expo and Metro
 
-- [ ] Verify Expo connects to Metro on first launch without a reload
+- [ ] Verify Expo connects to Metro on first launch without a reload — **to be reviewed** (xdev `d7630bd`). On 27 Dec, Sal confirmed Alby Go (C06) opened Connect Wallet directly after tapping Allow on the iPad Local Network prompt, without a red screen or manual reload. Earlier Metro startup alone (`bd61535`) still showed the error.
 - [ ] Check Expo error overlays and button taps in the simulator
 - [ ] Retest the Bare Expo Worklets debug crash
 - [ ] Recheck Bare Expo file permissions, uploads, and linking
@@ -370,7 +369,7 @@ T3 Code keeps the mapping between its threads and leased simulators through the 
 
 ### App compatibility by framework
 
-- [ ] Finish the 72-app compatibility checklist
+- [ ] Finish the 72-app compatibility checklist. Nine apps passed on iPad through 26 Dec, including C14, C13 and C09. Keep private baselines separate
 - [ ] Test Flutter apps (C46–C53)
 - [ ] Test Kotlin Multiplatform apps (C54–C61)
 - [ ] Test Rust iOS apps (C62–C66)
