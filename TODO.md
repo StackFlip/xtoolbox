@@ -164,6 +164,10 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 
 ### Audio, speech and video
 
+- [ ] Encode simulator video on Ubuntu 26.04 and with NVIDIA driver 620 — **to be reviewed** (xsim `6cce8c1`, `cac029d`)
+  - Ubuntu 26.04 ships OpenH264 2.6 (`libopenh264.so.8`), whose structures differ from version 7. xsim looked only for version 7, so computers without a hardware encoder had no H.264 video. It now supports both
+  - Driver 620 refused the parameters that xsim sent (error 8), and xsim fell back to the CPU without a reason. Three values did not match NVIDIA's public header: the place of the tuning mode, the version words of five structures, and the version of the input buffer. Checked with driver 620.85.02 on a GTX 1660 Ti, including iPhone size at 60 and 120 frames per second
+  - Refused calls now show the driver's own explanation. The tests fail when the driver opens a session but refuses the parameters; before, they were skipped silently
 - [ ] Play and record sound in apps through the host's audio; before, apps had no audio device — **to be reviewed** (xsim branch `cfb8563`, darling `77448ec39`)
 - [ ] Offer speech voices to apps; before, `AVSpeechSynthesizer` listed none, now it has the 68 of the runtime — **to be reviewed** (xsim branch `e714ecf`)
 - [ ] Fix the app crash when `AVAssetWriter` writes H.264 video — **to be reviewed** (darling `b1a121a49`)
