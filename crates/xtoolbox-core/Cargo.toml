@@ -17,6 +17,7 @@ flate2.workspace = true
 hmac.workspace = true
 md-5.workspace = true
 minisign-verify.workspace = true
+rsa.workspace = true
 p256.workspace = true
 pem-rfc7468.workspace = true
 plist.workspace = true
@@ -35,5 +36,6 @@ zeroize.workspace = true
 zip.workspace = true
 
 [dev-dependencies]
+rand_chacha.workspace = true
 minisign.workspace = true
 tempfile.workspace = true

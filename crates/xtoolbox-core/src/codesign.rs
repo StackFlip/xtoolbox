@@ -13,7 +13,7 @@
 //!   SHA-256 page hashes + special slots `-1`, `-2`, `-3`, `-5`, `-7`),
 //!   XML/DER entitlements (`0xFADE7171` / `0xFADE7172`), `Requirements`
 //!   (`0xFADE0C01`), and RFC 5652 CMS `SignedData` (`0xFADE0B01`) signed with
-//!   ECDSA P-256.
+//!   ECDSA P-256 or RSA with SHA-256.
 //! - Optionally assembles a deterministic `Payload/<App>.app` `.ipa` archive.
 //!
 //! Secret key material is kept in zeroized memory and never appears in `Debug`,
@@ -28,11 +28,17 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use p256::ecdsa::signature::{Signer as _, Verifier as _};
+use p256::ecdsa::signature::{
+    RandomizedSigner as _, SignatureEncoding as _, Signer as _, Verifier as _,
+};
 use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
 use p256::pkcs8::{DecodePrivateKey as _, DecodePublicKey as _};
 use pem_rfc7468::decode_vec as decode_pem_vec;
 use plist::{Dictionary, Value};
+use rsa::{
+    RsaPrivateKey, RsaPublicKey, pkcs1::DecodeRsaPrivateKey as _, pkcs1v15, rand_core::OsRng,
+    traits::PublicKeyParts as _,
+};
 use serde::Serialize;
 use sha1::{Digest as _, Sha1};
 use sha2::Sha256;
@@ -95,6 +101,8 @@ pub const BUNDLE_DEPTH_MAX: usize = 32;
 const OID_ID_DATA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01];
 const OID_ID_SIGNED_DATA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02];
 const OID_SHA256: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
+const OID_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+const OID_RSA_WITH_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
 const OID_ECDSA_WITH_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
 const OID_CONTENT_TYPE: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x03];
 const OID_MESSAGE_DIGEST: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x04];
@@ -193,7 +201,7 @@ pub struct AppSignRequest {
     pub profile_path: PathBuf,
     /// Path to signer X.509 certificate PEM (`cert.pem`; optional under `--verify-only`).
     pub cert_path: Option<PathBuf>,
-    /// Path to signer ECDSA P-256 private key PEM (`key.pem`; unused under `--verify-only`/`--dry-run`).
+    /// Path to signer ECDSA P-256 or RSA private key PEM (`key.pem`; unused under `--verify-only`/`--dry-run`).
     pub key_path: Option<PathBuf>,
     /// Optional explicit entitlements XML plist override (validated against profile).
     pub entitlements_path: Option<PathBuf>,
@@ -237,11 +245,120 @@ pub struct AppSignReport {
 }
 
 #[derive(Debug, Clone)]
+enum DistributionPublicKey {
+    Ec(VerifyingKey),
+    Rsa(RsaPublicKey),
+}
+
+enum DistributionKey {
+    Ec(SigningKey),
+    Rsa(Box<pkcs1v15::SigningKey<Sha256>>),
+}
+
+impl DistributionPublicKey {
+    fn parse(spki: &[u8]) -> Result<Self, CoreError> {
+        if let Ok(key) = VerifyingKey::from_public_key_der(spki) {
+            return Ok(Self::Ec(key));
+        }
+        let key = RsaPublicKey::from_public_key_der(spki)
+            .map_err(|_| codesign_err("expected a P-256 or RSA signing certificate".to_owned()))?;
+        if !(2048..=4096).contains(&key.n().bits()) {
+            return Err(codesign_err(
+                "RSA distribution keys must be 2048 to 4096 bits".to_owned(),
+            ));
+        }
+        Ok(Self::Rsa(key))
+    }
+
+    fn matching_key(&self, secret: &SecretPem) -> Result<DistributionKey, CoreError> {
+        match self {
+            Self::Ec(public) => {
+                let key = secret.to_p256_signing_key()?;
+                if key.verifying_key() == public {
+                    return Ok(DistributionKey::Ec(key));
+                }
+            }
+            Self::Rsa(public) => {
+                let key = RsaPrivateKey::from_pkcs8_pem(&secret.inner)
+                    .or_else(|_| RsaPrivateKey::from_pkcs1_pem(&secret.inner))
+                    .map_err(|_| {
+                        codesign_err("expected an unencrypted PKCS#8 or PKCS#1 RSA key".to_owned())
+                    })?;
+                if &key.to_public_key() == public {
+                    return Ok(DistributionKey::Rsa(Box::new(pkcs1v15::SigningKey::new(
+                        key,
+                    ))));
+                }
+            }
+        }
+        Err(codesign_err(
+            "private key does not match public key in signing certificate".to_owned(),
+        ))
+    }
+
+    fn verify_cms(&self, si: &mut DerCursor<'_>, data: &[u8]) -> Result<(), CoreError> {
+        let invalid = || codesign_err("CMS signature verification failed".to_owned());
+        match self {
+            Self::Ec(key) => {
+                si.expect_algorithm(OID_ECDSA_WITH_SHA256)?;
+                let bytes = si.expect_tag(0x04, "SignerInfo.signature")?.value;
+                let sig = Signature::from_der(bytes).map_err(|_| invalid())?;
+                key.verify(data, &sig).map_err(|_| invalid())?;
+            }
+            Self::Rsa(key) => {
+                // CMS can specify rsaEncryption with SHA-256 in digestAlgorithm
+                // or the combined sha256WithRSAEncryption identifier (RFC 5754).
+                let mut alg = DerCursor::new(si.expect_tag(0x30, "signatureAlgorithm")?.value);
+                let oid = alg.expect_tag(0x06, "algorithm")?.value;
+                if oid != OID_RSA && oid != OID_RSA_WITH_SHA256 {
+                    return Err(invalid());
+                }
+                if !alg.is_empty() && !alg.expect_tag(0x05, "NULL")?.value.is_empty() {
+                    return Err(invalid());
+                }
+                alg.finish()?;
+                let bytes = si.expect_tag(0x04, "SignerInfo.signature")?.value;
+                if bytes.len() != key.size() {
+                    return Err(invalid());
+                }
+                let sig = pkcs1v15::Signature::try_from(bytes).map_err(|_| invalid())?;
+                pkcs1v15::VerifyingKey::<Sha256>::new(key.clone())
+                    .verify(data, &sig)
+                    .map_err(|_| invalid())?;
+            }
+        }
+        si.finish()
+    }
+}
+
+impl DistributionKey {
+    fn sign_cms(&self, data: &[u8]) -> Result<(Vec<u8>, Vec<u8>), CoreError> {
+        let failed = || codesign_err("could not sign CMS attributes".to_owned());
+        match self {
+            Self::Ec(key) => {
+                let sig: Signature = key.try_sign(data).map_err(|_| failed())?;
+                Ok((
+                    der_seq(&der_oid(OID_ECDSA_WITH_SHA256)),
+                    sig.to_der().as_bytes().to_vec(),
+                ))
+            }
+            Self::Rsa(key) => {
+                let sig = key
+                    .try_sign_with_rng(&mut OsRng, data)
+                    .map_err(|_| failed())?;
+                let alg = der_seq(&[der_oid(OID_RSA_WITH_SHA256), der_null()].concat());
+                Ok((alg, sig.to_vec()))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 struct ParsedCert {
     der: Vec<u8>,
     issuer_tlv: Vec<u8>,
     serial_tlv: Vec<u8>,
-    verifying_key: VerifyingKey,
+    verifying_key: DistributionPublicKey,
     not_after_unix: Option<i64>,
 }
 
@@ -491,7 +608,7 @@ fn parse_der_oid(elem: &DerElem<'_>) -> Result<Vec<u8>, CoreError> {
 ///
 /// # Errors
 ///
-/// Returns [`CoreError`] when reading, PEM decoding, or X.509 ECDSA P-256 parsing fails.
+/// Returns [`CoreError`] when reading, PEM decoding, or X.509 public key parsing fails.
 fn load_cert_pem(path: &Path) -> Result<ParsedCert, CoreError> {
     let pem = read_bounded(path, PEM_BYTES_MAX)?;
     let (label, der) = decode_pem_vec(&pem).map_err(|err| {
@@ -533,11 +650,7 @@ fn parse_x509_cert_der(der: &[u8]) -> Result<ParsedCert, CoreError> {
     let spki_elem = tbs.expect_tag(0x30, "subjectPublicKeyInfo")?;
 
     let not_after_unix = parse_validity_not_after(validity_elem.value);
-    let verifying_key = VerifyingKey::from_public_key_der(spki_elem.full_tlv).map_err(|err| {
-        codesign_err(format!(
-            "signing certificate must contain a valid ECDSA P-256 public key: {err}"
-        ))
-    })?;
+    let verifying_key = DistributionPublicKey::parse(spki_elem.full_tlv)?;
     Ok(ParsedCert {
         der: der.to_vec(),
         issuer_tlv: issuer_elem.full_tlv.to_vec(),
@@ -1395,16 +1508,13 @@ fn write_codedir_header(
 fn build_cms_signature_blob(
     code_directory: &[u8],
     cert: &ParsedCert,
-    signing_key: &SigningKey,
+    signing_key: &DistributionKey,
 ) -> Result<Vec<u8>, CoreError> {
     let cd_digest = Sha256::digest(code_directory);
     let signed_attrs_inner = build_signed_attrs_inner(&cd_digest);
     let attrs_set_for_signing = der_set(&signed_attrs_inner);
-    let sig: Signature = signing_key.sign(&attrs_set_for_signing);
-    let sig_der = sig.to_der();
-
+    let (algorithm, signature) = signing_key.sign_cms(&attrs_set_for_signing)?;
     let sha256_alg = der_seq(&[der_oid(OID_SHA256), der_null()].concat());
-    let ecdsa_sha256_alg = der_seq(&der_oid(OID_ECDSA_WITH_SHA256));
     let sid = der_seq(&[cert.issuer_tlv.as_slice(), cert.serial_tlv.as_slice()].concat());
     let signer_info = der_seq(
         &[
@@ -1412,8 +1522,8 @@ fn build_cms_signature_blob(
             sid,
             sha256_alg.clone(),
             der_explicit(0, &signed_attrs_inner),
-            ecdsa_sha256_alg,
-            der_octet_string(sig_der.as_bytes()),
+            algorithm,
+            der_octet_string(&signature),
         ]
         .concat(),
     );
@@ -1475,16 +1585,8 @@ fn verify_cms_signer(mut sd: DerCursor<'_>, content: &[u8]) -> Result<ParsedCert
     si.expect_algorithm(OID_SHA256)?;
     let signed_attrs = si.expect_tag(0xa0, "SignerInfo.signedAttrs [0]")?;
     verify_signed_attrs_digest(signed_attrs.value, &Sha256::digest(content))?;
-    si.expect_algorithm(OID_ECDSA_WITH_SHA256)?;
-    let sig_octet = si.expect_tag(0x04, "SignerInfo.signature")?;
-    si.finish()?;
-
-    let signed_set = der_set(signed_attrs.value);
-    let ecdsa_sig = Signature::from_der(sig_octet.value)
-        .map_err(|err| codesign_err(format!("invalid ECDSA signature in CMS SignerInfo: {err}")))?;
     cert.verifying_key
-        .verify(&signed_set, &ecdsa_sig)
-        .map_err(|err| codesign_err(format!("ECDSA CMS signature verification failed: {err}")))?;
+        .verify_cms(&mut si, &der_set(signed_attrs.value))?;
     Ok(cert)
 }
 
@@ -1909,7 +2011,7 @@ fn write_le_u64(bytes: &mut [u8], off: usize, val: u64) -> Result<(), CoreError>
 // ============================================================================
 
 /// Verifies a signed `.app` bundle fail-closed (Mach-O `LC_CODE_SIGNATURE`,
-/// `CodeDirectory` page hashes & special slots, ECDSA P-256 CMS `SignedData`,
+/// `CodeDirectory` page hashes & special slots, ECDSA P-256 or RSA CMS `SignedData`,
 /// `_CodeSignature/CodeResources`, and App Store distribution `.mobileprovision`).
 ///
 /// # Errors
@@ -2416,12 +2518,7 @@ fn sign_and_commit_bundle(
         .as_deref()
         .ok_or_else(|| codesign_err("--key <key.pem> is required when signing".to_owned()))?;
     let secret_pem = SecretPem::read_file(key_path)?;
-    let signing_key = secret_pem.to_p256_signing_key()?;
-    if signing_key.verifying_key() != &cert.verifying_key {
-        return Err(codesign_err(
-            "private key does not match public key in signing certificate".to_owned(),
-        ));
-    }
+    let signing_key = cert.verifying_key.matching_key(&secret_pem)?;
 
     let resource_hashes = collect_bundle_resource_hashes(staged, &bundle.executable_name)?;
     let code_res_xml = build_code_resources_xml(&resource_hashes)?;
@@ -2481,7 +2578,7 @@ fn build_signed_macho_bytes(
     bundle: &BundleMeta,
     team_id: &str,
     cert: &ParsedCert,
-    signing_key: &SigningKey,
+    signing_key: &DistributionKey,
     entitlements_dict: &Dictionary,
     code_res_xml: &[u8],
 ) -> Result<Vec<u8>, CoreError> {
@@ -2509,7 +2606,14 @@ fn build_signed_macho_bytes(
     };
     let (mut code_directory, directory_len) =
         build_code_directory_prefix(&cd_params, &special_digests)?;
+    // The CMS signature is part of LC_CODE_SIGNATURE, whose size must be
+    // fixed before hashing the executable. RSA signatures span the modulus.
+    let signature_bytes = match &cert.verifying_key {
+        DistributionPublicKey::Ec(_) => 72, // Maximum DER-encoded P-256 signature.
+        DistributionPublicKey::Rsa(key) => key.size(),
+    };
     let max_superblob_est = 640usize
+        .saturating_add(signature_bytes)
         .saturating_add(directory_len)
         .saturating_add(req_blob.len())
         .saturating_add(ent_xml_blob.len())
@@ -2559,6 +2663,14 @@ mod tests {
 
     fn build_synthetic_x509_cert(signing_key: &SigningKey, not_after_utc: &str) -> Vec<u8> {
         let spki_der = signing_key.verifying_key().to_public_key_der().unwrap();
+        test_cert_with_spki(signing_key, not_after_utc, spki_der.as_bytes())
+    }
+
+    fn test_cert_with_spki(
+        signing_key: &SigningKey,
+        not_after_utc: &str,
+        spki_der: &[u8],
+    ) -> Vec<u8> {
         let cn = der_seq(
             &[
                 der_oid(&[0x55, 0x04, 0x03]),
@@ -2583,7 +2695,7 @@ mod tests {
                 name.clone(),
                 validity,
                 name,
-                spki_der.as_bytes().to_vec(),
+                spki_der.to_vec(),
             ]
             .concat(),
         );
@@ -2786,6 +2898,69 @@ mod tests {
             dry_run: false,
             verify_only: false,
             now_unix: Some(1_760_000_000),
+        }
+    }
+
+    fn check_rsa_cms_algorithms(key: &RsaPrivateKey) {
+        let public = DistributionPublicKey::Rsa(key.to_public_key());
+        let private = DistributionKey::Rsa(Box::new(pkcs1v15::SigningKey::new(key.clone())));
+        let data = b"signed attributes";
+        let (_, signature) = private.sign_cms(data).unwrap();
+        for oid in [OID_RSA, OID_RSA_WITH_SHA256, OID_ECDSA_WITH_SHA256] {
+            let algorithm = der_seq(&[der_oid(oid), der_null()].concat());
+            let signer = [algorithm, der_octet_string(&signature)].concat();
+            let verify = |content: &[u8]| public.verify_cms(&mut DerCursor::new(&signer), content);
+            assert_eq!(verify(data).is_ok(), oid != OID_ECDSA_WITH_SHA256);
+            assert!(verify(b"changed attributes").is_err());
+        }
+    }
+
+    #[test]
+    fn signs_and_verifies_rsa_distribution_apps() {
+        use rsa::{pkcs1::EncodeRsaPrivateKey as _, rand_core::SeedableRng as _};
+        let mut rng = rand_chacha::ChaCha20Rng::from_seed([0x42; 32]);
+        let key = RsaPrivateKey::new(&mut rng, 2048).unwrap();
+        let spki = key.to_public_key().to_public_key_der().unwrap();
+        check_rsa_cms_algorithms(&key);
+        for (label, bytes) in [
+            ("PRIVATE KEY", key.to_pkcs8_der().unwrap()),
+            ("RSA PRIVATE KEY", key.to_pkcs1_der().unwrap()),
+        ] {
+            let fixture = build_fixture(2_000_000_000);
+            let cert = test_cert_with_spki(&fixture.signing_key, "350101000000Z", spki.as_bytes());
+            fs::write(
+                &fixture.cert_path,
+                encode_string("CERTIFICATE", LineEnding::LF, &cert).unwrap(),
+            )
+            .unwrap();
+            fs::write(
+                &fixture.profile_path,
+                build_cms_mobileprovision_bytes(
+                    &cert,
+                    "dev.stackflip.sample",
+                    false,
+                    false,
+                    2_000_000_000,
+                ),
+            )
+            .unwrap();
+            let req = base_sign_request(&fixture, Some(fixture.dir.path().join("Signed.ipa")));
+            assert!(execute_app_sign(&req).is_err());
+            fs::write(
+                &fixture.key_path,
+                encode_string(label, LineEnding::LF, bytes.as_bytes()).unwrap(),
+            )
+            .unwrap();
+            assert!(execute_app_sign(&req).unwrap().verified);
+            verify_app_distribution_signature(&fixture.app_dir, None, Some(1_760_000_000)).unwrap();
+            let executable = fixture.app_dir.join("SampleApp");
+            let mut signed = fs::read(&executable).unwrap();
+            signed[80] ^= 1;
+            fs::write(&executable, signed).unwrap();
+            assert!(
+                verify_app_distribution_signature(&fixture.app_dir, None, Some(1_760_000_000))
+                    .is_err()
+            );
         }
     }
 
