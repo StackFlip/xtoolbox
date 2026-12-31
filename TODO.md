@@ -162,6 +162,8 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Give `statfs` and `stat` the same volume number for a file, as on macOS (`f_fsid` and `st_dev` differ in the simulator) — **to be reviewed** (xsim `e1b2f72`): needs a runtime refresh
 - [ ] Try Debian 13 (Linux 6.12) again, where `launchd_sim` failed. The server now has a second way to identify mounted directories, for Linux 6.8 and newer; it may be the missing part
 - [ ] Find out why `securityd` of Darling's own macOS system aborts at its start (exit 134). It was seen when only that system runs, as during "Building the shared library cache", where the kernel logs a crash about every 10 s. Low priority: the cache is still built correctly, and a simulator does not start this service (image `m22`)
+- [ ] Let programs free or map over any part of shared memory — **to be reviewed** (Darling `c73e99166`: xnu `6df74354`, darlingserver `576099b`): the request was refused unless it matched the shared block exactly. iOS's memory allocator for arm64 ends the program then, so programs of Safari stopped while they drew, about 15 times in one Safari test run. No check failed because of it. A new test fails in 11 of 16 cases before and in none after, on both chip types, in Darling's base system. Still to confirm in a simulator with Safari
+- [ ] Share memory again of which a part was shared before, with write access: it still fails with "not supported" (about 50 of 133 tries in the new test on arm64, none on x86_64). macOS allows it. No app is known to need it
 
 ### Networking and background services
 
