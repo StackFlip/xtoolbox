@@ -161,6 +161,7 @@ Finished work is marked **to be reviewed**. Only the owner checks an item off.
 - [ ] Pause and resume an app with a debugger attached: the debugger stopped at an unknown signal, and the app could hang — **to be reviewed** (xsim `47eeaf4`). Check on a Mac whether iOS pauses an app at all while a debugger is attached
 - [ ] Give `statfs` and `stat` the same volume number for a file, as on macOS (`f_fsid` and `st_dev` differ in the simulator) — **to be reviewed** (xsim `e1b2f72`): needs a runtime refresh
 - [ ] Try Debian 13 (Linux 6.12) again, where `launchd_sim` failed. The server now has a second way to identify mounted directories, for Linux 6.8 and newer; it may be the missing part
+- [ ] Find out why `securityd` of Darling's own macOS system aborts at its start (exit 134). It was seen when only that system runs, as during "Building the shared library cache", where the kernel logs a crash about every 10 s. Low priority: the cache is still built correctly, and a simulator does not start this service (image `m22`)
 
 ### Networking and background services
 
