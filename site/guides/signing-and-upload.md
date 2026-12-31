@@ -10,7 +10,7 @@ description: Sign iOS .app/.ipa bundles in pure Rust with xtoolbox sign and uplo
 ## Distribution Codesigning (`xtoolbox sign`)
 
 ::: warning Needs real-world testing
-`xtoolbox sign` is currently verified only against synthetic ECDSA P-256 test fixtures and needs real-world testing before production App Store submissions. Real Apple RSA-2048 distribution certificates and `.mobileprovision` profiles, certificate chains, Apple CDHash signed attributes, RFC 3161 timestamps, universal Mach-O binaries, and nested frameworks or extensions are not yet tested or verified. Profile verification checks integrity against the profile's embedded P-256 signer before evaluating policy and does not establish Apple root CA trust.
+`xtoolbox sign` is currently verified only against synthetic ECDSA P-256 and RSA-2048 test fixtures and needs real-world testing before production App Store submissions. Real Apple RSA-2048 distribution certificates and `.mobileprovision` profiles, certificate chains, Apple CDHash signed attributes, RFC 3161 timestamps, universal Mach-O binaries, and nested frameworks or extensions are not yet tested or verified. Profile verification checks integrity against the profile's embedded P-256 or RSA signer before evaluating policy and does not establish Apple root CA trust.
 :::
 
 `xtoolbox sign` signs and verifies `.app` bundles on Linux or macOS without Apple's proprietary `codesign` binary:
@@ -27,11 +27,13 @@ xtoolbox sign \
 
 ### What `xtoolbox sign` Performs
 
-1. **Provisioning profile verification & policy checks:** Parses the `.mobileprovision` CMS `SignedData` + XML plist, verifies the profile contents against its embedded P-256 signer, and enforces App Store distribution policy (rejecting development, ad-hoc, enterprise, or expired profiles).
+1. **Provisioning profile verification & policy checks:** Parses the `.mobileprovision` CMS `SignedData` + XML plist, verifies the profile contents against its embedded P-256 or RSA signer, and enforces App Store distribution policy (rejecting development, ad-hoc, enterprise, or expired profiles).
 2. **Deterministic `_CodeSignature/CodeResources`:** Generates v2 SHA-1 + SHA-256 resource seals while refusing symlinks and path traversal.
-3. **64-bit Mach-O `LC_CODE_SIGNATURE` SuperBlob:** Writes `CodeDirectory` (version `0x20400`, 4 KiB SHA-256 page hashes and special slots), XML + DER entitlements, `Requirements`, and RFC 5652 ECDSA P-256 CMS `SignedData`.
+3. **64-bit Mach-O `LC_CODE_SIGNATURE` SuperBlob:** Writes `CodeDirectory` (version `0x20400`, 4 KiB SHA-256 page hashes and special slots), XML + DER entitlements, `Requirements`, and RFC 5652 ECDSA P-256 or RSA CMS `SignedData`.
 4. **Private staging & atomic swap:** Stages and verifies the signed bundle in a private directory before replacing the target atomically, keeping private key material in zeroized memory (`SecretPem`).
 5. **Optional `.ipa` packaging:** When `--output-ipa <out.ipa>` is set, builds a deterministic `Payload/<App>.app` `.ipa` archive.
+
+The distribution key can be an unencrypted P-256 PEM (SEC1 or PKCS#8) or an RSA PEM (PKCS#1 or PKCS#8, 2048 to 4096 bits). RSA signatures use PKCS#1 v1.5 with SHA-256. The separate App Store Connect upload key is still an ES256 API key.
 
 ### Verify or Dry-Run
 
